@@ -511,15 +511,15 @@ impl App {
             && matches!(self.content.stack.top(), ContentFrame::Unit(_));
         // A show actually in progress, for sdPresent's
         // selected (triggered) state: the hosted DeckCraft
-        // show lives in self.hosted (while it runs it owns
-        // the whole window, so the bar is not even drawn then)
-        // and the built-in presenter is an Overlay::Present
-        // on the overlay stack. External jumps (DeckCraft
-        // app, PowerPoint) keep no live in-client state, so
-        // they never light the button. SrFrame::Present is
-        // the #212 script view, not a show — deliberately not
-        // counted here.
-        let presenting = self.hosted.is_some()
+        // show lives in the show slot (view slots phase 3;
+        // while it runs it owns the whole window, so the bar
+        // is not even drawn then) and the built-in presenter
+        // is an Overlay::Present on the overlay stack.
+        // External jumps (DeckCraft app, PowerPoint) keep no
+        // live in-client state, so they never light the
+        // button. SrFrame::Present is the #212 script view,
+        // not a show — deliberately not counted here.
+        let presenting = self.view_slots.show.is_some()
             || self
                 .overlays
                 .iter()
@@ -979,15 +979,19 @@ impl App {
             }
         }
         tool_vsep(ui);
-        // sdPresent — dispatches on the view target: the
-        // showroom deck keeps its exact path (pinned export →
-        // the unified opener, built-in presenter behind it); an
-        // index or a content block resolves through its own
-        // resolver into the same opener (present_index_views /
-        // present_unit_version). Its selected (accent-filled)
+        // sdPresent — the show slot's entry (view slots
+        // phase 3): Play and Presenter share the one show
+        // slot, opened via open_show_view on the page-scoped
+        // target — a deck chain left open on the showroom
+        // stack no longer hijacks the show onto that deck
+        // (the deck-first target and the unified-opener
+        // route both retired for these two buttons). The
+        // doors under the entry are fenced for show modes:
+        // in-process hosted only, no 「放映打开方式」 read,
+        // no external jump. Its selected (accent-filled)
         // state follows the three-state rule's triggered
-        // state, so it is lit only while a show is actually in
-        // progress (presenting above) — it used to be
+        // state, so it is lit only while a show is actually
+        // in progress (presenting above) — it used to be
         // hard-wired true as an "accent main button", which
         // read as triggered on every page.
         if ChromeIcons
@@ -995,14 +999,14 @@ impl App {
                 ui,
                 ChromeIcon::Play,
                 "开始演示",
-                views_open,
+                page_view_target.is_some(),
                 presenting,
                 true,
             )
             .clicked()
         {
-            if let Some(target) = &view_target {
-                self.open_bar_view(ui, target, DcMode::Play);
+            if let Some(target) = &page_view_target {
+                self.open_show_view(ui, target, DcMode::Play);
             }
         }
         if ChromeIcons
@@ -1010,14 +1014,14 @@ impl App {
                 ui,
                 ChromeIcon::Presenter,
                 "演示者视图",
-                views_open,
+                page_view_target.is_some(),
                 false,
                 true,
             )
             .clicked()
         {
-            if let Some(target) = &view_target {
-                self.open_bar_view(ui, target, DcMode::Presenter);
+            if let Some(target) = &page_view_target {
+                self.open_show_view(ui, target, DcMode::Presenter);
             }
         }
         if ChromeIcons

@@ -385,9 +385,13 @@ impl App {
     /// pre-check only keeps a closed gate from paying the
     /// split cost for nothing.
     pub(super) fn temp_gates_open(&self, mode: DcMode) -> bool {
-        crate::direct_show::direct_show_enabled()
-            && self.present_engine == PresentEngine::Builtin
-            && !mode.uses_editor_view()
+        // The 「放映打开方式」 setting is not a gate here
+        // (view-slots demarcation, phase 3): its old engine
+        // condition was operative only for show modes —
+        // editor modes refuse on the third condition
+        // regardless — and show starts never route by the
+        // setting any more (see try_direct_show).
+        crate::direct_show::direct_show_enabled() && !mode.uses_editor_view()
     }
 
     /// The temporary-cache road for one door: resolve whole

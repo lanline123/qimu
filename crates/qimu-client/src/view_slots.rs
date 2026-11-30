@@ -20,6 +20,19 @@
 //! 类型的臂暂经 open_bar_view 的既有路线（槽位本身不落
 //! 载荷），各期迁入时逐臂替换。
 //!
+//! 三期（放映）：放映槽已迁入——载荷就是进程内托管放映
+//! 会话 hosted_show::HostedShow（原 App::hosted 字段收
+//! 编），播放与演示者共用此槽。底栏两钮（开始演示 / 演
+//! 示者视图）改走 open_show_view 槽位入口（open_view 的
+//! Show 臂是其 Play 面），目标改吃 page-scoped 解析——
+//! 演示厅残留稿链不再劫持放映目标。放映分发全程不读
+//! 「放映打开方式」设置、不外跳：四扇门（present.rs）对
+//! Play / Presenter 一律只走进程内托管（直构为默认通
+//! 路、字节路托管兜底），引擎预检与 dc_jump 兜底只余编
+//! 辑模式的过渡分支（二期 / 四期领地）；本地文件门
+//! （present_local_via_deckcraft）的引擎分支本期一并划
+//! 除。设置字段与设置页保留，划界结果见三期报告。
+//!
 //! 永不外跳（用户裁定 2026-12-01 00:43）：五视图不走任何
 //! 外部打开路径，「放映打开方式」设置对五视图按钮的作用
 //! 域作废。open_view 骨架自身不读该设置、不直调外部打开
@@ -76,8 +89,14 @@ pub(super) struct ViewSlots {
     /// App::embedded_normal in its own phase
     /// (UnitNormalState); empty until then.
     pub(super) unit: Option<UnitNormalState>,
-    /// 放映 — payload migrates from App::hosted in phase 3
-    /// (the hosted show session); empty until then.
+    /// 放映 — live since phase 3: the in-process hosted
+    /// show session (hosted_show::HostedShow, the old
+    /// App::hosted field collected into the slot). Play
+    /// and Presenter share this one slot; while it runs,
+    /// the eframe App forwards the frame to the guest and
+    /// qimu's own UI is not drawn. Starting a new show
+    /// closes the old one first (close_show_slot, called
+    /// by the hosted start functions).
     pub(super) show: Option<hosted_show::HostedShow>,
 }
 
@@ -110,11 +129,110 @@ impl App {
             // view's own bar entry also rides today.
             ViewKind::Normal | ViewKind::UnitView => self.open_bar_view(ui, target, DcMode::Normal),
             ViewKind::Notes => self.open_bar_view(ui, target, DcMode::Notes),
-            // Transitional routing: the two show buttons keep
-            // their direct Play / Presenter calls until
-            // phase 3; this arm is the slot entry's defined
-            // route for the kind in the meantime.
-            ViewKind::Show => self.open_bar_view(ui, target, DcMode::Play),
+            // The show slot's entry (phase 3): open_view's
+            // Show face is Play; the bar's Presenter button
+            // calls open_show_view directly with its mode —
+            // both land on the same slot entry.
+            ViewKind::Show => self.open_show_view(ui, target, DcMode::Play),
+        }
+    }
+
+    /// Open a show (Play / Presenter) for a bar target —
+    /// the phase-3 slot path. The two modes share the one
+    /// show slot: the hosted start functions close an
+    /// occupied slot before the new session is adopted
+    /// (close_show_slot), so a new show replaces the old.
+    /// The dispatch itself is the doors' own per-kind
+    /// resolution (the same doors open_bar_view fed), and
+    /// every door is fenced for show modes inside
+    /// present.rs: no 「放映打开方式」 read, no external
+    /// jump — the in-process hosted show is the only
+    /// engine (direct construction by default, the byte
+    /// road's hosted start behind it), with the showroom
+    /// door's standing in-process fallback (the built-in
+    /// presenter) when hosting cannot start at all. Other
+    /// kinds' slots are not touched: a slot survives until
+    /// its own kind replaces or closes it.
+    pub(super) fn open_show_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: &BarViewTarget,
+        mode: DcMode,
+    ) {
+        match target {
+            BarViewTarget::Showroom { item, pages, from } => {
+                let (item, pages, from) = (item.clone(), pages.clone(), *from);
+                let id = s(&item, "id");
+                let title = s(&item, "title");
+                if !self.present_via_deckcraft(&id, &title, mode, from) {
+                    // The built-in fallback honours the mode
+                    // (2026-11-30): Presenter starts with
+                    // the speaker view on.
+                    self.start_presentation(ui, &item, &pages, matches!(mode, DcMode::Presenter));
+                }
+            }
+            BarViewTarget::Index {
+                index_id,
+                branch,
+                name,
+                from,
+            } => {
+                self.present_index_id_views(index_id, branch, name, mode, *from);
+            }
+            BarViewTarget::Unit {
+                title,
+                version,
+                from,
+                single_page,
+                ..
+            } => {
+                if *single_page {
+                    self.present_unit_page_version(title, version, mode, *from);
+                } else {
+                    self.present_unit_version(title, version, mode, *from);
+                }
+            }
+            BarViewTarget::Pages { title, pages } => {
+                let (title, pages) = (title.clone(), pages.clone());
+                // The direct road composes the temporary
+                // index from the pages' entities: each
+                // selected page with the note the selection
+                // resolved for it, no assembly.
+                if let Some(spec) = self.pages_deck_spec(&pages) {
+                    if self.try_direct_show(&title, &spec, mode, 0) {
+                        return;
+                    }
+                }
+                match self.share_pages_bytes(&pages) {
+                    Ok(bytes) => {
+                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, 0);
+                    }
+                    Err(e) => {
+                        self.msg = format!("演示失败：{e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Close the show slot, if occupied: drop the hosted
+    /// session and run the same teardown as a natural show
+    /// end (restore the host's fonts / visuals, put the
+    /// main window back after a presenter dual-screen
+    /// move). Called by the hosted start functions before
+    /// a new session is adopted — opening a new show
+    /// closes the old one (the slot definition). While a
+    /// show is live the guest owns the window, so a start
+    /// normally finds the slot empty (App::ui reaps a
+    /// finished show before any bar code runs); this is
+    /// the discipline that makes the replacement true at
+    /// the ownership point regardless of the caller.
+    pub(super) fn close_show_slot(&mut self) {
+        if self.view_slots.show.take().is_some() {
+            if let Some(ctx) = &self.egui_ctx {
+                hosted_show::HostedShow::restore_host_ui(ctx);
+            }
+            self.presenter_restore_main_window();
         }
     }
 

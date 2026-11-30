@@ -794,13 +794,6 @@ struct App {
     /// The per-frame drain turns it into a stack entry when the
     /// delete reports success and drops it on failure.
     folder_del_undo: Option<(String, String, FolderDeleteSnapshot)>,
-    /// T2 (DeckCraft transplant, strategy (b)): the in-process
-    /// hosted show, while one is running. While Some, the eframe
-    /// App forwards logic / raw_input_hook / ui to the guest
-    /// SlideApp and qimu's own UI is not drawn; the guest is
-    /// dropped on the first frame its show has ended, and qimu's
-    /// fonts/visuals are restored (hosted_show::restore_host_ui).
-    hosted: Option<hosted_show::HostedShow>,
     /// The direct show road's resident model store
     /// (direct_show.rs): page models by content fingerprint
     /// (L1) and whole decks by content key (L2), held for
@@ -832,9 +825,13 @@ struct App {
     /// sequence's / wall block's flattened pages as a native
     /// wall over its home page, where the hosted DeckCraft
     /// sorter used to open instead), the old seq_thumbs
-    /// field collected into the slot. The other four slots
-    /// are defined empty and collect their payloads in
-    /// their own phases (see view_slots.rs).
+    /// field collected into the slot. Phase 3: the show
+    /// slot is live — the in-process hosted show session
+    /// (the old App::hosted field collected into it; while
+    /// it runs, the eframe App forwards logic / raw_input /
+    /// ui to the guest and qimu's own UI is not drawn). The
+    /// remaining slots collect their payloads in their own
+    /// phases (see view_slots.rs).
     view_slots: view_slots::ViewSlots,
     index_maintenance_return: Option<IndexMaintenanceReturn>,
     /// Toast state (the framework has no status bar): the message
@@ -1111,7 +1108,6 @@ impl App {
             undo_suspend: 0,
             folder_del_undo: None,
             plaza_item_folders: load_plaza_item_folders(),
-            hosted: None,
             show_models: direct_show::ShowModelStore::new(),
             winit_window: cc.winit_window().cloned(),
             presenter_moved_from: None,
@@ -1649,7 +1645,7 @@ impl eframe::App for App {
     /// the default trait logic is a no-op, so non-hosted behavior
     /// is unchanged.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(h) = &mut self.hosted {
+        if let Some(h) = &mut self.view_slots.show {
             h.logic(ctx);
         }
         if let Some(editor) = &mut self.embedded_normal {
@@ -1660,7 +1656,7 @@ impl eframe::App for App {
     /// T2 frame forwarding, part 2: the guest's input hook, exactly
     /// as DeckCraft's own desktop host forwards it.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if let Some(h) = &mut self.hosted {
+        if let Some(h) = &mut self.view_slots.show {
             h.raw_input_hook(ctx, raw);
         }
         if let Some(editor) = &mut self.embedded_normal {
@@ -1678,9 +1674,9 @@ impl eframe::App for App {
         // ended, drop the guest and restore qimu's fonts/visuals;
         // qimu's drill stack was never touched, so the user is back
         // on the exact frame they left.
-        if let Some(mut h) = self.hosted.take() {
+        if let Some(mut h) = self.view_slots.show.take() {
             if h.ui(ui) {
-                self.hosted = Some(h);
+                self.view_slots.show = Some(h);
             } else {
                 hosted_show::HostedShow::restore_host_ui(ui.ctx());
                 // 方案甲： a presenter dual-screen move ends with

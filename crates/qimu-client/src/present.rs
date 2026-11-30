@@ -30,6 +30,18 @@ impl DcMode {
     pub(super) fn uses_editor_view(self) -> bool {
         matches!(self, Self::Normal | Self::Thumbnails | Self::Notes)
     }
+
+    /// A show mode (Play / Presenter): the two modes the
+    /// show slot serves. Show starts are fenced by the
+    /// view-slots demarcation (phase 3, ruling 2026-12-01
+    /// 00:43 — the five views never jump external): they
+    /// never read the 「放映打开方式」 setting and never
+    /// fall back to an external jump; the editor modes
+    /// keep their transitional routing until their own
+    /// phases land.
+    pub(super) fn is_show(self) -> bool {
+        matches!(self, Self::Play | Self::Presenter)
+    }
 }
 
 /// Events the DeckCraft watcher thread reports back to the UI thread.
@@ -341,6 +353,14 @@ impl App {
         if mode.uses_editor_view() {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
+        // The show slot (view slots phase 3): a new show
+        // closes the old one — tear an occupied slot down
+        // with the natural-end teardown before this start
+        // proceeds. Normally the slot is already empty
+        // (App::ui reaps a finished show before any start
+        // can be issued); this keeps the replacement true
+        // at the ownership point.
+        self.close_show_slot();
         // 方案甲 (presenter dual-screen, ruling 2026-11-30): when
         // a second display is connected, a Presenter start first
         // moves the client's own window to the other display. In
@@ -369,7 +389,7 @@ impl App {
             t0.elapsed().as_millis()
         ));
         let d = show.damage;
-        self.hosted = Some(show);
+        self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, moved, &d);
         Ok(())
     }
@@ -400,6 +420,12 @@ impl App {
         };
         let t0 = std::time::Instant::now();
         let (doc, build_damage) = self.show_models.build(spec)?;
+        // The show slot (view slots phase 3): a new show
+        // closes the old one first, exactly as on the byte
+        // road's start (see start_hosted_show) — after the
+        // build, so a build failure leaves an occupied
+        // slot untouched.
+        self.close_show_slot();
         let moved = matches!(mode, DcMode::Presenter) && self.presenter_move_main_window();
         let show = match hosted_show::HostedShow::start_direct(
             title,
@@ -418,7 +444,7 @@ impl App {
             }
         };
         let d = show.damage;
-        self.hosted = Some(show);
+        self.view_slots.show = Some(show);
         self.msg = Self::show_start_message(mode, title, moved, &d);
         crate::perf_log(&format!(
             "show.direct title={} pages={} total_ms={}",
@@ -435,12 +461,15 @@ impl App {
     /// road exactly as before. The gates, in order: the
     /// direct switch (default ON since the 2026-12-01
     /// ruling; only the `QIMU_DIRECT_SHOW=0` ops kill
-    /// switch turns it off — see direct_show.rs), the
-    /// default engine (a chosen DeckCraft / PowerPoint engine
-    /// takes the open outright and needs real bytes), and
-    /// a non-editor mode. A build or start failure is NOT
-    /// a refusal: it is counted, logged, and the byte road
-    /// runs — whole-deck fallback, never a mix.
+    /// switch turns it off — see direct_show.rs), and a
+    /// non-editor mode. The 「放映打开方式」 setting is
+    /// NOT a gate here (view-slots demarcation, phase 3):
+    /// its old engine condition was operative only for
+    /// show modes — editor modes refuse below regardless —
+    /// and a show start never routes by the setting any
+    /// more. A build or start failure is NOT a refusal:
+    /// it is counted, logged, and the byte road runs —
+    /// whole-deck fallback, never a mix.
     pub(super) fn try_direct_show(
         &mut self,
         title: &str,
@@ -448,10 +477,7 @@ impl App {
         mode: DcMode,
         from: usize,
     ) -> bool {
-        if !crate::direct_show::direct_show_enabled()
-            || self.present_engine != PresentEngine::Builtin
-            || mode.uses_editor_view()
-        {
+        if !crate::direct_show::direct_show_enabled() || mode.uses_editor_view() {
             return false;
         }
         match self.start_hosted_show_direct(title, spec, mode, from) {
@@ -566,11 +592,14 @@ impl App {
     /// empty notes pane; permission refusals arrive as export
     /// errors, so a refused item never presents (contract §2.2,
     /// unchanged). The primary path is the in-process hosted show
-    /// on the exported bytes; when hosting cannot start, the
-    /// external DeckCraft jump (dc_jump) remains as the fallback,
-    /// and when no DeckCraft desktop app is on this machine either,
-    /// the user is prompted to install it (ruling 2026-11-24). The
-    /// hosted failure is always surfaced, never silent.
+    /// on the exported bytes. For show modes (Play / Presenter)
+    /// that is also the last path inside the client (view-slots
+    /// demarcation, phase 3): hosting failure returns false and
+    /// the caller lands on the built-in presenter — the external
+    /// DeckCraft jump behind this door serves only the editor
+    /// modes' transitional routing, and the install prompt with
+    /// it (ruling 2026-11-24). The hosted failure is always
+    /// surfaced, never silent.
     pub(super) fn present_via_deckcraft(
         &mut self,
         item_id: &str,
@@ -644,6 +673,13 @@ impl App {
     /// 设置「放映打开方式」pre-empts that order at the top of
     /// this entry (and of its path-fed twin): the chosen engine
     /// takes the open outright, with its own failure reporting.
+    /// Show modes (Play / Presenter) are excepted since the
+    /// view-slots demarcation (phase 3, ruling 2026-12-01
+    /// 00:43): they delegate to open_show_views at the top and
+    /// never reach the pre-emption or the jump — the setting
+    /// and the external fallback below now serve only the
+    /// editor modes' transitional routing, until phases 2 / 4
+    /// retire those branches with their kinds' slot paths.
     /// When NEITHER
     /// engine could start the show this returns false (audit2
     /// E-N2 disposition): showroom callers then fall back to the
@@ -665,6 +701,9 @@ impl App {
         } else {
             0
         };
+        if mode.is_show() {
+            return self.open_show_views(title, bytes, mode, from);
+        }
         // 设置「放映打开方式」routes the open before the default
         // engine order below runs (ruling 2026-11-25): DeckCraft
         // jumps as the primary path, PowerPoint takes the bytes
@@ -717,7 +756,9 @@ impl App {
     /// The path-fed door of the unified opener: the showroom
     /// resolver already materialized its deck (export_for_present
     /// — the pinned export, swept and stamped there), so the jump
-    /// reuses that file instead of writing a second copy.
+    /// reuses that file instead of writing a second copy. Show
+    /// modes delegate to open_show_views_path at the top (the
+    /// phase-3 demarcation), exactly as in the byte-fed door.
     pub(super) fn open_deck_views_path(
         &mut self,
         title: &str,
@@ -731,11 +772,15 @@ impl App {
         } else {
             0
         };
+        if mode.is_show() {
+            return self.open_show_views_path(title, path, mode, from);
+        }
         // 设置「放映打开方式」routes the open first (ruling
         // 2026-11-25), exactly as in the byte-fed door: the jump
         // reuses this door's already-materialized export file;
         // PowerPoint reads the bytes and re-stamps them into the
-        // cache directory inside open_via_powerpoint.
+        // cache directory inside open_via_powerpoint. Show modes
+        // never reach this (the demarcation fence above).
         if self.present_engine == PresentEngine::DeckCraft {
             return self.open_via_deckcraft_primary(path, title, mode, from);
         }
@@ -766,6 +811,54 @@ impl App {
             self.msg = format!("进程内放映不可用（{hosted_err}），已改用 DeckCraft 打开");
         }
         jumped
+    }
+
+    /// The show modes' door of the unified opener (view
+    /// slots phase 3 — the demarcation, ruling 2026-12-01
+    /// 00:43): Play / Presenter run the in-process hosted
+    /// show and nothing else. No 「放映打开方式」 read, no
+    /// external jump fallback. When hosting cannot start,
+    /// the failure is surfaced in `msg` and false is
+    /// returned: the showroom door's caller then lands on
+    /// the built-in presenter (in-process, its standing
+    /// fallback), and the doors without a fallback wired
+    /// surface the reason — the failure is never silent
+    /// and never leaves the client.
+    pub(super) fn open_show_views(
+        &mut self,
+        title: &str,
+        bytes: &[u8],
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        match self.start_hosted_show(title, bytes, mode, from) {
+            Ok(()) => true,
+            Err(e) => {
+                self.msg = format!("进程内放映不可用（{e}）");
+                false
+            }
+        }
+    }
+
+    /// The path-fed twin of open_show_views: the showroom
+    /// resolver already materialized its deck (the pinned
+    /// export), so the bytes are read back for the hosted
+    /// start — the direct road and the temporary-cache
+    /// road have already run before this door is reached.
+    pub(super) fn open_show_views_path(
+        &mut self,
+        title: &str,
+        path: &std::path::Path,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        match std::fs::read(path) {
+            Ok(bytes) => self.open_show_views(title, &bytes, mode, from),
+            Err(e) => {
+                self.msg = format!("进程内放映不可用（读取导出稿失败：{e}）");
+                false
+            }
+        }
     }
 
     /// Resolve ONE content-block version — current or a clicked
@@ -1383,23 +1476,12 @@ impl App {
     /// on the file's bytes first, the external DeckCraft jump as
     /// fallback. Returns false when neither could take it — the
     /// caller then opens the file in the system app, as before T2.
-    /// A non-default 设置「放映打开方式」routes this door too
-    /// (ruling 2026-11-25) and always returns true: the chosen
-    /// engine's outcome — success or a reported failure — never
-    /// drops into the system-app fallback behind the user's back.
+    /// This is a file-open door, not a view: its jump fallback
+    /// is the T2 chain and stays. The 设置「放映打开方式」used
+    /// to route this door too (ruling 2026-11-25); that routing
+    /// is removed by the view-slots demarcation (phase 3): the
+    /// setting no longer routes any show start.
     pub(super) fn present_local_via_deckcraft(&mut self, path: &std::path::Path, title: &str) -> bool {
-        if self.present_engine == PresentEngine::DeckCraft {
-            return self.open_via_deckcraft_primary(path, title, DcMode::Play, 0);
-        }
-        if self.present_engine == PresentEngine::PowerPoint {
-            return match std::fs::read(path) {
-                Ok(bytes) => self.open_via_powerpoint(title, &bytes, DcMode::Play, 0),
-                Err(e) => {
-                    self.msg = format!("PowerPoint 打开失败：读取本地稿失败：{e}");
-                    true
-                }
-            };
-        }
         let hosted_err = match std::fs::read(path) {
             Ok(bytes) => match self.start_hosted_show(title, &bytes, DcMode::Play, 0) {
                 Ok(()) => return true,
