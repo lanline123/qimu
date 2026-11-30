@@ -760,6 +760,21 @@ impl App {
     }
 
     pub(super) fn open_bar_view(&mut self, ui: &mut egui::Ui, target: &BarViewTarget, mode: DcMode) {
+        // The native sequence thumbnails view (#211
+        // convergence) is replaced by any other bar view
+        // opening over the same ground: every combination
+        // except the three native thumbnails openers below
+        // folds it away first.
+        let native_thumbs = mode == DcMode::Thumbnails
+            && matches!(
+                target,
+                BarViewTarget::Index { .. }
+                    | BarViewTarget::Pages { .. }
+                    | BarViewTarget::Unit { .. }
+            );
+        if !native_thumbs {
+            self.seq_thumbs = None;
+        }
         match target {
             BarViewTarget::Showroom { item, pages, from } => {
                 let (item, pages, from) = (item.clone(), pages.clone(), *from);
@@ -804,16 +819,35 @@ impl App {
                 name,
                 from,
             } => {
-                self.present_index_id_views(index_id, branch, name, mode, *from);
+                if mode == DcMode::Thumbnails {
+                    // The index chain's thumbnails are the
+                    // native #211 page now (user ruling
+                    // 2026-11-30), not the hosted sorter.
+                    self.open_index_thumbs(index_id, branch, name);
+                } else {
+                    self.present_index_id_views(index_id, branch, name, mode, *from);
+                }
             }
             BarViewTarget::Unit {
+                unit_id,
                 title,
                 version,
                 from,
                 single_page,
-                ..
             } => {
-                if *single_page {
+                if mode == DcMode::Thumbnails {
+                    // Wall-context units only (the #101
+                    // detail's own native view pre-empts this
+                    // arm whenever its frame is on top): the
+                    // native #211 wall of the version's pages.
+                    self.open_unit_thumbs(
+                        unit_id,
+                        title,
+                        version,
+                        *single_page,
+                        *from,
+                    );
+                } else if *single_page {
                     self.present_unit_page_version(title, version, mode, *from);
                 } else {
                     self.present_unit_version(title, version, mode, *from);
@@ -821,6 +855,14 @@ impl App {
             }
             BarViewTarget::Pages { title, pages } => {
                 let (title, pages) = (title.clone(), pages.clone());
+                if mode == DcMode::Thumbnails {
+                    // A multi-select sequence's thumbnails
+                    // are the native #211 wall of the
+                    // selection itself (user ruling
+                    // 2026-11-30).
+                    self.open_pages_thumbs(&title, &pages);
+                    return;
+                }
                 match self.share_pages_bytes(&pages) {
                     Ok(bytes) => {
                         self.open_deck_views(&title, &bytes, pages.len() as i64, mode, 0);

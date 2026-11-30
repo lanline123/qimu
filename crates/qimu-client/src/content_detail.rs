@@ -401,7 +401,7 @@ fn occupied_binding(bindings: &[Value], request: &PageBindingRequest) -> Option<
         .cloned()
 }
 
-fn page_title(version: &Value, slot: usize) -> String {
+pub(super) fn page_title(version: &Value, slot: usize) -> String {
     version
         .get("pages")
         .and_then(Value::as_array)

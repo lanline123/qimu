@@ -82,15 +82,28 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette_color(APP_BG)))
             .show(ui, |ui| {
-                ui.push_id(self.page.label(), |ui| match self.page {
-                    Page::Home => self.page_home(ui),
-                    Page::Showroom => self.sr_main_body(ui),
-                    Page::Products => self.pd_main_body(ui),
-                    Page::Content => self.ct_main_body(ui),
-                    Page::Index => self.ix_main_body(ui),
-                    Page::Trash => self.page_trash(ui),
-                    Page::Settings => self.st_main_body(ui),
-                    Page::Messages => self.page_messages(ui),
+                ui.push_id(self.page.label(), |ui| {
+                    // The native sequence thumbnails view
+                    // (#211 convergence, user ruling
+                    // 2026-11-30) covers its home page's body
+                    // while open — the deck bar, the sidebar
+                    // and the footer stay live around it, so
+                    // the other view buttons switch away and
+                    // back folds one level at a time.
+                    if self.seq_thumbs_here() {
+                        self.seq_thumbs_body(ui);
+                        return;
+                    }
+                    match self.page {
+                        Page::Home => self.page_home(ui),
+                        Page::Showroom => self.sr_main_body(ui),
+                        Page::Products => self.pd_main_body(ui),
+                        Page::Content => self.ct_main_body(ui),
+                        Page::Index => self.ix_main_body(ui),
+                        Page::Trash => self.page_trash(ui),
+                        Page::Settings => self.st_main_body(ui),
+                        Page::Messages => self.page_messages(ui),
+                    }
                 });
             });
         self.workspace_control_windows(ui.ctx());
@@ -108,6 +121,7 @@ impl App {
         };
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         self.discard_embedded_normal();
+        self.seq_thumbs = None;
         self.index_maintenance_return = None;
         self.page = page;
         self.deep_source = None;
@@ -282,6 +296,27 @@ impl App {
     /// Identity of the frame the user is actually looking at,
     /// before the overlay layer has its say.
     fn page_frame_identity(&self) -> PageIdentity {
+        // The native sequence thumbnails view is the #211
+        // page wherever it opens (user rulings 2026-11-30:
+        // page numbers belong to the view; the hosted sorter
+        // it replaces carried no number at all and left the
+        // badge sitting on #7c). The overlay layer still
+        // resolves above this (a Light over it reads 406).
+        if let Some(st) = &self.seq_thumbs {
+            if st.home == self.page {
+                let home_label = match st.home {
+                    Page::Index => "索引",
+                    Page::Content => "页面",
+                    Page::Showroom => "演示厅",
+                    _ => "页面",
+                };
+                return PageIdentity::new(
+                    Some("211"),
+                    format!("{home_label} · {} · 缩略视图", st.title),
+                    vec![home_label.into(), st.title.clone(), "缩略视图".into()],
+                );
+            }
+        }
         match self.page {
             Page::Home => PageIdentity::new(Some("1"), "主页".into(), vec!["主页".into()]),
             Page::Showroom => match self.showroom.stack.top() {

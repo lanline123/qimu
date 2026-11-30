@@ -37,6 +37,7 @@ mod prototype_dialogs;
 mod refresh;
 mod review;
 mod select;
+mod seq_thumbs;
 mod server_menu;
 mod session;
 mod settings_ui;
@@ -96,6 +97,7 @@ use qimu_core::store::{
 use refresh::*;
 use review::*;
 use select::*;
+use seq_thumbs::*;
 use session::*;
 use showroom::*;
 use sidebar::*;
@@ -774,6 +776,13 @@ struct App {
     /// fonts/visuals are restored (hosted_show::restore_host_ui).
     hosted: Option<hosted_show::HostedShow>,
     embedded_normal: Option<EmbeddedNormalState>,
+    /// The native sequence thumbnails view (#211
+    /// convergence, user ruling 2026-11-30): an index's /
+    /// multi-select sequence's / wall block's flattened
+    /// pages as a native wall over its home page, where the
+    /// hosted DeckCraft sorter used to open instead. Scoped
+    /// to its home page (seq_thumbs::SeqThumbsState).
+    seq_thumbs: Option<seq_thumbs::SeqThumbsState>,
     index_maintenance_return: Option<IndexMaintenanceReturn>,
     /// Toast state (the framework has no status bar): the message
     /// currently floating and when it appeared, in egui time.
@@ -1048,6 +1057,7 @@ impl App {
             plaza_item_folders: load_plaza_item_folders(),
             hosted: None,
             embedded_normal: None,
+            seq_thumbs: None,
             index_maintenance_return: None,
             login_open: false,
             about_open: false,
@@ -2302,7 +2312,12 @@ impl App {
             Overlay::Light(light) => ((self.page == Page::Content
                 && matches!(self.content.stack.top(), ContentFrame::Unit(_)))
                 || (self.page == Page::Index
-                    && matches!(self.index.stack.top(), IndexFrame::Detail(_))))
+                    && matches!(self.index.stack.top(), IndexFrame::Detail(_)))
+                // The native sequence thumbnails view (#211)
+                // pushes its own lights from any home page
+                // (overview / walls included): without this
+                // arm the stack would drop them unrendered.
+                || self.seq_thumbs_here())
             .then_some(Overlay::Light(light)),
             Overlay::Present(p) => self.present_ui(ui, screen, p),
             Overlay::InsertOrder(state) => self.insert_order_ui(ui, screen, state),

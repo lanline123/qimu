@@ -1033,7 +1033,8 @@ impl App {
                 "缩略视图",
                 views_open,
                 (deck_open && deck_view_current && view == DeckView::Thumbnails)
-                    || unit_deck_view == UnitDeckView::Thumbnails,
+                    || unit_deck_view == UnitDeckView::Thumbnails
+                    || self.seq_thumbs_here(),
                 true,
             )
             .clicked()
@@ -1084,7 +1085,10 @@ impl App {
                         // Opening the normal view folds any
                         // native deck view back to the detail
                         // face first (the notes view commits
-                        // on the way out).
+                        // on the way out); a sequence
+                        // thumbnails view over the wall folds
+                        // away on the same switch.
+                        self.seq_thumbs = None;
                         self.close_top_unit_deck_view();
                         self.open_embedded_unit_normal(
                             &unit_id,
@@ -1989,6 +1993,23 @@ impl App {
     /// updateBarAvail): None on the home page, where the button
     /// greys out entirely.
     fn deckbar_back_label(&self) -> Option<&'static str> {
+        // The native sequence thumbnails view (#211) folds
+        // back one level, exactly where deckbar_back closes
+        // it; a Light above it takes the whole-page wording,
+        // as on the content page.
+        if self.seq_thumbs_here() {
+            return Some(
+                if self
+                    .overlays
+                    .iter()
+                    .any(|o| matches!(o, Overlay::Light(_)))
+                {
+                    "关闭当前整页视图"
+                } else {
+                    "返回上一层"
+                },
+            );
+        }
         match self.page {
             Page::Home => None,
             Page::Showroom => match self.showroom.stack.top() {
@@ -2070,7 +2091,19 @@ impl App {
         match self.page {
             Page::Home => {}
             Page::Showroom => {
-                if matches!(self.showroom.stack.top(), SrFrame::Present(_)) {
+                if let Some(pos) = self
+                    .overlays
+                    .iter()
+                    .rposition(|o| matches!(o, Overlay::Light(_)))
+                {
+                    // A Light above a wall-homed sequence
+                    // thumbnails view (#211): first level,
+                    // the Content/Index arms' order.
+                    self.overlays.remove(pos);
+                } else if self.close_seq_thumbs() {
+                    // The sequence thumbnails view folds
+                    // back to the wall it covered.
+                } else if matches!(self.showroom.stack.top(), SrFrame::Present(_)) {
                     // Close the 讲稿视图 frame: pop back to the
                     // deck frame it covered, folding in any
                     // scripts saved while it was open and any
@@ -2143,6 +2176,9 @@ impl App {
                     .rposition(|o| matches!(o, Overlay::Light(_)))
                 {
                     self.overlays.remove(pos);
+                } else if self.close_seq_thumbs() {
+                    // A sequence thumbnails view (#211) over
+                    // the wall folds back to the wall.
                 } else if self.close_top_unit_deck_view() {
                     // A native deck view (缩略 / 备注) is open
                     // in the detail body: back folds it to the
@@ -2184,6 +2220,11 @@ impl App {
                     .rposition(|o| matches!(o, Overlay::Light(_)))
                 {
                     self.overlays.remove(pos);
+                } else if self.close_seq_thumbs() {
+                    // The sequence thumbnails view (#211)
+                    // folds back to the index face it covered
+                    // (the overview, or the #7c detail) — one
+                    // level, before the frame itself moves.
                 } else {
                     // Tag first: acting on the frame must not
                     // happen while a stack borrow is alive.
