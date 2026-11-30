@@ -1743,10 +1743,14 @@ impl App {
 
     /// The 讲稿视图 (prototype presentDlg): a full-page stream —
     /// one row per page, the rendered slide on the left and
-    /// its note box on the right, at the layout the cleanup
+    /// its notes column on the right, at the layout the cleanup
     /// ruling set (title-only header, the slide at the
-    /// prototype notes-row share 0.55 / 1.55 of the row, the
-    /// note box as tall as the slide). The note
+    /// prototype notes-row share 0.55 / 1.55 of the row). The
+    /// right column (row layout ruling 2026-11-30) stacks the
+    /// row's meta — page number, page title, the 前移/后移
+    /// icon buttons — above the note box; the column stands
+    /// as tall as the slide and the box fills what the stack
+    /// leaves. The note
     /// box carries the site-standard note discipline merged
     /// from #406 (notes convergence, user ruling 2026-11-30):
     /// a display state and an edit state, a double-click on
@@ -1755,8 +1759,9 @@ impl App {
     /// save keeps the editor and its buffer, and in org mode
     /// the box is dual-track — the official script read-only,
     /// a personal note stored only on this machine. Rows
-    /// reorder two ways that coexist: the 前移/后移 buttons
-    /// and a long-press drag on the slide (the #211 wall's
+    /// reorder two ways that coexist: the 前移/后移 icon
+    /// buttons and a long-press drag armed on the slide or
+    /// on the notes area (the #211 wall's
     /// gate, seam and ghost); either way the parallel arrays
     /// permute together, each page keeps its title, its edit
     /// buffer and its identity-keyed track, and the new
@@ -1818,6 +1823,11 @@ impl App {
         // slides (press surface) and the full rows (seam
         // geometry), in display order.
         let mut img_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        // The notes columns (the drag's second press surface,
+        // row layout ruling 2026-11-30): a long press on a
+        // row's notes area arms that row's drag exactly as a
+        // press on its slide does.
+        let mut note_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt(("showroom-present", item["id"].as_str()))
@@ -1879,83 +1889,24 @@ impl App {
                             avail
                         };
                         let img_h = slide_w * 9.0 / 16.0;
+                        // The left column is the slide alone
+                        // (row layout ruling 2026-11-30): the
+                        // caption row that rode under it —
+                        // page title, page number and the move
+                        // buttons — moved into the notes
+                        // column on the right, so this column
+                        // stands exactly as tall as the slide,
+                        // and the row with it.
                         let col = ui.allocate_ui(
-                            egui::vec2(slide_w, slide_w * 9.0 / 16.0 + 30.0),
+                            egui::vec2(slide_w, img_h),
                             |ui| {
-                                ui.vertical(|ui| {
-                                    self.thumb_ui(ui, &vid, slot, slide_w);
-                                    ui.horizontal(|ui| {
-                                        if !title.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(&title)
-                                                    .size(12.0)
-                                                    .color(palette_color(TEXT_WEAK)),
-                                            );
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                // The N4 per-row
-                                                // reorder buttons,
-                                                // restored from the
-                                                // retired in-frame
-                                                // notes list (user
-                                                // ruling 2026-11-30):
-                                                // plain text buttons
-                                                // beside the page
-                                                // number, disabled by
-                                                // position (the first
-                                                // row cannot move up,
-                                                // the last cannot
-                                                // move down), never
-                                                // hidden — the old
-                                                // list's exact form.
-                                                // Added right-to-left,
-                                                // so 后移 lands
-                                                // rightmost and the
-                                                // reading order is
-                                                // 第 N 页 · 前移 · 后移.
-                                                // A click collected
-                                                // while a row drag
-                                                // is live belongs to
-                                                // the drag, never to
-                                                // a button (the #216
-                                                // rail's guard).
-                                                if ui
-                                                    .add_enabled(
-                                                        idx + 1 < total,
-                                                        egui::Button::new("后移"),
-                                                    )
-                                                    .clicked()
-                                                    && st.page_drag.is_none()
-                                                {
-                                                    page_move = Some((idx, idx + 2));
-                                                }
-                                                if ui
-                                                    .add_enabled(idx > 0, egui::Button::new("前移"))
-                                                    .clicked()
-                                                    && st.page_drag.is_none()
-                                                {
-                                                    page_move = Some((idx, idx - 1));
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "第 {} 页",
-                                                        idx + 1
-                                                    ))
-                                                    .size(12.0)
-                                                    .color(palette_color(TEXT_FAINT)),
-                                                );
-                                            },
-                                        );
-                                    });
-                                });
+                                self.thumb_ui(ui, &vid, slot, slide_w);
                             },
                         );
-                        // The drag's press surface: the slide
-                        // image at the column's top (the
-                        // caption row below it carries the
-                        // buttons and is never a drag surface).
+                        // The drag's press surface on this
+                        // side: the slide itself. The notes
+                        // column opposite is the second
+                        // surface (see note_rects below).
                         img_rects.push((
                             idx,
                             egui::Rect::from_min_size(
@@ -1972,160 +1923,248 @@ impl App {
                             // below can carve it out (the #406
                             // placement discipline).
                             let mut toggle_rect: Option<egui::Rect> = None;
-                            ui.allocate_ui(egui::vec2(note_w, img_h), |ui| {
-                                let frame = egui::Frame::NONE
-                                    .fill(palette_color(HOVER_BG))
-                                    // Radius 6 (was 12 — pulled back
-                                    // into the site radius scale
-                                    // 0/2/4/6; user ruling 2026-11-30).
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .inner_margin(egui::Margin {
-                                        left: 14,
-                                        right: 14,
-                                        top: 12,
-                                        bottom: 12,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(note_w - 28.0);
-                                        // The note box stands as
-                                        // tall as the thumbnail
-                                        // beside it (frame margins
-                                        // 12 + 12 come off the
-                                        // content height), and
-                                        // carries no per-page
-                                        // header (user ruling
-                                        // 2026-11-30).
-                                        ui.set_min_height(
-                                            (img_h - 24.0).max(0.0),
+                            let note_col = ui.allocate_ui(egui::vec2(note_w, img_h), |ui| {
+                                ui.with_layout(
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                    // The row's meta stack
+                                    // (row layout ruling
+                                    // 2026-11-30), moved out
+                                    // of the slide's caption
+                                    // row into this column,
+                                    // above the note box, in
+                                    // the user's order: page
+                                    // number first, then the
+                                    // page title, then the
+                                    // move buttons. The box
+                                    // below fills what the
+                                    // stack leaves of the
+                                    // column; the column as a
+                                    // whole still stands as
+                                    // tall as the slide.
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "第 {} 页",
+                                            idx + 1
+                                        ))
+                                        .size(12.0)
+                                        .color(palette_color(TEXT_FAINT)),
+                                    );
+                                    if !title.is_empty() {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(&title)
+                                                .size(12.0)
+                                                .color(palette_color(TEXT_WEAK)),
                                         );
-                                        if org_on {
-                                            // Dual-track toggle at
-                                            // the right end of the
-                                            // box's own top row
-                                            // (the #406 placement,
-                                            // merged 2026-11-30);
-                                            // disabled while this
-                                            // row's editor is open,
-                                            // as in #406.
-                                            ui.horizontal(|ui| {
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.add_enabled_ui(!is_editing, |ui| {
-                                                            let mine_resp = ui
-                                                                .selectable_label(
-                                                                    track_mine,
-                                                                    tr("我的备注"),
-                                                                );
-                                                            if mine_resp.clicked() {
-                                                                track_flip = Some((
-                                                                    (vid.clone(), slot),
-                                                                    true,
-                                                                ));
-                                                            }
-                                                            let official_resp = ui
-                                                                .selectable_label(
-                                                                    !track_mine,
-                                                                    tr("官方备注"),
-                                                                );
-                                                            if official_resp.clicked() {
-                                                                track_flip = Some((
-                                                                    (vid.clone(), slot),
-                                                                    false,
-                                                                ));
-                                                            }
-                                                            toggle_rect = Some(
-                                                                mine_resp
-                                                                    .rect
-                                                                    .union(official_resp.rect),
-                                                            );
-                                                        });
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(6.0);
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        // 前移 / 后移 as icon
+                                        // buttons (same
+                                        // ruling): the icon
+                                        // system's one plain
+                                        // arrow —
+                                        // ChromeIcon::Back —
+                                        // turned a quarter
+                                        // turn up / down, in
+                                        // the bar buttons'
+                                        // box and three-state
+                                        // style (see
+                                        // row_move_button).
+                                        // The position
+                                        // disables and the
+                                        // live-drag guard
+                                        // are the retired
+                                        // text buttons' own:
+                                        // a click collected
+                                        // while a row drag
+                                        // is live belongs to
+                                        // the drag, never to
+                                        // a button (the #216
+                                        // rail's guard).
+                                        if row_move_button(
+                                            ui,
+                                            idx > 0,
+                                            "前移",
+                                            std::f32::consts::FRAC_PI_2,
+                                        ) && st.page_drag.is_none()
+                                        {
+                                            page_move = Some((idx, idx - 1));
                                         }
-                                        if is_editing {
-                                            let resp = ui.add(
-                                                egui::TextEdit::multiline(
-                                                    &mut st.edits[idx],
-                                                )
-                                                .desired_width(note_w - 28.0)
-                                                .desired_rows(5)
-                                                .frame(egui::Frame::NONE)
-                                                .hint_text("暂无讲稿"),
-                                            );
-                                            if st.edit_focus {
-                                                resp.request_focus();
-                                                st.edit_focus = false;
-                                            }
-                                            // S5: Esc while this
-                                            // editor holds focus
-                                            // cancels the edit —
-                                            // the site-wide
-                                            // edit-surface rule
-                                            // (#406's note edit,
-                                            // the unit detail's
-                                            // meta edits). The
-                                            // global back key is
-                                            // focus-gated and
-                                            // never sees this Esc,
-                                            // so the frame takes
-                                            // it itself: surrender
-                                            // focus and let the
-                                            // cancel handling
-                                            // below restore the
-                                            // buffer; the
-                                            // focus-loss save the
-                                            // surrender sets up is
-                                            // suppressed there.
-                                            if resp.has_focus()
-                                                && ui.input(|i| {
-                                                    i.key_pressed(egui::Key::Escape)
-                                                })
-                                            {
-                                                cancel_idx = Some(idx);
-                                                resp.surrender_focus();
-                                            }
-                                            if resp.lost_focus() {
-                                                save_idx = Some(idx);
-                                            }
-                                        } else {
-                                            // Display state (the
-                                            // standard box's form):
-                                            // the note as weak
-                                            // text; the editor
-                                            // exists only while
-                                            // the row is being
-                                            // edited.
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(if shown.is_empty() {
-                                                        "这一页暂无备注。"
-                                                    } else {
-                                                        &shown
-                                                    })
-                                                    .size(13.5)
-                                                    .color(palette_color(TEXT_WEAK)),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                        if mine_track && track_my.is_none() {
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
-                                                )
-                                                .size(11.5)
-                                                .color(palette_color(TEXT_FAINT)),
-                                            );
+                                        if row_move_button(
+                                            ui,
+                                            idx + 1 < total,
+                                            "后移",
+                                            -std::f32::consts::FRAC_PI_2,
+                                        ) && st.page_drag.is_none()
+                                        {
+                                            page_move = Some((idx, idx + 2));
                                         }
                                     });
-                                box_rect = Some(frame.response.rect);
+                                    ui.add_space(8.0);
+                                    // The note box takes
+                                    // what the stack leaves
+                                    // of the column.
+                                    let box_h = ui.available_height();
+                                    let frame = egui::Frame::NONE
+                                        .fill(palette_color(HOVER_BG))
+                                        // Radius 6 (was 12 — pulled back
+                                        // into the site radius scale
+                                        // 0/2/4/6; user ruling 2026-11-30).
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin {
+                                            left: 14,
+                                            right: 14,
+                                            top: 12,
+                                            bottom: 12,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(note_w - 28.0);
+                                            // The note box fills
+                                            // what the meta stack
+                                            // above it leaves of
+                                            // the column (frame
+                                            // margins 12 + 12 come
+                                            // off the content
+                                            // height), and carries
+                                            // no per-page header
+                                            // (user ruling
+                                            // 2026-11-30).
+                                            ui.set_min_height(
+                                                (box_h - 24.0).max(0.0),
+                                            );
+                                            if org_on {
+                                                // Dual-track toggle at
+                                                // the right end of the
+                                                // box's own top row
+                                                // (the #406 placement,
+                                                // merged 2026-11-30);
+                                                // disabled while this
+                                                // row's editor is open,
+                                                // as in #406.
+                                                ui.horizontal(|ui| {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add_enabled_ui(!is_editing, |ui| {
+                                                                let mine_resp = ui
+                                                                    .selectable_label(
+                                                                        track_mine,
+                                                                        tr("我的备注"),
+                                                                    );
+                                                                if mine_resp.clicked() {
+                                                                    track_flip = Some((
+                                                                        (vid.clone(), slot),
+                                                                        true,
+                                                                    ));
+                                                                }
+                                                                let official_resp = ui
+                                                                    .selectable_label(
+                                                                        !track_mine,
+                                                                        tr("官方备注"),
+                                                                    );
+                                                                if official_resp.clicked() {
+                                                                    track_flip = Some((
+                                                                        (vid.clone(), slot),
+                                                                        false,
+                                                                    ));
+                                                                }
+                                                                toggle_rect = Some(
+                                                                    mine_resp
+                                                                        .rect
+                                                                        .union(official_resp.rect),
+                                                                );
+                                                            });
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(6.0);
+                                            }
+                                            if is_editing {
+                                                let resp = ui.add(
+                                                    egui::TextEdit::multiline(
+                                                        &mut st.edits[idx],
+                                                    )
+                                                    .desired_width(note_w - 28.0)
+                                                    .desired_rows(5)
+                                                    .frame(egui::Frame::NONE)
+                                                    .hint_text("暂无讲稿"),
+                                                );
+                                                if st.edit_focus {
+                                                    resp.request_focus();
+                                                    st.edit_focus = false;
+                                                }
+                                                // S5: Esc while this
+                                                // editor holds focus
+                                                // cancels the edit —
+                                                // the site-wide
+                                                // edit-surface rule
+                                                // (#406's note edit,
+                                                // the unit detail's
+                                                // meta edits). The
+                                                // global back key is
+                                                // focus-gated and
+                                                // never sees this Esc,
+                                                // so the frame takes
+                                                // it itself: surrender
+                                                // focus and let the
+                                                // cancel handling
+                                                // below restore the
+                                                // buffer; the
+                                                // focus-loss save the
+                                                // surrender sets up is
+                                                // suppressed there.
+                                                if resp.has_focus()
+                                                    && ui.input(|i| {
+                                                        i.key_pressed(egui::Key::Escape)
+                                                    })
+                                                {
+                                                    cancel_idx = Some(idx);
+                                                    resp.surrender_focus();
+                                                }
+                                                if resp.lost_focus() {
+                                                    save_idx = Some(idx);
+                                                }
+                                            } else {
+                                                // Display state (the
+                                                // standard box's form):
+                                                // the note as weak
+                                                // text; the editor
+                                                // exists only while
+                                                // the row is being
+                                                // edited.
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(if shown.is_empty() {
+                                                            "这一页暂无备注。"
+                                                        } else {
+                                                            &shown
+                                                        })
+                                                        .size(13.5)
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            if mine_track && track_my.is_none() {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(palette_color(TEXT_FAINT)),
+                                                );
+                                            }
+                                        });
+                                    box_rect = Some(frame.response.rect);
+                                },
+                                );
                             });
+                            note_rects.push((idx, note_col.response.rect));
                             if !is_editing {
                                 // Whole-box hit layer (the
                                 // #406 discipline, merged
@@ -2217,8 +2256,8 @@ impl App {
                 // Row drag resolution (user ruling 2026-11-30):
                 // the #211 wall's long-press discipline in one
                 // column — the raw-pointer pattern the #216
-                // rail uses, run against the slide rects
-                // collected above. While a drag is armed, the
+                // rail uses, run against the slide and
+                // notes-column rects collected above. While a drag is armed, the
                 // insertion seam paints across the indicated
                 // row boundary and the dragged slide floats as
                 // the ghost; the release collects the drop as
@@ -2249,11 +2288,31 @@ impl App {
                             && ui.input(|i| i.pointer.primary_pressed())
                         {
                             if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
-                                if let Some((idx, _)) =
-                                    img_rects.iter().find(|(_, r)| r.contains(origin))
-                                {
+                                // A press starts on either
+                                // surface: the slide, or the
+                                // row's notes column (row
+                                // layout ruling 2026-11-30 —
+                                // the notes area is a press
+                                // surface too). The one
+                                // exception: the notes column
+                                // of the row whose editor is
+                                // open never arms — its
+                                // gestures belong to the
+                                // edit; that row's slide
+                                // still arms, as before.
+                                let on_slide = img_rects
+                                    .iter()
+                                    .find(|(_, r)| r.contains(origin))
+                                    .map(|(idx, _)| *idx);
+                                let on_notes = note_rects
+                                    .iter()
+                                    .find(|(idx, r)| {
+                                        r.contains(origin) && st.editing != Some(*idx)
+                                    })
+                                    .map(|(idx, _)| *idx);
+                                if let Some(idx) = on_slide.or(on_notes) {
                                     st.page_press = Some(PagePress {
-                                        slot: *idx,
+                                        slot: idx,
                                         gate: LongPressGate::start(now, origin),
                                     });
                                 }
@@ -2698,6 +2757,42 @@ impl App {
         Some(Overlay::Present(p))
     }
 
+}
+
+/// One of a #212 row's two reorder buttons （前移 / 后移）,
+/// as an icon button (row layout ruling 2026-11-30: the
+/// text buttons retired with the slide's caption row).
+/// The glyph is the icon system's one plain arrow —
+/// ChromeIcon::Back, a shaft-and-head arrow — turned a
+/// quarter turn around the box centre: +90° reads as an
+/// up arrow （前移）, −90° as a down arrow （后移）; no new
+/// glyph is drawn. The button itself is the fixed bars'
+/// own construction — the same craft-ui IconButton at
+/// 24×24 with a 14px glyph, styled by bar_button_style
+/// (grey when it cannot be clicked, accent outline at
+/// rest), wrapped in the same enabled scope the tool
+/// slots use, so the position-disabled form is the bars'
+/// disabled form. The label doubles as tooltip (shown
+/// disabled too) and accessibility name.
+fn row_move_button(ui: &mut egui::Ui, enabled: bool, label: &str, angle: f32) -> bool {
+    let style = bar_button_style(enabled, None);
+    let resp = ui
+        .add_enabled_ui(enabled, |ui| {
+            craft_ui::buttons::IconButton::new(label, egui::vec2(24.0, 24.0), &style).show(
+                ui,
+                |ui, rect, icon_tint| {
+                    ChromeIcon::Back
+                        .image(14.0, icon_tint)
+                        .rotate(angle, egui::Vec2::splat(0.5))
+                        .paint_at(
+                            ui,
+                            egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+                        );
+                },
+            )
+        })
+        .inner;
+    resp.on_hover_text(label).on_disabled_hover_text(label).clicked()
 }
 
 /// The text one 讲稿视图 row's note box displays (the #406
