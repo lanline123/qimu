@@ -24,7 +24,17 @@ pub(super) struct PickTemplateState {
 
 impl App {
     pub(super) fn home_nav_body(&mut self, ui: &mut egui::Ui) {
-        for page in [Page::Showroom, Page::Index, Page::Content] {
+        for page in [Page::Showroom, Page::Products, Page::Index, Page::Content] {
+            // No 产品 entry while the local product feature
+            // is off (settings ruling 2026-11-30): the same
+            // products_enabled gate the toolbar tab and the
+            // View menu already read, in their shape — hidden,
+            // not greyed — and navigate_to would land Home
+            // anyway. Its seat follows the toolbar's tab
+            // order: after 演示厅, before 索引页.
+            if page == Page::Products && !super::settings_ui::products_enabled() {
+                continue;
+            }
             let image = page.icon().image(16.0, palette_color(ICON_TINT));
             let button = egui::Button::image_and_text(image, tr(page.label()))
                 .fill(palette_color(HOVER_BG))
