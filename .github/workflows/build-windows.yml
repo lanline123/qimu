@@ -52,10 +52,14 @@ jobs:
       # 含 DeckCraft 全栈) 编译一次后缓存复用, 日常只重编自有 crate。
       # 注意: 缓存键不含构建环境变量 — 若将来恢复字体内嵌
       # (CRAFT_FONTS_DIR), 需先手动清缓存防旧产物串味。
+      # 2026-11-30 补 cache-all-crates: 默认只缓存 crates.io 依赖,
+      # vendor 路径依赖 (DeckCraft/craft-libs) 与 git 依赖 (pdfcraft)
+      # 的产物会被清掉, 每轮白重编 ~33 个 crate (实测占编译大头)。
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: qimu-build-windows
+          cache-all-crates: true
 
       - name: Build client only (staging profile, windows-gnu)
         run: cargo build --profile staging --target x86_64-pc-windows-gnu -p qimu-client -p qimu-cli
