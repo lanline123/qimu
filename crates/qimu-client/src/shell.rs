@@ -1675,9 +1675,33 @@ impl App {
             .clicked()
         {
             if let Some(subject) = share_target {
+                use super::prototype_dialogs::ShareSubject;
                 match subject {
-                    super::prototype_dialogs::ShareSubject::Item(deck_item) => self.open_share_dialog(&deck_item),
-                    subject => self.open_share_dialog_subject(subject),
+                    ShareSubject::Item(deck_item) => self.open_share_dialog(&deck_item),
+                    subject => {
+                        // Non-item subjects carry their own
+                        // title/meta in the variant; item_id is
+                        // the server referent, which only an
+                        // index subject has (its index id) —
+                        // page sequences and unit versions have
+                        // none and ride the link form only.
+                        let (item_id, title, meta) = match &subject {
+                            ShareSubject::Pages { title, meta, .. } => {
+                                (String::new(), title.clone(), meta.clone())
+                            }
+                            ShareSubject::Index {
+                                title,
+                                meta,
+                                index_id,
+                                ..
+                            } => (index_id.clone(), title.clone(), meta.clone()),
+                            ShareSubject::Version { title, meta, .. } => {
+                                (String::new(), title.clone(), meta.clone())
+                            }
+                            ShareSubject::Item(_) => unreachable!(),
+                        };
+                        self.open_share_dialog_subject(subject, item_id, title, meta);
+                    }
                 }
             }
         }
