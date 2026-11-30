@@ -1109,6 +1109,17 @@ impl App {
     }
 }
 
+/// #101 标题框的横向规格（用户 2026-11-30 样式定义）：标题框
+/// 左右缘距内容区边缘各 22px。这是标题框自身样式定义的一
+/// 部分，由标题框挂载时自行施加（见 unit_header_ui 外层的
+/// 定位 Frame），不借页面 body 的通用内边距凑数：页面 body
+/// 的 22px 页面边距（PAGE_PAD_L）管的是标题框以下的正文
+/// （缩略图墙 / 内嵌块 / 版本墙），两条线数值相同、来源
+/// 独立。原型侧 main 的一条 padding（20px 22px，
+/// 启幕原型-内容索引页.html:1052）同管头部与正文，几何与
+/// 此一致。
+pub(super) const UNIT_HEADER_SIDE_INSET: f32 = 22.0;
+
 impl App {
     // ------------------------------------------------------------
     // Header (SPEC §2): one row that wraps — h2 title (double-
@@ -1133,156 +1144,189 @@ impl App {
             .unwrap_or(Value::Null);
         let missing_lang = active_row
             .is_some_and(|r| r.lang != "zh" && r.latest.is_none() && r.working.is_none());
-        // HD1 (visual pass 2026-11-26): the prototype's head
-        // group is a baseline-aligned flex row with 12px gaps
-        // (renderDetail @2589: the inner group carries
-        // align-items:baseline; the hint is one text node —
-        // intro · 当前 vX · 跟随最新/锁定版本 — and the status
-        // badges ride the same line). egui has no baseline
-        // layout; bottom-of-line-box alignment is the closest
-        // faithful form (for the 17px title against the 13px
-        // hint it lands within ~2px of the shared baseline,
-        // where the old centered wrapped row visibly floated
-        // the hint high). The hint segments therefore sit in
-        // an inner zero-spacing row keeping their textual
-        // " · " joins, and the 12px group gap applies between
-        // title, hint cluster and badges.
-        // Use a bounded initial row height (28px) instead of `with_layout`
-        // over the whole remaining viewport height: `Align::BOTTOM` inside
-        // an unbounded `max_rect` places the header at the bottom edge of
-        // the window and collapses the ScrollArea below it to 0px height.
-        egui::Frame::new()
-            .fill(palette_color(PANEL_BG))
-            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-            .corner_radius(8)
-            .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
+        // The title box's own horizontal spec (its style
+        // definition, user ruling 2026-11-30): the box's side
+        // edges sit 22px from the content area's edges,
+        // applied by the title box itself here — the page
+        // body's side inset governs only what is below it.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: UNIT_HEADER_SIDE_INSET as i8,
+                right: UNIT_HEADER_SIDE_INSET as i8,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 28.0),
-                    egui::Layout::left_to_right(egui::Align::BOTTOM).with_main_wrap(true),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        if matches!(&st.meta_edit, Some((MetaField::Name, _))) {
-                            self.meta_edit_ui(ui, st, MetaField::Name);
-                        } else {
-                            let title = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(s(unit, "name"))
-                                        .strong()
-                                        .size(17.0)
-                                        .color(palette_color(TEXT_MAIN)),
-                                )
-                                .wrap()
-                                .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text("双击重命名");
-                            if title.double_clicked() {
-                                st.meta_edit = Some((MetaField::Name, s(unit, "name")));
-                                st.meta_edit_focus = true;
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            let mut hint_has_intro = false;
-                            if matches!(&st.meta_edit, Some((MetaField::Description, _))) {
-                                hint_has_intro = true;
-                                self.meta_edit_ui(ui, st, MetaField::Description);
-                            } else if !s(unit, "description").is_empty() {
-                                hint_has_intro = true;
-                                let intro = ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(s(unit, "description"))
-                                            .size(13.0)
-                                            .color(palette_color(TEXT_FAINT)),
+                // HD1 (visual pass 2026-11-26), label alignment
+                // superseded in part (user ruling 2026-11-30): the
+                // prototype's head group is a baseline-aligned flex
+                // row with 12px gaps (renderDetail @2589: the inner
+                // group carries align-items:baseline; the hint is
+                // one text node — intro · 当前 vX · 跟随最新/锁定
+                // 版本 — and the status badges ride the same line).
+                // egui has no baseline layout; for the 17px TITLE
+                // the row's bottom-of-line-box alignment remains
+                // the closest faithful form (within ~2px of the
+                // shared baseline, where a centered row visibly
+                // floated the title's line). The LABELS — the hint
+                // text run and the status badges — no longer ride
+                // that bottom alignment: they sit in their own
+                // sub-layout centered vertically in the 28px row
+                // (the cluster allocation below). The hint segments
+                // keep their inner zero-spacing row with the
+                // textual " · " joins, and the 12px group gap
+                // applies between title, hint cluster and badges.
+                // Use a bounded initial row height (28px) instead of `with_layout`
+                // over the whole remaining viewport height: `Align::BOTTOM` inside
+                // an unbounded `max_rect` places the header at the bottom edge of
+                // the window and collapses the ScrollArea below it to 0px height.
+                egui::Frame::new()
+                    .fill(palette_color(PANEL_BG))
+                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 28.0),
+                            egui::Layout::left_to_right(egui::Align::BOTTOM).with_main_wrap(true),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                if matches!(&st.meta_edit, Some((MetaField::Name, _))) {
+                                    self.meta_edit_ui(ui, st, MetaField::Name);
+                                } else {
+                                    let title = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(s(unit, "name"))
+                                                .strong()
+                                                .size(17.0)
+                                                .color(palette_color(TEXT_MAIN)),
+                                        )
+                                        .wrap()
+                                        .sense(egui::Sense::click()),
                                     )
-                                    .sense(egui::Sense::click()),
-                                );
-                                if intro.double_clicked() {
-                                    st.meta_edit =
-                                        Some((MetaField::Description, s(unit, "description")));
-                                    st.meta_edit_focus = true;
-                                }
-                            }
-                            let head_semver = s(&head_ver, "semver");
-                            let head_ver_label = if !head_semver.is_empty() {
-                                Some(format!("当前 v{head_semver}"))
-                            } else if s(&head_ver, "status") == "working" {
-                                Some("当前 草稿".to_string())
-                            } else {
-                                None
-                            };
-                            if let Some(ver_txt) = &head_ver_label {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}{}",
-                                        if hint_has_intro { " · " } else { "" },
-                                        ver_txt
-                                    ))
-                                    .size(13.0)
-                                    .color(palette_color(TEXT_FAINT)),
-                                );
-                            }
-                            let policy_text = match &st.entry_policy {
-                                Some(EntryPolicyView::Locked { semver }) if !semver.is_empty() => {
-                                    format!("锁定版本 v{semver}")
-                                }
-                                Some(EntryPolicyView::Locked { .. }) => "锁定版本".to_string(),
-                                _ => "跟随最新".to_string(),
-                            };
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}{policy_text}",
-                                    if hint_has_intro || head_ver_label.is_some() {
-                                        " · "
-                                    } else {
-                                        ""
+                                    .on_hover_text("双击重命名");
+                                    if title.double_clicked() {
+                                        st.meta_edit = Some((MetaField::Name, s(unit, "name")));
+                                        st.meta_edit_focus = true;
                                     }
-                                ))
-                                .size(13.0)
-                                .color(palette_color(TEXT_FAINT)),
+                                }
+                                // Label cluster (user ruling 2026-11-30):
+                                // the hint text run and the status badges
+                                // no longer ride the row's bottom alignment
+                                // (HD1) — they sit in their own sub-layout,
+                                // centered vertically in the 28px row. Only
+                                // the title keeps the bottom alignment.
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 28.0),
+                                    egui::Layout::left_to_right(egui::Align::Center)
+                                        .with_main_wrap(true),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let mut hint_has_intro = false;
+                                            if matches!(&st.meta_edit, Some((MetaField::Description, _))) {
+                                                hint_has_intro = true;
+                                                self.meta_edit_ui(ui, st, MetaField::Description);
+                                            } else if !s(unit, "description").is_empty() {
+                                                hint_has_intro = true;
+                                                let intro = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(s(unit, "description"))
+                                                            .size(13.0)
+                                                            .color(palette_color(TEXT_FAINT)),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                                if intro.double_clicked() {
+                                                    st.meta_edit =
+                                                        Some((MetaField::Description, s(unit, "description")));
+                                                    st.meta_edit_focus = true;
+                                                }
+                                            }
+                                            let head_semver = s(&head_ver, "semver");
+                                            let head_ver_label = if !head_semver.is_empty() {
+                                                Some(format!("当前 v{head_semver}"))
+                                            } else if s(&head_ver, "status") == "working" {
+                                                Some("当前 草稿".to_string())
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(ver_txt) = &head_ver_label {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}{}",
+                                                        if hint_has_intro { " · " } else { "" },
+                                                        ver_txt
+                                                    ))
+                                                    .size(13.0)
+                                                    .color(palette_color(TEXT_FAINT)),
+                                                );
+                                            }
+                                            let policy_text = match &st.entry_policy {
+                                                Some(EntryPolicyView::Locked { semver }) if !semver.is_empty() => {
+                                                    format!("锁定版本 v{semver}")
+                                                }
+                                                Some(EntryPolicyView::Locked { .. }) => "锁定版本".to_string(),
+                                                _ => "跟随最新".to_string(),
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}{policy_text}",
+                                                    if hint_has_intro || head_ver_label.is_some() {
+                                                        " · "
+                                                    } else {
+                                                        ""
+                                                    }
+                                                ))
+                                                .size(13.0)
+                                                .color(palette_color(TEXT_FAINT)),
+                                            );
+                                        });
+                                        // Status badges (prototype .h-badges, right after the
+                                        // hint): derived server/core-side from the unit's
+                                        // rendition state and shipped on the payload — ok
+                                        // badges take the info form, warn badges the warn
+                                        // form. The 编辑中 badge has no state source in the
+                                        // client and is not fabricated (REPORT).
+                                        if let Some(badges) = st
+                                            .detail
+                                            .get("status_badges")
+                                            .and_then(Value::as_array)
+                                        {
+                                            for badge in badges {
+                                                let text = s(badge, "text");
+                                                if text.is_empty() {
+                                                    continue;
+                                                }
+                                                if s(badge, "kind") == "warn" {
+                                                    chip(ui, &text, palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                                } else {
+                                                    chip(ui, &text, palette_color(ACCENT_DEEP), CHIP_BLUE_BG);
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
+                if missing_lang {
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                        .fill(palette_color(CHIP_ORANGE_BG))
+                        .stroke(egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("缺译 · 此条目尚无对应语言版")
+                                    .size(13.0)
+                                    .strong(),
                             );
                         });
-                        // Status badges (prototype .h-badges, right after the
-                        // hint): derived server/core-side from the unit's
-                        // rendition state and shipped on the payload — ok
-                        // badges take the info form, warn badges the warn
-                        // form. The 编辑中 badge has no state source in the
-                        // client and is not fabricated (REPORT).
-                        if let Some(badges) = st
-                            .detail
-                            .get("status_badges")
-                            .and_then(Value::as_array)
-                        {
-                            for badge in badges {
-                                let text = s(badge, "text");
-                                if text.is_empty() {
-                                    continue;
-                                }
-                                if s(badge, "kind") == "warn" {
-                                    chip(ui, &text, palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
-                                } else {
-                                    chip(ui, &text, palette_color(ACCENT_DEEP), CHIP_BLUE_BG);
-                                }
-                            }
-                        }
-                    },
-                );
+                }
             });
-        if missing_lang {
-            ui.add_space(10.0);
-            egui::Frame::NONE
-                .fill(palette_color(CHIP_ORANGE_BG))
-                .stroke(egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)))
-                .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("缺译 · 此条目尚无对应语言版")
-                            .size(13.0)
-                            .strong(),
-                    );
-                });
-        }
     }
 
     // ------------------------------------------------------------
@@ -1571,31 +1615,53 @@ impl App {
         // Page drag resolution (the N4 showroom wall's
         // raw-pointer pattern): the press is tracked against the
         // THUMB rects — a press on the bind bar below a thumb
-        // never arms a drag — movement past the threshold arms
-        // it, the seam paints at the target CELL, the dragged
-        // page's thumb floats with the pointer, and the drop
-        // persists through the governed DetailAct. Escape cancels.
+        // never arms a drag — the shared long-press gate arms
+        // it (2026-11-30 convergence ruling; this wall was
+        // movement-armed before), the seam paints at the target
+        // CELL, the dragged page's thumb floats with the
+        // pointer, and the drop persists through the governed
+        // DetailAct. Escape cancels.
         if draggable {
             let pointer = ui.input(|i| i.pointer.interact_pos());
             let primary_down = ui.input(|i| i.pointer.primary_down());
             let primary_released = ui.input(|i| i.pointer.primary_released());
+            let now = ui.input(|i| i.time);
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 st.page_press = None;
                 st.page_drag = None;
             }
             if let Some(pos) = pointer {
                 if primary_down && st.page_drag.is_none() {
-                    if st.page_press.is_none() {
-                        if let Some((idx, _)) =
-                            thumb_rects.iter().find(|(_, r)| r.contains(pos))
+                    if st.page_press.is_none()
+                        && ui.input(|i| i.pointer.primary_pressed())
+                    {
+                        if let Some(origin) =
+                            ui.input(|i| i.pointer.press_origin())
                         {
-                            st.page_press = Some((*idx, pos));
+                            if let Some((idx, _)) =
+                                thumb_rects.iter().find(|(_, r)| r.contains(origin))
+                            {
+                                st.page_press = Some(PagePress {
+                                    slot: *idx,
+                                    gate: LongPressGate::start(now, origin),
+                                });
+                            }
                         }
                     }
-                    if let Some((from, start)) = st.page_press {
-                        if start.distance(pos) > 8.0 {
-                            st.page_drag = Some(from);
+                    let mut cancel = false;
+                    let mut arm = None;
+                    if let Some(press) = &mut st.page_press {
+                        match press.gate.update(ui.ctx()) {
+                            LongPressStep::Keep => {}
+                            LongPressStep::Cancel => cancel = true,
+                            LongPressStep::Arm => arm = Some(press.slot),
                         }
+                    }
+                    if cancel {
+                        st.page_press = None;
+                    }
+                    if let Some(slot) = arm {
+                        st.page_drag = Some(slot);
                     }
                 }
                 if let Some(from) = st.page_drag {
@@ -2833,7 +2899,6 @@ impl App {
                 self.hist_thumbs_ui(
                     ui,
                     st,
-                    "working",
                     &src,
                     &s(&src, "id"),
                     inner_w,
@@ -3209,7 +3274,6 @@ impl App {
                 self.hist_thumbs_ui(
                     ui,
                     st,
-                    &vid,
                     version,
                     &vid,
                     inner_w,
@@ -3324,7 +3388,6 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         st: &mut UnitState,
-        card_key: &str,
         version: &Value,
         thumb_version_id: &str,
         inner_w: f32,
@@ -3353,46 +3416,39 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for p in row_start..row_end {
-                    let thumb_sel = st
-                        .hist_thumb_sel
-                        .as_ref()
-                        .is_some_and(|(k, idx)| k == card_key && *idx == p);
-                    let thumb_inner_w = (thumb_w - 3.0).max(60.0);
-                    let frame_resp = egui::Frame::NONE
-                        .fill(palette_color(PANEL_BG))
-                        .stroke(egui::Stroke::new(
-                            1.5,
-                            if thumb_sel {
-                                ACCENT
-                            } else {
-                                palette_color(LINE_34)
-                            },
-                        ))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::same(0))
-                        .show(ui, |ui| {
-                            let resp = self.thumb_response_art(
-                                ui,
-                                thumb_version_id,
-                                p,
-                                thumb_inner_w,
-                                false,
-                                &format!("{} / {}", p + 1, page_count),
-                                &page_title(version, p),
-                            );
-                            if resp.clicked() {
-                                st.hist_thumb_sel = Some((card_key.to_string(), p));
-                                st.selected_working_card = working_card;
-                                st.selected_version = select_version_id.clone();
-                                st.selected_page = None;
-                                st.bind_pick = None;
-                            }
-                            if resp.double_clicked() {
-                                let v = version.clone();
-                                self.open_light(st, &v, p);
-                            }
-                        });
-                    hots.push(frame_resp.response.rect);
+                    // No per-thumb frame and no outline in
+                    // ANY state (user rulings 2026-11-30, both
+                    // rounds): a version card's thumbnails
+                    // wear square corners and NO border of
+                    // their own — resting, hovered or picked,
+                    // the flat art painter fills the whole
+                    // thumb slot (thumb_w directly; the old
+                    // -3 compensated the dropped frame's
+                    // 2 x 1.5 stroke in the layout) and draws
+                    // no line around it. A click still picks
+                    // the CONTAINING card (the selection
+                    // fields below); the thumbnail itself
+                    // carries no marker.
+                    let resp = self.thumb_response_art_flat(
+                        ui,
+                        thumb_version_id,
+                        p,
+                        thumb_w.max(60.0),
+                        false,
+                        &format!("{} / {}", p + 1, page_count),
+                        &page_title(version, p),
+                    );
+                    if resp.clicked() {
+                        st.selected_working_card = working_card;
+                        st.selected_version = select_version_id.clone();
+                        st.selected_page = None;
+                        st.bind_pick = None;
+                    }
+                    if resp.double_clicked() {
+                        let v = version.clone();
+                        self.open_light(st, &v, p);
+                    }
+                    hots.push(resp.rect);
                 }
             });
         }
@@ -3403,7 +3459,11 @@ impl App {
     /// and drags reorder the line (numbered cards) or number
     /// the working draft in (working card dropped on a version
     /// card). Presses that start on a card's interactive
-    /// children (its hot rects) never arm anything here.
+    /// children (its hot rects) never arm anything here. A
+    /// drag arms through the shared long-press gate
+    /// (2026-11-30 convergence ruling); a press released
+    /// before the gate arms, still on its own card and clear
+    /// of the hot rects, is the click that selects.
     #[allow(clippy::too_many_arguments)]
     fn hist_drag_resolve(
         &mut self,
@@ -3433,14 +3493,28 @@ impl App {
         let in_hot = |p: egui::Pos2| hot_rects.iter().any(|r| r.contains(p));
         if primary_pressed && st.vh_drag.is_none() && !in_hot(pos) {
             if let Some((key, _)) = card_rects.iter().find(|(_, r)| r.contains(pos)) {
-                st.vh_press = Some((key.clone(), pos));
+                let now = ui.input(|i| i.time);
+                st.vh_press = Some(VhPress {
+                    key: key.clone(),
+                    gate: LongPressGate::start(now, pos),
+                });
             }
         }
-        if primary_down {
-            if let Some((key, start)) = st.vh_press.clone() {
-                if start.distance(pos) > 8.0 {
-                    st.vh_drag = Some(key);
+        if primary_down && st.vh_drag.is_none() {
+            let mut cancel = false;
+            let mut arm = None;
+            if let Some(press) = &mut st.vh_press {
+                match press.gate.update(ui.ctx()) {
+                    LongPressStep::Keep => {}
+                    LongPressStep::Cancel => cancel = true,
+                    LongPressStep::Arm => arm = Some(press.key.clone()),
                 }
+            }
+            if cancel {
+                st.vh_press = None;
+            }
+            if let Some(key) = arm {
+                st.vh_drag = Some(key);
             }
         }
         // Drag visuals: a seam at the target card's edge for a
@@ -3471,39 +3545,162 @@ impl App {
                     );
                 }
             }
-            // The dragged card's ghost follows the pointer.
+            // The dragged card's ghost follows the pointer: the
+            // WHOLE card lifts, not a version chip (user ruling
+            // 2026-11-30). The ghost is the source card's own
+            // size, anchored at the grab point inside the card
+            // (the press start), so it does not jump when the
+            // drag arms; its body is painted in the #101 page
+            // ghost's idiom — content at alpha 205 under a
+            // 1.5px accent stroke — in the card's own makeup:
+            // panel fill, the head's tag row (bigver chip +
+            // status badge) and the thumbnail strip at
+            // hist_thumbs_ui's geometry. The head's interactive
+            // furniture (language chips, action buttons) is not
+            // painted: a ghost carries the card's identity, not
+            // its controls.
             if let Some((_, drect)) = card_rects.iter().find(|(k, _)| *k == drag_key) {
-                let ghost = egui::Rect::from_min_size(
-                    pos - egui::vec2(30.0, 14.0),
-                    egui::vec2(drect.width().min(220.0), 28.0),
-                );
-                ui.painter()
-                    .rect_filled(ghost, 6.0, palette_color(PRESSED_BG));
-                ui.painter().rect_stroke(
-                    ghost,
-                    6.0,
-                    egui::Stroke::new(1.0, ACCENT),
-                    egui::StrokeKind::Middle,
-                );
-                let label = if drag_key == "working" {
-                    "未定号草稿".to_string()
-                } else {
-                    versions
-                        .iter()
-                        .find(|v| s(v, "id") == drag_key)
-                        .map(|v| format!("v{}", s(v, "semver")))
-                        .unwrap_or_default()
+                let grab = st
+                    .vh_press
+                    .as_ref()
+                    .filter(|p| p.key == drag_key)
+                    .map(|p| p.gate.origin - drect.min)
+                    .unwrap_or_else(|| egui::vec2(30.0, 14.0));
+                let ghost = egui::Rect::from_min_size(pos - grab, drect.size());
+                let painter = ui.painter();
+                let alpha = |c: egui::Color32| {
+                    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 205)
                 };
-                let galley = ui.painter().layout_no_wrap(
-                    label,
-                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                    palette_color(TEXT_MAIN),
+                painter.rect_filled(ghost, 6.0, alpha(palette_color(PANEL_BG)));
+                // The dragged card's version row (the working
+                // card reads its pages from the working row).
+                let version = if drag_key == "working" {
+                    ctx.row.working.clone()
+                } else {
+                    versions.iter().find(|v| s(v, "id") == drag_key).cloned()
+                };
+                let inner = painter.with_clip_rect(ghost.shrink(1.0));
+                let inner_w = (ghost.width() - 22.0).max(160.0);
+                let origin = ghost.min + egui::vec2(11.0, 11.0);
+                // Head tag row: the bigver chip and the status
+                // badge, in the head's own forms (VH_TAG_H tall,
+                // ink-centred text).
+                let (chip_text, chip_fill, chip_fg, badge) = if drag_key == "working" {
+                    (
+                        "未定号".to_string(),
+                        palette_color(PRESSED_BG),
+                        palette_color(TEXT_MAIN),
+                        Some(("草稿", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG)),
+                    )
+                } else {
+                    let status = version.as_ref().map(|v| s(v, "status")).unwrap_or_default();
+                    let is_cur = ctx
+                        .head_normal
+                        .as_ref()
+                        .is_some_and(|h| s(h, "id") == drag_key);
+                    let badge = match status.as_str() {
+                        "draft" => Some(("草稿", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG)),
+                        "rejected" => Some(("未通过", palette_color(ROSE), ROSE_SOFT_BG)),
+                        "recalled" => Some(("已撤回", palette_color(ROSE), ROSE_SOFT_BG)),
+                        _ => None,
+                    };
+                    (
+                        format!(
+                            "v{}",
+                            version.as_ref().map(|v| s(v, "semver")).unwrap_or_default()
+                        ),
+                        if is_cur {
+                            ACCENT
+                        } else {
+                            palette_color(PRESSED_BG)
+                        },
+                        if is_cur {
+                            egui::Color32::WHITE
+                        } else {
+                            palette_color(TEXT_MAIN)
+                        },
+                        badge,
+                    )
+                };
+                let chip_font = egui::FontId::new(12.0, egui::FontFamily::Monospace);
+                let chip_galley = inner.layout_no_wrap(chip_text, chip_font, chip_fg);
+                let chip_rect = egui::Rect::from_min_size(
+                    origin,
+                    egui::vec2(chip_galley.size().x + 16.0, VH_TAG_H),
                 );
-                ui.painter().galley(
-                    ghost.min + egui::vec2(10.0, 7.0),
-                    galley,
-                    palette_color(TEXT_MAIN),
-                );
+                inner.rect_filled(chip_rect, 6.0, alpha(chip_fill));
+                paint_tag_text(&inner, chip_rect, chip_galley, chip_fg);
+                if let Some((text, fg, bg)) = badge {
+                    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+                    let galley = inner.layout_no_wrap(text.to_string(), font, fg);
+                    let badge_rect = egui::Rect::from_min_size(
+                        egui::pos2(chip_rect.right() + 6.0, origin.y),
+                        egui::vec2(galley.size().x + 16.0, VH_TAG_H),
+                    );
+                    inner.rect_filled(badge_rect, 6.0, alpha(palette_color(bg)));
+                    paint_tag_text(&inner, badge_rect, galley, fg);
+                }
+                // Thumbnail strip at the card's own geometry:
+                // the strip's flex math, textures at the page
+                // ghost's alpha 205, clipped at the card's foot.
+                if let Some(v) = version.as_ref() {
+                    let page_count = i(v, "page_count").max(0) as usize;
+                    if page_count > 0 {
+                        let thumb_vid = s(v, "id");
+                        let per_row = (((inner_w + 6.0) / 126.0).floor() as usize)
+                            .max(1)
+                            .min(page_count);
+                        let mut y = origin.y + VH_TAG_H + 9.0;
+                        for row_start in (0..page_count).step_by(per_row) {
+                            let row_end = (row_start + per_row).min(page_count);
+                            let row_len = (row_end - row_start) as f32;
+                            let thumb_w = (inner_w - 6.0 * (row_len - 1.0)) / row_len;
+                            let img_w = (thumb_w - 3.0).max(60.0);
+                            let img_h = img_w * 9.0 / 16.0;
+                            for (n, p) in (row_start..row_end).enumerate() {
+                                let trect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        origin.x + n as f32 * (thumb_w + 6.0) + 1.5,
+                                        y + 1.5,
+                                    ),
+                                    egui::vec2(img_w, img_h),
+                                );
+                                if let Some(tex) = self.thumb(&thumb_vid, p) {
+                                    inner.image(
+                                        tex.id(),
+                                        trect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                                    );
+                                } else {
+                                    inner.rect_filled(trect, 0.0, alpha(palette_color(HOVER_BG)));
+                                }
+                            }
+                            y += img_h + 3.0 + 6.0;
+                        }
+                    }
+                }
+                // The frame goes over the body's edge: a solid
+                // accent stroke, or the dashed form in accent
+                // for a numbered draft / rejected card (the
+                // colour a selected dashed card's dashes turn).
+                let dashed = drag_key != "working"
+                    && version
+                        .as_ref()
+                        .is_some_and(|v| matches!(s(v, "status").as_str(), "draft" | "rejected"));
+                if dashed {
+                    dashed_card_border(&painter, ghost, 6.0, ACCENT, 1.5);
+                } else {
+                    painter.rect_stroke(
+                        ghost,
+                        6.0,
+                        egui::Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Middle,
+                    );
+                }
             }
         }
         if primary_released {
@@ -3566,8 +3763,9 @@ impl App {
                 st.vh_press = None;
                 return;
             }
-            if let Some((key, start)) = st.vh_press.take() {
-                if start.distance(pos) <= 8.0 {
+            if let Some(press) = st.vh_press.take() {
+                let key = press.key;
+                if press.gate.origin.distance(pos) <= FOLDER_PRESS_MOVE_TOLERANCE {
                     if let Some((_, rect)) =
                         card_rects.iter().find(|(k, _)| *k == key)
                     {

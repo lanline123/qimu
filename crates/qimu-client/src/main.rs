@@ -774,6 +774,23 @@ fn body_frame() -> egui::Frame {
         })
 }
 
+/// The page side inset (22px) as a standalone frame, for
+/// content that rides the page line without the body frame's
+/// vertical padding: the #101 pick bar and the #101 body below
+/// its title box. The title box's own horizontal 22px is its
+/// style definition (UNIT_HEADER_SIDE_INSET) and is applied by
+/// the title box itself, so the #101 mount takes its vertical
+/// padding from body_frame with the sides zeroed, and what
+/// rides the page line takes its sides from here.
+fn page_side_frame() -> egui::Frame {
+    egui::Frame::NONE.inner_margin(egui::Margin {
+        left: PAGE_PAD_L as i8,
+        right: 22,
+        top: 0,
+        bottom: 0,
+    })
+}
+
 /// Local per-machine state lives under ~/.qimu: the saved server
 /// connections (servers.json), small client settings (client-settings.json)
 /// and — unless the user moves it — the offline cache.
@@ -2236,12 +2253,12 @@ struct UnitState {
     selected_working_card: bool,
     selected_page: Option<usize>,
     /// #101 wall page drag (mirrors DeckState's N4 fields):
-    /// the slot the pointer press started on and where it
-    /// started, and the slot being dragged once the press arms.
-    /// The governed reorder entry decides where a drop lands
-    /// (draft/working in place, published via the working
-    /// draft) — the wall itself is always draggable.
-    page_press: Option<(usize, egui::Pos2)>,
+    /// the candidate press (slot + long-press gate) and the
+    /// slot being dragged once the gate arms. The governed
+    /// reorder entry decides where a drop lands (draft/working
+    /// in place, published via the working draft) — the wall
+    /// itself is always draggable.
+    page_press: Option<PagePress>,
     page_drag: Option<usize>,
     bind_pick: Option<PageBindingPick>,
     /// The #101 bind panel's open state (prototype bindPanel):
@@ -2261,16 +2278,14 @@ struct UnitState {
     renum_edit: Option<(String, String)>,
     renum_focus: bool,
     /// History card drag (line reorder / draft insert): the
-    /// card the press started on (its key: a version id, or
-    /// the working card's key) and where, and the card being
-    /// dragged once the press arms.
-    vh_press: Option<(String, egui::Pos2)>,
+    /// candidate press (the card's key — a version id, or the
+    /// working card's key — plus its long-press gate) and the
+    /// card being dragged once the gate arms.
+    vh_press: Option<VhPress>,
     vh_drag: Option<String>,
     /// Last history-card background click (card key, time) for
     /// the double-click → open #406 rule.
     vh_last_click: Option<(String, f64)>,
-    /// The selected history thumbnail: (version key, page).
-    hist_thumb_sel: Option<(String, usize)>,
     /// History card row equalization (visual pass 2026-11-26,
     /// H2): last measured NATURAL outer height per card key
     /// ("working" or a version id) at `hist_card_w` card width.
@@ -2324,7 +2339,6 @@ impl UnitState {
             vh_press: None,
             vh_drag: None,
             vh_last_click: None,
-            hist_thumb_sel: None,
             hist_card_h: std::collections::HashMap::new(),
             hist_card_w: 0.0,
             thumb_cell_h: std::collections::HashMap::new(),
@@ -4123,13 +4137,16 @@ struct DeckState {
     /// can offer a jump into it; a fresh adjustment clears
     /// it (the note belongs to the previous arrangement).
     saved_copy: Option<Value>,
-    /// Page-card drag state on the thumbnails wall: the display
-    /// index the pointer press started on and where it started.
-    /// Managed from raw pointer input like the sidebar folder
-    /// drag, but WITHOUT the folders' long-press gate — that
-    /// ruling covers the sidebar tree only; a page card arms
-    /// its drag on plain movement past the threshold.
-    page_press: Option<(usize, egui::Pos2)>,
+    /// Page-card drag state on the thumbnails wall: the
+    /// candidate press (display index + long-press gate) and,
+    /// in `page_drag`, the index being dragged once the gate
+    /// arms. Managed from raw pointer input like the sidebar
+    /// folder drag, and — since the 2026-11-30 convergence
+    /// ruling — through the SAME LongPressGate: a page card
+    /// arms its drag on the shared rest, not on movement. (The
+    /// prototype arms on movement; the trigger rhythm is a
+    /// declared difference — the drop semantics are unchanged.)
+    page_press: Option<PagePress>,
     /// The display index being dragged once the press arms.
     page_drag: Option<usize>,
     /// 「查看我的副本」: the saved copy this frame should be
@@ -5447,6 +5464,30 @@ struct EntryPress {
     size: egui::Vec2,
 }
 
+/// One in-progress press on a page card of a deck-style page
+/// wall — #211's DeckState wall and #101's UnitState wall share
+/// the shape: the display slot the press started on, and its
+/// long-press gate. Until the gate arms the press is only a
+/// candidate: a click or a scroll start kills it without ever
+/// becoming a drag. (Both walls were movement-armed until the
+/// 2026-11-30 convergence ruling put them under the shared
+/// gate; only the trigger changed, never the drop semantics.)
+#[derive(Clone)]
+struct PagePress {
+    slot: usize,
+    gate: LongPressGate,
+}
+
+/// One in-progress press on a #101 history (version) card: the
+/// card's key ("working" or a version id) and its long-press
+/// gate. Same convergence ruling as PagePress — the version
+/// card's drag arms on the shared rest, not on movement.
+#[derive(Clone)]
+struct VhPress {
+    key: String,
+    gate: LongPressGate,
+}
+
 /// A finished folder delete, posted by its worker thread:
 /// (generation, folder id, mode, result). See
 /// `App::folder_delete_window` for why the delete runs off the
@@ -5456,13 +5497,17 @@ type FolderDeleteEvent = (u64, String, String, Result<Value, String>);
 /// THE long-press duration of the whole client (user ruling
 /// 2026-11-30: one site-wide value — it began as the folder
 /// tree's 0.4s, which felt too long on #7c, so every gate now
-/// shares 0.25s): folder rows, content-wall cards, #7c entries
-/// and insert-order cards all arm their drags through
+/// shares 0.25s): folder rows, content-wall cards, #7c entries,
+/// insert-order cards, the #211 deck page wall and #101's page
+/// and version-card drags all arm their drags through
 /// LongPressGate, whose only duration read is this constant.
 /// The 2026-11-24 ruling stands: a plain press must never
 /// start a drag — the rest is what separates a click (or a
-/// scroll start) from a drag. (#101's version wall is
-/// movement-armed by prototype design and uses no gate.)
+/// scroll start) from a drag. (The deck/#101 drags were
+/// movement-armed by prototype design until the 2026-11-30
+/// convergence ruling brought them under the same gate; the
+/// trigger rhythm is a declared difference from the
+/// prototype — every drop semantic is unchanged.)
 const LONG_PRESS_SECS: f64 = 0.25;
 
 /// How far the pointer may wander from the press point while the
@@ -15118,7 +15163,7 @@ impl App {
         width: f32,
         current: bool,
     ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, false, None)
+        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true)
     }
 
     /// thumb_response with the slide-art placeholder (visual
@@ -15152,9 +15197,43 @@ impl App {
             current,
             true,
             Some((eyebrow, title)),
+            true,
         )
     }
 
+    /// thumb_response_art without the flush-top frame fit: the
+    /// slide-art placeholder and the rendered texture paint the
+    /// FULL allocation with square corners — no 1.5 inset, no
+    /// top radius. Sole caller: the #101 version cards'
+    /// thumbnail strips (user rulings 2026-11-30, both rounds:
+    /// version-card thumbnails wear no rounded top corners and
+    /// no border of their own in ANY state — the strip paints
+    /// no frame around them, and the impl's current / hover
+    /// outlines are suppressed for this caller).
+    #[allow(clippy::too_many_arguments)]
+    fn thumb_response_art_flat(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        current: bool,
+        eyebrow: &str,
+        title: &str,
+    ) -> egui::Response {
+        self.thumb_response_impl(
+            ui,
+            version_id,
+            page,
+            width,
+            current,
+            false,
+            Some((eyebrow, title)),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn thumb_response_impl(
         &mut self,
         ui: &mut egui::Ui,
@@ -15164,6 +15243,7 @@ impl App {
         current: bool,
         flush_top: bool,
         art: Option<(&str, &str)>,
+        outline: bool,
     ) -> egui::Response {
         let h = width * 9.0 / 16.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
@@ -15261,29 +15341,34 @@ impl App {
         // The current / hover outlines hug the painted image:
         // on a flush tile that is the inset, top-rounded rect,
         // not the square allocation, or the outline would cross
-        // the rounded corners it is meant to trace.
-        let (outline_rect, outline_radius) = if flush_top {
-            (cover_top_rect(rect), COVER_TOP_RADIUS)
-        } else {
-            (rect, egui::CornerRadius::ZERO)
-        };
-        if current {
-            ui.painter().rect_stroke(
-                outline_rect,
-                outline_radius,
-                egui::Stroke::new(1.5, ACCENT),
-                egui::StrokeKind::Middle,
-            );
-        } else if resp.hovered() {
-            // hover outline sits in the selected-fill tier (#2E2F36),
-            // not the text gray — a #9E9E9E stroke reads as a bright
-            // white line against the dark panels.
-            ui.painter().rect_stroke(
-                outline_rect,
-                outline_radius,
-                egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
-                egui::StrokeKind::Middle,
-            );
+        // the rounded corners it is meant to trace. Callers
+        // whose thumbnails wear no line in any state (the #101
+        // version-card strips, user rulings 2026-11-30) pass
+        // outline=false and skip both strokes entirely.
+        if outline {
+            let (outline_rect, outline_radius) = if flush_top {
+                (cover_top_rect(rect), COVER_TOP_RADIUS)
+            } else {
+                (rect, egui::CornerRadius::ZERO)
+            };
+            if current {
+                ui.painter().rect_stroke(
+                    outline_rect,
+                    outline_radius,
+                    egui::Stroke::new(1.5, ACCENT),
+                    egui::StrokeKind::Middle,
+                );
+            } else if resp.hovered() {
+                // hover outline sits in the selected-fill tier (#2E2F36),
+                // not the text gray — a #9E9E9E stroke reads as a bright
+                // white line against the dark panels.
+                ui.painter().rect_stroke(
+                    outline_rect,
+                    outline_radius,
+                    egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
         resp
     }
@@ -18096,10 +18181,10 @@ impl App {
                     // rects are collected while rendering, then
                     // the press/drag resolves against them from
                     // raw pointer input (the sidebar folder
-                    // drag's pattern, minus its long-press gate —
-                    // that ruling is the sidebar's alone). While
-                    // a drag is armed, card clicks are suppressed:
-                    // the release belongs to the drop.
+                    // drag's pattern, long-press gate included
+                    // since the 2026-11-30 convergence ruling).
+                    // While a drag is armed, card clicks are
+                    // suppressed: the release belongs to the drop.
                     // Thumbnail size (user real-device feedback
                     // 2026-11-30: the pages read too small) — the
                     // minimum column width goes 212 -> 280, so the
@@ -18136,23 +18221,43 @@ impl App {
                     let pointer = ui.input(|i| i.pointer.interact_pos());
                     let primary_down = ui.input(|i| i.pointer.primary_down());
                     let primary_released = ui.input(|i| i.pointer.primary_released());
+                    let now = ui.input(|i| i.time);
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         st.page_press = None;
                         st.page_drag = None;
                     }
                     if let Some(pos) = pointer {
                         if primary_down && st.page_drag.is_none() {
-                            if st.page_press.is_none() {
-                                if let Some((idx, _)) =
-                                    rects.iter().find(|(_, r)| r.contains(pos))
+                            if st.page_press.is_none()
+                                && ui.input(|i| i.pointer.primary_pressed())
+                            {
+                                if let Some(origin) =
+                                    ui.input(|i| i.pointer.press_origin())
                                 {
-                                    st.page_press = Some((*idx, pos));
+                                    if let Some((idx, _)) =
+                                        rects.iter().find(|(_, r)| r.contains(origin))
+                                    {
+                                        st.page_press = Some(PagePress {
+                                            slot: *idx,
+                                            gate: LongPressGate::start(now, origin),
+                                        });
+                                    }
                                 }
                             }
-                            if let Some((from, start)) = st.page_press {
-                                if start.distance(pos) > 8.0 {
-                                    st.page_drag = Some(from);
+                            let mut cancel = false;
+                            let mut arm = None;
+                            if let Some(press) = &mut st.page_press {
+                                match press.gate.update(ui.ctx()) {
+                                    LongPressStep::Keep => {}
+                                    LongPressStep::Cancel => cancel = true,
+                                    LongPressStep::Arm => arm = Some(press.slot),
                                 }
+                            }
+                            if cancel {
+                                st.page_press = None;
+                            }
+                            if let Some(slot) = arm {
+                                st.page_drag = Some(slot);
                             }
                         }
                         if let Some(from) = st.page_drag {
@@ -21653,12 +21758,27 @@ impl App {
                     }
                     return;
                 }
-                body_frame().show(ui, |ui| {
-                    if self.pick.is_some() {
-                        self.pick_bar(ui);
-                    }
-                    self.unit_detail(ui, st);
-                });
+                // #101 mount (user ruling 2026-11-30): only the
+                // vertical page padding comes from the body
+                // frame, sides zeroed. The title box's horizontal
+                // 22px is its own style definition, applied by
+                // the title box itself (UNIT_HEADER_SIDE_INSET);
+                // the pick bar rides the page side inset — two
+                // 22px lines, numerically equal, independently
+                // sourced.
+                body_frame()
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 20,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        if self.pick.is_some() {
+                            page_side_frame().show(ui, |ui| self.pick_bar(ui));
+                        }
+                        self.unit_detail(ui, st);
+                    });
                 self.rendering_unit = None;
                 st.closed
             }
@@ -23841,96 +23961,106 @@ impl App {
         // directly with the unit header; back navigation rides on the
         // bottom bar back button and Esc (stack pop one level at a time).
         self.unit_header_ui(ui, st, &unit);
+        // Below the title box the body rides the page side
+        // inset (22px): the embedded editor frame and the
+        // scroll area (thumbnails / kids / version wall) keep
+        // the page line, while the title box above carries
+        // its own 22px spec (its style definition —
+        // UNIT_HEADER_SIDE_INSET). This frame is the detail's
+        // last statement, so the editor branch's returns end
+        // the detail exactly as the old bare returns did.
+        page_side_frame().show(ui, |ui| {
 
-        if self
-            .embedded_normal
-            .as_ref()
-            .is_some_and(|state| state.unit_id == st.unit_id)
-        {
-            let Some(mut state) = self.embedded_normal.take() else {
+            if self
+                .embedded_normal
+                .as_ref()
+                .is_some_and(|state| state.unit_id == st.unit_id)
+            {
+                let Some(mut state) = self.embedded_normal.take() else {
+                    return;
+                };
+                egui::Frame::new()
+                    .fill(palette_color(PANEL_BG))
+                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                    .corner_radius(8)
+                    .show(ui, |ui| {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), ui.available_height()),
+                            egui::Sense::hover(),
+                        );
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        state.editor.ui(&mut child);
+                    });
+                self.embedded_normal = Some(state);
                 return;
-            };
-            egui::Frame::new()
-                .fill(palette_color(PANEL_BG))
-                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                .corner_radius(8)
-                .show(ui, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ui.available_height()),
-                        egui::Sense::hover(),
-                    );
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                    state.editor.ui(&mut child);
-                });
-            self.embedded_normal = Some(state);
-            return;
-        }
+            }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // pick-pages mode: the entry's currently resolved version,
-            // page by page with checkboxes (initial state = the entry's
-            // existing excerpt, all pages when there is none)
-            let pick_vid = match &self.pick {
-                Some(PickState::Pages {
-                    unit_id,
-                    version_id,
-                    ..
-                }) if *unit_id == s(&unit, "id") => Some(version_id.clone()),
-                _ => None,
-            };
-            if let Some(vid) = pick_vid {
-                let total = detail
-                    .get("renditions")
-                    .and_then(|r| r.as_array())
-                    .and_then(|arr| {
-                        arr.iter().find_map(|r| {
-                            r.get("versions").and_then(|v| v.as_array()).and_then(|vs| {
-                                vs.iter()
-                                    .find(|v| s(v, "id") == vid)
-                                    .map(|v| i(v, "page_count") as usize)
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                // pick-pages mode: the entry's currently resolved version,
+                // page by page with checkboxes (initial state = the entry's
+                // existing excerpt, all pages when there is none)
+                let pick_vid = match &self.pick {
+                    Some(PickState::Pages {
+                        unit_id,
+                        version_id,
+                        ..
+                    }) if *unit_id == s(&unit, "id") => Some(version_id.clone()),
+                    _ => None,
+                };
+                if let Some(vid) = pick_vid {
+                    let total = detail
+                        .get("renditions")
+                        .and_then(|r| r.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find_map(|r| {
+                                r.get("versions").and_then(|v| v.as_array()).and_then(|vs| {
+                                    vs.iter()
+                                        .find(|v| s(v, "id") == vid)
+                                        .map(|v| i(v, "page_count") as usize)
+                                })
                             })
                         })
-                    })
-                    .unwrap_or(0);
-                ui.label(
-                    egui::RichText::new("当前解析版本 · 逐页勾选")
-                        .strong()
-                        .size(16.0),
-                );
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for p in 0..total {
-                        ui.vertical(|ui| {
-                            self.thumb_ui(ui, &vid, p, 200.0);
+                        .unwrap_or(0);
+                    ui.label(
+                        egui::RichText::new("当前解析版本 · 逐页勾选")
+                            .strong()
+                            .size(16.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for p in 0..total {
+                            ui.vertical(|ui| {
+                                self.thumb_ui(ui, &vid, p, 200.0);
+                                if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
+                                    if p < sel.len() {
+                                        ui.checkbox(&mut sel[p], format!("第 {} 页", p + 1));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("全选").clicked() {
                             if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                                if p < sel.len() {
-                                    ui.checkbox(&mut sel[p], format!("第 {} 页", p + 1));
+                                for b in sel.iter_mut() {
+                                    *b = true;
                                 }
                             }
-                        });
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.small_button("全选").clicked() {
-                        if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                            for b in sel.iter_mut() {
-                                *b = true;
+                        }
+                        if ui.small_button("清空").clicked() {
+                            if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
+                                for b in sel.iter_mut() {
+                                    *b = false;
+                                }
                             }
                         }
-                    }
-                    if ui.small_button("清空").clicked() {
-                        if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                            for b in sel.iter_mut() {
-                                *b = false;
-                            }
-                        }
-                    }
-                });
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-            }
-            self.unit_101_body(ui, st);
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                self.unit_101_body(ui, st);
+            });
         });
     }
 }
