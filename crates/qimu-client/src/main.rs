@@ -17285,7 +17285,13 @@ impl App {
                     // that ruling is the sidebar's alone). While
                     // a drag is armed, card clicks are suppressed:
                     // the release belongs to the drop.
-                    let (columns, width) = showroom_columns(ui, 212.0);
+                    // Thumbnail size (user real-device feedback
+                    // 2026-11-30: the pages read too small) — the
+                    // minimum column width goes 212 -> 280, so the
+                    // wall fits fewer, larger thumbnails per row.
+                    // The drag ghost uses the wall's computed width
+                    // and follows automatically.
+                    let (columns, width) = showroom_columns(ui, 280.0);
                     let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
                     for (row_index, row) in pages.chunks(columns).enumerate() {
                         ui.horizontal_top(|ui| {
@@ -17708,6 +17714,19 @@ impl App {
 
     fn library_view(&mut self, ui: &mut egui::Ui) {
         let section = self.showroom.library_view;
+        // Group emptiness, read up front (user feedback
+        // 2026-11-30): in the all-groups view (section 0) the
+        // 18px separator between two groups is added only when
+        // BOTH neighbouring groups render cards. An empty group
+        // draws nothing, so the old unconditional separators
+        // stacked up and pushed the first visible card 18/36/
+        // 54px below the page top (e.g. with an empty 收藏
+        // group). Single-group views never added separators
+        // and are unchanged.
+        let fav_nonempty = !self.library_refs.is_empty();
+        let cache_nonempty = !self.cache_entries.is_empty();
+        let asm_nonempty = !self.my_assemblies.is_empty();
+        let local_nonempty = !self.local_showroom.is_empty();
         egui::ScrollArea::vertical()
             .id_salt("showroom-library")
             .show(ui, |ui| {
@@ -17797,7 +17816,7 @@ impl App {
                     );
                 }
                 if section == 0 || section == 2 {
-                    if section == 0 {
+                    if section == 0 && fav_nonempty && cache_nonempty {
                         ui.add_space(18.0);
                     }
                     self.showroom_cards(
@@ -17867,7 +17886,7 @@ impl App {
                     );
                 }
                 if section == 0 || section == 3 {
-                    if section == 0 {
+                    if section == 0 && cache_nonempty && asm_nonempty {
                         ui.add_space(18.0);
                     }
                     self.showroom_cards(
@@ -17940,7 +17959,7 @@ impl App {
                     );
                 }
                 if section == 0 || section == 4 {
-                    if section == 0 {
+                    if section == 0 && asm_nonempty && local_nonempty {
                         ui.add_space(18.0);
                     }
                     // 本地演示: this library's own showroom rows
