@@ -73,7 +73,7 @@ impl IndexScope {
             Self::ParentOrg => (0x8B, 0x7C, 0xC9),
             Self::DepartmentTree => (0x4D, 0xA6, 0x74),
             Self::Department => (0xD0, 0x8A, 0x3E),
-            Self::Private => (0x8A, 0x93, 0x8C),
+            Self::Private => (0x9A, 0xA3, 0x9C),
         };
         egui::Color32::from_rgb(r, g, b)
     }

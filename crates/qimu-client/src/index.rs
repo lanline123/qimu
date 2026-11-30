@@ -1918,7 +1918,6 @@ impl App {
         let selected = ov.selected.as_deref() == Some(xid.as_str())
             || ov.multi.contains(&xid);
         let scope = IndexScope::of(x);
-        let scope_color = scope.color();
         let title = s(x, "name");
         let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
         let is_history = s(x, "lifecycle") == "history";
@@ -1930,7 +1929,13 @@ impl App {
                 title: &title,
                 cover: &cover,
                 selected,
-                scope: Some(scope_color),
+                // No scope tint on the frame (user ruling
+                // 2026-12-01, superseding the C05 scope-frame
+                // design on this wall): an unselected card
+                // wears the same neutral CARD_BORDER as every
+                // other wall; the scope reads in the tag-row
+                // text and the overview filter dots only.
+                scope: None,
                 variant: if !my_name.is_empty() && s(x, "maintainer") == my_name {
                     CardVariant::Mine
                 } else {
