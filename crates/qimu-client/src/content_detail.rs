@@ -4320,12 +4320,6 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.vertical(|ui| {
                                             ui.set_width((left_width - 28.0).max(120.0));
-                                            ui.label(
-                                                egui::RichText::new("这一页的备注（讲稿）")
-                                                    .size(13.5)
-                                                    .strong(),
-                                            );
-                                            ui.add_space(4.0);
                                             let note = page_note(&light.version, light.slot);
                                             // #406 note inline edit (user
                                             // ruling 2026-11-30): when the
