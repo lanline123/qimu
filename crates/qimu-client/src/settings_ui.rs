@@ -51,6 +51,34 @@ pub(super) fn can_enable_auto_cache(policy: &Value) -> bool {
     cache_policy_mode(policy) != "forbid"
 }
 
+/// 企业功能注册表（客户端侧，与服务器注册表同键）：渲染「企业订阅」页的
+/// 功能开关列表，一行一个开关；后续新增企业功能只需在此加一行。
+/// 元组 = (功能键, 显示名, 说明)。
+pub(super) const ENT_FEATURE_ROWS: &[(&str, &str, &str)] = &[(
+    "migration",
+    "本地迁移",
+    "允许本组织成员把一台电脑上的启幕本地库经本服务器中继迁移到另一台电脑",
+)];
+
+/// 企业订阅是否已开通。`status` 是 GET /v1/enterprise/status 的缓存，
+/// 其中 features 已是服务器算好的生效值；缺失键一律 false（fail-closed）。
+pub(super) fn enterprise_subscribed(status: &Value) -> bool {
+    status
+        .get("subscribed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// 某企业功能是否已生效（服务器已把订阅与开关合成生效值回带）；
+/// 缺失键一律 false（fail-closed）。
+pub(super) fn enterprise_feature_on(status: &Value, key: &str) -> bool {
+    status
+        .get("features")
+        .and_then(|f| f.get(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 fn parse_languages_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in raw.split(',') {
@@ -147,10 +175,17 @@ fn readonly_admin_notice(ui: &mut egui::Ui) {
 
 pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static str> {
     if !signed_in {
-        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器"];
+        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移"];
     }
-    let mut sections: Vec<&'static str> =
-        vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "个人资料", "我的提交"];
+    let mut sections: Vec<&'static str> = vec![
+        "个人偏好",
+        "演示偏好",
+        "离线缓存",
+        "服务器",
+        "个人资料",
+        "我的提交",
+        "本地迁移",
+    ];
     if role != "member" {
         sections.push("组织管理");
         sections.push("内容组与授权");
@@ -158,6 +193,7 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
     }
     if role == "super" {
         sections.push("高级功能与备份");
+        sections.push("企业订阅");
     }
     if role != "member" {
         sections.extend(["公司公共资料", "内容语言", "AI 翻译", "离线缓存策略"]);
@@ -224,6 +260,13 @@ impl App {
                     ("内容语言", ChromeIcon::All),
                     ("AI 翻译", ChromeIcon::Split),
                     ("离线缓存策略", ChromeIcon::Download),
+                ],
+            ),
+            (
+                "企业功能",
+                &[
+                    ("企业订阅", ChromeIcon::Settings),
+                    ("本地迁移", ChromeIcon::Export),
                 ],
             ),
         ];
@@ -390,6 +433,8 @@ impl App {
                         "内容语言" => self.settings_languages(ui),
                         "AI 翻译" => self.settings_ai(ui),
                         "离线缓存策略" => self.settings_cache_policy(ui),
+                        "企业订阅" => self.settings_enterprise(ui),
+                        "本地迁移" => self.settings_local_migration(ui),
                         _ => {}
                     }
                 });
@@ -2921,6 +2966,194 @@ impl App {
             });
         });
     }
+
+    fn settings_enterprise(&mut self, ui: &mut egui::Ui) {
+        if !self.settings.ent_loaded {
+            self.settings.ent_loaded = true;
+            if let Ok(v) = self.call("GET", "/v1/settings/enterprise", None) {
+                if let Some(b) = v.get("subscribed").and_then(|x| x.as_bool()) {
+                    self.settings.ent_subscribed = b;
+                }
+                if let Some(obj) = v.get("features").and_then(|x| x.as_object()) {
+                    self.settings.ent_features = obj
+                        .iter()
+                        .map(|(k, val)| (k.clone(), val.as_bool().unwrap_or(false)))
+                        .collect();
+                }
+                if let Some(ms) = v.get("expires_ms").and_then(|x| x.as_i64()) {
+                    self.settings.ent_expires_ms = ms;
+                }
+            }
+        }
+
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "企业订阅",
+                "订阅状态与功能开关存于组织服务器、对全组织生效；企业订阅由部署管理员维护。",
+            );
+            ui.checkbox(&mut self.settings.ent_subscribed, tr("开通企业订阅"));
+            if self.settings.ent_expires_ms > 0 {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "订阅到期时间：{}",
+                        fmt_time(self.settings.ent_expires_ms)
+                    ))
+                    .size(12.0)
+                    .color(palette_color(TEXT_WEAK)),
+                );
+            }
+        });
+
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "企业功能开关",
+                "后续企业功能都加到这一页；只有订阅开通时，下方开关才真正生效。",
+            );
+            if !self.settings.ent_subscribed {
+                ui.horizontal(|ui| {
+                    badge(ui, tr("需先开通企业订阅"), BadgeTone::Warn);
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(tr("下方开关可以预先设置，但订阅开通前不会生效。"))
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(8.0);
+            }
+            for &(key, name, desc) in ENT_FEATURE_ROWS {
+                let mut on = self
+                    .settings
+                    .ent_features
+                    .get(key)
+                    .copied()
+                    .unwrap_or(false);
+                if ui.checkbox(&mut on, tr(name)).changed() {
+                    self.settings.ent_features.insert(key.to_string(), on);
+                }
+                let effective = self.settings.ent_subscribed && on;
+                ui.label(
+                    egui::RichText::new(if effective { "已生效" } else { "未生效" })
+                        .size(11.5)
+                        .color(palette_color(if effective {
+                            CHIP_GREEN_FG
+                        } else {
+                            TEXT_WEAK
+                        })),
+                );
+                ui.label(
+                    egui::RichText::new(tr(desc))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(8.0);
+            }
+            ui.add_space(4.0);
+            if btn_primary(ui, tr("保存企业订阅设置")).clicked()
+                && self.require_org_online("保存企业订阅设置")
+            {
+                let features = Value::Object(
+                    self.settings
+                        .ent_features
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!(*v)))
+                        .collect(),
+                );
+                match self.call(
+                    "PUT",
+                    "/v1/settings/enterprise",
+                    Some(json!({
+                        "subscribed": self.settings.ent_subscribed,
+                        "features": features
+                    })),
+                ) {
+                    Ok(_) => {
+                        self.reread_enterprise_status();
+                        self.say("企业订阅设置已保存");
+                    }
+                    Err(e) => self.msg = e,
+                }
+            }
+        });
+    }
+
+    fn settings_local_migration(&mut self, ui: &mut egui::Ui) {
+        if !self.settings.mig_status_loaded {
+            self.settings.mig_status_loaded = true;
+            if self.org_online() {
+                self.reread_enterprise_status();
+            }
+        }
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "本地迁移",
+                "把这台电脑上的启幕本地库（设置、资产与目录结构）经组织服务器中继，迁移到另一台电脑。",
+            );
+            if self.user.is_none() && !self.org_online() {
+                ui.label(
+                    egui::RichText::new(tr("本地迁移需要先连接组织服务器。"))
+                        .size(12.5)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(8.0);
+                if btn_primary(ui, tr("去连接服务器")).clicked() {
+                    self.select_settings_section("服务器");
+                }
+            } else if self.user.is_none() {
+                ui.label(
+                    egui::RichText::new(tr(
+                        "本地迁移需要登录组织账号后使用，游客身份不能发起或接收迁移。",
+                    ))
+                    .size(12.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+            } else if !enterprise_subscribed(&self.enterprise_status) {
+                badge(ui, tr("需要企业订阅"), BadgeTone::Warn);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr(
+                        "此功能需要开启企业订阅。本服务器尚未开通企业订阅，请联系管理员在「企业订阅」设置中开通。",
+                    ))
+                    .size(12.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+            } else if !enterprise_feature_on(&self.enterprise_status, "migration") {
+                badge(ui, tr("服务器未开启"), BadgeTone::Warn);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr(
+                        "服务器尚未开启本地迁移功能，请联系管理员在企业订阅设置中开启。",
+                    ))
+                    .size(12.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+            } else {
+                badge(ui, tr("功能可用"), BadgeTone::Ok);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr(
+                        "企业订阅与服务器功能开关均已开启。迁移传输（生成链接 / 输入链接接收）将在下一期开放。",
+                    ))
+                    .size(12.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if btn_primary(ui, tr("发起迁移（生成链接）")).clicked() {
+                        self.say("本地迁移传输将在下一期开放");
+                    }
+                    if ui.button(tr("接收迁移（输入链接）")).clicked() {
+                        self.say("本地迁移传输将在下一期开放");
+                    }
+                });
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2960,13 +3193,18 @@ mod tests {
     #[test]
     fn sections_for_context_respects_role_boundaries() {
         let anon = sections_for_context(false, "member");
-        assert_eq!(anon, vec!["个人偏好", "演示偏好", "离线缓存", "服务器"]);
+        assert_eq!(
+            anon,
+            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移"]
+        );
 
         let member = sections_for_context(true, "member");
         assert!(member.contains(&"个人资料"));
         assert!(member.contains(&"个人偏好"));
         assert!(!member.contains(&"组织管理"));
         assert!(!member.contains(&"公司公共资料"));
+        assert!(member.contains(&"本地迁移"));
+        assert!(!member.contains(&"企业订阅"));
 
         let dept = sections_for_context(true, "dept_admin");
         assert!(dept.contains(&"组织管理"));
@@ -2975,8 +3213,26 @@ mod tests {
 
         let sup = sections_for_context(true, "super");
         assert!(sup.contains(&"高级功能与备份"));
+        assert!(sup.contains(&"企业订阅"));
+        assert!(sup.contains(&"本地迁移"));
         assert!(sup.contains(&"离线缓存策略"));
         assert!(sup.contains(&"AI 翻译"));
+    }
+
+    #[test]
+    fn enterprise_status_helpers_fail_closed_on_missing_keys() {
+        let on = json!({ "subscribed": true, "features": { "migration": true } });
+        assert!(enterprise_subscribed(&on));
+        assert!(enterprise_feature_on(&on, "migration"));
+        assert!(!enterprise_feature_on(&on, "unknown"));
+
+        let empty = json!({});
+        assert!(!enterprise_subscribed(&empty));
+        assert!(!enterprise_feature_on(&empty, "migration"));
+
+        let partial = json!({ "subscribed": false, "features": {} });
+        assert!(!enterprise_subscribed(&partial));
+        assert!(!enterprise_feature_on(&partial, "migration"));
     }
 
     #[test]

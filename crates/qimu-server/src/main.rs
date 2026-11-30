@@ -1679,6 +1679,135 @@ async fn put_submission_settings(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Enterprise subscription gates (enterprise phase 1): two
+/// gates must both pass for a feature to take effect — the
+/// subscription itself (`ent_subscribed`) and the per-feature
+/// toggle in the `ent_features` JSON object; the effective value
+/// is the AND of the two. The registry below is the single
+/// server-side truth for enterprise feature keys: PUT validation
+/// and the status signal both follow it, so a new enterprise
+/// feature starts by adding one row here.
+const ENT_FEATURES: &[(&str, &str)] = &[("migration", "本地迁移")];
+
+fn enterprise_gates(store: &Store) -> (bool, serde_json::Map<String, Value>) {
+    let subscribed = store
+        .get_setting("ent_subscribed")
+        .ok()
+        .flatten()
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let features = store
+        .get_setting("ent_features")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    (subscribed, features)
+}
+
+fn enterprise_effective(store: &Store) -> (bool, serde_json::Map<String, Value>) {
+    let (subscribed, raw) = enterprise_gates(store);
+    let mut effective = serde_json::Map::new();
+    for (key, _label) in ENT_FEATURES {
+        let on = raw.get(*key).and_then(|v| v.as_bool()).unwrap_or(false);
+        effective.insert(key.to_string(), json!(subscribed && on));
+    }
+    (subscribed, effective)
+}
+
+async fn get_enterprise_settings(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    let (subscribed, raw) = enterprise_gates(&store);
+    let mut features = serde_json::Map::new();
+    for (key, _label) in ENT_FEATURES {
+        let on = raw.get(*key).and_then(|v| v.as_bool()).unwrap_or(false);
+        features.insert(key.to_string(), json!(on));
+    }
+    let expires_ms = store
+        .get_setting("ent_expires_ms")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|v| *v > 0);
+    Ok(Json(json!({
+        "subscribed": subscribed,
+        "features": Value::Object(features),
+        "expires_ms": expires_ms,
+    })))
+}
+
+#[derive(Deserialize)]
+struct EnterpriseSettingsReq {
+    subscribed: bool,
+    #[serde(default)]
+    features: serde_json::Map<String, Value>,
+}
+
+async fn put_enterprise_settings(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<EnterpriseSettingsReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let mut features = serde_json::Map::new();
+    for (key, value) in &req.features {
+        if !ENT_FEATURES.iter().any(|(k, _)| k == key) {
+            return Err(bad(format!("未知企业功能：{key}")));
+        }
+        let Some(on) = value.as_bool() else {
+            return Err(bad(format!("企业功能开关必须是布尔值：{key}")));
+        };
+        features.insert(key.clone(), json!(on));
+    }
+    let store = st.store.lock().unwrap();
+    store
+        .set_setting(
+            "ent_subscribed",
+            if req.subscribed { "true" } else { "false" },
+        )
+        .map_err(bad)?;
+    store
+        .set_setting("ent_features", &Value::Object(features).to_string())
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Non-privileged enterprise signal for clients (same shape as
+/// get_ai_status): any valid session — named, guest, or the
+/// standalone owner mapping — may read it; it returns only the
+/// effective booleans, never the raw settings behind them.
+async fn get_enterprise_status(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    if session_user(&st, &headers)?.is_none()
+        && !has_guest_session(&st, &headers)
+        && standalone_owner(&st, &headers).is_none()
+    {
+        return Err(err(StatusCode::UNAUTHORIZED, "未登录"));
+    }
+    let store = st.store.lock().unwrap();
+    let (subscribed, effective) = enterprise_effective(&store);
+    Ok(Json(json!({
+        "subscribed": subscribed,
+        "features": Value::Object(effective),
+    })))
+}
+
 async fn get_admin_backup(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     if user.role != "super" {
@@ -7018,10 +7147,15 @@ async fn main() {
             "/v1/settings/submissions",
             get(get_submission_settings).put(put_submission_settings),
         )
+        .route(
+            "/v1/settings/enterprise",
+            get(get_enterprise_settings).put(put_enterprise_settings),
+        )
         .route("/v1/units/:id/translate", post(translate_unit))
         .route("/v1/units/:id/translate-jobs", post(start_translate_job))
         .route("/v1/translate-jobs/:job_id", get(get_translate_job))
         .route("/v1/ai/status", get(get_ai_status))
+        .route("/v1/enterprise/status", get(get_enterprise_status))
         .route("/v1/folders", get(folders).post(create_folder))
         .route("/v1/folders/:id/rename", post(rename_folder))
         .route("/v1/folders/:id/note", post(set_folder_note))

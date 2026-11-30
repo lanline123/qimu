@@ -52,6 +52,9 @@ pub(super) enum ChromeIcon {
     BlockSave,
     BlockPublish,
     Info,
+    ExtPowerPoint,
+    ExtWps,
+    ExtDeckCraft,
 }
 
 static SVG_ICONS: &[(&str, &[u8])] = &[
@@ -157,6 +160,15 @@ static SVG_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/block-publish.svg"),
     ),
     ("info", include_bytes!("../assets/icons/info.svg")),
+    (
+        "ext-powerpoint",
+        include_bytes!("../assets/icons/ext-powerpoint.svg"),
+    ),
+    ("ext-wps", include_bytes!("../assets/icons/ext-wps.svg")),
+    (
+        "ext-deckcraft",
+        include_bytes!("../assets/icons/ext-deckcraft.svg"),
+    ),
 ];
 static ICONS: std::sync::LazyLock<SvgIconSet> = std::sync::LazyLock::new(|| {
     SvgIconSet::new(
@@ -221,6 +233,9 @@ impl ChromeIcon {
             Self::BlockSave => "block-save",
             Self::BlockPublish => "block-publish",
             Self::Info => "info",
+            Self::ExtPowerPoint => "ext-powerpoint",
+            Self::ExtWps => "ext-wps",
+            Self::ExtDeckCraft => "ext-deckcraft",
         };
         egui::Image::new(ICONS.source(name))
             .fit_to_exact_size(egui::Vec2::splat(size))

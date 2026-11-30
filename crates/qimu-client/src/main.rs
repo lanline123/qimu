@@ -1248,6 +1248,178 @@ struct DcSession {
     auto_quit: bool,
 }
 
+/// Which of the bottom bar's external-open applications
+/// （用 PowerPoint / WPS / DeckCraft 打开, user ruling
+/// 2026-11-30) this machine has. Probed ONCE at startup
+/// (`detect_ext_apps`) and cached on the App for the whole
+/// session: the deck bar reads the cache every frame and
+/// never re-probes — the probes are cheap, but a frame loop
+/// is not their place. A `None` path greys the button with
+/// a 未检测到 reason; the launch handlers re-check the
+/// cache and report rather than fail silently.
+#[derive(Clone)]
+struct ExtAppPresence {
+    powerpoint: Option<std::path::PathBuf>,
+    wps: Option<std::path::PathBuf>,
+    deckcraft: Option<std::path::PathBuf>,
+}
+
+fn detect_ext_apps() -> ExtAppPresence {
+    ExtAppPresence {
+        powerpoint: powerpoint_app_path(),
+        wps: wps_app_path(),
+        deckcraft: deckcraft_app_path(),
+    }
+}
+
+/// The `(Default)` value of an App Paths registry key, read
+/// through reg.exe — the one registry read this client
+/// needs, kept std-only (no new dependency for a startup
+/// probe). Any failure (no reg.exe, key absent, unparsable
+/// output) is simply "not found there": the file probes
+/// behind this one still get their turn.
+#[cfg(windows)]
+fn app_paths_value(exe: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    for hive in ["HKLM", "HKCU"] {
+        let key =
+            format!("{hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe}");
+        let Ok(out) = std::process::Command::new("reg")
+            .args(["query", key.as_str(), "/ve"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some((_, path)) = line.split_once("REG_SZ") {
+                let path = std::path::PathBuf::from(path.trim().trim_matches('"'));
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn app_paths_value(_exe: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// An executable by bare name on PATH (the tail probe of
+/// the three locators below, mirroring the PATH leg of
+/// deckcraft_app_path).
+fn exe_on_path(name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(paths) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Locate Microsoft PowerPoint (external-open group,
+/// ruling 2026-11-30): the App Paths registry value first
+/// (the canonical install record), then the standard
+/// Office install layouts under Program Files (the
+/// ClickToRun root\Office16 tree and the MSI OfficeNN
+/// folders), then PATH. Only an existing POWERPNT.EXE
+/// counts — the same discipline deckcraft_app_path
+/// applies to its env var.
+fn powerpoint_app_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = app_paths_value("POWERPNT.EXE") {
+        return Some(p);
+    }
+    const LAYOUTS: &[&[&str]] = &[
+        &["root", "Office16"],
+        &["Office16"],
+        &["root", "Office15"],
+        &["Office15"],
+        &["Office14"],
+    ];
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let Ok(pf) = std::env::var(var) else {
+            continue;
+        };
+        if pf.is_empty() {
+            continue;
+        }
+        let root = std::path::PathBuf::from(pf).join("Microsoft Office");
+        for layout in LAYOUTS {
+            let mut p = root.clone();
+            for seg in *layout {
+                p.push(seg);
+            }
+            p.push("POWERPNT.EXE");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    exe_on_path("POWERPNT.EXE")
+}
+
+/// Locate WPS 演示 (external-open group, ruling
+/// 2026-11-30): the App Paths registry value for wpp.exe,
+/// then the Kingsoft install trees — WPS installs per-user
+/// under LocalAppData\Kingsoft\WPS Office\<version>
+/// \office6 (the version folder's name varies, so the
+/// tree is scanned one level), with the machine-wide
+/// Program Files trees behind it — then PATH. Only an
+/// existing wpp.exe counts.
+fn wps_app_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = app_paths_value("wpp.exe") {
+        return Some(p);
+    }
+    let mut bases: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.is_empty() {
+            bases.push(
+                std::path::PathBuf::from(local)
+                    .join("Kingsoft")
+                    .join("WPS Office"),
+            );
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(var) {
+            if !pf.is_empty() {
+                bases.push(
+                    std::path::PathBuf::from(pf)
+                        .join("Kingsoft")
+                        .join("WPS Office"),
+                );
+            }
+        }
+    }
+    for base in &bases {
+        // The direct layout first (office6 straight under
+        // the base), then one version level down.
+        let direct = base.join("office6").join("wpp.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Ok(entries) = std::fs::read_dir(base) {
+            for entry in entries.flatten() {
+                let p = entry.path().join("office6").join("wpp.exe");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    exe_on_path("wpp.exe")
+}
+
 /// Locate the DeckCraft desktop app: $QIMU_DECKCRAFT_APP, then a
 /// deckcraft executable next to this client, then PATH. This mirrors
 /// the server's deckcraft-cli convention (deckcraft_cli_bin).
@@ -2304,6 +2476,12 @@ struct SettingsState {
     pub_self_maint: bool,
     pub_default_mode: String,
     pub_minor_mode: String,
+    // 企业订阅设置页草稿与本地迁移面板状态（企业一期）。
+    ent_loaded: bool,
+    ent_subscribed: bool,
+    ent_features: BTreeMap<String, bool>,
+    ent_expires_ms: i64,
+    mig_status_loaded: bool,
     glossary_text: String,
     glossary_src: String,
     glossary_dst: String,
@@ -4461,6 +4639,8 @@ struct App {
     /// the clipboard is empty. The fragment bytes stay on disk.
     ppt_clip: Option<Value>,
     cache_policy: Value,
+    // 企业订阅信号缓存：GET /v1/enterprise/status 的生效布尔，默认全关。
+    enterprise_status: Value,
     index_covers: std::collections::HashMap<String, String>,
     index_tags: std::collections::HashMap<String, String>,
     index_search_tags: BTreeMap<String, Vec<String>>,
@@ -4611,6 +4791,11 @@ struct App {
     /// 设置 → 演示偏好「放映打开方式」: which engine the unified
     /// view opener routes to (ruling 2026-11-25).
     present_engine: PresentEngine,
+    /// Bottom-bar external-open group （用 PowerPoint / WPS /
+    /// DeckCraft 打开, ruling 2026-11-30): the startup probe
+    /// of the three applications, cached for the session —
+    /// the deck bar reads it every frame, never re-probes.
+    ext_apps: ExtAppPresence,
     /// Session undo stack (Ctrl+Z): newest entry last. Bounded
     /// by `undo_limit`; pushing past the limit drops the oldest
     /// entries. Session-only — never persisted (see UndoAction).
@@ -6119,6 +6304,7 @@ impl App {
             my_contacts: load_my_contacts(),
             ppt_clip: load_clip_meta(),
             cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
+            enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
             index_tags: std::collections::HashMap::new(),
             index_search_tags: BTreeMap::new(),
@@ -6193,6 +6379,7 @@ impl App {
             dc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dc_auto_quit: load_dc_auto_quit(),
             present_engine: load_present_engine(),
+            ext_apps: detect_ext_apps(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             undo_limit: load_undo_limit(),
@@ -6590,11 +6777,12 @@ impl App {
 
     /// Update check (craft-update protocol layer; prompt only —
     /// never downloads or installs). Runs on a worker thread
-    /// against the channel update_channel selects; a failed
-    /// LAN-mirror probe falls back to GitHub, so "no channel"
-    /// is reported only when both are unreachable (a mirror
-    /// that answers is authoritative — its Ok(None) never
-    /// falls back). The result lands via upd_rx.
+    /// against the channel update_channel selects. A failed
+    /// LAN-mirror probe is reported as an error and never
+    /// falls back to GitHub (user ruling 2026-11-30: a named
+    /// session's updates come from its organization mirror
+    /// only — a silent detour to a public channel would defeat
+    /// the split). The result lands via upd_rx.
     fn check_update(&mut self, manual: bool) {
         let channel = self.update_channel();
         let server = self.server.clone();
@@ -6602,15 +6790,10 @@ impl App {
         std::thread::spawn(move || {
             let (used, res) = match channel {
                 UpdateChannel::LanMirror => match lan_update_check(&server) {
-                    Err(lan_err) => match github_update_check() {
-                        Err(gh_err) => (
-                            UpdateChannel::Github,
-                            Err(format!(
-                                "组织服务器镜像不可用（{lan_err}）；GitHub 不可用（{gh_err}）"
-                            )),
-                        ),
-                        ok => (UpdateChannel::Github, ok),
-                    },
+                    Err(lan_err) => (
+                        UpdateChannel::LanMirror,
+                        Err(format!("组织服务器镜像不可用（{lan_err}）")),
+                    ),
                     ok => (UpdateChannel::LanMirror, ok),
                 },
                 UpdateChannel::Github => (UpdateChannel::Github, github_update_check()),
@@ -7345,6 +7528,11 @@ impl App {
         self.settings.ai_has_key = false;
         self.settings.ai_loaded = false;
         self.settings.sub_ttl_loaded = false;
+        self.settings.ent_loaded = false;
+        self.settings.ent_subscribed = false;
+        self.settings.ent_features.clear();
+        self.settings.ent_expires_ms = 0;
+        self.settings.mig_status_loaded = false;
         self.settings.pub_self_maint = true;
         self.settings.pub_default_mode = "review".into();
         self.settings.pub_minor_mode = "follow".into();
@@ -7378,6 +7566,7 @@ impl App {
         self.org = json!({});
         self.grants.clear();
         self.cache_policy = json!({ "allowed": true, "max_mb": 500 });
+        self.enterprise_status = json!({ "subscribed": false, "features": {} });
         self.ai_status = None;
         self.lang_options.clear();
         self.showroom_live.clear();
@@ -8196,6 +8385,7 @@ impl App {
         self.reread_my_submissions();
         self.reread_assemblies();
         self.reread_cache_policy();
+        self.reread_enterprise_status();
         self.reread_inbox();
         self.reread_group_spaces();
         self.reread_my_teams();
@@ -8217,6 +8407,7 @@ impl App {
     /// slice `apply_dirty` re-reads.
     fn reread_session_profile(&mut self) {
         self.reread_cache_policy();
+        self.reread_enterprise_status();
         self.reread_profile_tail();
     }
 
@@ -8297,6 +8488,16 @@ impl App {
     fn reread_cache_policy(&mut self) {
         if let Ok(v) = self.call("GET", "/v1/settings/cache-policy", None) {
             self.cache_policy = v;
+        }
+    }
+
+    /// 企业订阅信号（企业一期，DESIGN §2.3）：读失败按全关处理（fail-closed）。
+    fn reread_enterprise_status(&mut self) {
+        match self.call("GET", "/v1/enterprise/status", None) {
+            Ok(v) => self.enterprise_status = v,
+            Err(_) => {
+                self.enterprise_status = json!({ "subscribed": false, "features": {} });
+            }
         }
     }
 
@@ -15877,6 +16078,102 @@ impl App {
             }
         };
         self.open_deck_views_path(title, &path, page_count, mode, from)
+    }
+
+    /// External-open group （底栏「外部打开」, user ruling
+    /// 2026-11-30): resolve the subject's assembled PPTX and
+    /// write it into the cache for the application the user
+    /// picked. The bytes are the share link form's
+    /// acquisition (ext_open_subject_bytes — notes included,
+    /// nothing persisted); the file carries the unified
+    /// opener's content-stamp naming (extopen-…, beside the
+    /// present-… copies), so a re-open never reads back a
+    /// stale deck and all three doors share one artifact
+    /// per subject content.
+    fn ext_open_cache_path(
+        &mut self,
+        subject: &super::prototype_dialogs::ShareSubject,
+    ) -> Option<(String, std::path::PathBuf)> {
+        let (title, bytes) = match self.ext_open_subject_bytes(subject) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = format!("外部打开失败：{e}");
+                return None;
+            }
+        };
+        let dir = cache_dir();
+        let path = dir.join(format!("extopen-{}.pptx", dc_content_stamp64(&bytes)));
+        if let Err(e) =
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes))
+        {
+            self.msg = format!("外部打开失败：写出演示文件失败：{e}");
+            return None;
+        }
+        Some((title, path))
+    }
+
+    /// 用 PowerPoint 打开 (external-open group): a PLAIN
+    /// open in PowerPoint's editing view — the bridge's
+    /// Reading mode opens the file and starts no slide
+    /// show. Deliberately NOT the 放映打开方式 PowerPoint
+    /// engine (open_via_powerpoint): that seat presents,
+    /// this one hands the deck over for editing, and
+    /// neither reads the other's setting.
+    fn ext_open_in_powerpoint(
+        &mut self,
+        subject: &super::prototype_dialogs::ShareSubject,
+    ) {
+        if self.ext_apps.powerpoint.is_none() {
+            self.msg = "未检测到 PowerPoint：请先安装 PowerPoint 后再试".into();
+            return;
+        }
+        let Some((title, path)) = self.ext_open_cache_path(subject) else {
+            return;
+        };
+        match qimu_bridge::platform_bridge().open_and_present(
+            &path,
+            qimu_bridge::PresentMode::Reading,
+            0,
+        ) {
+            Ok(()) => self.msg = format!("已在 PowerPoint 打开：{title}"),
+            Err(e) => self.msg = format!("PowerPoint 打开失败：{e}"),
+        }
+    }
+
+    /// 用 WPS 打开 (external-open group): WPS 演示 has no
+    /// bridge — the cached file is handed to wpp.exe as a
+    /// plain document open (its editing view, no show).
+    fn ext_open_in_wps(&mut self, subject: &super::prototype_dialogs::ShareSubject) {
+        let Some(wpp) = self.ext_apps.wps.clone() else {
+            self.msg = "未检测到 WPS 演示：请先安装 WPS Office 后再试".into();
+            return;
+        };
+        let Some((title, path)) = self.ext_open_cache_path(subject) else {
+            return;
+        };
+        match std::process::Command::new(&wpp).arg(&path).spawn() {
+            Ok(_) => self.msg = format!("已在 WPS 打开：{title}"),
+            Err(e) => self.msg = format!("WPS 打开失败：{e}"),
+        }
+    }
+
+    /// 用 DeckCraft 打开 (external-open group): the same
+    /// cached PPTX through the existing jump, in DeckCraft's
+    /// editable Normal view — an open, not a presentation
+    /// (the present-engine DeckCraft seat keeps its own
+    /// modes and messages; dc_jump reports its failures).
+    fn ext_open_in_deckcraft(
+        &mut self,
+        subject: &super::prototype_dialogs::ShareSubject,
+    ) {
+        if self.ext_apps.deckcraft.is_none() {
+            self.msg = "未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试".into();
+            return;
+        }
+        let Some((title, path)) = self.ext_open_cache_path(subject) else {
+            return;
+        };
+        self.dc_jump(&path, &title, DcMode::Normal, 0);
     }
 
     /// DeckCraft as the PRIMARY engine （设置「放映打开方式」=

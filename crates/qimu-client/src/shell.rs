@@ -1173,6 +1173,55 @@ impl App {
         } else {
             "分享给…（当前页面没有可分享的内容）"
         };
+
+        // External-open group （用 PowerPoint / WPS /
+        // DeckCraft 打开, user ruling 2026-11-30): its own
+        // separator group at the bar's left end (rendered
+        // after sdShare below). The target is the
+        // share_target above, cloned — the same
+        // whole-or-selection resolution the share button
+        // acts on, so the three doors never disagree about
+        // what would open. A button lights only when BOTH
+        // conditions hold: the application was detected at
+        // startup (the ext_apps cache) and a target exists.
+        // The hover label states the failing condition —
+        // 未检测到 names the missing application, otherwise
+        // the no-target reason, phrased for opening (the
+        // share label's per-page reasons, reworded).
+        let ext_target = share_target.clone();
+        let ext_no_target: &str = if self.page == Page::Showroom {
+            "先选中一份演示"
+        } else if self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
+        {
+            "先选中一个索引"
+        } else if self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Detail(_))
+        {
+            "所选条目尚无可打开的页面"
+        } else if self.page == Page::Content
+            && matches!(self.content.stack.top(), ContentFrame::Wall(_))
+        {
+            "先选中要打开的内容块"
+        } else if self.page == Page::Content {
+            "内容块尚无可打开的版本"
+        } else {
+            "当前页面没有可打开的内容"
+        };
+        let ext_open_state = |present: bool, name: &str| -> (String, bool) {
+            if !present {
+                (format!("用 {name} 打开（未检测到 {name}）"), false)
+            } else if ext_target.is_none() {
+                (format!("用 {name} 打开（{ext_no_target}）"), false)
+            } else {
+                (format!("用 {name} 打开"), true)
+            }
+        };
+        let (ppt_label, ppt_enabled) =
+            ext_open_state(self.ext_apps.powerpoint.is_some(), "PowerPoint");
+        let (wps_label, wps_enabled) = ext_open_state(self.ext_apps.wps.is_some(), "WPS");
+        let (dc_label, dc_enabled) =
+            ext_open_state(self.ext_apps.deckcraft.is_some(), "DeckCraft");
         // sdClose — the global back button. It keeps its own
         // availability and never follows the group's grey state.
         // Its glyph is the redrawn back arrow in the theme
@@ -1754,6 +1803,47 @@ impl App {
                         self.open_share_dialog_subject(subject, item_id, title, meta);
                     }
                 }
+            }
+        }
+
+        tool_vsep(ui);
+        // External-open group (user ruling 2026-11-30) —
+        // added last in this right-to-left layout, so it
+        // reads as the bar's leftmost group, in reading
+        // order PowerPoint · WPS · DeckCraft (added in
+        // reverse below, like every group here). One-shot
+        // actions: no selected state; availability and the
+        // hover reasons were resolved with the share target
+        // above (ppt_label / wps_label / dc_label).
+        if ChromeIcons
+            .tool(ui, ChromeIcon::ExtDeckCraft, &dc_label, dc_enabled, false, true)
+            .clicked()
+        {
+            if let Some(subject) = &ext_target {
+                self.ext_open_in_deckcraft(subject);
+            }
+        }
+        if ChromeIcons
+            .tool(ui, ChromeIcon::ExtWps, &wps_label, wps_enabled, false, true)
+            .clicked()
+        {
+            if let Some(subject) = &ext_target {
+                self.ext_open_in_wps(subject);
+            }
+        }
+        if ChromeIcons
+            .tool(
+                ui,
+                ChromeIcon::ExtPowerPoint,
+                &ppt_label,
+                ppt_enabled,
+                false,
+                true,
+            )
+            .clicked()
+        {
+            if let Some(subject) = &ext_target {
+                self.ext_open_in_powerpoint(subject);
             }
         }
     }

@@ -24,6 +24,7 @@ enum ShareMode {
 /// very pages the user is looking at, and nothing is
 /// persisted (no new document, no showroom entry, no
 /// change of ownership for other people's content).
+#[derive(Clone)]
 pub(super) enum ShareSubject {
     Item(Value),
     Pages {
@@ -690,6 +691,49 @@ impl App {
                 }
             }
             Err(e) => state.link_error = e,
+        }
+    }
+
+    /// The bytes + display title behind the bottom bar's
+    /// external-open group （用 PowerPoint / WPS / DeckCraft
+    /// 打开, user ruling 2026-11-30): exactly the link form's
+    /// acquisition, one arm per subject kind — the artifact
+    /// is the same locally assembled PPTX (notes included);
+    /// only the receiving application differs. The
+    /// acquisition itself persists nothing; the caller
+    /// writes the one cache copy all three doors share.
+    pub(super) fn ext_open_subject_bytes(
+        &mut self,
+        subject: &ShareSubject,
+    ) -> Result<(String, Vec<u8>), String> {
+        match subject {
+            ShareSubject::Item(item) => {
+                let title = {
+                    let t = s(item, "title");
+                    if t.is_empty() {
+                        "演示稿".to_string()
+                    } else {
+                        t
+                    }
+                };
+                let bytes = self.share_link_bytes(&s(item, "id"))?;
+                Ok((title, bytes))
+            }
+            ShareSubject::Pages { title, pages, .. } => {
+                Ok((title.clone(), self.share_pages_bytes(pages)?))
+            }
+            ShareSubject::Index {
+                title,
+                index_id,
+                branch,
+                ..
+            } => Ok((title.clone(), self.share_index_bytes(index_id, branch)?)),
+            ShareSubject::Version {
+                title,
+                version,
+                only_page,
+                ..
+            } => Ok((title.clone(), self.share_version_bytes(version, *only_page)?)),
         }
     }
 
