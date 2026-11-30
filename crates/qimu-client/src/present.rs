@@ -1206,7 +1206,7 @@ impl App {
                     | BarViewTarget::Unit { .. }
             );
         if !native_thumbs {
-            self.seq_thumbs = None;
+            self.view_slots.thumbnails = None;
         }
         match target {
             BarViewTarget::Showroom { item, pages, from } => {

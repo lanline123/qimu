@@ -50,6 +50,7 @@ mod thumbs;
 mod toolbar;
 mod trash;
 mod update_check;
+mod view_slots;
 mod widgets;
 mod workspace_controls;
 
@@ -108,6 +109,7 @@ use thumbs::*;
 use toolbar::*;
 use trash::*;
 use update_check::*;
+use view_slots::*;
 use widgets::*;
 use workspace_controls::{
     palette_color, query_component, WorkspaceControls, ENGLISH_UI, LIGHT_THEME,
@@ -807,13 +809,20 @@ struct App {
     /// Presenter start fails after moving).
     presenter_moved_from: Option<(i32, i32)>,
     embedded_normal: Option<UnitNormalState>,
-    /// The native sequence thumbnails view (#211
-    /// convergence, user ruling 2026-11-30): an index's /
-    /// multi-select sequence's / wall block's flattened
-    /// pages as a native wall over its home page, where the
-    /// hosted DeckCraft sorter used to open instead. Scoped
-    /// to its home page (seq_thumbs::SeqThumbsState).
-    seq_thumbs: Option<seq_thumbs::SeqThumbsState>,
+    /// The five views' App-level slots (view-slots
+    /// definition, user ruling 2026-12-01: one instance per
+    /// view kind site-wide; opening a new one closes the
+    /// old; slots survive page switches and render in their
+    /// home scope). Phase 1: the thumbnails slot is live —
+    /// the native sequence thumbnails (#211 convergence,
+    /// user ruling 2026-11-30: an index's / multi-select
+    /// sequence's / wall block's flattened pages as a native
+    /// wall over its home page, where the hosted DeckCraft
+    /// sorter used to open instead), the old seq_thumbs
+    /// field collected into the slot. The other four slots
+    /// are defined empty and collect their payloads in
+    /// their own phases (see view_slots.rs).
+    view_slots: view_slots::ViewSlots,
     index_maintenance_return: Option<IndexMaintenanceReturn>,
     /// Toast state (the framework has no status bar): the message
     /// currently floating and when it appeared, in egui time.
@@ -1092,7 +1101,7 @@ impl App {
             winit_window: cc.winit_window().cloned(),
             presenter_moved_from: None,
             embedded_normal: None,
-            seq_thumbs: None,
+            view_slots: view_slots::ViewSlots::new(),
             index_maintenance_return: None,
             login_open: false,
             about_open: false,

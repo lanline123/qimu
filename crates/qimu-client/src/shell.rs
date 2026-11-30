@@ -153,7 +153,13 @@ impl App {
         }
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         self.discard_embedded_normal();
-        self.seq_thumbs = None;
+        // View slots are NOT torn down here (view-slots
+        // definition, user ruling 2026-12-01): an open view
+        // survives page switches — it simply does not render
+        // off its home page (home scoping decides where a
+        // slot shows), and returning to its home page brings
+        // it back. Only closing it, or opening a new view of
+        // its kind, ends a slot.
         self.index_maintenance_return = None;
         self.page = page;
         self.deep_source = None;
@@ -334,7 +340,7 @@ impl App {
         // it replaces carried no number at all and left the
         // badge sitting on #7c). The overlay layer still
         // resolves above this (a Light over it reads 406).
-        if let Some(st) = &self.seq_thumbs {
+        if let Some(st) = &self.view_slots.thumbnails {
             if st.home == self.page {
                 let home_label = match st.home {
                     Page::Index => "索引",

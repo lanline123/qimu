@@ -35,24 +35,31 @@ impl App {
     /// frame in showroom_body, which then opens the parked
     /// page — so the fold-back always lands before the new
     /// page reads the deck.
+    ///
+    /// Thumbnails no longer routes through here (view slots
+    /// phase 1): the thumbnails view is a slot opened via
+    /// open_view, and the chain-internal return to the deck
+    /// page lives there too, scoped to the showroom page.
+    /// This switch now serves only the two stack-bound view
+    /// pages (普通 / 备注) until their phases migrate them;
+    /// a Thumbnails request reports "no chain" and falls
+    /// through to the unified opener.
     fn deck_chain_switch(&mut self, page: DeckView) -> bool {
+        if page == DeckView::Thumbnails {
+            return false;
+        }
         match self.showroom.stack.top() {
             SrFrame::Deck(_) => {
                 match page {
-                    DeckView::Thumbnails => {}
                     DeckView::Normal => self.open_showroom_normal(),
                     DeckView::Notes => self.open_showroom_present(),
+                    _ => {}
                 }
                 true
             }
             SrFrame::Normal(_) => {
                 match page {
                     DeckView::Normal => {}
-                    DeckView::Thumbnails => {
-                        if let SrFrame::Normal(st) = self.showroom.stack.top_mut() {
-                            st.closed = true;
-                        }
-                    }
                     DeckView::Notes => {
                         let id = match self.showroom.stack.top() {
                             SrFrame::Normal(st) => s(&st.item, "id"),
@@ -63,17 +70,13 @@ impl App {
                         }
                         self.deck_page_pending = Some((id, DeckView::Notes));
                     }
+                    _ => {}
                 }
                 true
             }
             SrFrame::Present(_) => {
                 match page {
                     DeckView::Notes => {}
-                    DeckView::Thumbnails => {
-                        if let SrFrame::Present(st) = self.showroom.stack.top_mut() {
-                            st.closed = true;
-                        }
-                    }
                     DeckView::Normal => {
                         let id = match self.showroom.stack.top() {
                             SrFrame::Present(st) => s(&st.item, "id"),
@@ -84,6 +87,7 @@ impl App {
                         }
                         self.deck_page_pending = Some((id, DeckView::Normal));
                     }
+                    _ => {}
                 }
                 true
             }
@@ -91,85 +95,34 @@ impl App {
         }
     }
 
-    fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        // Snapshot of the open deck, cloned out of the frame: the
-        // handlers below need &mut self. `view` names the view
-        // page on top of the deck chain (user ruling 2026-11-30:
-        // the views are pages) — the deck frame is the
-        // thumbnails page, the Normal / Present frames on top
-        // of it are the 普通视图 (#216) / 讲稿 (#212) pages, and
-        // the single-page Preview reads as the thumbnails page
-        // it drills from.
-        let (item, pages, from, view, cached) = match self.showroom.stack.top() {
-            SrFrame::Deck(st) => {
-                let cache_key = format!("sr_{}", s(&st.item, "id"));
-                let cached = self
-                    .cache_entries
-                    .iter()
-                    .any(|e| s(e, "key") == cache_key);
-                (
-                    Some(st.item.clone()),
-                    Some(st.pages.clone()),
-                    st.selected_page.unwrap_or(0),
-                    DeckView::Thumbnails,
-                    cached,
-                )
-            }
-            SrFrame::Normal(st) => {
-                let cache_key = format!("sr_{}", s(&st.item, "id"));
-                let cached = self
-                    .cache_entries
-                    .iter()
-                    .any(|e| s(e, "key") == cache_key);
-                (
-                    Some(st.item.clone()),
-                    Some(st.pages.clone()),
-                    st.selected_page,
-                    DeckView::Normal,
-                    cached,
-                )
-            }
-            SrFrame::Present(st) => {
-                let cache_key = format!("sr_{}", s(&st.item, "id"));
-                let cached = self
-                    .cache_entries
-                    .iter()
-                    .any(|e| s(e, "key") == cache_key);
-                (
-                    Some(st.item.clone()),
-                    Some(st.pages.clone()),
-                    0,
-                    DeckView::Notes,
-                    cached,
-                )
-            }
-            SrFrame::Preview(st) => {
-                let cache_key = format!("sr_{}", s(&st.item, "id"));
-                let cached = self
-                    .cache_entries
-                    .iter()
-                    .any(|e| s(e, "key") == cache_key);
-                (
-                    Some(st.item.clone()),
-                    Some(st.pages.clone()),
-                    st.selected_page,
-                    DeckView::Thumbnails,
-                    cached,
-                )
-            }
-            _ => (None, None, 0, DeckView::Thumbnails, false),
-        };
-        let deck_open = item.is_some();
-        // View target: the open deck first, then the card selected
-        // on the current page (views unification, user rulings
-        // 2026-11-25 / 2026-11-30: any page's selection feeds all
-        // five views — a deck or an index plays its whole page
-        // sequence, a content block its version's pages in order,
-        // a single page just itself, and a multi-selection on a
-        // wall or in an index detail plays as a temporary page
-        // sequence in display order).
-        let view_target: Option<BarViewTarget> = if deck_open {
+    /// The bar's view target resolution (views unification,
+    /// user rulings 2026-11-25 / 2026-11-30: any page's
+    /// selection feeds all five views — a deck or an index
+    /// plays its whole page sequence, a content block its
+    /// version's pages in order, a single page just itself,
+    /// and a multi-selection on a wall or in an index detail
+    /// plays as a temporary page sequence in display order).
+    /// Two scopes: the standing resolution (page_scoped =
+    /// false) prefers the open deck — the snapshot's deck,
+    /// wherever the user currently stands — and feeds the
+    /// bar's deck actions and, until their kinds migrate,
+    /// the other view buttons. The page-scoped resolution
+    /// (page_scoped = true) lets the open deck count only
+    /// on the showroom page itself: off it, a deck chain
+    /// left open on the showroom stack must not hijack the
+    /// current page's own selection (the cross-page swallow
+    /// the view-slots definition retires). The thumbnails
+    /// button resolves page-scoped since phase 1; the other
+    /// buttons adopt the scoped resolution as their kinds
+    /// migrate into their slots.
+    fn bar_view_target(
+        &self,
+        item: &Option<Value>,
+        pages: &Option<Vec<ShowroomPage>>,
+        from: usize,
+        page_scoped: bool,
+    ) -> Option<BarViewTarget> {
+        if item.is_some() && (!page_scoped || self.page == Page::Showroom) {
             Some(BarViewTarget::Showroom {
                 item: item.clone().unwrap(),
                 pages: pages.clone().unwrap(),
@@ -451,7 +404,89 @@ impl App {
             }
         } else {
             None
+        }
+    }
+
+
+    fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // Snapshot of the open deck, cloned out of the frame: the
+        // handlers below need &mut self. `view` names the view
+        // page on top of the deck chain (user ruling 2026-11-30:
+        // the views are pages) — the deck frame is the
+        // thumbnails page, the Normal / Present frames on top
+        // of it are the 普通视图 (#216) / 讲稿 (#212) pages, and
+        // the single-page Preview reads as the thumbnails page
+        // it drills from.
+        let (item, pages, from, view, cached) = match self.showroom.stack.top() {
+            SrFrame::Deck(st) => {
+                let cache_key = format!("sr_{}", s(&st.item, "id"));
+                let cached = self
+                    .cache_entries
+                    .iter()
+                    .any(|e| s(e, "key") == cache_key);
+                (
+                    Some(st.item.clone()),
+                    Some(st.pages.clone()),
+                    st.selected_page.unwrap_or(0),
+                    DeckView::Thumbnails,
+                    cached,
+                )
+            }
+            SrFrame::Normal(st) => {
+                let cache_key = format!("sr_{}", s(&st.item, "id"));
+                let cached = self
+                    .cache_entries
+                    .iter()
+                    .any(|e| s(e, "key") == cache_key);
+                (
+                    Some(st.item.clone()),
+                    Some(st.pages.clone()),
+                    st.selected_page,
+                    DeckView::Normal,
+                    cached,
+                )
+            }
+            SrFrame::Present(st) => {
+                let cache_key = format!("sr_{}", s(&st.item, "id"));
+                let cached = self
+                    .cache_entries
+                    .iter()
+                    .any(|e| s(e, "key") == cache_key);
+                (
+                    Some(st.item.clone()),
+                    Some(st.pages.clone()),
+                    0,
+                    DeckView::Notes,
+                    cached,
+                )
+            }
+            SrFrame::Preview(st) => {
+                let cache_key = format!("sr_{}", s(&st.item, "id"));
+                let cached = self
+                    .cache_entries
+                    .iter()
+                    .any(|e| s(e, "key") == cache_key);
+                (
+                    Some(st.item.clone()),
+                    Some(st.pages.clone()),
+                    st.selected_page,
+                    DeckView::Thumbnails,
+                    cached,
+                )
+            }
+            _ => (None, None, 0, DeckView::Thumbnails, false),
         };
+        let deck_open = item.is_some();
+        // View target: the open deck first, then the card
+        // selected on the current page (bar_view_target
+        // carries the full resolution). Resolved twice: the
+        // standing deck-first scope for the deck actions and
+        // the not-yet-migrated view buttons, and the
+        // page-scoped scope for the thumbnails button (view
+        // slots phase 1).
+        let view_target = self.bar_view_target(&item, &pages, from, false);
+        let page_view_target = self.bar_view_target(&item, &pages, from, true);
         let views_open = view_target.is_some();
         // The view buttons' lit states are scoped to the
         // page that actually shows the view (user report
@@ -1031,7 +1066,7 @@ impl App {
                 ui,
                 ChromeIcon::Thumbs,
                 "缩略视图",
-                views_open,
+                page_view_target.is_some(),
                 (deck_open && deck_view_current && view == DeckView::Thumbnails)
                     || unit_deck_view == UnitDeckView::Thumbnails
                     || self.seq_thumbs_here(),
@@ -1044,10 +1079,16 @@ impl App {
                 // native to the #101 detail body (same
                 // disposition as the notes view above).
                 self.open_unit_deck_view(UnitDeckView::Thumbnails);
-            } else if !self.deck_chain_switch(DeckView::Thumbnails) {
-                if let Some(target) = &view_target {
-                    self.open_bar_view(ui, target, DcMode::Thumbnails);
-                }
+            } else if let Some(target) = &page_view_target {
+                // The thumbnails view is a view slot now
+                // (view slots phase 1): the unified opener,
+                // fed with the page-scoped target — a deck
+                // chain left open on the showroom stack no
+                // longer swallows this click or hijacks it
+                // onto the deck (the deck_chain_switch route
+                // and the deck-first target both retired for
+                // this button).
+                self.open_view(ui, ViewKind::Thumbnails, target);
             }
         }
         if ChromeIcons
@@ -1088,7 +1129,7 @@ impl App {
                         // on the way out); a sequence
                         // thumbnails view over the wall folds
                         // away on the same switch.
-                        self.seq_thumbs = None;
+                        self.view_slots.thumbnails = None;
                         self.close_top_unit_deck_view();
                         self.open_embedded_unit_normal(
                             &unit_id,

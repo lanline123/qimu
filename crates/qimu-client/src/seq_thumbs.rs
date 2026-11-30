@@ -16,8 +16,9 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 /// One open native sequence thumbnails view (the #211
-/// convergence): an App-level view state in the
-/// embedded_normal mould, scoped to its home page — it reads
+/// convergence): the payload of the thumbnails view slot
+/// (view_slots.rs — one instance site-wide, opening a new
+/// one closes the old), scoped to its home page — it reads
 /// as open only while that page is current, so its badge and
 /// its lit bar button never leak onto another page.
 pub(super) struct SeqThumbsState {
@@ -54,7 +55,8 @@ impl App {
     /// the current page (the scoping the badge, the lit bar
     /// button, the Light gate and the back chain all share).
     pub(super) fn seq_thumbs_here(&self) -> bool {
-        self.seq_thumbs
+        self.view_slots
+            .thumbnails
             .as_ref()
             .is_some_and(|st| st.home == self.page)
     }
@@ -64,7 +66,7 @@ impl App {
     /// on the current page and is now closed.
     pub(super) fn close_seq_thumbs(&mut self) -> bool {
         if self.seq_thumbs_here() {
-            self.seq_thumbs = None;
+            self.view_slots.thumbnails = None;
             true
         } else {
             false
@@ -163,21 +165,24 @@ impl App {
         map
     }
 
-    /// Open the native thumbnails view (#211) for an index
-    /// target (the #7 overview's selected index, or #7c with
-    /// no entry picked): the page sequence is
+    /// Build the native thumbnails payload (#211) for an
+    /// index target (the #7 overview's selected index, or
+    /// #7c with no entry picked): the page sequence is
     /// showroom_pages over the index detail payload — the
     /// pinned-version flattening the share / multi-play
     /// resolutions use. The payload is the open detail
     /// frame's own when it already shows this index on this
     /// branch (no refetch of what the user is looking at);
-    /// otherwise it is the detail's own GET.
-    pub(super) fn open_index_thumbs(
+    /// otherwise it is the detail's own GET. Builds WITHOUT
+    /// touching the thumbnails slot (the slot discipline:
+    /// prepare first — a failed build returns None and the
+    /// open view, if any, stays exactly as it was).
+    pub(super) fn build_index_thumbs(
         &mut self,
         index_id: &str,
         branch: &str,
         name: &str,
-    ) {
+    ) -> Option<SeqThumbsState> {
         let branch = if branch.is_empty() {
             "main".to_string()
         } else {
@@ -205,7 +210,7 @@ impl App {
                 Ok(v) => v,
                 Err(e) => {
                     self.msg = format!("打开索引失败：{e}");
-                    return;
+                    return None;
                 }
             },
         };
@@ -218,25 +223,44 @@ impl App {
         if title.is_empty() {
             title = "索引".to_string();
         }
-        self.seq_thumbs = Some(SeqThumbsState {
+        Some(SeqThumbsState {
             home: Page::Index,
             title,
             pages,
             ctx,
             selected: None,
             hint: "页序按索引条目钉版展平；调整顺序请回索引详情拖动条目卡",
-        });
+        })
     }
 
-    /// Open the native thumbnails view for a multi-select
-    /// temporary sequence (a Pages target): the flattened
-    /// pages ARE the selection — they are taken over as the
-    /// target resolution built them, never re-resolved.
-    pub(super) fn open_pages_thumbs(
+    /// Open the index thumbnails straight into the slot
+    /// (build, then replace): the standing opener the
+    /// unified bar opener's legacy arms still call. The
+    /// slot entry (open_view) builds through
+    /// build_index_thumbs itself.
+    pub(super) fn open_index_thumbs(
         &mut self,
+        index_id: &str,
+        branch: &str,
+        name: &str,
+    ) {
+        if let Some(st) = self.build_index_thumbs(index_id, branch, name) {
+            self.view_slots.thumbnails = Some(st);
+        }
+    }
+
+    /// Build the native thumbnails payload for a
+    /// multi-select temporary sequence (a Pages target):
+    /// the flattened pages ARE the selection — they are
+    /// taken over as the target resolution built them,
+    /// never re-resolved. Builds WITHOUT touching the
+    /// thumbnails slot (prepare first, see
+    /// build_index_thumbs).
+    pub(super) fn build_pages_thumbs(
+        &self,
         title: &str,
         pages: &[ShowroomPage],
-    ) {
+    ) -> SeqThumbsState {
         let pages = pages.to_vec();
         let ctx = self.held_ctx(&pages);
         let hint = if self.page == Page::Index {
@@ -244,30 +268,40 @@ impl App {
         } else {
             "临时序列，页序来自所选卡片的排列，仅供查看"
         };
-        self.seq_thumbs = Some(SeqThumbsState {
+        SeqThumbsState {
             home: self.page,
             title: title.to_string(),
             pages,
             ctx,
             selected: None,
             hint,
-        });
+        }
     }
 
-    /// Open the native thumbnails view for a wall-context
-    /// Unit target (#7c's one picked entry, the #6 wall's one
-    /// picked block): the version's pages in order via
-    /// version_pages; a single-page target is a one-tile wall
-    /// (the native unit view's rule — the wall never
-    /// short-circuits on count).
-    pub(super) fn open_unit_thumbs(
-        &mut self,
+    /// Open the sequence thumbnails straight into the slot
+    /// (build, then replace): the standing opener the
+    /// unified bar opener's legacy arms still call.
+    pub(super) fn open_pages_thumbs(&mut self, title: &str, pages: &[ShowroomPage]) {
+        let st = self.build_pages_thumbs(title, pages);
+        self.view_slots.thumbnails = Some(st);
+    }
+
+    /// Build the native thumbnails payload for a
+    /// wall-context Unit target (#7c's one picked entry, the
+    /// #6 wall's one picked block): the version's pages in
+    /// order via version_pages; a single-page target is a
+    /// one-tile wall (the native unit view's rule — the wall
+    /// never short-circuits on count). Builds WITHOUT
+    /// touching the thumbnails slot (prepare first, see
+    /// build_index_thumbs).
+    pub(super) fn build_unit_thumbs(
+        &self,
         unit_id: &str,
         title: &str,
         version: &Value,
         single_page: bool,
         from: usize,
-    ) {
+    ) -> SeqThumbsState {
         let version_id = s(version, "id");
         let pages = if single_page {
             let note = version["scripts"]
@@ -287,14 +321,29 @@ impl App {
         if !version_id.is_empty() {
             ctx.insert(version_id, (unit_id.to_string(), version.clone()));
         }
-        self.seq_thumbs = Some(SeqThumbsState {
+        SeqThumbsState {
             home: self.page,
             title: title.to_string(),
             pages,
             ctx,
             selected: None,
             hint: "页序为该版本的页面顺序；调整请到内容块详情",
-        });
+        }
+    }
+
+    /// Open the unit thumbnails straight into the slot
+    /// (build, then replace): the standing opener the
+    /// unified bar opener's legacy arms still call.
+    pub(super) fn open_unit_thumbs(
+        &mut self,
+        unit_id: &str,
+        title: &str,
+        version: &Value,
+        single_page: bool,
+        from: usize,
+    ) {
+        let st = self.build_unit_thumbs(unit_id, title, version, single_page, from);
+        self.view_slots.thumbnails = Some(st);
     }
 
     /// The sequence thumbnails body: replaces the home
@@ -324,7 +373,7 @@ impl App {
             }
             return;
         }
-        let Some(mut st) = self.seq_thumbs.take() else {
+        let Some(mut st) = self.view_slots.thumbnails.take() else {
             return;
         };
         let mut open: Option<(String, Value, usize)> = None;
@@ -429,7 +478,7 @@ impl App {
                 ui.add_space(12.0);
             }
         });
-        self.seq_thumbs = Some(st);
+        self.view_slots.thumbnails = Some(st);
         if let Some((unit_id, version, slot)) = open {
             // The #7c entry cards' Light construction,
             // verbatim: the version payload rides whole, no
