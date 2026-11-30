@@ -105,6 +105,33 @@ impl App {
                         Page::Messages => self.page_messages(ui),
                     }
                 });
+                // Toolbar divider, central segment (plan B,
+                // user ruling 2026-11-30): the content area
+                // under the toolbar draws the divider on its
+                // own top row — a line drawn by the toolbar
+                // panel itself either sat ~1px under the
+                // buttons (at its content band's bottom) or
+                // vanished under the later panels (at its
+                // outer edge). Painted last in this closure,
+                // over the panel fill and the page bodies' top
+                // margin (every body keeps the shared 20px top
+                // inset, so this row is never content), on the
+                // panel's own layer — menus and dialogs ride
+                // above it. max_rect() is this panel's full
+                // rect and its frame carries no margin, so
+                // min.y IS the panel's top edge — the row
+                // directly under the toolbar's outer bottom
+                // edge, a true 6px under the toolbar buttons;
+                // +0.5 centers the 1px stroke on that row. The
+                // sidebar paints the matching segment over its
+                // own width (sidebar.rs shell_sidebar); the two
+                // abut into one full-width line.
+                let r = ui.max_rect();
+                ui.painter().hline(
+                    r.x_range(),
+                    r.min.y + 0.5,
+                    egui::Stroke::new(1.0, palette_color(SEPARATOR)),
+                );
             });
         self.workspace_control_windows(ui.ctx());
         self.prototype_dialogs_ui(ui.ctx());

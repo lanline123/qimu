@@ -19,6 +19,30 @@ impl App {
             .resizable(false)
             .frame(egui::Frame::NONE.fill(palette_color(PANEL_BG)))
             .show(ui, |ui| {
+                // Toolbar divider, sidebar segment (plan B,
+                // user ruling 2026-11-30): the content area
+                // under the toolbar draws the divider on its
+                // own top row, over its own fill — a line drawn
+                // by the toolbar panel itself either sat ~1px
+                // under the buttons (at its content band's
+                // bottom) or vanished under the later panels
+                // (at its outer edge). This panel's frame
+                // carries no inner margin, so max_rect().min.y
+                // IS the panel's top edge — the row directly
+                // under the toolbar's outer bottom edge, a true
+                // 6px under the toolbar buttons; +0.5 centers
+                // the 1px stroke on that row (the community
+                // foot's own top line below uses the same
+                // construction). The central panel paints the
+                // matching segment over its own width (shell.rs
+                // workspace_ui); the two abut into one
+                // full-width line.
+                let r = ui.max_rect();
+                ui.painter().hline(
+                    r.x_range(),
+                    r.min.y + 0.5,
+                    egui::Stroke::new(1.0, palette_color(SEPARATOR)),
+                );
                 self.sidebar_community_panel(ui);
                 // Single-button pages size to the button (32px +
                 // the panel's 16px of vertical margin + a breath):

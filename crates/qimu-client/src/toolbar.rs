@@ -16,19 +16,20 @@ impl App {
         // the 24px page tabs and tool slots (fixed-bar size
         // ruling 2026-11-30) land 6/6 and the search box 5/5
         // by construction, whatever the row layout's own
-        // centering makes of the full bar height. The separator
-        // line at the end of this panel closes the content
-        // band's bottom edge (r.max.y - 0.5, the pre-inset rule):
-        // the 4px margin band below it carries the bar fill,
-        // whose value equals the canvas (HEADER_BG == APP_BG),
-        // so the line reads as the bar's bottom border, exactly
-        // the prototype's border-bottom. Do NOT push the line
-        // down into the margin band to the panel's outer edge:
-        // the +INSET compensation tried on 2026-11-30 made it
-        // vanish on real machines (a panel-edge stroke is
-        // covered by the panels shown after this one — the
-        // fork's panel code warns of exactly this), and the
-        // toolbar/content divider was lost until this fix.
+        // centering makes of the full bar height. The divider
+        // under this bar is NOT drawn here (plan B, user ruling
+        // 2026-11-30): a line at this panel's outer bottom edge
+        // is covered by the panels shown after it (the +INSET
+        // compensation tried on 2026-11-30 vanished on real
+        // machines), and a line at the content band's bottom
+        // edge (the r.max.y - 0.5 drawn here before) sat ~1px
+        // under the buttons, because the 4px margin band below
+        // it is invisible bar fill (HEADER_BG == APP_BG). The
+        // content area below draws the divider instead: the
+        // sidebar and the central panel each paint the first
+        // row under this bar in SEPARATOR (sidebar.rs
+        // shell_sidebar, shell.rs workspace_ui), which puts
+        // the line a true 6px under the buttons.
         const TOOL_ROW_V_INSET: i8 = 4;
         egui::Panel::top("tool_row")
             .exact_size(36.0)
@@ -137,12 +138,6 @@ impl App {
                     // finishes (see App::lazy_status_slot).
                     self.lazy_status_slot(ui);
                 });
-                let r = ui.max_rect();
-                ui.painter().hline(
-                    r.x_range(),
-                    r.max.y - 0.5,
-                    egui::Stroke::new(1.0, palette_color(SEPARATOR)),
-                );
             });
     }
 }
