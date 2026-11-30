@@ -77,6 +77,17 @@ pub(super) struct LightState {
     pub bindings: Vec<Value>,
     pub targets: Vec<UnitVersion>,
     pub target_index: usize,
+    /// #406 note inline edit (user ruling 2026-11-30): the
+    /// edit buffer while the note box is being edited in
+    /// place; None renders the note itself. Focus loss
+    /// commits through save_light_note (full scripts array
+    /// PUT, never a version bump); Esc cancels — the
+    /// overlay Esc routing cancels an active edit before
+    /// it would close the light view.
+    pub note_edit: Option<String>,
+    /// One-shot focus request for the note editor (the
+    /// renum_focus / idx_edit_focus pattern).
+    pub note_edit_focus: bool,
 }
 
 /// One rendition of the detail payload, governance fields
@@ -609,7 +620,51 @@ impl App {
             bindings,
             targets,
             target_index: 0,
+            note_edit: None,
+            note_edit_focus: false,
         }));
+    }
+
+    /// Commit the #406 note editor (user ruling 2026-11-30):
+    /// fold the buffer into the version's FULL scripts array
+    /// and PUT it — the exact path save_present_script uses;
+    /// saving never bumps the version. The payload starts
+    /// from the version's complete array (cloned verbatim,
+    /// only the edited slot replaced): rebuilding a partial
+    /// array would blank scripts at slots this view never
+    /// loaded. A failed save keeps the buffer (the next
+    /// focus loss retries) and reports through the status
+    /// line; an unchanged buffer closes without a request.
+    fn save_light_note(&mut self, light: &mut LightState) {
+        let Some(new_text) = light.note_edit.clone() else {
+            return;
+        };
+        let vid = s(&light.version, "id");
+        let mut scripts: Vec<Value> = light
+            .version
+            .get("scripts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if scripts.len() <= light.slot {
+            scripts.resize(light.slot + 1, Value::String(String::new()));
+        }
+        if scripts[light.slot].as_str() == Some(new_text.as_str()) {
+            light.note_edit = None;
+            return;
+        }
+        scripts[light.slot] = Value::String(new_text);
+        match self.call_work(
+            "PUT",
+            &format!("/v1/versions/{vid}/scripts"),
+            Some(json!({ "scripts": scripts.clone() })),
+        ) {
+            Ok(_) => {
+                light.version["scripts"] = Value::Array(scripts);
+                light.note_edit = None;
+            }
+            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+        }
     }
 
     pub(crate) fn run_detail_act(&mut self, unit_id: &str, bindings: &[Value], act: DetailAct) {
@@ -4012,12 +4067,16 @@ impl App {
                         light.slot - 1
                     };
                     if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        st.selected_page = Some(light.slot);
+                        if st.unit_id == light.unit_id {
+                            st.selected_page = Some(light.slot);
+                        }
                     }
                 } else if next {
                     light.slot = (light.slot + 1) % page_count;
                     if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        st.selected_page = Some(light.slot);
+                        if st.unit_id == light.unit_id {
+                            st.selected_page = Some(light.slot);
+                        }
                     }
                 }
             }
@@ -4026,8 +4085,20 @@ impl App {
         // Resolve version eyebrow, version-policy footer, and optional Chinese original (#lbOrig).
         let ver_id = s(&light.version, "id");
         let page_count = i(&light.version, "page_count").max(1) as usize;
-        let (unit_name, cur_lang, version_tag, zh_orig) =
-            if let ContentFrame::Unit(st) = self.content.stack.top() {
+        // The frame derivations below speak for the light's
+        // OWN unit frame only: a light opened from the index
+        // detail (#7c, user ruling 2026-11-30) renders above
+        // the index page while the content stack may hold
+        // another unit's frame — that frame must not lend
+        // this light its name, language or original. On the
+        // content page the invariant already holds
+        // (open_light builds the light from that very frame),
+        // so the guard changes nothing there.
+        let top_unit = match self.content.stack.top() {
+            ContentFrame::Unit(st) if st.unit_id == light.unit_id => Some(st),
+            _ => None,
+        };
+        let (unit_name, cur_lang, version_tag, zh_orig) = if let Some(st) = top_unit {
                 let uname = st
                     .detail
                     .get("unit")
@@ -4172,6 +4243,7 @@ impl App {
                                     launch_present = true;
                                 }
                                 ui.add_space(10.0);
+                                let mut commit_note = false;
                                 // Prototype .note-box: --panel2 fill, 12px radius, 12/14 padding.
                                 egui::Frame::NONE
                                     .fill(palette_color(HOVER_BG))
@@ -4192,20 +4264,89 @@ impl App {
                                             );
                                             ui.add_space(4.0);
                                             let note = page_note(&light.version, light.slot);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(if note.is_empty() {
-                                                        "这一页暂无备注。"
-                                                    } else {
-                                                        &note
-                                                    })
-                                                    .size(13.5)
-                                                    .color(palette_color(TEXT_WEAK)),
-                                                )
-                                                .wrap(),
-                                            );
+                                            // #406 note inline edit (user
+                                            // ruling 2026-11-30): when the
+                                            // version carries its FULL
+                                            // scripts array the note is
+                                            // click-to-edit — a multiline
+                                            // editor opens in place, focus
+                                            // loss commits through
+                                            // save_light_note (full-array
+                                            // PUT, never a bump), Esc
+                                            // cancels (the overlay Esc
+                                            // routing cancels an active
+                                            // edit before closing). A
+                                            // version without the full
+                                            // array stays read-only:
+                                            // PUTting a partial array
+                                            // would blank scripts at
+                                            // slots this view never
+                                            // loaded (the SrPresentState
+                                            // warning in main.rs).
+                                            let has_scripts = light
+                                                .version
+                                                .get("scripts")
+                                                .is_some_and(Value::is_array);
+                                            if light.note_edit.is_some() {
+                                                let resp = ui.add(
+                                                    egui::TextEdit::multiline(
+                                                        light
+                                                            .note_edit
+                                                            .as_mut()
+                                                            .expect("note editor open"),
+                                                    )
+                                                    .desired_width(
+                                                        (left_width - 28.0).max(120.0),
+                                                    )
+                                                    .desired_rows(4),
+                                                );
+                                                if light.note_edit_focus {
+                                                    resp.request_focus();
+                                                    light.note_edit_focus = false;
+                                                }
+                                                if resp.lost_focus() {
+                                                    commit_note = true;
+                                                }
+                                            } else if has_scripts {
+                                                let resp = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(if note.is_empty() {
+                                                            "这一页暂无备注。"
+                                                        } else {
+                                                            &note
+                                                        })
+                                                        .size(13.5)
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                    )
+                                                    .sense(egui::Sense::click())
+                                                    .wrap(),
+                                                );
+                                                if resp.clicked() {
+                                                    light.note_edit = Some(note.clone());
+                                                    light.note_edit_focus = true;
+                                                }
+                                                let _ = resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                            } else {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(if note.is_empty() {
+                                                            "这一页暂无备注。"
+                                                        } else {
+                                                            &note
+                                                        })
+                                                        .size(13.5)
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
                                         });
                                     });
+                                if commit_note {
+                                    self.save_light_note(&mut light);
+                                }
                                 if let Some((zt, zd, zn, zver)) = &zh_orig {
                                     ui.add_space(10.0);
                                     egui::Frame::NONE

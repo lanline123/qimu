@@ -23631,7 +23631,21 @@ impl App {
                     self.overlays.pop();
                 }
                 Some(Overlay::Light(_)) => {
-                    self.overlays.pop();
+                    // An active #406 note edit takes the Esc
+                    // first (user ruling 2026-11-30: Esc cancels
+                    // the edit); only an idle light closes.
+                    let editing = matches!(
+                        self.overlays.last(),
+                        Some(Overlay::Light(l)) if l.note_edit.is_some()
+                    );
+                    if editing {
+                        if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
+                            l.note_edit = None;
+                            l.note_edit_focus = false;
+                        }
+                    } else {
+                        self.overlays.pop();
+                    }
                 }
                 Some(Overlay::PageEdit(_)) => {
                     let dirty = match self.overlays.last() {
@@ -23787,8 +23801,17 @@ impl App {
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
             Overlay::PickTemplate(t) => self.pick_template_ui(ui, t),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),
-            Overlay::Light(light) => (self.page == Page::Content
+            // A light also survives above the index detail:
+            // #7c entry thumbnails push one directly (user
+            // ruling 2026-11-30), and ix_main_body renders it
+            // there the way ct_main_body renders it above the
+            // unit frame. The content/unit condition is the
+            // original gate, verbatim; the index/detail arm is
+            // an OR addition.
+            Overlay::Light(light) => ((self.page == Page::Content
                 && matches!(self.content.stack.top(), ContentFrame::Unit(_)))
+                || (self.page == Page::Index
+                    && matches!(self.index.stack.top(), IndexFrame::Detail(_))))
             .then_some(Overlay::Light(light)),
             Overlay::Present(p) => self.present_ui(ui, screen, p),
             Overlay::InsertOrder(state) => self.insert_order_ui(ui, screen, state),
@@ -26480,6 +26503,33 @@ impl App {
             .index
             .stack
             .replace_top(IndexFrame::Overview(OverviewState::default()));
+        // #406 above the index detail (user ruling 2026-11-30):
+        // a Light pushed by an entry card's thumbnail
+        // double-click renders INSTEAD of the detail body —
+        // the exact pattern ct_main_body uses above the unit
+        // frame. The detail frame goes back on the stack
+        // while light_ui runs; the overlay hands itself back
+        // when it stays open.
+        if matches!(frame, IndexFrame::Detail(_)) {
+            if let Some(light_pos) = self
+                .overlays
+                .iter()
+                .rposition(|o| matches!(o, Overlay::Light(_)))
+            {
+                let modal_above = light_pos + 1 < self.overlays.len();
+                self.index.stack.replace_top(frame);
+                if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                    let next = ui
+                        .add_enabled_ui(!modal_above, |ui| self.light_ui(ui, light))
+                        .inner;
+                    if let Some(back) = next {
+                        let at = light_pos.min(self.overlays.len());
+                        self.overlays.insert(at, back);
+                    }
+                }
+                return;
+            }
+        }
         let mut outcome: Option<Option<String>> = None;
         let mut action = None;
         body_frame()
@@ -27316,7 +27366,10 @@ impl App {
             let card_inner_width = (ui.available_width() - 24.0).max(0.0);
             let column_gap = 16.0;
             let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);
-            let columns_width = cover_width * 2.0 + column_gap;
+            // 用户 2026-11-30 真机反馈：卡内内容改占满内宽（原先钉死在
+            // columns_width 并居中，宽屏时左右各空出上百 px），故不再
+            // 计算 columns_width，set_min_width/set_width 直接用
+            // card_inner_width。
             let thumb_gap = ui.spacing().item_spacing.x;
             let first_insert = insert_bar(ui, 0, action);
             insert_rects.push((0, first_insert));
@@ -27340,10 +27393,11 @@ impl App {
                         bottom: 9,
                     })
                     .show(ui, |ui| {
-                    ui.set_min_width(columns_width);
+                    // 用户 2026-11-30：内容占满卡内宽，左缩略图贴左内缘。
+                    ui.set_min_width(card_inner_width);
                     ui.set_min_height(220.0);
                     ui.vertical_centered(|ui| {
-                    ui.set_width(columns_width);
+                    ui.set_width(card_inner_width);
                     ui.horizontal(|ui| {
                         // LEFT — the current version's page
                         // tiles wrap inside the cover column, as in
@@ -27374,7 +27428,35 @@ impl App {
                                     }
                                     ui.horizontal(|ui| {
                                         for page in row..(row + columns).min(n) {
-                                            self.thumb_ui(ui, &vid, page, tile_w);
+                                            // User ruling 2026-11-30: a
+                                            // left tile double-click opens
+                                            // #406 at that page of the
+                                            // resolved version. The tile
+                                            // rect joins blocked_rects so
+                                            // the card-level click does
+                                            // not also fire; a single
+                                            // click gains no behavior.
+                                            let tile_resp = self.thumb_response(
+                                                ui, &vid, page, tile_w, false,
+                                            );
+                                            blocked_rects.push(tile_resp.rect);
+                                            if tile_resp.double_clicked() {
+                                                self.overlays.retain(|o| {
+                                                    !matches!(o, Overlay::Light(_))
+                                                });
+                                                self.overlays.push(Overlay::Light(
+                                                    LightState {
+                                                        unit_id: s(&entry, "unit_id"),
+                                                        version: ver.clone(),
+                                                        slot: page,
+                                                        bindings: Vec::new(),
+                                                        targets: Vec::new(),
+                                                        target_index: 0,
+                                                        note_edit: None,
+                                                        note_edit_focus: false,
+                                                    },
+                                                ));
+                                            }
                                         }
                                     });
                                 }
@@ -27384,7 +27466,9 @@ impl App {
                         });
                         ui.add_space(column_gap);
                         ui.vertical(|ui| {
-                            ui.set_width(cover_width);
+                            // 用户 2026-11-30：右列吃满剩余宽度，右缘贴卡
+                            // 右内缘，与左侧同为 12px，左右对称。
+                            ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
                             let latest_semver = versions
                                 .first()
                                 .map(|v| s(v, "semver"))
@@ -27581,7 +27665,9 @@ impl App {
                                     String::new()
                                 };
                                 let latest_id = s(&versions[0], "id");
-                                let max_quick = ((ui.available_width() + 8.0) / 90.0)
+                                // 用户 2026-11-30：速览缩略图放大到 118，
+                                // 每格占位 126（118+8 间距）。
+                                let max_quick = ((ui.available_width() + 8.0) / 126.0)
                                     .floor()
                                     .clamp(1.0, 6.0) as usize;
                                 let shown = max_quick.min(versions.len());
@@ -27591,9 +27677,34 @@ impl App {
                                         let is_cur = vid == cur_id;
                                         ui.vertical(|ui| {
                                             let thumb_resp =
-                                                self.thumb_response(ui, &vid, 0, 82.0, is_cur);
+                                                // 用户 2026-11-30：速览缩略图 82 -> 118。
+                                                self.thumb_response(ui, &vid, 0, 118.0, is_cur);
                                             blocked_rects.push(thumb_resp.rect);
-                                            if thumb_resp.clicked() {
+                                            // User ruling 2026-11-30: a
+                                            // double-click previews this
+                                            // version in #406 and does NOT
+                                            // switch (egui reports
+                                            // double_clicked and clicked in
+                                            // the same frame — the branch
+                                            // order is the arbitration); a
+                                            // single click keeps switching.
+                                            if thumb_resp.double_clicked() {
+                                                self.overlays.retain(|o| {
+                                                    !matches!(o, Overlay::Light(_))
+                                                });
+                                                self.overlays.push(Overlay::Light(
+                                                    LightState {
+                                                        unit_id: s(&entry, "unit_id"),
+                                                        version: v.clone(),
+                                                        slot: 0,
+                                                        bindings: Vec::new(),
+                                                        targets: Vec::new(),
+                                                        target_index: 0,
+                                                        note_edit: None,
+                                                        note_edit_focus: false,
+                                                    },
+                                                ));
+                                            } else if thumb_resp.clicked() {
                                                 let is_latest = vid == latest_id;
                                                 *action = Some(IndexDetailAction::SwitchVersion(
                                                     pos, vid, s(v, "semver"), is_latest,
