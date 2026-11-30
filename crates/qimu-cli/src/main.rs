@@ -11,12 +11,25 @@ use qimu_core::pptx::{self, Package};
 use serde_json::{json, Value};
 use std::process::ExitCode;
 
+mod local;
+
 #[derive(Parser)]
 #[command(name = "qimu", version, about = "启幕 PPT 管理器 CLI")]
 struct Cli {
     /// Server base URL (default: $QIMU_SERVER or http://127.0.0.1:8730).
     #[arg(long, global = true)]
     server: Option<String>,
+    /// JSON output. The REST face always prints JSON (no-op there);
+    /// the local `lib` face defaults to human-readable text and
+    /// switches to JSON with this flag.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Local face only: library directory override. Default resolution
+    /// follows the client: bootstrap.json data_dir →
+    /// client-settings.json library_dir → $QIMU_CLIENT_DATA_DIR /
+    /// $QIMU_DATA_DIR → ~/.qimu/library.
+    #[arg(long, global = true)]
+    library: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -135,6 +148,22 @@ enum Command {
     Library {
         #[command(subcommand)]
         cmd: Option<LibraryCommand>,
+    },
+    /// 本地库直开面（零网络）：与客户端共用 qimu-core、同一本地库、
+    /// 同一套写规则；组织侧的服务器命令仍走上面各命令。
+    Lib {
+        #[command(subcommand)]
+        cmd: local::LibCommand,
+    },
+    /// 分享真链接（令牌通道）：建链 / 解析 / 领取。
+    Link {
+        #[command(subcommand)]
+        cmd: LinkCommand,
+    },
+    /// 用分享码解析一份群组/定向分享（只看摘要，不领取）。
+    Resolve {
+        /// 8 位分享码。
+        code: String,
     },
     /// Group spaces of my custom teams.
     GroupSpace,
@@ -525,6 +554,35 @@ enum InboxCommand {
 #[derive(Subcommand)]
 enum LibraryCommand {
     Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum LinkCommand {
+    /// 上传一个分享包文件，换取真链接（qimu://s/<令牌>，30 天有效）。
+    Create {
+        #[arg(long)]
+        file: String,
+        /// deck | index | version | pages | product
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// 只看摘要，不下载（令牌可为完整链接或裸令牌）。
+    Resolve { token: String },
+    /// 领取分享包：--out 写成文件，或 --import 直接导入本地库。
+    Claim {
+        token: String,
+        #[arg(short, long)]
+        out: Option<String>,
+        #[arg(long)]
+        import: bool,
+        /// --import 时的目标文件夹。
+        #[arg(long)]
+        folder: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1483,6 +1541,83 @@ fn run() -> Result<i32, String> {
                     Some(json!({})),
                 )?),
             }
+            Ok(0)
+        }
+        Command::Lib { cmd } => local::run(cmd, &cli.library, cli.json),
+        Command::Link { cmd } => {
+            match cmd {
+                LinkCommand::Create {
+                    file,
+                    kind,
+                    title,
+                    note,
+                } => {
+                    let bytes = read_deck(&file)?;
+                    let file_name = std::path::Path::new(&file)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.clone());
+                    print(&ctx.call(
+                        "POST",
+                        "/v1/link-shares",
+                        Some(json!({
+                            "kind": kind,
+                            "data_base64": b64(&bytes),
+                            "title": title,
+                            "note": note,
+                            "file_name": file_name,
+                        })),
+                    )?);
+                }
+                LinkCommand::Resolve { token } => {
+                    print(&ctx.call(
+                        "POST",
+                        "/v1/link-shares/resolve",
+                        Some(json!({ "token": token })),
+                    )?);
+                }
+                LinkCommand::Claim {
+                    token,
+                    out,
+                    import,
+                    folder,
+                } => {
+                    let r = ctx.call(
+                        "POST",
+                        "/v1/link-shares/claim",
+                        Some(json!({ "token": token })),
+                    )?;
+                    let data = r["data_base64"]
+                        .as_str()
+                        .ok_or("服务器响应缺少 data_base64")?;
+                    let bytes = unb64(data)?;
+                    if import {
+                        let file_name =
+                            r["file_name"].as_str().unwrap_or("shared.pptx").to_string();
+                        return local::import_package(
+                            &cli.library,
+                            cli.json,
+                            &file_name,
+                            &bytes,
+                            folder,
+                        );
+                    }
+                    let dest =
+                        out.ok_or("领取需指定 --out 写出文件，或 --import 直接导入本地库")?;
+                    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+                    print(&json!({
+                        "ok": true,
+                        "file": dest,
+                        "bytes": bytes.len(),
+                        "title": r["title"],
+                        "kind": r["kind"],
+                    }));
+                }
+            }
+            Ok(0)
+        }
+        Command::Resolve { code } => {
+            print(&ctx.call("POST", "/v1/shares/resolve", Some(json!({ "code": code })))?);
             Ok(0)
         }
         Command::GroupSpace => {

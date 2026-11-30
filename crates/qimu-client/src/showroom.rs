@@ -4316,7 +4316,10 @@ impl App {
             return;
         }
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-        let (columns, width) = showroom_columns(ui, 216.0);
+        // Width standard (user ruling 2026-11-30): the
+        // showroom walls take the #6 standard — the 280
+        // minimum — replacing this helper's own 216.
+        let (columns, width) = showroom_columns(ui, 280.0);
         for row in items.chunks(columns) {
             ui.horizontal_top(|ui| {
                 for item in row {

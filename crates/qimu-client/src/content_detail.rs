@@ -1576,8 +1576,11 @@ impl App {
     // the toolbar strip (8/10/10) holding the bind bar and the
     // caption. Rows are chunked explicitly (the Frame-in-
     // horizontal_wrapped construction cannot wrap — the trio2
-    // finding), with the CSS grid's minmax(230px, 1fr) column
-    // math: equal columns, no width floor.
+    // finding). Column math was the CSS grid's
+    // minmax(230px, 1fr) (equal columns, no width floor)
+    // until the 2026-11-30 ruling put this wall's thumbnail
+    // width on the #6 standard (showroom_columns, 280
+    // minimum) — see the computation below.
     // ------------------------------------------------------------
     fn unit_thumbs_ui(
         &mut self,
@@ -1667,9 +1670,15 @@ impl App {
         // @2597 concatenation). The draft/working drag hint
         // that stood here is removed; the drag itself is
         // unchanged (seam + ghost still teach it in motion).
-        let avail = ui.available_width();
-        let cols = (((avail + 12.0) / (230.0 + 12.0)).floor() as usize).max(1);
-        let cell_w = (avail - 12.0 * (cols as f32 - 1.0)) / cols as f32;
+        // Width standard (user ruling 2026-11-30): this
+        // wall's thumbnails follow #6 — the shared
+        // showroom_columns rule at the 280 minimum — instead
+        // of the prototype grid's own minmax(230px, 1fr)
+        // math, so at the same window width a #101 thumb
+        // cell is exactly a #6 card wide. The -4 below
+        // stays: it is this cell's own frame back-out, not
+        // a width rule.
+        let (cols, cell_w) = showroom_columns(ui, 280.0);
         let inner_w = (cell_w - 4.0).max(120.0);
         if (inner_w - st.thumb_cell_w).abs() > 0.5 {
             st.thumb_cell_h.clear();
@@ -2571,9 +2580,12 @@ impl App {
         ui.add_space(20.0);
         ui.label(egui::RichText::new("内嵌内容块").strong().size(16.0));
         ui.add_space(4.0);
-        let avail = ui.available_width();
-        let cols = (((avail + 12.0) / (230.0 + 12.0)).floor() as usize).max(1);
-        let cell_w = ((avail - 12.0 * (cols as f32 - 1.0)) / cols as f32).max(170.0);
+        // Width standard (user ruling 2026-11-30): the
+        // kid cards' covers follow #6 too — showroom_columns
+        // at the 280 minimum, replacing this wall's own
+        // minmax(230px, 1fr) math and its 170 floor. The -2
+        // stays: it is this card's own frame back-out.
+        let (cols, cell_w) = showroom_columns(ui, 280.0);
         let inner_w = (cell_w - 2.0).max(120.0);
         if (inner_w - st.kid_card_w).abs() > 0.5 {
             st.kid_card_h.clear();
@@ -2925,17 +2937,14 @@ impl App {
             Vec::new()
         };
         keys.extend(versions.iter().map(|v| s(v, "id")));
-        // Geometry: repeat(auto-fill, minmax(248px, 1fr)) with
-        // a 300px cap; at most 640px wide the cards go full
-        // width, one per row.
-        let avail = ui.available_width();
-        let (cols, card_w) = if avail <= 640.0 {
-            (1, avail)
-        } else {
-            let c = (((avail + 12.0) / (248.0 + 12.0)).floor() as usize).max(1);
-            let w = ((avail - 12.0 * (c as f32 - 1.0)) / c as f32).min(300.0);
-            (c, w)
-        };
+        // Geometry (user ruling 2026-11-30): the version
+        // cards take the #6 width standard — showroom_columns
+        // at the 280 minimum — replacing the prototype
+        // grid's repeat(auto-fill, minmax(248px, 1fr)) with
+        // its 300px cap and the <=640px full-width rule; a
+        // single full-width column now falls out of the
+        // shared formula on its own at narrow widths.
+        let (cols, card_w) = showroom_columns(ui, 280.0);
         // H2 (visual pass 2026-11-26): measured heights are
         // only valid at the card width they were taken at.
         if (card_w - st.hist_card_w).abs() > 0.5 {
@@ -3591,19 +3600,24 @@ impl App {
             return;
         }
         ui.add_space(9.0);
-        // H1: as many per row as fit at >=120px (+6 gap);
-        // each row's thumbs then share the row width equally
-        // (flex-grow), so a wrapped lone thumb spans the row.
-        let per_row = (((inner_w + 6.0) / 126.0).floor() as usize)
+        // H1, re-based (user ruling 2026-11-30): the strip
+        // lives inside a version card, so the #6 rule is
+        // folded into the card's inner width — the same
+        // formula (280 minimum; the strip's own 6 gap kept)
+        // decides how many fit per row, and every thumb in
+        // the strip takes that one width (the #6 wall's
+        // equal-columns output), replacing the >=120px fit
+        // and the old flex-grow that stretched a wrapped
+        // lone thumb across the row.
+        let per_row = (((inner_w + 6.0) / (280.0 + 6.0)).floor() as usize)
             .max(1)
             .min(page_count);
+        let thumb_w = (inner_w - 6.0 * (per_row as f32 - 1.0)) / per_row as f32;
         for row_start in (0..page_count).step_by(per_row) {
             if row_start > 0 {
                 ui.add_space(6.0);
             }
             let row_end = (row_start + per_row).min(page_count);
-            let row_len = (row_end - row_start) as f32;
-            let thumb_w = (inner_w - 6.0 * (row_len - 1.0)) / row_len;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for p in row_start..row_end {
@@ -3832,20 +3846,19 @@ impl App {
                     paint_tag_text(&inner, badge_rect, galley, fg);
                 }
                 // Thumbnail strip at the card's own geometry:
-                // the strip's flex math, textures at the page
+                // the strip's column math, textures at the page
                 // ghost's alpha 205, clipped at the card's foot.
                 if let Some(v) = version.as_ref() {
                     let page_count = i(v, "page_count").max(0) as usize;
                     if page_count > 0 {
                         let thumb_vid = s(v, "id");
-                        let per_row = (((inner_w + 6.0) / 126.0).floor() as usize)
+                        let per_row = (((inner_w + 6.0) / (280.0 + 6.0)).floor() as usize)
                             .max(1)
                             .min(page_count);
+                        let thumb_w = (inner_w - 6.0 * (per_row as f32 - 1.0)) / per_row as f32;
                         let mut y = origin.y + VH_TAG_H + 9.0;
                         for row_start in (0..page_count).step_by(per_row) {
                             let row_end = (row_start + per_row).min(page_count);
-                            let row_len = (row_end - row_start) as f32;
-                            let thumb_w = (inner_w - 6.0 * (row_len - 1.0)) / row_len;
                             let img_w = (thumb_w - 3.0).max(60.0);
                             let img_h = img_w * 9.0 / 16.0;
                             for (n, p) in (row_start..row_end).enumerate() {
