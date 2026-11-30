@@ -84,8 +84,9 @@ use cards::*;
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
 use content_detail::{
-    binding_targets, load_my_note, store_my_note, BindPanelState, DetailAct,
-    LightState, PageBindingPick, PageBindingRequest, UnitDeckView, UnitState,
+    binding_targets, light_pages_of, load_my_note, store_my_note, BindPanelState,
+    DetailAct, LightCtx, LightPage, LightState, PageBindingPick, PageBindingRequest,
+    UnitDeckView, UnitState,
 };
 use deck_bar::*;
 use drag::*;

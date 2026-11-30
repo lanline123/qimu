@@ -558,7 +558,10 @@ impl App {
     /// deck's chain — #211 under #212/#216 — holds one clone
     /// per frame). The frame currently being rendered is out
     /// of the stack while it renders; its clone is written
-    /// back by std_title itself.
+    /// back by std_title itself. A #406 light open over the
+    /// deck holds the deck's clone in its ctx — the retired
+    /// Preview frame's copy in its converged form — and is
+    /// written here too.
     pub(super) fn apply_deck_title(&mut self, item_id: &str, name: &str) {
         for list in [
             &mut self.showroom_live,
@@ -576,11 +579,19 @@ impl App {
                 SrFrame::Deck(st) => &mut st.item,
                 SrFrame::Present(st) => &mut st.item,
                 SrFrame::Normal(st) => &mut st.item,
-                SrFrame::Preview(st) => &mut st.item,
                 SrFrame::Wall => continue,
             };
             if item.get("id").and_then(|v| v.as_str()) == Some(item_id) {
                 item["title"] = json!(name);
+            }
+        }
+        for overlay in self.overlays.iter_mut() {
+            if let Overlay::Light(light) = overlay {
+                if let LightCtx::Deck { item } = &mut light.ctx {
+                    if item.get("id").and_then(|v| v.as_str()) == Some(item_id) {
+                        item["title"] = json!(name);
+                    }
+                }
             }
         }
     }
