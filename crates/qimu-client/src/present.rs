@@ -369,22 +369,27 @@ impl App {
             return false;
         };
         // A display "holds" the window when its rectangle contains
-        // the window's outer top-left corner.
-        let holds = |m: &_| {
-            let p = m.position();
-            let sz = m.size();
-            origin.x >= p.x
-                && origin.x < p.x + sz.width as i32
-                && origin.y >= p.y
-                && origin.y < p.y + sz.height as i32
+        // the window's outer top-left corner. The rectangles are
+        // computed eagerly: an untyped closure over the monitors
+        // leaves the position type ambiguous (E0282).
+        let rects: Vec<(i32, i32, i32, i32)> = monitors
+            .iter()
+            .map(|m| {
+                let p = m.position();
+                let sz = m.size();
+                (p.x, p.y, p.x + sz.width as i32, p.y + sz.height as i32)
+            })
+            .collect();
+        let holds = |r: &(i32, i32, i32, i32)| {
+            origin.x >= r.0 && origin.x < r.2 && origin.y >= r.1 && origin.y < r.3
         };
-        if !monitors.iter().any(holds) {
+        if !rects.iter().any(holds) {
             return false;
         }
-        let Some(target) = monitors.iter().find(|m| !holds(m)) else {
+        let Some(idx) = rects.iter().position(|r| !holds(r)) else {
             return false;
         };
-        let tp = target.position();
+        let tp = monitors[idx].position();
         self.presenter_moved_from = Some((origin.x, origin.y));
         window.set_outer_position(winit::dpi::PhysicalPosition::new(tp.x, tp.y));
         true
