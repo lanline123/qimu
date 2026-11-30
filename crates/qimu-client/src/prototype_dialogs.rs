@@ -12,18 +12,21 @@ enum ShareMode {
 
 /// What the share dialog is sharing (user ruling
 /// 2026-11-30): the bottom bar resolves one subject per
-/// page context. A showroom `Item` is the historical
-/// subject — the server forms (个人 / 部门 / 群组) share
-/// its reference via POST /v1/shares (the server accepts
-/// only showroom / assembly item kinds, and the recipient
-/// side opens showroom references), and the link form
-/// assembles the item's deck. Every other subject is a
-/// locally resolved whole or a temporary page sequence:
-/// it has no server-side referent, so it rides the link
-/// form only — its PPTX is assembled locally from the
-/// very pages the user is looking at, and nothing is
-/// persisted (no new document, no showroom entry, no
-/// change of ownership for other people's content).
+/// page context. The server forms (个人 / 部门 / 群组)
+/// share a subject's REFERENCE via POST /v1/shares when
+/// the subject has a server-side referent
+/// (`ShareSubject::server_share_kind`): a showroom `Item`,
+/// an `Index` (its index id), or a content unit — a #101
+/// `Version` subject with no single page picked, or a #6
+/// wall `Pages` subject whose selection is exactly one
+/// block. The link form assembles the subject's deck
+/// locally. A subject with no referent (a bare page
+/// sequence: several blocks, picked index entries, one
+/// picked page) rides the link form only — its PPTX is
+/// assembled locally from the very pages the user is
+/// looking at, and nothing is persisted (no new document,
+/// no showroom entry, no change of ownership for other
+/// people's content).
 #[derive(Clone)]
 pub(super) enum ShareSubject {
     Item(Value),
@@ -31,6 +34,11 @@ pub(super) enum ShareSubject {
         title: String,
         meta: String,
         pages: Vec<ShowroomPage>,
+        /// The unit this sequence is exactly one block of
+        /// (a single-block #6 wall selection): the server
+        /// forms can share that unit by reference. A
+        /// sequence spanning anything else has no referent.
+        unit_id: Option<String>,
     },
     Index {
         title: String,
@@ -41,9 +49,45 @@ pub(super) enum ShareSubject {
     Version {
         title: String,
         meta: String,
+        /// The unit the version belongs to: the server
+        /// forms share the unit by reference (the share
+        /// follows the unit, not this one version).
+        unit_id: String,
         version: Value,
         only_page: Option<usize>,
     },
+    /// A product (product module phase 1): like the showroom
+    /// item it has a server-side referent, so the server forms
+    /// share it by reference (item_kind "product"); the link
+    /// form assembles the product's PPT materials into one
+    /// deck file.
+    Product {
+        title: String,
+        meta: String,
+        product_id: String,
+    },
+}
+
+impl ShareSubject {
+    /// The POST /v1/shares item kind this subject can be
+    /// shared by reference under, or None when it has no
+    /// server-side referent and rides the link form only
+    /// (share extension, user ruling 2026-11-30). A #101
+    /// subject with a single page picked has a referent
+    /// (its unit) but shares a one-page excerpt, not the
+    /// unit — it stays link-only, like every other picked
+    /// excerpt.
+    pub(super) fn server_share_kind(&self) -> Option<&'static str> {
+        match self {
+            ShareSubject::Item(_) => Some("showroom"),
+            ShareSubject::Index { .. } => Some("index"),
+            ShareSubject::Version { only_page, .. } => {
+                only_page.is_none().then_some("unit")
+            }
+            ShareSubject::Pages { unit_id, .. } => unit_id.as_ref().map(|_| "unit"),
+            ShareSubject::Product { .. } => Some("product"),
+        }
+    }
 }
 
 pub(super) struct ShareDialogState {
@@ -54,11 +98,62 @@ pub(super) struct ShareDialogState {
     mode: ShareMode,
     target: String,
     note: String,
+    valid_days: i64,
     search: String,
     contacts: Vec<Value>,
     reload_contacts: bool,
     link: String,
     link_error: String,
+}
+
+pub(super) struct ShareCodeState {
+    input: String,
+    resolved: Option<Value>,
+    error: String,
+}
+
+pub(super) struct ShareSentState {
+    code: String,
+    valid_days: i64,
+    group: bool,
+}
+
+/// Display form of a share code: two groups of four.
+fn format_share_code(code: &str) -> String {
+    if code.len() == 8 {
+        format!("{}-{}", &code[..4], &code[4..])
+    } else {
+        code.to_string()
+    }
+}
+
+fn share_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "assembly" => "组装",
+        "unit" => "内容块",
+        "index" => "索引",
+        _ => "演示稿",
+    }
+}
+
+/// Remaining-life text for a resolved share summary.
+fn share_expiry_text(expires_ms: i64) -> String {
+    if expires_ms <= 0 {
+        return "长期有效".into();
+    }
+    let remain = expires_ms - client_now_ms();
+    if remain <= 0 {
+        return "已过期".into();
+    }
+    let days = remain / 86_400_000;
+    let hours = (remain % 86_400_000) / 3_600_000;
+    if days > 0 {
+        format!("还剩 {days} 天 {hours} 小时")
+    } else if hours > 0 {
+        format!("还剩 {hours} 小时")
+    } else {
+        "还剩不到 1 小时".into()
+    }
 }
 
 pub(super) struct PullDialogState {
@@ -164,6 +259,8 @@ impl App {
         self.share_dialog_ui(ctx);
         self.pull_dialog_ui(ctx);
         self.push_dialog_ui(ctx);
+        self.share_code_dialog_ui(ctx);
+        self.share_sent_dialog_ui(ctx);
     }
 
     pub(super) fn open_share_dialog(&mut self, item: &Value) {
@@ -194,11 +291,11 @@ impl App {
     /// Open the share dialog on a subject the bottom bar
     /// resolved (user ruling 2026-11-30). The two share
     /// forms coexist exactly as they do for a showroom
-    /// item; a non-item subject has no server referent,
-    /// so the dialog starts on the 链接 tab and the
-    /// server forms gate themselves in share_dialog_ui —
-    /// the contacts preload below serves the item
-    /// subject's server forms only.
+    /// item; a subject with no server referent starts on
+    /// the 链接 tab and the server forms gate themselves
+    /// in share_dialog_ui — the contacts preload below
+    /// serves the server forms of any subject that has a
+    /// referent.
     pub(super) fn open_share_dialog_subject(
         &mut self,
         subject: ShareSubject,
@@ -207,26 +304,27 @@ impl App {
         meta: String,
     ) {
         let server_ready = self.org_online() && !self.anon_active();
-        let item_subject = matches!(subject, ShareSubject::Item(_));
+        let server_subject = subject.server_share_kind().is_some();
         let mut state = ShareDialogState {
             item_id,
             subject,
             title,
             meta,
-            mode: if server_ready && item_subject {
+            mode: if server_ready && server_subject {
                 ShareMode::Person
             } else {
                 ShareMode::Link
             },
             target: String::new(),
             note: String::new(),
+            valid_days: 0,
             search: String::new(),
             contacts: Vec::new(),
-            reload_contacts: server_ready && item_subject,
+            reload_contacts: server_ready && server_subject,
             link: String::new(),
             link_error: String::new(),
         };
-        if server_ready && item_subject {
+        if server_ready && server_subject {
             if let Ok(response) = self.call("GET", "/v1/org/contacts", None) {
                 state.contacts = response["users"].as_array().cloned().unwrap_or_default();
                 state.target = state
@@ -295,7 +393,7 @@ impl App {
                 want_link_gen = state.mode == ShareMode::Link
                     && state.link.is_empty()
                     && state.link_error.is_empty();
-                if !matches!(state.subject, ShareSubject::Item(_))
+                if state.subject.server_share_kind().is_none()
                     && state.mode != ShareMode::Link
                 {
                     ui.label(
@@ -445,6 +543,30 @@ impl App {
                                     ui.add_space(4.0);
                                 }
                             });
+                        ui.add_space(10.0);
+                        super::modal_kit::section_label(ui, tr("有效期"));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, days) in [
+                                ("长期", 0i64),
+                                ("1 天", 1),
+                                ("5 天", 5),
+                                ("7 天", 7),
+                                ("30 天", 30),
+                            ] {
+                                if ui
+                                    .selectable_label(state.valid_days == days, tr(label))
+                                    .clicked()
+                                {
+                                    state.valid_days = days;
+                                }
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(tr("到期后，群组成员将看不到这份分享。"))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
                     }
                     ShareMode::Link => {
                         egui::Frame::new()
@@ -540,12 +662,11 @@ impl App {
                 let can_send = if state.mode == ShareMode::Link {
                     !state.link.is_empty()
                 } else {
-                    // The server forms share a showroom item
-                    // by reference; a locally resolved
-                    // subject has no server referent and can
-                    // only ride the link form (user ruling
-                    // 2026-11-30).
-                    matches!(state.subject, ShareSubject::Item(_)) && !state.target.is_empty()
+                    // The server forms share a subject by
+                    // reference; a subject with no server
+                    // referent can only ride the link form
+                    // (user ruling 2026-11-30).
+                    state.subject.server_share_kind().is_some() && !state.target.is_empty()
                 };
                 submit = super::modal_kit::footer(
                     ui,
@@ -610,11 +731,11 @@ impl App {
             // (2026-11-24) the dialog opens without gates so
             // the link form stays login-free, and the server
             // forms enforce both gates here instead.
-            if !matches!(state.subject, ShareSubject::Item(_)) {
+            let Some(item_kind) = state.subject.server_share_kind() else {
                 self.msg = "这份内容只能通过链接分享".into();
                 self.share_dialog = Some(state);
                 return;
-            }
+            };
             if !self.require_org_online("分享给…") {
                 self.share_dialog = Some(state);
                 return;
@@ -633,19 +754,250 @@ impl App {
                 "POST",
                 "/v1/shares",
                 Some(json!({
-                    "item_kind": "showroom",
+                    "item_kind": item_kind,
                     "item_id": state.item_id,
                     "target_kind": target_kind,
                     "target_id": state.target,
                     "note": state.note.trim(),
+                    "valid_days": state.valid_days,
                 })),
             ) {
-                Ok(_) => self.msg = "分享已发送".into(),
+                Ok(response) => {
+                    // Every server share carries a code
+                    // (share-code ruling 2026-11-30): show it
+                    // in its own dialog so the sender can hand
+                    // it over. An older server answers without
+                    // one — fall back to the plain toast.
+                    let code = s(&response, "code");
+                    if code.is_empty() {
+                        self.msg = "分享已发送".into();
+                    } else {
+                        self.share_sent_dialog = Some(ShareSentState {
+                            code,
+                            valid_days: state.valid_days,
+                            group: state.mode == ShareMode::Group,
+                        });
+                    }
+                }
                 Err(error) => self.msg = format!("分享失败：{error}"),
             }
             return;
         }
         self.share_dialog = Some(state);
+    }
+
+    /// Open the share-code entry dialog (share-code ruling
+    /// 2026-11-30). The entry lives in the showroom sidebar;
+    /// resolving needs a named org identity, like saving.
+    pub(super) fn open_share_code_dialog(&mut self) {
+        if !self.require_org_online("输入分享码") {
+            return;
+        }
+        if !self.need_identity("输入分享码") {
+            return;
+        }
+        self.share_code_dialog = Some(ShareCodeState {
+            input: String::new(),
+            resolved: None,
+            error: String::new(),
+        });
+    }
+
+    fn share_code_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.share_code_dialog.take() else {
+            return;
+        };
+        let mut want_resolve = false;
+        let mut do_save = false;
+        let mut do_open = false;
+        let dialog = super::modal_kit::show(
+            ctx,
+            super::modal_kit::ModalSpec::new(
+                egui::Id::unique("share-code-open"),
+                tr("输入分享码"),
+                ChromeIcon::Share,
+            )
+            .subtitle(tr("组织内同事给你的分享码，解析后可保存或直接打开"))
+            .width(520.0),
+            |ui| {
+                super::modal_kit::section_label(ui, tr("分享码"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let response = ui.add_sized(
+                        [ui.available_width() - 78.0, 30.0],
+                        egui::TextEdit::singleline(&mut state.input).hint_text(tr("如 K7QX-9MDP")),
+                    );
+                    if (response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                        || ui.button(tr("解析")).clicked()
+                    {
+                        want_resolve = true;
+                    }
+                });
+                if !state.error.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(state.error.clone())
+                            .size(12.0)
+                            .color(palette_color(ROSE)),
+                    );
+                }
+                if let Some(item) = &state.resolved {
+                    ui.add_space(12.0);
+                    egui::Frame::new()
+                        .fill(palette_color(FIELD_BG))
+                        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(s(item, "title"))
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · 来自 {} · {}",
+                                    share_kind_label(&s(item, "item_kind")),
+                                    s(item, "from_name"),
+                                    share_expiry_text(i(item, "expires_ms")),
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            if !s(item, "note").is_empty() {
+                                ui.label(
+                                    egui::RichText::new(s(item, "note"))
+                                        .size(11.5)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            if ui.button(tr("保存到我的库")).clicked() {
+                                do_save = true;
+                            }
+                        });
+                }
+                do_open = super::modal_kit::footer(ui, tr("打开"), state.resolved.is_some());
+            },
+        );
+        if dialog.should_close() {
+            return;
+        }
+        if want_resolve {
+            match self.call(
+                "POST",
+                "/v1/shares/resolve",
+                Some(json!({ "code": state.input.trim() })),
+            ) {
+                Ok(response) => {
+                    state.resolved = Some(response["share"].clone());
+                    state.error.clear();
+                }
+                Err(error) => {
+                    state.resolved = None;
+                    state.error = error;
+                }
+            }
+        }
+        if do_save {
+            if let Some(item) = state.resolved.clone() {
+                let share_id = s(&item, "id");
+                self.open_pull_dialog(&item, Some(share_id));
+            }
+            return;
+        }
+        if do_open {
+            if let Some(item) = state.resolved.clone() {
+                self.open_resolved_share(&item);
+            }
+            return;
+        }
+        self.share_code_dialog = Some(state);
+    }
+
+    /// Open a code-resolved share (share-code ruling
+    /// 2026-11-30): decks open in the showroom, indexes land
+    /// on #7c, units on #101 — the same doors the share
+    /// cards use.
+    fn open_resolved_share(&mut self, item: &Value) {
+        let kind = s(item, "item_kind");
+        let item_id = s(item, "item_id");
+        match kind.as_str() {
+            "unit" => {
+                self.page = Page::Content;
+                self.open_unit_detail(&item_id);
+            }
+            "index" => {
+                self.page = Page::Index;
+                self.open_index_detail_as(&item_id, "main".to_string());
+            }
+            _ => {
+                if self.org_online() && !self.showroom_live.iter().any(|x| s(x, "id") == item_id) {
+                    self.reread_showroom_live();
+                }
+                self.open_deck_for_ref(&kind, &item_id, &s(item, "title"));
+            }
+        }
+    }
+
+    fn share_sent_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.share_sent_dialog.take() else {
+            return;
+        };
+        let mut copy_code = false;
+        let mut done = false;
+        let dialog = super::modal_kit::show(
+            ctx,
+            super::modal_kit::ModalSpec::new(
+                egui::Id::unique("share-sent-code"),
+                tr("分享已发送"),
+                ChromeIcon::Share,
+            )
+            .subtitle(tr(
+                "把分享码告诉同事，对方在演示厅左栏「输入分享码」即可保存或打开",
+            ))
+            .width(460.0),
+            |ui| {
+                super::modal_kit::section_label(ui, tr("分享码"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format_share_code(&state.code))
+                            .strong()
+                            .size(22.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.add_space(10.0);
+                    if ui.button(tr("复制分享码")).clicked() {
+                        copy_code = true;
+                    }
+                });
+                if state.group && state.valid_days > 0 {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "有效期 {} 天，到期后群组成员将看不到这份分享。",
+                            state.valid_days
+                        ))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                done = super::modal_kit::footer(ui, tr("完成"), true);
+            },
+        );
+        if copy_code {
+            ctx.copy_text(state.code.clone());
+            self.msg = "分享码已复制".into();
+            self.share_sent_dialog = Some(state);
+            return;
+        }
+        if dialog.should_close() || done {
+            return;
+        }
+        self.share_sent_dialog = Some(state);
     }
 
     /// The 链接 share form (the prototype shareDlg's fourth
@@ -671,6 +1023,7 @@ impl App {
             ShareSubject::Version {
                 version, only_page, ..
             } => self.share_version_bytes(version, *only_page),
+            ShareSubject::Product { product_id, .. } => self.share_product_bytes(product_id),
         };
         match acquired {
             Ok(bytes) => {
@@ -734,6 +1087,9 @@ impl App {
                 only_page,
                 ..
             } => Ok((title.clone(), self.share_version_bytes(version, *only_page)?)),
+            ShareSubject::Product {
+                title, product_id, ..
+            } => Ok((title.clone(), self.share_product_bytes(product_id)?)),
         }
     }
 
@@ -866,6 +1222,49 @@ impl App {
                 single.to_bytes().map_err(|e| format!("{e}"))
             }
         }
+    }
+
+    /// The bytes behind the link form (and the
+    /// external-open doors) for a product subject: every PPT
+    /// material of the product, in material order, acquired
+    /// the way its own kind's link form acquires it (deck ->
+    /// share_link_bytes, index -> share_index_bytes), split
+    /// into single pages and assembled into one deck — the
+    /// share_pages_bytes craft applied across materials. PDF
+    /// and link materials do not enter the artifact (the link
+    /// form's artifact is an importable deck file, as for
+    /// every subject); the product entity itself, materials
+    /// list included, travels the server forms by reference.
+    fn share_product_bytes(&mut self, product_id: &str) -> Result<Vec<u8>, String> {
+        let detail = self.call_work("GET", &format!("/v1/products/{product_id}"), None)?;
+        let materials = detail["materials"].as_array().cloned().unwrap_or_default();
+        let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
+        for m in &materials {
+            if s(m, "kind") != "ppt" {
+                continue;
+            }
+            let bytes = match s(m, "ref_kind").as_str() {
+                "deck" => self.share_link_bytes(&s(m, "ref_id"))?,
+                "index" => self.share_index_bytes(&s(m, "ref_id"), "main")?,
+                _ => continue,
+            };
+            let pkg = qimu_core::pptx::Package::load(&bytes)
+                .map_err(|e| format!("无法读取材料稿件：{e}"))?;
+            let count = qimu_core::pptx::slides(&pkg)
+                .map_err(|e| format!("无法读取材料稿件：{e}"))?
+                .len();
+            for slot in 0..count {
+                singles.push(
+                    qimu_core::pptx::split_one(&pkg, slot)
+                        .map_err(|e| format!("无法提取材料第 {} 页：{e}", slot + 1))?,
+                );
+            }
+        }
+        if singles.is_empty() {
+            return Err("产品暂无可分享的 PPT 材料，请先添加演示或索引".into());
+        }
+        let assembled = qimu_core::assemble::assemble(&singles)?;
+        assembled.to_bytes().map_err(|e| format!("{e}"))
     }
 
     pub(super) fn open_pull_dialog(&mut self, item: &Value, share_id: Option<String>) {

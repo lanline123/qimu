@@ -17,6 +17,7 @@ pub(super) enum ChromeIcon {
     Theme,
     Home,
     Showroom,
+    Product,
     Index,
     Content,
     Trash,
@@ -85,6 +86,10 @@ static SVG_ICONS: &[(&str, &[u8])] = &[
     ("bell", include_bytes!("../assets/icons/bell.svg")),
     ("theme", include_bytes!("../assets/icons/theme.svg")),
     ("nav-home", include_bytes!("../assets/icons/nav-home.svg")),
+    (
+        "nav-product",
+        include_bytes!("../assets/icons/nav-product.svg"),
+    ),
     ("nav-show", include_bytes!("../assets/icons/nav-show.svg")),
     ("nav-index", include_bytes!("../assets/icons/nav-index.svg")),
     (
@@ -198,6 +203,7 @@ impl ChromeIcon {
             Self::Theme => "theme",
             Self::Home => "nav-home",
             Self::Showroom => "nav-show",
+            Self::Product => "nav-product",
             Self::Index => "nav-index",
             Self::Content => "nav-content",
             Self::Trash => "nav-trash",

@@ -12,6 +12,7 @@ mod index_controls;
 mod index_history;
 mod index_lineage;
 mod page_editor;
+mod products_ui;
 mod prototype_dialogs;
 mod server_menu;
 mod settings_ui;
@@ -1919,6 +1920,7 @@ fn b64d(s: &str) -> Result<Vec<u8>, String> {
 enum Page {
     Home,
     Showroom,
+    Products,
     Content,
     Index,
     Trash,
@@ -2690,6 +2692,19 @@ struct SettingsState {
     ent_features: BTreeMap<String, bool>,
     ent_expires_ms: i64,
     mig_status_loaded: bool,
+    // 本地迁移面板运行态（二期）：链接输入/输出、阶段与进度、
+    // 待确认的接收清单、终局说明。worker 在 main.rs 的 mig_* 方法。
+    mig_link_in: String,
+    mig_link_out: String,
+    mig_link_expires_ms: i64,
+    mig_running: bool,
+    mig_is_source: bool,
+    mig_phase: String,
+    mig_progress: Option<(u64, u64)>,
+    mig_offer: Option<Value>,
+    mig_offer_local: Option<(usize, usize, usize)>,
+    mig_note: String,
+    mig_backup_path: String,
     glossary_text: String,
     glossary_src: String,
     glossary_dst: String,
@@ -2915,6 +2930,12 @@ enum UndoAction {
         pre: VersionRowSnap,
         post: VersionRowSnap,
     },
+    /// Page-entity merge (fingerprint dedup phase 2): the
+    /// inverse is the core alias rollback — drop the alias
+    /// row and move the loser's variant row back into
+    /// `pages`. No snapshot rides along: the variant row in
+    /// the store IS the loser's full pre-image.
+    PageMerged { loser_id: String, winner_id: String },
     /// Soft deletes (bottom-bar batch, Delete key, single-item
     /// trash buttons, cut): drop these trash overlay rows.
     TrashBatch { rows: Vec<TrashRec> },
@@ -2996,6 +3017,11 @@ enum RedoAction {
         pre: VersionRowSnap,
         post: VersionRowSnap,
     },
+    /// Page-entity merge: re-apply the merge — the undo
+    /// restored the loser as an independent page; merging
+    /// again re-creates the alias + variant under the
+    /// store's own guards.
+    PageMerged { loser_id: String, winner_id: String },
     /// Soft deletes: re-apply the trash overlay rows the undo
     /// dropped (core re-mints the rows and returns them for
     /// the counter-entry).
@@ -4057,6 +4083,14 @@ enum ConfirmAction {
 struct ShowroomState {
     zone: String, // all | plaza | library | inbox | groups
     folder: Option<String>,
+    /// Selected folder of the library scope's tree (rendered in
+    /// the 我的 zone below its fixed view rows; folderfix
+    /// 2026-11-30 — the tree is the scope's only listing
+    /// surface). Tree state only: library entries carry no
+    /// folder assignment the wall could filter by.
+    library_folder: Option<String>,
+    /// Same, for the inbox scope's tree in the 分享 zone.
+    inbox_folder: Option<String>,
     library_view: usize,
     share_source: usize,
     /// The 全部 zone's sidebar filter (user ruling
@@ -4087,6 +4121,8 @@ impl Default for ShowroomState {
         Self {
             zone: std::env::var("QIMU_ZONE").unwrap_or_else(|_| "all".into()),
             folder: None,
+            library_folder: None,
+            inbox_folder: None,
             library_view: 0,
             share_source: 0,
             all_filter: 0,
@@ -4118,6 +4154,91 @@ impl ShowroomState {
     fn select_click(&mut self, order: &[String], id: &str, mods: egui::Modifiers) {
         apply_wall_select(&mut self.selected_card, &mut self.multi, order, id, mods);
     }
+}
+
+/// Product page state (product module phase 1, 2026-11-30):
+/// the wall's source filter, folder selection and search, the
+/// product list cache the wall renders, and the drill stack.
+/// Products are working data served through call_work (the
+/// local library first, REST for products this library does
+/// not hold — shared or dispatched ones).
+struct ProductsState {
+    /// Sidebar source filter: 0 = 全部, 1 = 服务器下发
+    /// (origin == "admin"), 2 = 我的 (origin == "personal").
+    source_filter: usize,
+    /// Folder selection: None = every folder; Some(id) = that
+    /// folder; Some("") = 未分组 (folder_id null).
+    folder_sel: Option<String>,
+    search: String,
+    /// The product list cache (list payload rows, each with
+    /// material_count). Fed by reread_products.
+    items: Vec<Value>,
+    folders: Vec<Value>,
+    /// Set whenever the list may have changed; the wall takes
+    /// it on entry and after every mutation.
+    stale: bool,
+    selected: Option<String>,
+    /// Ctrl/⌘ multi-selection under the shared selection model.
+    multi: Vec<String>,
+    /// Card rects of the current wall render (blank-click hit
+    /// test), rebuilt by every wall render.
+    frame_rects: Vec<egui::Rect>,
+    create_open: bool,
+    create_name: String,
+    create_intro: String,
+    folder_create_open: bool,
+    folder_name: String,
+    stack: NavStack<ProductsFrame>,
+}
+
+impl Default for ProductsState {
+    fn default() -> Self {
+        Self {
+            source_filter: 0,
+            folder_sel: None,
+            search: String::new(),
+            items: Vec::new(),
+            folders: Vec::new(),
+            stale: true,
+            selected: None,
+            multi: Vec::new(),
+            frame_rects: Vec::new(),
+            create_open: false,
+            create_name: String::new(),
+            create_intro: String::new(),
+            folder_create_open: false,
+            folder_name: String::new(),
+            stack: NavStack::new(ProductsFrame::Wall),
+        }
+    }
+}
+
+/// One frame of the product drill stack: the wall, or one
+/// product's detail (materials aggregate).
+enum ProductsFrame {
+    Wall,
+    Detail(ProductDetailState),
+}
+
+/// The open product's detail frame state: the detail payload
+/// ({product, materials, local?}) plus the add-material form
+/// drafts. The frame owns its drafts (drill-down discipline).
+struct ProductDetailState {
+    product_id: String,
+    detail: Value,
+    /// Header edit drafts (name / intro), seeded from the
+    /// payload at open time.
+    name_draft: String,
+    intro_draft: String,
+    /// Add-material tab: 0 = 演示/索引, 1 = PDF 文档, 2 = 链接.
+    mat_tab: usize,
+    pdf_title: String,
+    pdf_path: String,
+    link_title: String,
+    link_url: String,
+    /// Material id armed for the two-step inline delete.
+    confirm_delete_material: Option<String>,
+    confirm_delete_product: bool,
 }
 
 /// One frame of the showroom drill stack (design §4).
@@ -4218,11 +4339,13 @@ struct DeckState {
     page_press: Option<PagePress>,
     /// The display index being dragged once the press arms.
     page_drag: Option<usize>,
-    /// 「查看我的副本」: the saved copy this frame should be
-    /// replaced by. Set by the reorder bar; consumed by the
+    /// 「查看我的副本」: the saved copy whose deck opens OVER
+    /// this frame (S7, user ruling 2026-11-30: push, not
+    /// replace — back pops one step to this frame, with its
+    /// state intact). Set by the reorder bar; consumed by the
     /// showroom dispatcher after this frame's render (the frame
     /// is taken out of the stack while it renders, so opening
-    /// the copy's deck must wait until it is put back / popped).
+    /// the copy's deck must wait until it is put back).
     jump_to: Option<Value>,
 }
 
@@ -4660,6 +4783,89 @@ impl ImportDupPrompt {
     }
 }
 
+/// One side of the page-merge confirmation (fingerprint
+/// dedup phase 2, design §5.5), parsed from the store's
+/// merge-preview payload (the page entity's own fields ride
+/// flattened alongside the dialog's extras).
+#[derive(Clone)]
+struct MergeSideView {
+    page_id: String,
+    title: String,
+    desc: String,
+    created_ms: i64,
+    ref_count: i64,
+    containers: Vec<String>,
+    thumb_version_id: String,
+    thumb_pos: usize,
+    unit_name: String,
+}
+
+impl MergeSideView {
+    fn from_json(v: &Value) -> MergeSideView {
+        MergeSideView {
+            page_id: s(v, "id"),
+            title: s(v, "title"),
+            desc: s(v, "desc"),
+            created_ms: i(v, "created_ms"),
+            ref_count: i(v, "ref_count"),
+            containers: v
+                .get("containers")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            thumb_version_id: s(v, "thumb_version_id"),
+            thumb_pos: i(v, "thumb_pos").max(0) as usize,
+            unit_name: s(v, "unit_name"),
+        }
+    }
+}
+
+/// The page-merge confirmation dialog's state: the two
+/// sides, the currently chosen winner (a page id — the
+/// preview's recommendation at open, flippable in the
+/// dialog), and the live-pin guard's verdict when the
+/// merge is blocked.
+#[derive(Clone)]
+struct PageMergeDialog {
+    a: MergeSideView,
+    b: MergeSideView,
+    winner: String,
+    pinned_by: Option<String>,
+}
+
+/// One page of a suspected near-duplicate pair (phase 3,
+/// design §6), parsed from the store's suspected-pairs
+/// payload.
+#[derive(Clone)]
+struct PairPageView {
+    page_id: String,
+    title: String,
+    thumb_version_id: String,
+    thumb_pos: usize,
+    unit_id: Option<String>,
+}
+
+impl PairPageView {
+    fn from_json(v: Option<&Value>) -> PairPageView {
+        let v = v.cloned().unwrap_or(Value::Null);
+        PairPageView {
+            page_id: s(&v, "page_id"),
+            title: s(&v, "title"),
+            thumb_version_id: s(&v, "thumb_version_id"),
+            thumb_pos: i(&v, "thumb_pos").max(0) as usize,
+            unit_id: v
+                .get("unit_id")
+                .and_then(|u| u.as_str())
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
 /// Commands to the lazy split worker. Priority, highest first:
 /// Boost (a page card the user clicked) > Visible (the wall's
 /// current viewport) > the worker's own background order (oldest
@@ -4846,6 +5052,15 @@ struct App {
     /// 1): set when a lazy import is held because an existing
     /// index already carries its exact page sequence.
     import_dup_prompt: Option<ImportDupPrompt>,
+    /// Page-merge confirmation (fingerprint dedup phase 2):
+    /// set by the wall card's context menu or by a suspected
+    /// pair's merge button; the dialog fetches nothing — the
+    /// preview payload rides in the state.
+    page_merge: Option<PageMergeDialog>,
+    /// Suspected near-duplicate pairs (phase 3): set at an
+    /// import's completion beat when a pair involves a page
+    /// the import brought in.
+    suspected_prompt: Option<Vec<(PairPageView, PairPageView)>>,
     /// Folder delete in flight on its worker thread: (folder id,
     /// mode). The delete never runs on the UI thread (see
     /// folder_delete_window); this doubles as the single-flight
@@ -4858,6 +5073,20 @@ struct App {
     /// reset; a worker result from an older generation is
     /// dropped, never applied.
     folder_del_gen: u64,
+    /// Org-trash merge for the trash page (see trash_load): the
+    /// local rows render the moment the page opens; the server's
+    /// rows are fetched on a worker thread and merged by the
+    /// per-frame drain, so a server that has silently died can
+    /// never park the trash page on a connect/read timeout.
+    /// Generation discipline mirrors folder_del_gen: bumped by
+    /// every trash load and every account reset; a stale result
+    /// is dropped, never applied.
+    trash_org_tx: std::sync::mpsc::Sender<TrashOrgEvent>,
+    trash_org_rx: std::sync::mpsc::Receiver<TrashOrgEvent>,
+    trash_org_gen: u64,
+    /// The generation whose org-trash fetch is on its worker
+    /// thread, if any (single-flight guard for the channel).
+    trash_org_inflight: Option<u64>,
     /// The folder row currently being pressed (long-press drag
     /// gate); see FolderPress.
     folder_press: Option<FolderPress>,
@@ -4926,6 +5155,7 @@ struct App {
     /// approval queue: (submission id, reason text).
     sub_reject: Option<(String, String)>,
     showroom: ShowroomState,
+    products: ProductsState,
     /// A deck view-page switch the deck bar requested while a
     /// view frame (#212 / #216) was still closing: the bar sets
     /// that frame's closed flag and parks the target page
@@ -4937,6 +5167,16 @@ struct App {
     my_assemblies: Vec<Value>,
     inbox: Vec<Value>,
     group_spaces: Vec<Value>,
+    /// Cache for the 全部 zone merge (see
+    /// `all_zone_entries_cached`): the fingerprint of the
+    /// four source lists the cached merge was computed
+    /// from, and the merge itself. While the sources
+    /// stand, the sidebar counts, the wall list and the
+    /// selection order share this one result instead of
+    /// re-merging every frame; any source refresh or
+    /// edit changes the fingerprint and the next read
+    /// recomputes.
+    all_zone_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<Value>>)>>,
     my_teams: Vec<Value>,
     library_refs: Vec<Value>,
     my_id: String,
@@ -4952,6 +5192,10 @@ struct App {
     cache_policy: Value,
     // 企业订阅信号缓存：GET /v1/enterprise/status 的生效布尔，默认全关。
     enterprise_status: Value,
+    // 本地迁移中继（二期）：worker 经 mig_rx 回报，接收决定与
+    // 取消经 mig_cmd_tx 下达；面板状态在 SettingsState。
+    mig_rx: Option<std::sync::mpsc::Receiver<MigEvent>>,
+    mig_cmd_tx: Option<std::sync::mpsc::Sender<MigCmd>>,
     index_covers: std::collections::HashMap<String, String>,
     index_tags: std::collections::HashMap<String, String>,
     index_search_tags: BTreeMap<String, Vec<String>>,
@@ -5164,6 +5408,8 @@ struct App {
     share_dialog: Option<ShareDialogState>,
     pull_dialog: Option<PullDialogState>,
     push_dialog: Option<PushDialogState>,
+    share_code_dialog: Option<ShareCodeState>,
+    share_sent_dialog: Option<ShareSentState>,
 }
 
 enum ThumbState {
@@ -5600,6 +5846,13 @@ struct VhPress {
 /// `App::folder_delete_window` for why the delete runs off the
 /// UI thread at all.
 type FolderDeleteEvent = (u64, String, String, Result<Value, String>);
+
+/// Org-trash merge result from the trash page's worker thread
+/// (see App::trash_load): the generation the fetch was started
+/// for, and the server's trash rows — or the call's failure,
+/// whose kind the drain turns into the reachability latch
+/// exactly as App::call would have.
+type TrashOrgEvent = (u64, Result<Vec<Value>, CallFail>);
 
 /// THE long-press duration of the whole client (user ruling
 /// 2026-11-30: one site-wide value — it began as the folder
@@ -6060,6 +6313,1062 @@ fn raw_call(
     short_timeout: bool,
 ) -> Result<Value, String> {
     raw_call_k(url, token, method, path, body, short_timeout).map_err(CallFail::into_string)
+}
+
+/// Extract the server's business error string from a ureq
+/// status-error response body (the relay's byte calls share the
+/// JSON error shape with the rest of the API).
+fn mig_http_error(r: ureq::Response) -> String {
+    let text = r.into_string().unwrap_or_default();
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or(text)
+}
+
+/// Byte-body chunk PUT for the migration relay (design §4.5 —
+/// the one non-JSON call shape in the client). A dedicated agent
+/// with a long read timeout: the server holds the PUT while the
+/// rendezvous window is full (backpressure), bounded server-side
+/// to a retryable 503.
+fn mig_put_chunk_call(
+    url: &str,
+    token: Option<&str>,
+    path: &str,
+    sha256: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(90))
+        .build();
+    let full = format!("{}{}", normalize_url(url), path);
+    let mut req = agent.put(&full).set("x-chunk-sha256", sha256);
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    match req.send_bytes(bytes) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(_, r)) => Err(mig_http_error(r)),
+        Err(e) => Err(format!("请求失败: {e}")),
+    }
+}
+
+/// Byte-body chunk GET for the migration relay: Ok(Some((bytes,
+/// sha256-header))) when a chunk arrived, Ok(None) when the
+/// server's long-poll window elapsed with no chunk (204 — the
+/// caller simply polls again).
+fn mig_get_chunk_call(
+    url: &str,
+    token: Option<&str>,
+    path: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(40))
+        .build();
+    let full = format!("{}{}", normalize_url(url), path);
+    let mut req = agent.get(&full);
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    match req.call() {
+        Ok(r) => {
+            if r.status() == 204 {
+                return Ok(None);
+            }
+            let sha = r.header("x-chunk-sha256").unwrap_or("").to_string();
+            let mut buf = Vec::new();
+            use std::io::Read;
+            r.into_reader()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("读取分片失败: {e}"))?;
+            Ok(Some((buf, sha)))
+        }
+        Err(ureq::Error::Status(_, r)) => Err(mig_http_error(r)),
+        Err(e) => Err(format!("请求失败: {e}")),
+    }
+}
+
+/// Migration chunk size (design §4.5: 4 MiB of raw bytes).
+const MIG_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+fn mig_chunks_of(size: u64) -> u64 {
+    size.div_ceil(MIG_CHUNK_BYTES as u64)
+}
+
+fn mig_fmt_bytes(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1} MB", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1} KB", n as f64 / 1_000.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// Worker → UI events for one migration run (enterprise phase 2).
+enum MigEvent {
+    Phase(String),
+    LinkReady { link: String, expires_ms: i64 },
+    ManifestReady { manifest: Value },
+    Progress { done: u64, total: u64 },
+    Done { note: String },
+    Landed {
+        backup: String,
+        blobs: usize,
+        bytes: u64,
+        skipped: usize,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+/// UI → worker commands: the receive decision (design §6) and
+/// cancellation.
+#[derive(PartialEq)]
+enum MigCmd {
+    Proceed,
+    Cancel,
+}
+
+/// One planned chunk of the relay stream. Both sides derive the
+/// identical plan from (manifest, want): blobs in want order,
+/// 4 MiB slices in blob order, one global sequence (design §4.5).
+struct MigChunkPlan {
+    seq: u64,
+    hash: String,
+    offset: u64,
+    len: usize,
+    db: bool,
+}
+
+fn mig_stream_plan(manifest: &Value, want: &[String]) -> Vec<MigChunkPlan> {
+    let blobs = manifest
+        .get("blobs")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut plan = Vec::new();
+    let mut seq = 0u64;
+    for hash in want {
+        let Some(b) = blobs.iter().find(|b| s(b, "hash") == *hash) else {
+            continue;
+        };
+        let size = b.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let db = b.get("db").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut offset = 0u64;
+        while offset < size {
+            let len = (size - offset).min(MIG_CHUNK_BYTES as u64) as usize;
+            plan.push(MigChunkPlan {
+                seq,
+                hash: hash.clone(),
+                offset,
+                len,
+                db,
+            });
+            seq += 1;
+            offset += len as u64;
+        }
+    }
+    plan
+}
+
+fn mig_blob_size(manifest: &Value, hash: &str) -> u64 {
+    manifest
+        .get("blobs")
+        .and_then(|b| b.as_array())
+        .and_then(|blobs| {
+            blobs
+                .iter()
+                .find(|b| s(b, "hash") == hash)
+                .and_then(|b| b.get("size").and_then(|v| v.as_u64()))
+        })
+        .unwrap_or(0)
+}
+
+/// The migration link (design §4.2): the host is the address the
+/// source is connected to — the receiver must be connected to
+/// the same server, which the receive side checks before use.
+fn mig_link(server: &str, session_id: &str, secret: &str) -> String {
+    let host = normalize_url(server);
+    let host = host
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    format!("qimu-migration://{host}/m/{session_id}#{secret}")
+}
+
+fn mig_server_host(server: &str) -> String {
+    let host = normalize_url(server);
+    host.trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string()
+}
+
+/// Parse a migration link into (host, session_id, secret).
+fn mig_parse_link(text: &str) -> Option<(String, String, String)> {
+    let rest = text.trim().strip_prefix("qimu-migration://")?;
+    let (host_path, secret) = rest.split_once('#')?;
+    let (host, path) = host_path.split_once('/')?;
+    let session_id = path.strip_prefix("m/")?;
+    if host.is_empty() || session_id.is_empty() || secret.len() < 32 {
+        return None;
+    }
+    Some((
+        host.to_string(),
+        session_id.to_string(),
+        secret.to_string(),
+    ))
+}
+
+/// Package the local library for migration (design §5): a
+/// consistent snapshot via the library's own backup machinery,
+/// scaffold sessions stripped from the snapshot, then the
+/// manifest — blob #0 is the database snapshot, the rest are the
+/// file store's content-addressed blobs; the settings payload
+/// rides inline. Returns (manifest, package dir); the caller
+/// owns the package dir and deletes it when the run ends.
+fn mig_build_package(
+    local: &local_store::LocalStore,
+) -> Result<(Value, std::path::PathBuf), String> {
+    let pkg = qimu_home().join(format!("migration-pkg-{}", std::process::id()));
+    if pkg.exists() {
+        let _ = std::fs::remove_dir_all(&pkg);
+    }
+    std::fs::create_dir_all(&pkg).map_err(|e| e.to_string())?;
+    local.backup_to(&pkg)?;
+    // The snapshot's session rows are the source machine's
+    // scaffold — meaningless on the receiver (design §5 #1).
+    {
+        let conn = rusqlite::Connection::open(pkg.join("qimu.db")).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM sessions", [])
+            .map_err(|e| e.to_string())?;
+    }
+    let mut blobs = Vec::new();
+    let mut total: u64 = 0;
+    let db_path = pkg.join("qimu.db");
+    let db_size = std::fs::metadata(&db_path).map_err(|e| e.to_string())?.len();
+    let db_hash = qimu_core::store::sha256_file_hex(&db_path)?;
+    blobs.push(json!({
+        "hash": db_hash,
+        "size": db_size,
+        "chunks": mig_chunks_of(db_size),
+        "db": true,
+    }));
+    total += db_size;
+    let mut hashes: Vec<String> = Vec::new();
+    fn mig_collect_bins(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    mig_collect_bins(&p, out);
+                } else if p.extension().map(|e| e == "bin").unwrap_or(false) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let mut bin_paths = Vec::new();
+    mig_collect_bins(&pkg.join("files"), &mut bin_paths);
+    for p in bin_paths {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if stem.len() == 64 && stem.chars().all(|c| c.is_ascii_hexdigit()) {
+                hashes.push(stem.to_string());
+            }
+        }
+    }
+    hashes.sort();
+    hashes.dedup();
+    for hash in hashes {
+        let size = std::fs::metadata(local_file_in_pkg(&pkg, &hash))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        blobs.push(json!({
+            "hash": hash,
+            "size": size,
+            "chunks": mig_chunks_of(size),
+        }));
+        total += size;
+    }
+    // Settings payload (design §5 #3/#4): preferences travel,
+    // minus the source's active-server pick (the receiver keeps
+    // its own connection); cache_dir is filtered on the receiving
+    // side, the only place "the path does not exist here" can be
+    // judged. The connection book travels with tokens stripped —
+    // live credentials never clone across machines (D4).
+    let mut settings = client_settings();
+    if let Some(obj) = settings.as_object_mut() {
+        obj.remove("active_server");
+    }
+    let servers: Vec<Value> = load_conns()
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "url": c.url,
+                "username": c.username,
+                "anon": c.anon,
+            })
+        })
+        .collect();
+    let manifest = json!({
+        "format": 1,
+        "client_version": env!("CARGO_PKG_VERSION"),
+        "created_ms": qimu_core::auth::now_ms(),
+        "settings": {
+            "client_settings": settings,
+            "servers": servers,
+        },
+        "blobs": blobs,
+        "total_bytes": total,
+    });
+    Ok((manifest, pkg))
+}
+
+/// A blob's file inside a migration package dir (the backup
+/// machinery preserves the file store's layout).
+fn local_file_in_pkg(pkg: &std::path::Path, hash: &str) -> std::path::PathBuf {
+    let sub = if hash.len() >= 2 { &hash[..2] } else { "00" };
+    pkg.join("files").join(sub).join(format!("{hash}.bin"))
+}
+
+fn mig_read_range(
+    path: &std::path::Path,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Is this relay error a hard stop (gate closed, session over,
+/// identity refused) rather than a transient transport flap?
+fn mig_hard_error(e: &str) -> bool {
+    e.contains("未开启本地迁移")
+        || e.contains("没有权限")
+        || e.contains("不存在")
+        || e.contains("不在传输状态")
+        || e.contains("已过期")
+        || e.contains("会话无效")
+}
+
+/// The source-side migration worker (design §4): package →
+/// create session → present the link → wait for the (same
+/// account) receiver → post the manifest → stream the wanted
+/// blobs chunk by chunk through the rendezvous window → done
+/// when the server's ack counter covers the want total.
+#[allow(clippy::too_many_arguments)]
+fn mig_source_worker(
+    server: String,
+    token: Option<String>,
+    local: std::sync::Arc<local_store::LocalStore>,
+    tx: std::sync::mpsc::Sender<MigEvent>,
+    cmd_rx: std::sync::mpsc::Receiver<MigCmd>,
+    wake: Option<egui::Context>,
+) {
+    let send = |ev: MigEvent| {
+        let _ = tx.send(ev);
+        if let Some(w) = &wake {
+            w.request_repaint();
+        }
+    };
+    send(MigEvent::Phase("正在打包本地库…".into()));
+    let (manifest, pkg) = match mig_build_package(&local) {
+        Ok(v) => v,
+        Err(e) => {
+            send(MigEvent::Failed(format!("打包本地库失败：{e}")));
+            return;
+        }
+    };
+    let cleanup = |pkg: &std::path::Path| {
+        let _ = std::fs::remove_dir_all(pkg);
+    };
+    let created = raw_call(
+        &server,
+        token.as_deref(),
+        "POST",
+        "/v1/migration/sessions",
+        None,
+        false,
+    );
+    let (session_id, secret, expires_ms) = match created {
+        Ok(v) => (
+            s(&v, "session_id"),
+            s(&v, "secret"),
+            v.get("expires_ms").and_then(|x| x.as_i64()).unwrap_or(0),
+        ),
+        Err(e) => {
+            cleanup(&pkg);
+            send(MigEvent::Failed(e));
+            return;
+        }
+    };
+    let base = format!("/v1/migration/sessions/{session_id}");
+    send(MigEvent::LinkReady {
+        link: mig_link(&server, &session_id, &secret),
+        expires_ms,
+    });
+    let mut last_beat = std::time::Instant::now();
+    let mut manifest_sent = false;
+    let mut plan: Vec<MigChunkPlan> = Vec::new();
+    let mut plan_idx = 0usize;
+    let mut want_total: u64 = 0;
+    'run: loop {
+        if cmd_rx.try_recv() == Ok(MigCmd::Cancel) {
+            let _ = raw_call(
+                &server,
+                token.as_deref(),
+                "POST",
+                &format!("{base}/finish"),
+                Some(json!({ "outcome": "cancelled" })),
+                false,
+            );
+            cleanup(&pkg);
+            send(MigEvent::Cancelled);
+            return;
+        }
+        if last_beat.elapsed() >= std::time::Duration::from_secs(15) {
+            let _ = raw_call(
+                &server,
+                token.as_deref(),
+                "POST",
+                &format!("{base}/heartbeat"),
+                None,
+                false,
+            );
+            last_beat = std::time::Instant::now();
+        }
+        let st = match raw_call(&server, token.as_deref(), "GET", &base, None, false) {
+            Ok(v) => v,
+            Err(e) => {
+                if mig_hard_error(&e) {
+                    cleanup(&pkg);
+                    send(MigEvent::Failed(e));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                continue 'run;
+            }
+        };
+        match s(&st, "state").as_str() {
+            "done" => {
+                cleanup(&pkg);
+                send(MigEvent::Done {
+                    note: "对方已全部接收并落地，迁移完成。".into(),
+                });
+                return;
+            }
+            "cancelled" => {
+                cleanup(&pkg);
+                send(MigEvent::Failed("对方已取消接收".into()));
+                return;
+            }
+            "failed" | "expired" => {
+                cleanup(&pkg);
+                send(MigEvent::Failed(
+                    "会话已结束（过期或失败），请重新发起".into(),
+                ));
+                return;
+            }
+            "connected" | "transferring" => {
+                if !manifest_sent {
+                    match raw_call(
+                        &server,
+                        token.as_deref(),
+                        "POST",
+                        &format!("{base}/manifest"),
+                        Some(json!({ "manifest": manifest })),
+                        false,
+                    ) {
+                        Ok(_) => {
+                            manifest_sent = true;
+                            send(MigEvent::Phase(
+                                "对方已连接，等待对方确认接收…".into(),
+                            ));
+                        }
+                        Err(e) => {
+                            if mig_hard_error(&e) {
+                                cleanup(&pkg);
+                                send(MigEvent::Failed(e));
+                                return;
+                            }
+                        }
+                    }
+                }
+                let want: Vec<String> = st
+                    .get("want")
+                    .and_then(|w| w.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !want.is_empty() && plan.is_empty() {
+                    want_total = st
+                        .get("want_total_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    plan = mig_stream_plan(&manifest, &want);
+                    send(MigEvent::Phase("正在传输…".into()));
+                }
+                while plan_idx < plan.len() {
+                    if cmd_rx.try_recv() == Ok(MigCmd::Cancel) {
+                        let _ = raw_call(
+                            &server,
+                            token.as_deref(),
+                            "POST",
+                            &format!("{base}/finish"),
+                            Some(json!({ "outcome": "cancelled" })),
+                            false,
+                        );
+                        cleanup(&pkg);
+                        send(MigEvent::Cancelled);
+                        return;
+                    }
+                    let cp = &plan[plan_idx];
+                    let path = if cp.db {
+                        pkg.join("qimu.db")
+                    } else {
+                        local_file_in_pkg(&pkg, &cp.hash)
+                    };
+                    let bytes = match mig_read_range(&path, cp.offset, cp.len) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            cleanup(&pkg);
+                            send(MigEvent::Failed(format!("读取迁移包失败：{e}")));
+                            return;
+                        }
+                    };
+                    let sha = qimu_core::store::sha256_hex(&bytes);
+                    match mig_put_chunk_call(
+                        &server,
+                        token.as_deref(),
+                        &format!("{base}/chunks/{}", cp.seq),
+                        &sha,
+                        &bytes,
+                    ) {
+                        Ok(()) => {
+                            plan_idx += 1;
+                        }
+                        Err(e) if e.contains("窗口忙") => {
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                            continue;
+                        }
+                        Err(e) => {
+                            cleanup(&pkg);
+                            send(MigEvent::Failed(e));
+                            return;
+                        }
+                    }
+                }
+                if !plan.is_empty() && plan_idx >= plan.len() {
+                    let acked = st.get("acked_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    send(MigEvent::Progress {
+                        done: acked,
+                        total: want_total,
+                    });
+                    if acked >= want_total {
+                        cleanup(&pkg);
+                        send(MigEvent::Done {
+                            note: format!(
+                                "已全部送达（{}），等待对方落地确认。",
+                                mig_fmt_bytes(want_total)
+                            ),
+                        });
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+    }
+}
+
+/// The target-side migration worker (design §4/§6): connect with
+/// the link secret → wait for the manifest → hold for the UI's
+/// receive decision → back the current library up (the one and
+/// only overwrite path; failure aborts untouched) → want-diff →
+/// stream chunks into staging, verifying every chunk and blob →
+/// stage the database + settings for the next start's swap →
+/// finish.
+#[allow(clippy::too_many_arguments)]
+fn mig_target_worker(
+    server: String,
+    token: Option<String>,
+    local: std::sync::Arc<local_store::LocalStore>,
+    session_id: String,
+    secret: String,
+    tx: std::sync::mpsc::Sender<MigEvent>,
+    cmd_rx: std::sync::mpsc::Receiver<MigCmd>,
+    wake: Option<egui::Context>,
+) {
+    let send = |ev: MigEvent| {
+        let _ = tx.send(ev);
+        if let Some(w) = &wake {
+            w.request_repaint();
+        }
+    };
+    let base = format!("/v1/migration/sessions/{session_id}");
+    match raw_call(
+        &server,
+        token.as_deref(),
+        "POST",
+        &format!("{base}/connect"),
+        Some(json!({ "secret": secret })),
+        false,
+    ) {
+        Ok(_) => {}
+        Err(e) => {
+            send(MigEvent::Failed(e));
+            return;
+        }
+    }
+    send(MigEvent::Phase("已连接源机，等待迁移清单…".into()));
+    // Wait for the manifest (heartbeats keep this side "online").
+    let mut last_beat = std::time::Instant::now();
+    let manifest = loop {
+        if cmd_rx.try_recv() == Ok(MigCmd::Cancel) {
+            let _ = raw_call(
+                &server,
+                token.as_deref(),
+                "POST",
+                &format!("{base}/finish"),
+                Some(json!({ "outcome": "cancelled" })),
+                false,
+            );
+            send(MigEvent::Cancelled);
+            return;
+        }
+        if last_beat.elapsed() >= std::time::Duration::from_secs(15) {
+            let _ = raw_call(
+                &server,
+                token.as_deref(),
+                "POST",
+                &format!("{base}/heartbeat"),
+                None,
+                false,
+            );
+            last_beat = std::time::Instant::now();
+        }
+        match raw_call(&server, token.as_deref(), "GET", &base, None, false) {
+            Ok(st) => {
+                match s(&st, "state").as_str() {
+                    "cancelled" | "failed" | "expired" => {
+                        send(MigEvent::Failed("源机已结束该会话".into()));
+                        return;
+                    }
+                    _ => {}
+                }
+                if let Some(m) = st.get("manifest") {
+                    if !m.is_null() {
+                        break m.clone();
+                    }
+                }
+            }
+            Err(e) => {
+                if mig_hard_error(&e) {
+                    send(MigEvent::Failed(e));
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    };
+    send(MigEvent::ManifestReady {
+        manifest: manifest.clone(),
+    });
+    // Hold for the receive decision (design §6): nothing has been
+    // written anywhere yet.
+    match cmd_rx.recv() {
+        Ok(MigCmd::Proceed) => {}
+        _ => {
+            let _ = raw_call(
+                &server,
+                token.as_deref(),
+                "POST",
+                &format!("{base}/finish"),
+                Some(json!({ "outcome": "cancelled" })),
+                false,
+            );
+            send(MigEvent::Cancelled);
+            return;
+        }
+    }
+    // Back the current library up BEFORE the want even goes out
+    // (design §6/D7: backup-then-overwrite is the only path; a
+    // failed backup aborts with the library untouched).
+    send(MigEvent::Phase("正在备份本机现有库…".into()));
+    let ts = {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{secs}")
+    };
+    let backup_dir = local
+        .root
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| local.root.clone())
+        .join("backups")
+        .join(format!("migration-{ts}"));
+    if let Err(e) = local.backup_to(&backup_dir) {
+        let _ = raw_call(
+            &server,
+            token.as_deref(),
+            "POST",
+            &format!("{base}/finish"),
+            Some(json!({ "outcome": "failed" })),
+            false,
+        );
+        send(MigEvent::Failed(format!(
+            "备份本机库失败，迁移已中止（现行库未受影响）：{e}"
+        )));
+        return;
+    }
+    // Want-diff (design §4.6): the database snapshot always
+    // travels; file blobs this library already holds (same
+    // content address) are skipped exactly.
+    let blobs = manifest
+        .get("blobs")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut want: Vec<String> = Vec::new();
+    for b in &blobs {
+        let hash = s(b, "hash");
+        let is_db = b.get("db").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_db || !local.file_path_for(&hash).exists() {
+            want.push(hash);
+        }
+    }
+    let skipped = blobs.len() - want.len();
+    if let Err(e) = raw_call(
+        &server,
+        token.as_deref(),
+        "POST",
+        &format!("{base}/want"),
+        Some(json!({ "hashes": want })),
+        false,
+    ) {
+        send(MigEvent::Failed(e));
+        return;
+    }
+    send(MigEvent::Phase("正在接收…".into()));
+    // Stream into staging: chunks land in per-blob part files; a
+    // completed blob is digest-verified, then the database goes
+    // to the swap staging and file blobs rename straight into
+    // the live file store (content-addressed — an unreferenced
+    // blob is inert, so an aborted run harms nothing).
+    let stage_root = local.root.join("migration-incoming");
+    let stage_blobs = stage_root.join("blobs");
+    if let Err(e) = std::fs::create_dir_all(&stage_blobs) {
+        send(MigEvent::Failed(format!("创建迁移暂存目录失败：{e}")));
+        return;
+    }
+    let plan = mig_stream_plan(&manifest, &want);
+    let want_total: u64 = want.iter().map(|h| mig_blob_size(&manifest, h)).sum();
+    let mut done_bytes: u64 = 0;
+    let mut cur_hash = String::new();
+    let mut cur_part: Option<std::path::PathBuf> = None;
+    let mut cur_file: Option<std::fs::File> = None;
+    for (idx, cp) in plan.iter().enumerate() {
+        if cmd_rx.try_recv() == Ok(MigCmd::Cancel) {
+            let _ = raw_call(
+                &server,
+                token.as_deref(),
+                "POST",
+                &format!("{base}/finish"),
+                Some(json!({ "outcome": "cancelled" })),
+                false,
+            );
+            send(MigEvent::Cancelled);
+            return;
+        }
+        if cp.hash != cur_hash {
+            cur_hash = cp.hash.clone();
+            let part = stage_blobs.join(format!("{}.part", cp.hash));
+            match std::fs::File::create(&part) {
+                Ok(f) => {
+                    cur_file = Some(f);
+                    cur_part = Some(part);
+                }
+                Err(e) => {
+                    send(MigEvent::Failed(format!("创建暂存文件失败：{e}")));
+                    return;
+                }
+            }
+        }
+        // One chunk, with bounded retries on transport flaps; the
+        // server's per-chunk digest is verified before the ack,
+        // so a corrupted or misrouted chunk is never confirmed.
+        let mut retries = 0u32;
+        let bytes = loop {
+            match mig_get_chunk_call(
+                &server,
+                token.as_deref(),
+                &format!("{base}/chunks/{}", cp.seq),
+            ) {
+                Ok(Some((b, sha))) => {
+                    if !sha.is_empty() && qimu_core::store::sha256_hex(&b) != sha {
+                        retries += 1;
+                        if retries > 5 {
+                            send(MigEvent::Failed("分片校验反复失败，迁移中止".into()));
+                            return;
+                        }
+                        continue;
+                    }
+                    break b;
+                }
+                Ok(None) => {
+                    if cmd_rx.try_recv() == Ok(MigCmd::Cancel) {
+                        let _ = raw_call(
+                            &server,
+                            token.as_deref(),
+                            "POST",
+                            &format!("{base}/finish"),
+                            Some(json!({ "outcome": "cancelled" })),
+                            false,
+                        );
+                        send(MigEvent::Cancelled);
+                        return;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    if mig_hard_error(&e) {
+                        send(MigEvent::Failed(e));
+                        return;
+                    }
+                    retries += 1;
+                    if retries > 10 {
+                        send(MigEvent::Failed(format!("分片接收反复失败：{e}")));
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                }
+            }
+        };
+        {
+            use std::io::Write;
+            let f = cur_file.as_mut().expect("part file open");
+            if let Err(e) = f.write_all(&bytes) {
+                send(MigEvent::Failed(format!("写入暂存失败：{e}")));
+                return;
+            }
+        }
+        let _ = raw_call(
+            &server,
+            token.as_deref(),
+            "POST",
+            &format!("{base}/ack"),
+            Some(json!({ "seq": cp.seq })),
+            false,
+        );
+        done_bytes += bytes.len() as u64;
+        send(MigEvent::Progress {
+            done: done_bytes,
+            total: want_total,
+        });
+        let blob_done = idx + 1 >= plan.len() || plan[idx + 1].hash != cp.hash;
+        if blob_done {
+            drop(cur_file.take());
+            let part = cur_part.take().expect("part path");
+            match qimu_core::store::sha256_file_hex(&part) {
+                Ok(h) if h == cp.hash => {}
+                Ok(_) => {
+                    send(MigEvent::Failed(format!(
+                        "内容 {} 校验失败，迁移中止（现行库未受影响）",
+                        &cp.hash[..8.min(cp.hash.len())]
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    send(MigEvent::Failed(e));
+                    return;
+                }
+            }
+            if cp.db {
+                let dest = stage_root.join("qimu.db");
+                if let Err(e) = std::fs::rename(&part, &dest) {
+                    send(MigEvent::Failed(format!("数据库快照就位失败：{e}")));
+                    return;
+                }
+            } else {
+                let fin = local.file_path_for(&cp.hash);
+                if fin.exists() {
+                    let _ = std::fs::remove_file(&part);
+                } else {
+                    if let Some(parent) = fin.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = std::fs::rename(&part, &fin) {
+                        send(MigEvent::Failed(format!("内容落库失败：{e}")));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    // Stage the settings payload beside the database (design
+    // §5/#3/#4): client settings minus a cache_dir that does not
+    // exist on THIS machine; the connection book with tokens
+    // already stripped by the source, written in load_conns'
+    // shape with empty tokens.
+    let settings = manifest.get("settings").cloned().unwrap_or(json!({}));
+    let mut cs = settings
+        .get("client_settings")
+        .cloned()
+        .unwrap_or(json!({}));
+    if let Some(obj) = cs.as_object_mut() {
+        let cache_dir_gone = obj
+            .get("cache_dir")
+            .and_then(|v| v.as_str())
+            .map(|p| !std::path::Path::new(p).exists())
+            .unwrap_or(false);
+        if cache_dir_gone {
+            obj.remove("cache_dir");
+        }
+    }
+    let servers_out: Vec<Value> = settings
+        .get("servers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    json!({
+                        "name": c.get("name").cloned().unwrap_or(json!("")),
+                        "url": c.get("url").cloned().unwrap_or(json!("")),
+                        "username": c.get("username").cloned().unwrap_or(json!("")),
+                        "token": Value::Null,
+                        "anon": c.get("anon").cloned().unwrap_or(json!(false)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let staged = (|| -> Result<(), String> {
+        std::fs::write(
+            stage_root.join("client-settings.json"),
+            serde_json::to_string_pretty(&cs).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(
+            stage_root.join("servers.json"),
+            serde_json::to_string_pretty(&Value::Array(servers_out)).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        // READY goes last: the startup swap only trusts a
+        // staging directory whose every piece has landed.
+        std::fs::write(stage_root.join("READY"), b"ok").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        send(MigEvent::Failed(format!("迁移设置暂存失败：{e}")));
+        return;
+    }
+    let _ = raw_call(
+        &server,
+        token.as_deref(),
+        "POST",
+        &format!("{base}/finish"),
+        Some(json!({ "outcome": "done" })),
+        false,
+    );
+    send(MigEvent::Landed {
+        backup: backup_dir.to_string_lossy().into_owned(),
+        blobs: want.len(),
+        bytes: want_total,
+        skipped,
+    });
+}
+
+/// Apply a staged migration landing (design §6): a completed
+/// receive leaves the new database + settings under
+/// `<library>/migration-incoming/` with a READY marker; the swap
+/// itself runs at startup, before the library opens, where no
+/// store handle exists yet. The pre-migration database is kept
+/// as `qimu.db.pre-migration` until the next successful start
+/// (retired by the marker check below). Returns (applied,
+/// notice).
+fn mig_apply_staged_swap() -> (bool, Option<String>) {
+    let root = local_store::library_dir();
+    let stage = root.join("migration-incoming");
+    let marker = root.join("migration-applied.marker");
+    let pre = root.join("qimu.db.pre-migration");
+    if !(stage.join("qimu.db").exists() && stage.join("READY").exists()) {
+        if marker.exists() && pre.exists() {
+            let _ = std::fs::remove_file(&pre);
+            let _ = std::fs::remove_file(&marker);
+        }
+        return (false, None);
+    }
+    let db = root.join("qimu.db");
+    if pre.exists() {
+        let _ = std::fs::remove_file(&pre);
+    }
+    if db.exists() {
+        if let Err(e) = std::fs::rename(&db, &pre) {
+            eprintln!("[qimu] 迁移落地失败：现行库改名失败：{e}");
+            return (
+                false,
+                Some(format!("迁移落地失败（现行库改名失败：{e}），原库未动")),
+            );
+        }
+    }
+    if let Err(e) = std::fs::rename(stage.join("qimu.db"), &db) {
+        eprintln!("[qimu] 迁移落地失败：新库就位失败：{e}");
+        let _ = std::fs::rename(&pre, &db);
+        return (
+            false,
+            Some(format!("迁移落地失败（新库就位失败：{e}），已回滚原库")),
+        );
+    }
+    for name in ["client-settings.json", "servers.json"] {
+        let src = stage.join(name);
+        if src.exists() {
+            if let Ok(bytes) = std::fs::read(&src) {
+                let _ = craft_atomic::atomic_write(&qimu_home().join(name), &bytes);
+            }
+        }
+    }
+    let _ = std::fs::write(&marker, b"ok");
+    let _ = std::fs::remove_dir_all(&stage);
+    (
+        true,
+        Some(
+            "本地迁移已落地：本机库已替换为迁入的库（旧库保留为 qimu.db.pre-migration，下次成功启动后自动清理；迁入前的完整备份在库目录旁的 backups/ 中）。"
+                .to_string(),
+        ),
+    )
+}
+
+/// Roll a just-applied swap back after the migrated database
+/// failed to open (design §6: a failed landing never strands
+/// the user library-less). The failed database is kept beside
+/// the library as `qimu.db.migration-failed` for diagnosis.
+fn mig_rollback_swap() {
+    let root = local_store::library_dir();
+    let db = root.join("qimu.db");
+    let pre = root.join("qimu.db.pre-migration");
+    if pre.exists() {
+        let failed = root.join("qimu.db.migration-failed");
+        let _ = std::fs::remove_file(&failed);
+        let _ = std::fs::rename(&db, &failed);
+        let _ = std::fs::rename(&pre, &db);
+    }
+    let _ = std::fs::remove_file(root.join("migration-applied.marker"));
 }
 
 /// The worker-thread twin of `App::call_work` (the thumbnail
@@ -6549,7 +7858,23 @@ impl App {
         // a failure leaves `local` None with the reason kept for
         // the settings page, and organization connections still
         // work.
+        // A staged migration landing (enterprise phase 2, design
+        // §6) swaps the database in first, at the one moment no
+        // store handle exists; if the migrated database then
+        // fails to open, the swap rolls back rather than leaving
+        // the user library-less.
+        let (mig_applied, mut mig_swap_notice) = mig_apply_staged_swap();
         let (local, local_open_error) = local_store::LocalStore::open_library();
+        let (local, local_open_error) = if mig_applied && local.is_none() {
+            mig_rollback_swap();
+            mig_swap_notice = Some(
+                "迁入的本地库打开失败，已回滚到迁移前的本地库，数据未受影响（失败的库保留为 qimu.db.migration-failed 供排查）。"
+                    .to_string(),
+            );
+            local_store::LocalStore::open_library()
+        } else {
+            (local, local_open_error)
+        };
         let local = local.map(std::sync::Arc::new);
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         let (stage_tx, stage_rx) = std::sync::mpsc::channel();
@@ -6559,6 +7884,7 @@ impl App {
         let (import_tx, import_rx) = std::sync::mpsc::channel();
         let (dc_tx, dc_rx) = std::sync::mpsc::channel();
         let (folder_del_tx, folder_del_rx) = std::sync::mpsc::channel();
+        let (trash_org_tx, trash_org_rx) = std::sync::mpsc::channel();
         let mut app = App {
             server: env_login_seed().0,
             current_server_name: String::new(),
@@ -6584,10 +7910,16 @@ impl App {
             folder_edit_focus: false,
             folder_delete_confirm: None,
             import_dup_prompt: None,
+            page_merge: None,
+            suspected_prompt: None,
             folder_deleting: None,
             folder_del_tx,
             folder_del_rx,
             folder_del_gen: 0,
+            trash_org_tx,
+            trash_org_rx,
+            trash_org_gen: 0,
+            trash_org_inflight: None,
             folder_press: None,
             card_press: None,
             folder_sync_open: false,
@@ -6629,10 +7961,12 @@ impl App {
             my_submissions: vec![],
             sub_reject: None,
             showroom: ShowroomState::default(),
+            products: ProductsState::default(),
             deck_page_pending: None,
             my_assemblies: vec![],
             inbox: vec![],
             group_spaces: vec![],
+            all_zone_cache: std::cell::RefCell::new(None),
             my_teams: vec![],
             library_refs: vec![],
             my_id: String::new(),
@@ -6716,6 +8050,8 @@ impl App {
             dc: None,
             dc_tx,
             dc_rx,
+            mig_rx: None,
+            mig_cmd_tx: None,
             dc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dc_auto_quit: load_dc_auto_quit(),
             present_engine: load_present_engine(),
@@ -6736,6 +8072,8 @@ impl App {
             share_dialog: None,
             pull_dialog: None,
             push_dialog: None,
+            share_code_dialog: None,
+            share_sent_dialog: None,
         };
         // Library discovery (2026-11-25): when this launch relocated
         // an old library into the standard directory and the new
@@ -6833,8 +8171,15 @@ impl App {
             }
         }
         if app.active.is_none() {
-            app.current_server_name =
-                fetch_server_name(&app.server).unwrap_or_else(|_| conn_display_name(&app.server));
+            // Standalone (no saved connection): never probe the
+            // seed address just to name it (local-first gate,
+            // 2026-11-30) — the display name is derived locally.
+            app.current_server_name = if app.conns.is_empty() {
+                conn_display_name(&app.server)
+            } else {
+                fetch_server_name(&app.server)
+                    .unwrap_or_else(|_| conn_display_name(&app.server))
+            };
         }
         // A startup relocation (a settings-registered data-dir
         // move, or a cancelled/failed one) leaves a one-shot
@@ -6842,6 +8187,9 @@ impl App {
         // set after the connection restore so nothing overwrites
         // it before the first frame.
         if let Some(notice) = local_store::take_relocate_notice() {
+            app.msg = notice;
+        }
+        if let Some(notice) = mig_swap_notice {
             app.msg = notice;
         }
         // Screenshot/test hooks that need a logged-in app, on either
@@ -7772,7 +9120,13 @@ impl App {
     /// plus the local offline cache index. Named-session data
     /// loads through refresh_all instead.
     fn refresh_guest(&mut self) {
-        let live_fetched = if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
+        // With no server configured there is no guest surface
+        // to read (local-first gate, 2026-11-30): skip the probe
+        // at the seed address and floor the wall with the local
+        // cache index directly.
+        let live_fetched = if self.conns.is_empty() {
+            false
+        } else if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
             self.showroom_live = v
                 .get("items")
                 .and_then(|f| f.as_array())
@@ -7931,6 +9285,8 @@ impl App {
         self.share_dialog = None;
         self.pull_dialog = None;
         self.push_dialog = None;
+        self.share_code_dialog = None;
+        self.share_sent_dialog = None;
         self.pdf_view = None;
         // Overlays: the DeckInfo overlay snapshots an org showroom
         // item; an armed Confirm would execute against the NEW
@@ -7988,6 +9344,12 @@ impl App {
         // its result must not land here either.
         self.folder_deleting = None;
         self.folder_del_gen += 1;
+        // An in-flight org-trash merge likewise belongs to the
+        // previous context's server: drop its result when it
+        // lands (generation bump), and free the single-flight
+        // slot for the new context.
+        self.trash_org_gen += 1;
+        self.trash_org_inflight = None;
         // The forced-change gate belongs to the identity that
         // raised it.
         self.must_change_pw = false;
@@ -8719,25 +10081,67 @@ impl App {
     /// for refresh_all, while `apply_dirty` calls only the slices
     /// a mutation actually dirtied.
     fn refresh_org(&mut self) {
-        self.reread_org_tree();
-        self.reread_showroom_live();
-        self.reread_showroom_pending();
-        self.reread_review_queue();
-        self.reread_my_submissions();
-        self.reread_assemblies();
-        self.reread_cache_policy();
-        self.reread_enterprise_status();
-        self.reread_inbox();
-        self.reread_group_spaces();
-        self.reread_my_teams();
-        self.reread_library();
+        // Local-first gate (user ruling 2026-11-30: the client
+        // is a local application with organization features, not
+        // a server client — everything outside the organization
+        // surfaces and the two enterprise features must work
+        // with no server at all). With no server ever configured
+        // there is nothing for the sweep to talk to: every slice
+        // below would fire a full-timeout REST probe at the seed
+        // address and fail, on the UI thread, after local
+        // actions that call refresh_all. Standalone installs
+        // skip the sweep and keep only its local fallbacks (the
+        // cache floor under the showroom wall, the cache index,
+        // the import-group default, the message mirror re-read).
+        if self.conns.is_empty() {
+            self.backfill_showroom_from_cache();
+            self.reread_cache_index();
+            self.default_import_group();
+            self.refresh_messages();
+            return;
+        }
+        // Reachability circuit break: once a slice's transport
+        // failure latches the server unreachable (see `call`),
+        // the remaining REST slices can only fail the same way —
+        // stop the sweep instead of paying a connect timeout per
+        // slice. The next refresh probes again from the first
+        // slice, so a server that comes back is picked up
+        // without any user action; an answered call (even a
+        // business error) clears the latch and the sweep runs
+        // whole again.
+        let rest_slices: [fn(&mut App); 13] = [
+            App::reread_org_tree,
+            App::reread_showroom_live,
+            App::reread_showroom_pending,
+            App::reread_review_queue,
+            App::reread_my_submissions,
+            App::reread_assemblies,
+            App::reread_cache_policy,
+            App::reread_enterprise_status,
+            App::reread_inbox,
+            App::reread_group_spaces,
+            App::reread_my_teams,
+            App::reread_library,
+            App::reread_profile_tail,
+        ];
+        for slice in rest_slices {
+            slice(self);
+            if self.org_unreachable.get() {
+                break;
+            }
+        }
         self.reread_cache_index();
-        self.reread_profile_tail();
         self.default_import_group();
         // Message center: pull the notification stream into
         // the local mirror on the same sweep as the other org
-        // faces, then re-read the mirror.
-        self.pull_notifications();
+        // faces, then re-read the mirror. While the server is
+        // latched unreachable the pull would only fail — the
+        // mirror re-read still runs.
+        if self.org_unreachable.get() {
+            self.refresh_messages();
+        } else {
+            self.pull_notifications();
+        }
     }
 
     /// The O11 slice (design §1.1): cache policy + profile /
@@ -8838,6 +10242,200 @@ impl App {
             Ok(v) => self.enterprise_status = v,
             Err(_) => {
                 self.enterprise_status = json!({ "subscribed": false, "features": {} });
+            }
+        }
+    }
+
+    /// Start a migration as the source (enterprise phase 2): the
+    /// worker packages the local library, creates the relay
+    /// session and presents the link; progress lands in
+    /// SettingsState via mig_poll.
+    fn mig_start_source(&mut self) {
+        let Some(local) = self.local.clone() else {
+            self.say("本地库未打开，无法发起迁移");
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        self.mig_rx = Some(rx);
+        self.mig_cmd_tx = Some(cmd_tx);
+        self.settings.mig_running = true;
+        self.settings.mig_is_source = true;
+        self.settings.mig_phase = "正在打包本地库…".into();
+        self.settings.mig_note.clear();
+        self.settings.mig_link_out.clear();
+        self.settings.mig_progress = None;
+        self.settings.mig_offer = None;
+        let server = self.server.clone();
+        let token = self.token.clone();
+        let wake = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            mig_source_worker(server, token, local, tx, cmd_rx, wake)
+        });
+    }
+
+    /// Start a migration as the target: parse the pasted link,
+    /// refuse a link minted by a different server than the one
+    /// this client is connected to (design §4.2), then let the
+    /// worker connect.
+    fn mig_start_target(&mut self) {
+        let Some(local) = self.local.clone() else {
+            self.say("本地库未打开，无法接收迁移");
+            return;
+        };
+        let Some((host, session_id, secret)) = mig_parse_link(&self.settings.mig_link_in)
+        else {
+            self.say("链接格式不正确，请粘贴完整的迁移链接");
+            return;
+        };
+        let mine = mig_server_host(&self.server);
+        if host != mine {
+            self.say(format!(
+                "该链接属于服务器 {host}，与当前连接的服务器（{mine}）不一致"
+            ));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        self.mig_rx = Some(rx);
+        self.mig_cmd_tx = Some(cmd_tx);
+        self.settings.mig_running = true;
+        self.settings.mig_is_source = false;
+        self.settings.mig_phase = "正在连接源机…".into();
+        self.settings.mig_note.clear();
+        self.settings.mig_progress = None;
+        self.settings.mig_offer = None;
+        let server = self.server.clone();
+        let token = self.token.clone();
+        let wake = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            mig_target_worker(server, token, local, session_id, secret, tx, cmd_rx, wake)
+        });
+    }
+
+    fn mig_cancel(&mut self) {
+        if let Some(tx) = &self.mig_cmd_tx {
+            let _ = tx.send(MigCmd::Cancel);
+        }
+        self.settings.mig_offer = None;
+    }
+
+    /// The receive decision from the panel (design §6): proceed
+    /// (the worker backs the current library up first, then
+    /// receives) or cancel the session outright.
+    fn mig_decide(&mut self, proceed: bool) {
+        if let Some(tx) = &self.mig_cmd_tx {
+            let _ = tx.send(if proceed {
+                MigCmd::Proceed
+            } else {
+                MigCmd::Cancel
+            });
+        }
+        self.settings.mig_offer = None;
+        if proceed {
+            self.settings.mig_phase = "正在备份本机库并开始接收…".into();
+        }
+    }
+
+    /// Clear a finished run's panel state (the panel's 关闭/重置）.
+    fn mig_reset(&mut self) {
+        self.settings.mig_running = false;
+        self.settings.mig_note.clear();
+        self.settings.mig_phase.clear();
+        self.settings.mig_link_out.clear();
+        self.settings.mig_progress = None;
+        self.settings.mig_offer = None;
+        self.settings.mig_backup_path.clear();
+        self.mig_rx = None;
+        self.mig_cmd_tx = None;
+    }
+
+    /// Drain migration worker events into the panel state.
+    fn mig_poll(&mut self) {
+        if self.mig_rx.is_none() {
+            return;
+        }
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.mig_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in events {
+            match ev {
+                MigEvent::Phase(text) => self.settings.mig_phase = text,
+                MigEvent::LinkReady { link, expires_ms } => {
+                    self.settings.mig_link_out = link;
+                    self.settings.mig_link_expires_ms = expires_ms;
+                    self.settings.mig_phase =
+                        "链接已生成，把它抄到另一台电脑上输入（30 分钟内有效、只能用一次）…"
+                            .into();
+                }
+                MigEvent::ManifestReady { manifest } => {
+                    let counts = self.local.as_ref().map(|l| l.counts());
+                    self.settings.mig_offer_local = counts;
+                    // An empty local library receives directly —
+                    // there is nothing to overwrite (design §6).
+                    let empty = counts.map(|(u, f, i)| u + f + i == 0).unwrap_or(false);
+                    if empty {
+                        if let Some(tx) = &self.mig_cmd_tx {
+                            let _ = tx.send(MigCmd::Proceed);
+                        }
+                        self.settings.mig_phase = "本机库为空，直接接收…".into();
+                    } else {
+                        self.settings.mig_offer = Some(manifest);
+                        self.settings.mig_phase = "收到迁移清单，请确认是否接收".into();
+                    }
+                }
+                MigEvent::Progress { done, total } => {
+                    self.settings.mig_progress = Some((done, total));
+                }
+                MigEvent::Done { note } => {
+                    self.settings.mig_running = false;
+                    self.settings.mig_note = note;
+                    self.settings.mig_phase.clear();
+                }
+                MigEvent::Landed {
+                    backup,
+                    blobs,
+                    bytes,
+                    skipped,
+                } => {
+                    self.settings.mig_running = false;
+                    self.settings.mig_backup_path = backup.clone();
+                    self.settings.mig_note = format!(
+                        "已接收 {blobs} 项内容（{}），跳过本机已有的 {skipped} 项；迁入前的本机库已完整备份到 {backup}。请重启启幕，重启时自动完成落地。",
+                        mig_fmt_bytes(bytes)
+                    );
+                    self.settings.mig_phase.clear();
+                }
+                MigEvent::Failed(msg) => {
+                    self.settings.mig_running = false;
+                    self.settings.mig_note = format!("迁移失败：{msg}");
+                    self.settings.mig_phase.clear();
+                }
+                MigEvent::Cancelled => {
+                    self.settings.mig_running = false;
+                    self.settings.mig_note = "迁移已取消".into();
+                    self.settings.mig_phase.clear();
+                }
+            }
+        }
+        if disconnected {
+            self.mig_rx = None;
+            self.mig_cmd_tx = None;
+            if self.settings.mig_running {
+                self.settings.mig_running = false;
+                self.settings.mig_note = "迁移进程意外结束，请重试".into();
+                self.settings.mig_phase.clear();
             }
         }
     }
@@ -12190,13 +13788,15 @@ impl App {
                 // no 全部 row and keeps its current group.
                 match zones[next] {
                     // Entering 全部 lands on its unfiltered
-                    // wall and re-reads the four zones' lists
-                    // through their existing refresh slices
-                    // (user ruling 2026-11-30).
-                    "all" => {
-                        self.showroom.all_filter = 0;
-                        self.refresh_all_zone_sources();
-                    }
+                    // wall over the four zones' lists as they
+                    // stand — no re-read on entry (fix
+                    // 2026-11-30: the entry re-read froze the
+                    // switch frame on a full local reload plus
+                    // four serial blocking requests). The
+                    // lists are kept current by the same
+                    // refresh paths the other zones rely on,
+                    // exactly like entering any other zone.
+                    "all" => self.showroom.all_filter = 0,
                     "plaza" => self.showroom.folder = None,
                     "library" => self.showroom.library_view = 0,
                     "inbox" => self.showroom.share_source = 0,
@@ -12204,6 +13804,20 @@ impl App {
                 }
             }
         });
+        ui.add_space(8.0);
+        // Share-code entry (share-code ruling 2026-11-30):
+        // a code a colleague hands over resolves right here
+        // in the showroom, where shares live — visible in
+        // every zone, above the zone's own sidebar body.
+        if ui
+            .add_sized(
+                [ui.available_width(), 26.0],
+                egui::Button::new(tr("输入分享码")),
+            )
+            .clicked()
+        {
+            self.open_share_code_dialog();
+        }
         ui.add_space(8.0);
         match self.showroom.zone.as_str() {
             "all" => {
@@ -12264,16 +13878,9 @@ impl App {
                 if self.sr_header_row(ui, "目录", ChromeIcon::FolderPlus, tr("新建文件夹")) {
                     self.sr_new_folder("library");
                 }
-                if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none())
-                {
-                    self.folder_edit_row(
-                        ui,
-                        0.0,
-                        ChromeIcon::Folder,
-                        palette_color(ICON_TINT),
-                    );
-                    ui.add_space(2.0);
-                }
+                // (No standalone new-folder editor row here:
+                // the library folder tree below renders it, the
+                // way every other folder-tree sidebar does.)
                 // Sidebar tree rows lead with an icon (prototype
                 // .tree blanket rule); the 全部 row reuses the
                 // all-applications glyph folder_tree uses for it.
@@ -12301,6 +13908,19 @@ impl App {
                         self.showroom.stack.pop_to(0);
                     }
                 }
+                // The library scope's folder tree (folderfix
+                // 2026-11-30): folders created by this zone's
+                // header button — and by the 全部 zone's, which
+                // shares this scope — land in the local library,
+                // but until now NO surface listed the library
+                // scope, so every created folder was invisible
+                // and creation read as broken. This tree is
+                // their listing/management surface (create via
+                // the header button or the tree's own menus,
+                // rename / delete / color / drag included).
+                let mut lib_sel = self.showroom.library_folder.clone();
+                self.folder_tree(ui, &mut lib_sel, false, "library");
+                self.showroom.library_folder = lib_sel;
             }
             "inbox" => {
                 if self.sr_header_row(ui, "分享来源", ChromeIcon::FolderPlus, tr("新建文件夹"))
@@ -12336,18 +13956,16 @@ impl App {
                         self.showroom.share_source = idx;
                         self.showroom.stack.pop_to(0);
                     }
-                    if idx == 0
-                        && matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none())
-                    {
-                        self.folder_edit_row(
-                            ui,
-                            0.0,
-                            ChromeIcon::Folder,
-                            palette_color(ICON_TINT),
-                        );
-                        ui.add_space(2.0);
-                    }
                 }
+                // The inbox scope's folder tree (folderfix
+                // 2026-11-30): same defect as the library scope
+                // — the 分享来源 header's create button wrote
+                // inbox-scope folders no surface ever listed.
+                // The tree below is their home; it renders the
+                // new-folder editor itself.
+                let mut inbox_sel = self.showroom.inbox_folder.clone();
+                self.folder_tree(ui, &mut inbox_sel, false, "inbox");
+                self.showroom.inbox_folder = inbox_sel;
             }
             "groups" => {
                 // The header row's button creates a GROUP (user
@@ -12830,11 +14448,14 @@ impl App {
     fn trash_load(&mut self) {
         match self.call_work("GET", "/v1/trash", None) {
             Ok(v) => {
-                let mut items = v
+                let items = v
                     .get("items")
                     .and_then(|x| x.as_array())
                     .cloned()
                     .unwrap_or_default();
+                self.trash.items = items;
+                self.trash.loaded = true;
+                self.trash.load_error.clear();
                 // F6: with a local library open, the local face
                 // answers GET /v1/trash by itself, so organization
                 // trash rows (showroom items trashed on the
@@ -12844,31 +14465,82 @@ impl App {
                 // rows in while connected (the server filters
                 // them by the caller's rights), marked "org" so
                 // purge-all can route them back individually.
-                // The page stays local-first: offline, or with no
-                // local library (where call_work already reads
-                // the server), nothing changes.
-                if self.local.is_some() && self.org_online() {
-                    if let Ok(sv) = self.call("GET", "/v1/trash", None) {
-                        if let Some(rows) = sv.get("items").and_then(|x| x.as_array()) {
-                            for row in rows {
-                                if !items.iter().any(|x| s(x, "id") == s(row, "id")) {
-                                    let mut row = row.clone();
-                                    row["org"] = json!(true);
-                                    items.push(row);
-                                }
-                            }
+                // Local-first (user ruling 2026-11-30: the trash
+                // is a local feature, usable with no server at
+                // all): the local rows above are already on
+                // screen, and the merge runs on a worker thread,
+                // landing through the per-frame drain
+                // (drain_trash_org) — a server that has silently
+                // died can no longer park this page on a connect
+                // or read timeout before the local rows show.
+                // Offline, or with no local library (where
+                // call_work already reads the server), nothing
+                // changes.
+                self.trash_org_gen += 1;
+                if self.local.is_some() && self.org_online() && self.trash_org_inflight.is_none() {
+                    let gen = self.trash_org_gen;
+                    self.trash_org_inflight = Some(gen);
+                    let server = self.server.clone();
+                    let token = self.token.clone();
+                    let tx = self.trash_org_tx.clone();
+                    let wake = self.egui_ctx.clone();
+                    std::thread::spawn(move || {
+                        let res =
+                            raw_call_k(&server, token.as_deref(), "GET", "/v1/trash", None, false)
+                                .map(|v| {
+                                    v.get("items")
+                                        .and_then(|x| x.as_array())
+                                        .cloned()
+                                        .unwrap_or_default()
+                                });
+                        let _ = tx.send((gen, res));
+                        if let Some(ctx) = &wake {
+                            ctx.request_repaint();
                         }
-                    }
+                    });
                 }
-                self.trash.items = items;
-                self.trash.loaded = true;
-                self.trash.load_error.clear();
             }
             Err(e) => {
                 // Stay loaded (no per-frame retry spin); the list
                 // frame shows the error with an explicit retry.
                 self.trash.loaded = true;
                 self.trash.load_error = e;
+            }
+        }
+    }
+
+    /// Land a finished org-trash merge (worker thread, see
+    /// trash_load): feed the reachability latch from the call's
+    /// outcome exactly as App::call does, then merge the rows
+    /// into the loaded list — dedupe by row id, server rows
+    /// marked "org". A result whose generation no longer
+    /// matches (a newer load, an account reset) is dropped; a
+    /// list that has since been invalidated is left alone (its
+    /// pending reload starts a fresh merge).
+    fn drain_trash_org(&mut self) {
+        while let Ok((gen, res)) = self.trash_org_rx.try_recv() {
+            if self.trash_org_inflight == Some(gen) {
+                self.trash_org_inflight = None;
+            }
+            if gen != self.trash_org_gen {
+                continue;
+            }
+            match res {
+                Ok(rows) => {
+                    self.org_unreachable.set(false);
+                    if !self.trash.loaded {
+                        continue;
+                    }
+                    for row in rows {
+                        if !self.trash.items.iter().any(|x| s(x, "id") == s(&row, "id")) {
+                            let mut row = row;
+                            row["org"] = json!(true);
+                            self.trash.items.push(row);
+                        }
+                    }
+                }
+                Err(CallFail::Http(_)) => self.org_unreachable.set(false),
+                Err(CallFail::Transport(_)) => self.org_unreachable.set(true),
             }
         }
     }
@@ -13049,6 +14721,34 @@ impl App {
                             if open_target {
                                 self.reload_unit_detail(&target_id);
                             }
+                            Ok((vec![Change::Units], Some(redo)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            UndoAction::PageMerged { loser_id, winner_id } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the entry itself names the
+                    // merge's two ends; re-applying needs
+                    // nothing else (the store re-runs its
+                    // guards on the redo).
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::PageMerged {
+                            loser_id: loser_id.clone(),
+                            winner_id: winner_id.clone(),
+                        },
+                    };
+                    match local.page_merge_undo(&loser_id) {
+                        Ok(()) => {
+                            // Cached thumbs of versions whose
+                            // slots pointed at the loser were
+                            // rendered from the winner while the
+                            // alias stood; drop them so the
+                            // restored page paints its own face.
+                            self.thumbs.clear();
                             Ok((vec![Change::Units], Some(redo)))
                         }
                         Err(e) => Err(e),
@@ -13414,6 +15114,24 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
+            RedoAction::PageMerged { loser_id, winner_id } => match &self.local {
+                Some(local) => {
+                    // Counter-entry: the undo of this redo is
+                    // the same alias rollback.
+                    let counter = UndoAction::PageMerged {
+                        loser_id: loser_id.clone(),
+                        winner_id: winner_id.clone(),
+                    };
+                    match local.page_merge_redo(&winner_id, &loser_id) {
+                        Ok(()) => {
+                            self.thumbs.clear();
+                            Ok((vec![Change::Units], Some(counter)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
             RedoAction::TrashBatch { rows } => match &self.local {
                 Some(local) => match local.redo_trash_apply(&rows) {
                     Ok(fresh) => {
@@ -13660,6 +15378,21 @@ impl App {
             self.say("正在导入成块，暂不能移入回收站");
             return false;
         }
+        // A showroom item this library does not hold is an
+        // organization item — its trash row lives on the server
+        // (the local dispatch's showroom arm says so itself).
+        // Offline, refuse at once with the reason instead of a
+        // raw transport error (user ruling 2026-11-30). Local
+        // decks, and every unit / index / version, go through
+        // the local face below with no network at all.
+        if kind == "showroom"
+            && self.local.is_some()
+            && !self.local_showroom.iter().any(|x| s(x, "id") == object_id)
+            && !self.org_online()
+        {
+            self.say("删除失败：该演示属于组织内容，需要连接服务器后删除");
+            return false;
+        }
         match self.call_work(
             "POST",
             "/v1/trash",
@@ -13750,6 +15483,19 @@ impl App {
                 ));
                 continue;
             }
+            // Same org-showroom gate as trash_add: offline, an
+            // organization deck's trash row is the server's —
+            // fail the target at once with the reason (user
+            // ruling 2026-11-30) instead of one transport error
+            // per target.
+            if t.kind == "showroom"
+                && self.local.is_some()
+                && !self.local_showroom.iter().any(|x| s(x, "id") == t.id)
+                && !self.org_online()
+            {
+                failures.push((t.clone(), "组织内容，需要连接服务器后删除".to_string()));
+                continue;
+            }
             match self.call_work(
                 "POST",
                 "/v1/trash",
@@ -13805,7 +15551,15 @@ impl App {
             }
         }
         if kinds.iter().any(|k| *k == "showroom") {
-            if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
+            // Offline, the refresh is the cache backfill below:
+            // deleting a local deck must not touch the network
+            // at all (user ruling 2026-11-30).
+            let live = if self.org_online() {
+                self.call("GET", "/v1/showroom?state=live", None).ok()
+            } else {
+                None
+            };
+            if let Some(v) = live {
                 self.showroom_live = v
                     .get("items")
                     .and_then(|f| f.as_array())
@@ -13820,7 +15574,29 @@ impl App {
         }
     }
 
+    /// Is this loaded trash row one the server owns (merged in
+    /// by trash_load and marked "org")? Local rows carry no mark
+    /// and never need the network.
+    fn trash_row_is_org(&self, trash_id: &str) -> bool {
+        self.trash
+            .items
+            .iter()
+            .find(|t| s(t, "id") == trash_id)
+            .and_then(|t| t.get("org"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    }
+
     fn trash_restore(&mut self, trash_id: &str) {
+        // Org rows live on the server: offline they cannot be
+        // restored, and the answer says so plainly instead of
+        // surfacing a raw transport error (user ruling
+        // 2026-11-30 — the trash is a local feature; server-owned
+        // rows are the declared exception).
+        if self.trash_row_is_org(trash_id) && !self.org_online() {
+            self.msg = "该项属于组织内容，需要连接服务器后才能恢复".into();
+            return;
+        }
         match self.call_work(
             "POST",
             &format!("/v1/trash/{trash_id}/restore"),
@@ -13858,6 +15634,11 @@ impl App {
     }
 
     fn trash_purge(&mut self, trash_id: &str) {
+        // Same org-row gate as trash_restore.
+        if self.trash_row_is_org(trash_id) && !self.org_online() {
+            self.msg = "该项属于组织内容，需要连接服务器后才能彻底删除".into();
+            return;
+        }
         match self.call_work(
             "POST",
             &format!("/v1/trash/{trash_id}/purge"),
@@ -14094,7 +15875,16 @@ impl App {
             Some("restore") => {
                 let ids: Vec<String> = selected.iter().cloned().collect();
                 let mut ok = 0usize;
+                let mut org_blocked = 0usize;
                 for id in &ids {
+                    // Org rows restore through the server; offline
+                    // they are counted and named in the result
+                    // line, not silently failed (user ruling
+                    // 2026-11-30).
+                    if self.trash_row_is_org(id) && !self.org_online() {
+                        org_blocked += 1;
+                        continue;
+                    }
                     if self
                         .call_work("POST", &format!("/v1/trash/{id}/restore"), Some(json!({})))
                         .is_ok()
@@ -14103,6 +15893,9 @@ impl App {
                     }
                 }
                 self.msg = format!("{} {} {}", tr("已恢复"), ok, tr("项"));
+                if org_blocked > 0 {
+                    self.msg += &format!("；{org_blocked} 项组织内容需要连接服务器后才能恢复");
+                }
                 if let TrashFrame::List(ls) = self.trash.stack.top_mut() {
                     ls.selected.clear();
                 }
@@ -14597,6 +16390,9 @@ impl eframe::App for App {
             }
             ctx.request_repaint();
         }
+        // Land a finished org-trash merge (worker thread; see
+        // trash_load / drain_trash_org).
+        self.drain_trash_org();
         // Collect a finished folder delete (worker thread; the
         // dialog closed the moment the user picked a mode — see
         // folder_delete_window). Applies exactly what the old
@@ -14766,7 +16562,7 @@ impl eframe::App for App {
                     if g == self.import_gen {
                         self.importing = None;
                         self.open_refresh_pending = false;
-                        self.import_open_units.clear();
+                        let opened_units = std::mem::take(&mut self.import_open_units);
                         self.say(m);
                         // Phase-1 (design §3.1 point 3): the
                         // event payload carries no new-index id
@@ -14781,6 +16577,10 @@ impl eframe::App for App {
                         if !refresh_v2_enabled() {
                             self.prune_wall_selection();
                         }
+                        // Phase-3 suspected-duplicate hint
+                        // for the pages this import opened
+                        // (design §6).
+                        self.check_suspected_after_import(&opened_units);
                     }
                 }
                 ImportEvent::Done(g, Err(m)) => {
@@ -14909,6 +16709,11 @@ impl eframe::App for App {
         if self.dc.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
+        // Migration relay run: worker events + progress repaint.
+        self.mig_poll();
+        if self.settings.mig_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
         // Self-screenshot mode for headless verification (QIMU_SCREENSHOT).
         // egui 0.37 delivers screenshots to a callback instead of an
         // input event; request at frame 240, close a few frames later
@@ -14967,6 +16772,8 @@ impl eframe::App for App {
         self.folder_sync_window(ui);
         self.msg_clear_window(ui);
         self.import_dup_window(ui);
+        self.page_merge_window(ui);
+        self.suspected_window(ui);
         self.overlay_stack_ui(ui, screen);
         self.force_change_pw_ui(ui);
     }
@@ -17335,6 +19142,38 @@ impl App {
         }
     }
 
+    /// Can this share / library reference be opened from a wall
+    /// right now (share extension, user ruling 2026-11-30):
+    /// showroom decks open online or from a complete local
+    /// bundle; unit / index references resolve through the
+    /// server, so they need the org connection.
+    fn share_ref_openable(&self, item: &Value, item_id: &str) -> bool {
+        match item["item_kind"].as_str() {
+            Some("showroom") => self.org_online() || self.sr_bundle_cached(item_id),
+            Some("unit") | Some("index") => self.org_online(),
+            _ => false,
+        }
+    }
+
+    /// Open a library / inbox / group reference of any shareable
+    /// kind: a unit reference lands on its #101 detail and an
+    /// index reference on its #7c detail — through the same
+    /// loaders the walls themselves use — while a showroom
+    /// reference keeps the deck path below.
+    fn open_shared_ref(&mut self, item_kind: &str, item_id: &str, title: &str) {
+        match item_kind {
+            "unit" => {
+                self.page = Page::Content;
+                self.open_unit_detail(item_id);
+            }
+            "index" => {
+                self.page = Page::Index;
+                self.open_index_detail_as(item_id, "main".to_string());
+            }
+            _ => self.open_deck_for_ref(item_kind, item_id, title),
+        }
+    }
+
     /// Open the deck view for a library/inbox/group reference to a
     /// showroom entry: resolve the live entry when this account can see
     /// it, otherwise open with the reference's own fields (the deck view
@@ -17404,8 +19243,21 @@ impl App {
     /// index layer's own face, following latest) is only a
     /// fallback for item payloads that carry no resolved rows.
     fn open_showroom_deck(&mut self, item: &Value) {
-        self.note_recent("showroom", &s(item, "id"), &s(item, "title"), "");
         self.showroom.stack.pop_to(0);
+        self.push_showroom_deck(item);
+    }
+
+    /// Push a showroom entry's deck frame over the current
+    /// stack WITHOUT resetting it, then resolve its pages
+    /// exactly as `open_showroom_deck` does (the item payload's
+    /// pinned rows first, the source index as fallback, the
+    /// offline cache last — one construction, one page-order
+    /// semantics). `open_showroom_deck` is this after a reset
+    /// to the wall; the 「查看我的副本」 jump (S7) is this on
+    /// its own, so the source deck stays underneath and back
+    /// returns to it in one step.
+    fn push_showroom_deck(&mut self, item: &Value) {
+        self.note_recent("showroom", &s(item, "id"), &s(item, "title"), "");
         self.showroom.stack.push(SrFrame::Deck(DeckState {
             item: item.clone(),
             pages: Vec::new(),
@@ -19309,14 +21161,11 @@ impl App {
                                 )
                                 .on_hover_text(hover);
                             if response.double_clicked()
-                                && s(&e, "item_kind") == "showroom"
-                                && (app.org_online() || app.sr_bundle_cached(&item_id))
+                                && app.share_ref_openable(e, &item_id)
                             {
-                                app.open_deck_for_ref(
-                                    "showroom",
-                                    &item_id,
-                                    &s(&e, "title"),
-                                );
+                                let kind = s(&e, "item_kind");
+                                let title = s(&e, "title");
+                                app.open_shared_ref(&kind, &item_id, &title);
                             } else if response.clicked() {
                                 // The shared selection
                                 // model over this group's
@@ -19698,10 +21547,18 @@ impl App {
                 });
                 if !offline {
                     ui.horizontal_wrapped(|ui| {
-                        if item["item_kind"] == "showroom"
+                        let kind = s(item, "item_kind");
+                        if (kind == "showroom"
+                            || ((kind == "unit" || kind == "index") && app.org_online()))
                             && ui.small_button("打开详情").clicked()
                         {
-                            app.open_deck_for_ref("showroom", &id, &title);
+                            app.open_shared_ref(&kind, &id, &title);
+                        }
+                        if item["item_kind"] == "product"
+                            && app.org_online()
+                            && ui.small_button("打开详情").clicked()
+                        {
+                            app.open_shared_product(&id);
                         }
                         if !saved
                             && app.org_online()
@@ -19719,11 +21576,14 @@ impl App {
             ui.scope_id().with(("share", s(item, "id"))),
             egui::Sense::click(),
         );
-        if response.double_clicked()
-            && item["item_kind"] == "showroom"
-            && (self.org_online() || self.sr_bundle_cached(&id))
+        if response.double_clicked() && self.share_ref_openable(item, &id) {
+            let kind = s(item, "item_kind");
+            self.open_shared_ref(&kind, &id, &title);
+        } else if response.double_clicked()
+            && item["item_kind"] == "product"
+            && self.org_online()
         {
-            self.open_deck_for_ref("showroom", &id, &title);
+            self.open_shared_product(&id);
         } else if response.clicked() {
             // The shared selection model: this card had no
             // click selection at all — a plain click now
@@ -20025,8 +21885,8 @@ impl App {
     fn all_wall_items(&self) -> Vec<Value> {
         let filter = self.showroom.all_filter;
         let query = self.showroom.all_search.trim().to_lowercase();
-        self.all_zone_entries()
-            .into_iter()
+        self.all_zone_entries_cached()
+            .iter()
             .filter(|e| match filter {
                 1 => s(e, "_zone") == "plaza",
                 2 => s(e, "_zone") == "library",
@@ -20035,6 +21895,7 @@ impl App {
                 _ => true,
             })
             .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
+            .cloned()
             .collect()
     }
 
@@ -21291,11 +23152,14 @@ impl App {
                     DeckView::Thumbnails => {}
                 }
             } else if let Some(copy) = deck.jump_to.take() {
-                // N4 「查看我的副本」: the saved reorder copy's
-                // deck replaces this frame — open_showroom_deck
-                // resets the stack to the wall and pushes the
-                // copy's deck in this frame's place.
-                self.open_showroom_deck(&copy);
+                // N4 「查看我的副本」 (S7, user ruling
+                // 2026-11-30): the saved reorder copy's deck is
+                // PUSHED over this frame, not swapped in — this
+                // frame goes back first with its state intact,
+                // and back / Esc pops the copy's deck to land
+                // here again in one step.
+                self.showroom.stack.replace_top(SrFrame::Deck(deck));
+                self.push_showroom_deck(&copy);
             } else if deck.closed && deck_reorder_changed(&deck) {
                 // S6: this pop asks first too — no page sets the
                 // closed flag today (drill-align D7), but the
@@ -21313,16 +23177,106 @@ impl App {
         }
     }
 
-    /// Re-read the four zones' entry lists through their
-    /// existing refresh slices (user ruling 2026-11-30: the
-    /// 全部 zone adds no data layer of its own — entering it
-    /// re-runs the loads each zone already owns).
-    fn refresh_all_zone_sources(&mut self) {
-        self.refresh_local();
-        self.reread_showroom_live();
-        self.reread_library();
-        self.reread_inbox();
-        self.reread_group_spaces();
+    /// The 全部 wall's merged entries, through the
+    /// shared cache (`all_zone_cache`): while the four
+    /// source lists stand, every caller — the sidebar
+    /// counts, the wall list, the selection order, the
+    /// deck-bar delete resolution — reads the one merge
+    /// computed by `compute_all_zone_entries`; any source
+    /// change (a refresh replacing a list, an in-place
+    /// edit) changes the fingerprint and the next read
+    /// recomputes. This owned-Vec form serves the
+    /// on-demand callers; the per-frame callers read the
+    /// cache through `all_zone_entries_cached` directly,
+    /// without cloning the list.
+    fn all_zone_entries(&self) -> Vec<Value> {
+        self.all_zone_entries_cached().as_ref().clone()
+    }
+
+    /// The cached merge itself, shared by Rc: see
+    /// `all_zone_entries`.
+    fn all_zone_entries_cached(&self) -> std::rc::Rc<Vec<Value>> {
+        let fingerprint = self.all_zone_sources_fingerprint();
+        if let Some((cached_fingerprint, entries)) = &*self.all_zone_cache.borrow() {
+            if *cached_fingerprint == fingerprint {
+                return entries.clone();
+            }
+        }
+        let entries = std::rc::Rc::new(self.compute_all_zone_entries());
+        *self.all_zone_cache.borrow_mut() = Some((fingerprint, entries.clone()));
+        entries
+    }
+
+    /// Content fingerprint of the four 全部 source
+    /// lists: a structural FNV-1a walk over every record
+    /// (the group spaces' nested items included), so any
+    /// change to any source changes the fingerprint. The
+    /// walk allocates nothing apart from number
+    /// formatting and is far cheaper than the merge it
+    /// guards (four lists cloned, stamped, deduped and
+    /// sorted).
+    fn all_zone_sources_fingerprint(&self) -> u64 {
+        fn byte(hash: &mut u64, b: u8) {
+            *hash ^= u64::from(b);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        fn bytes(hash: &mut u64, bs: &[u8]) {
+            for &b in bs {
+                byte(hash, b);
+            }
+        }
+        fn num(hash: &mut u64, n: u64) {
+            bytes(hash, &n.to_le_bytes());
+        }
+        fn value(hash: &mut u64, v: &Value) {
+            match v {
+                Value::Null => byte(hash, 0),
+                Value::Bool(b) => {
+                    byte(hash, 1);
+                    byte(hash, u8::from(*b));
+                }
+                Value::Number(n) => {
+                    byte(hash, 2);
+                    bytes(hash, n.to_string().as_bytes());
+                    byte(hash, 0xff);
+                }
+                Value::String(t) => {
+                    byte(hash, 3);
+                    num(hash, t.len() as u64);
+                    bytes(hash, t.as_bytes());
+                }
+                Value::Array(items) => {
+                    byte(hash, 4);
+                    num(hash, items.len() as u64);
+                    for item in items {
+                        value(hash, item);
+                    }
+                }
+                Value::Object(map) => {
+                    byte(hash, 5);
+                    num(hash, map.len() as u64);
+                    for (k, item) in map {
+                        num(hash, k.len() as u64);
+                        bytes(hash, k.as_bytes());
+                        value(hash, item);
+                    }
+                }
+            }
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for list in [
+            &self.local_showroom,
+            &self.group_spaces,
+            &self.inbox,
+            &self.showroom_live,
+        ] {
+            num(&mut hash, list.len() as u64);
+            for item in list {
+                value(&mut hash, item);
+            }
+            num(&mut hash, 0x9e37_79b9_7f4a_7c15);
+        }
+        hash
     }
 
     /// The 全部 wall's merged entries (user ruling
@@ -21342,7 +23296,7 @@ impl App {
     /// represented by the owning records), and its 缓存 /
     /// 组装 are a local cache list and assembly records,
     /// not showroom entries.
-    fn all_zone_entries(&self) -> Vec<Value> {
+    fn compute_all_zone_entries(&self) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<Value> = Vec::new();
         let mut push = |item: &Value, id: String, zone: &str, label: &str| {
@@ -21392,10 +23346,10 @@ impl App {
     /// after the wall's dedupe: [全部, 公共, 我的, 分享,
     /// 群组].
     fn all_zone_counts(&self) -> [usize; 5] {
-        let entries = self.all_zone_entries();
+        let entries = self.all_zone_entries_cached();
         let mut counts = [0usize; 5];
         counts[0] = entries.len();
-        for e in &entries {
+        for e in entries.iter() {
             match s(e, "_zone").as_str() {
                 "plaza" => counts[1] += 1,
                 "library" => counts[2] += 1,
@@ -22124,6 +24078,12 @@ impl App {
                 .get(&info.pending_id)
                 .map(|p| p.stem.clone())
                 .unwrap_or_default();
+            let done_units: Vec<String> = self
+                .lazy_unit_page
+                .iter()
+                .filter(|(_, (p, _))| p == &info.pending_id)
+                .map(|(u, _)| u.clone())
+                .collect();
             self.lazy_pendings.remove(&info.pending_id);
             self.lazy_unit_page
                 .retain(|_, (p, _)| p != &info.pending_id);
@@ -22134,6 +24094,9 @@ impl App {
             self.mark(Change::LocalWork);
             self.mark(Change::IndexMeta);
             self.flush_dirty_now();
+            // Phase-3 suspected-duplicate hint for the pages
+            // this deck just brought in (design §6).
+            self.check_suspected_after_import(&done_units);
             return;
         }
         if info.failed {
@@ -24233,6 +26196,58 @@ impl App {
                     w.multi.clear();
                 }
                 w.selected = Some(uid.clone());
+            }
+        }
+        // Page-merge entry (fingerprint dedup phase 2,
+        // design §5.5): the wall card's context menu carries
+        // it — the bottom bar's action set is a settled
+        // ruling and stays untouched. The item exists only
+        // when the effective selection is exactly two
+        // single-page, entity-backed units with this card
+        // among them; anything else is not a mergeable pair,
+        // so no menu shows at all.
+        if !unsplit && !import_locked && self.pick.is_none() {
+            let effective: Vec<String> = if !w.multi.is_empty() {
+                w.multi.clone()
+            } else if let Some(sel) = &w.selected {
+                vec![sel.clone()]
+            } else {
+                Vec::new()
+            };
+            if effective.len() == 2 && effective.iter().any(|id| id == &uid) {
+                let page_of = |unit_id: &str| -> Option<String> {
+                    let it = self
+                        .units
+                        .iter()
+                        .find(|it| s(it.get("unit")?, "id") == unit_id)?;
+                    let latest = it
+                        .get("renditions")
+                        .and_then(|r| r.get(0))
+                        .and_then(|r| r.get("latest"))?;
+                    if i(latest, "page_count") != 1 {
+                        return None;
+                    }
+                    let pid = latest
+                        .get("pages")
+                        .and_then(|p| p.get(0))
+                        .map(|p| s(p, "id"))
+                        .unwrap_or_default();
+                    if pid.is_empty() {
+                        None
+                    } else {
+                        Some(pid)
+                    }
+                };
+                if let (Some(pa), Some(pb)) = (page_of(&effective[0]), page_of(&effective[1])) {
+                    if pa != pb {
+                        click.context_menu(|ui| {
+                            if ui.button("将所选两页合并为同一页").clicked() {
+                                self.open_page_merge(&pa, &pb);
+                                ui.close();
+                            }
+                        });
+                    }
+                }
             }
         }
     }
@@ -26416,7 +28431,13 @@ impl App {
                 ConfirmAction::PurgeTrash(id) => self.trash_purge(&id),
                 ConfirmAction::PurgeTrashMany(ids) => {
                     let mut ok = 0usize;
+                    let mut org_blocked = 0usize;
                     for id in &ids {
+                        // Same org-row gate as the batch restore.
+                        if self.trash_row_is_org(id) && !self.org_online() {
+                            org_blocked += 1;
+                            continue;
+                        }
                         if self
                             .call_work("POST", &format!("/v1/trash/{id}/purge"), Some(json!({})))
                             .is_ok()
@@ -26425,6 +28446,10 @@ impl App {
                         }
                     }
                     self.msg = format!("{} {} {}", tr("已彻底删除"), ok, tr("项"));
+                    if org_blocked > 0 {
+                        self.msg +=
+                            &format!("；{org_blocked} 项组织内容需要连接服务器后才能彻底删除");
+                    }
                     if let TrashFrame::List(ls) = self.trash.stack.top_mut() {
                         ls.selected.clear();
                     }
@@ -26461,14 +28486,39 @@ impl App {
                     };
                     match self.call_work("POST", "/v1/trash/purge-all", Some(json!({}))) {
                         Ok(_) => {
+                            // Offline, an org row cannot be purged
+                            // at all: count it as kept (it needs a
+                            // connection) instead of burning one
+                            // connect timeout per row on REST calls
+                            // whose errors were swallowed while the
+                            // bin claimed to be empty (user ruling
+                            // 2026-11-30). The rows stay on the
+                            // server and re-merge on the next load;
+                            // the message says exactly that.
+                            let mut org_kept = 0usize;
                             for id in &org_ids {
-                                let _ = self.call(
-                                    "POST",
-                                    &format!("/v1/trash/{id}/purge"),
-                                    Some(json!({})),
-                                );
+                                if !self.org_online() {
+                                    org_kept += 1;
+                                    continue;
+                                }
+                                if self
+                                    .call(
+                                        "POST",
+                                        &format!("/v1/trash/{id}/purge"),
+                                        Some(json!({})),
+                                    )
+                                    .is_err()
+                                {
+                                    org_kept += 1;
+                                }
                             }
-                            self.msg = "已清空回收站".into();
+                            self.msg = if org_kept > 0 {
+                                format!(
+                                    "本地回收站已清空；{org_kept} 项组织内容需要连接服务器后才能彻底删除，仍保留在回收站中"
+                                )
+                            } else {
+                                "已清空回收站".into()
+                            };
                             self.trash.stack = NavStack::new(TrashFrame::List(TrashListState {
                                 filter: 0,
                                 selected: Default::default(),
@@ -27771,6 +29821,15 @@ impl App {
             self.msg = "当前直接使用服务器目录，无需同步".into();
             return;
         }
+        if self.conns.is_empty() {
+            // The sync button rides the local folder-tree
+            // headers; with no server configured the honest
+            // answer is one plain sentence, not a raw transport
+            // error from probing the seed address (local-first
+            // presentation, 2026-11-30).
+            self.msg = "尚未添加服务器，无法同步服务器目录".into();
+            return;
+        }
         match self.call("GET", "/v1/folders", None) {
             Ok(v) => {
                 self.folder_sync_list = v
@@ -28137,6 +30196,331 @@ impl App {
                     .retain(|_, (pid, _)| pid != &p.pending_id);
                 self.msg = "已取消导入（页面已在库中，未做任何改动）".into();
             }
+        }
+    }
+
+    /// Open the page-merge confirmation for two page
+    /// entities (fingerprint dedup phase 2, design §5.5):
+    /// fetch the store's preview — both sides' labels and
+    /// reference counts, the recommended winner, the
+    /// live-pin verdict — and show the dialog. A refusal
+    /// (the two ids already resolve to one page) lands as a
+    /// plain message: that is the answer when the pair was
+    /// merged moments ago.
+    fn open_page_merge(&mut self, a_id: &str, b_id: &str) {
+        match self.call_work(
+            "POST",
+            "/v1/pages/merge-preview",
+            Some(json!({ "a_id": a_id, "b_id": b_id })),
+        ) {
+            Ok(v) => {
+                let a = MergeSideView::from_json(&v.get("a").cloned().unwrap_or(Value::Null));
+                let b = MergeSideView::from_json(&v.get("b").cloned().unwrap_or(Value::Null));
+                self.page_merge = Some(PageMergeDialog {
+                    a,
+                    b,
+                    winner: s(&v, "default_winner"),
+                    pinned_by: v
+                        .get("pinned_by")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string),
+                });
+            }
+            Err(e) => self.msg = format!("无法合并：{e}"),
+        }
+    }
+
+    /// Page-merge confirmation (fingerprint dedup phase 2,
+    /// design §5.5): the two pages side by side — thumbnail,
+    /// title, source containers, first registration,
+    /// reference count — with the surviving page chosen
+    /// between them (the preview's recommendation
+    /// preselected, flippable). The merged-away page stays
+    /// as the winner's historical variant; every reference
+    /// resolves to the winner from then on. A live-showroom
+    /// pin on either page blocks the confirm here with its
+    /// reason, before anything is attempted.
+    fn page_merge_window(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = self.page_merge.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut act: Option<&'static str> = None;
+        let mut flip: Option<String> = None;
+        egui::Window::new("将两页合并为同一页")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(700.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("将两页合并为同一页")
+                            .strong()
+                            .size(19.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if dlg_close_x(ui) {
+                            act = Some("cancel");
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_top(|ui| {
+                    for side in [&d.a, &d.b] {
+                        ui.vertical(|ui| {
+                            ui.set_width(338.0);
+                            self.thumb_ui(ui, &side.thumb_version_id, side.thumb_pos, 338.0);
+                            ui.add_space(6.0);
+                            let title = if side.title.is_empty() {
+                                "（无标题）"
+                            } else {
+                                side.title.as_str()
+                            };
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .strong()
+                                    .size(15.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            let src = if !side.containers.is_empty() {
+                                side.containers.join("、")
+                            } else if !side.unit_name.is_empty() {
+                                side.unit_name.clone()
+                            } else {
+                                "—".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("来源：{src}"))
+                                    .size(13.0)
+                                    .color(palette_color(TEXT_SUB)),
+                            );
+                            let reg = if side.created_ms > 0 {
+                                fmt_time(side.created_ms)
+                            } else {
+                                "—".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "首次登记：{reg} · 被引用 {} 处",
+                                    side.ref_count
+                                ))
+                                .size(13.0)
+                                .color(palette_color(TEXT_SUB)),
+                            );
+                            ui.add_space(6.0);
+                            if d.winner == side.page_id {
+                                chip(
+                                    ui,
+                                    "主页面（合并后保留）",
+                                    palette_color(CHIP_GREEN_FG),
+                                    CHIP_GREEN_BG,
+                                );
+                            } else if btn_default(ui, "以此页为主页面").clicked() {
+                                flip = Some(side.page_id.clone());
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "合并后：所有内容块与索引中的引用都指向主页面；被合并的页面不删除，作为主页面的历史版本保留，可在页面详情里还原为独立页。",
+                    )
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                if let Some(t) = &d.pinned_by {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "该页正被演示《{t}》钉为正式版引用，请先更新该演示或将其下架，再进行合并。"
+                        ))
+                        .size(13.5)
+                        .color(palette_color(DANGER)),
+                    );
+                }
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if d.pinned_by.is_none() && btn_primary(ui, "合并为同一页").clicked() {
+                        act = Some("merge");
+                    }
+                    if btn_weak(ui, "取消").clicked() {
+                        act = Some("cancel");
+                    }
+                });
+            });
+        if !open {
+            act = Some("cancel");
+        }
+        if let Some(w) = flip {
+            if let Some(dlg) = &mut self.page_merge {
+                dlg.winner = w;
+            }
+        }
+        let Some(act) = act else { return };
+        self.page_merge = None;
+        if act == "merge" {
+            let loser = if d.winner == d.a.page_id {
+                d.b.page_id.clone()
+            } else {
+                d.a.page_id.clone()
+            };
+            match self.call_work(
+                "POST",
+                "/v1/pages/merge",
+                Some(json!({ "winner_id": d.winner, "loser_id": loser })),
+            ) {
+                Ok(_) => {
+                    self.push_undo(
+                        "合并页面".into(),
+                        UndoAction::PageMerged {
+                            loser_id: loser,
+                            winner_id: d.winner.clone(),
+                        },
+                    );
+                    self.thumbs.clear();
+                    self.msg = "已合并为同一页".into();
+                    self.changed(Change::Units);
+                }
+                Err(e) => self.msg = format!("合并失败：{e}"),
+            }
+        }
+    }
+
+    /// Phase-3 suspected-duplicate check at an import's
+    /// completion beat (design §6): fetch the store's
+    /// suspected pairs and keep only those involving a page
+    /// this import brought in (matched through the pair
+    /// side's wrapper unit). A non-empty result opens the
+    /// pair list; the check stays silent otherwise and on
+    /// any failure — it is a hint channel, never a blocker.
+    fn check_suspected_after_import(&mut self, unit_ids: &[String]) {
+        if unit_ids.is_empty() || self.suspected_prompt.is_some() {
+            return;
+        }
+        let Ok(v) = self.call_work("GET", "/v1/pages/suspected-pairs", None) else {
+            return;
+        };
+        let mut hits: Vec<(PairPageView, PairPageView)> = Vec::new();
+        if let Some(arr) = v.get("pairs").and_then(|p| p.as_array()) {
+            for pair in arr {
+                let a = PairPageView::from_json(pair.get("a"));
+                let b = PairPageView::from_json(pair.get("b"));
+                let involved = [&a, &b].iter().any(|side| {
+                    side.unit_id
+                        .as_ref()
+                        .is_some_and(|u| unit_ids.iter().any(|x| x == u))
+                });
+                if involved {
+                    hits.push((a, b));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            self.suspected_prompt = Some(hits);
+        }
+    }
+
+    /// Suspected near-duplicate pairs (fingerprint dedup
+    /// phase 3, design §6): shown after an import completes
+    /// when a pair involves a just-imported page. A hint
+    /// only — the two pages stand side by side for a visual
+    /// check, and a pair's 合并 button opens the phase-2
+    /// merge confirmation; nothing here touches data.
+    fn suspected_window(&mut self, ui: &mut egui::Ui) {
+        let Some(pairs) = self.suspected_prompt.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut merge: Option<(String, String)> = None;
+        egui::Window::new("发现疑似重复的页面")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(640.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("发现疑似重复的页面")
+                            .strong()
+                            .size(19.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if dlg_close_x(ui) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "发现 {} 组疑似同一页的不同版本：文字内容相同、版式比例相同，但内容并不完全一致。仅作提示，不会自动合并；确认是同一页时可点「合并」核对。",
+                        pairs.len()
+                    ))
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(8.0);
+                for (a, b) in &pairs {
+                    ui.horizontal_top(|ui| {
+                        for side in [a, b] {
+                            ui.vertical(|ui| {
+                                ui.set_width(240.0);
+                                self.thumb_ui(
+                                    ui,
+                                    &side.thumb_version_id,
+                                    side.thumb_pos,
+                                    240.0,
+                                );
+                                ui.add_space(4.0);
+                                let title = if side.title.is_empty() {
+                                    "（无标题）"
+                                } else {
+                                    side.title.as_str()
+                                };
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .size(13.0)
+                                        .color(palette_color(TEXT_MAIN)),
+                                );
+                            });
+                            ui.add_space(8.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.add_space(30.0);
+                            if btn_primary(ui, "合并").clicked() {
+                                merge = Some((a.page_id.clone(), b.page_id.clone()));
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if btn_weak(ui, "关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open {
+            close = true;
+        }
+        if close {
+            self.suspected_prompt = None;
+        }
+        if let Some((a, b)) = merge {
+            self.suspected_prompt = None;
+            self.open_page_merge(&a, &b);
         }
     }
 
@@ -29849,6 +32233,8 @@ impl App {
                                                         note_mine: false,
                                                         my_note: None,
                                                         my_note_key: None,
+                                                        variants: None,
+                                                        variants_for: None,
                                                     },
                                                 ));
                                             }
@@ -30111,6 +32497,8 @@ impl App {
                                                         note_mine: false,
                                                         my_note: None,
                                                         my_note_key: None,
+                                                        variants: None,
+                                                        variants_for: None,
                                                     },
                                                 ));
                                             } else if thumb_resp.clicked() {

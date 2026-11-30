@@ -54,11 +54,18 @@ pub(super) fn can_enable_auto_cache(policy: &Value) -> bool {
 /// 企业功能注册表（客户端侧，与服务器注册表同键）：渲染「企业订阅」页的
 /// 功能开关列表，一行一个开关；后续新增企业功能只需在此加一行。
 /// 元组 = (功能键, 显示名, 说明)。
-pub(super) const ENT_FEATURE_ROWS: &[(&str, &str, &str)] = &[(
-    "migration",
-    "本地迁移",
-    "允许本组织成员把一台电脑上的启幕本地库经本服务器中继迁移到另一台电脑",
-)];
+pub(super) const ENT_FEATURE_ROWS: &[(&str, &str, &str)] = &[
+    (
+        "migration",
+        "本地迁移",
+        "允许本组织成员把一台电脑上的启幕本地库经本服务器中继迁移到另一台电脑",
+    ),
+    (
+        "products",
+        "产品下发",
+        "允许服务器管理员把产品资料下发同步到组织成员的启幕（产品页「服务器下发」）；未开启时产品仅本地保存与分享",
+    ),
+];
 
 /// 企业订阅是否已开通。`status` 是 GET /v1/enterprise/status 的缓存，
 /// 其中 features 已是服务器算好的生效值；缺失键一律 false（fail-closed）。
@@ -3172,26 +3179,140 @@ impl App {
                     .color(palette_color(TEXT_MAIN)),
                 );
             } else {
-                badge(ui, tr("功能可用"), BadgeTone::Ok);
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(tr(
-                        "企业订阅与服务器功能开关均已开启。迁移传输（生成链接 / 输入链接接收）将在下一期开放。",
-                    ))
-                    .size(12.5)
-                    .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if btn_primary(ui, tr("发起迁移（生成链接）")).clicked() {
-                        self.say("本地迁移传输将在下一期开放");
-                    }
-                    if ui.button(tr("接收迁移（输入链接）")).clicked() {
-                        self.say("本地迁移传输将在下一期开放");
-                    }
-                });
+                self.mig_panel(ui);
             }
         });
+    }
+
+    /// The live migration panel (enterprise phase 2): idle
+    /// entries, a running transfer's link / progress, the
+    /// receive confirmation (design §6 — backup-then-overwrite,
+    /// never a merge), and the terminal note. All run state
+    /// lives in SettingsState and is fed by App::mig_poll; the
+    /// transfer itself runs on the mig_* workers in main.rs.
+    fn mig_panel(&mut self, ui: &mut egui::Ui) {
+        badge(ui, tr("功能可用"), BadgeTone::Ok);
+        ui.add_space(8.0);
+        // Receive confirmation: a manifest is waiting and the
+        // local library is not empty. Nothing has been written
+        // anywhere yet; proceeding backs the current library up
+        // first and aborts untouched if the backup fails.
+        if let Some(manifest) = self.settings.mig_offer.clone() {
+            let total = manifest
+                .get("total_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let nblobs = manifest
+                .get("blobs")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let (u, f, i) = self.settings.mig_offer_local.unwrap_or((0, 0, 0));
+            ui.label(
+                egui::RichText::new(format!(
+                    "源机将迁入 {nblobs} 项内容（共 {}）。本机现有本地库（{u} 个内容块 / {f} 个文件夹 / {i} 个索引）将被整体替换——迁移不做合并。开始前会先把本机库完整备份，备份失败则自动中止、现行库不受影响。",
+                    mig_fmt_bytes(total)
+                ))
+                .size(12.5)
+                .color(palette_color(TEXT_MAIN)),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if btn_primary(ui, tr("先备份再接收")).clicked() {
+                    self.mig_decide(true);
+                }
+                if ui.button(tr("取消")).clicked() {
+                    self.mig_decide(false);
+                }
+            });
+            return;
+        }
+        if self.settings.mig_running {
+            if !self.settings.mig_phase.is_empty() {
+                ui.label(
+                    egui::RichText::new(self.settings.mig_phase.clone())
+                        .size(12.5)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(6.0);
+            }
+            if self.settings.mig_is_source && !self.settings.mig_link_out.is_empty() {
+                let mut link = self.settings.mig_link_out.clone();
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut link)
+                            .desired_width(520.0)
+                            .interactive(false),
+                    );
+                    if ui.button(tr("复制链接")).clicked() {
+                        ui.ctx()
+                            .copy_text(self.settings.mig_link_out.clone());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(tr(
+                        "链接 30 分钟内有效、只能使用一次；接收端必须登录与源机相同的账号。",
+                    ))
+                    .size(12.5)
+                    .color(palette_color(TEXT_MUTED)),
+                );
+                ui.add_space(6.0);
+            }
+            if let Some((done, total)) = self.settings.mig_progress {
+                if total > 0 {
+                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(frac).show_percentage());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "已传输 {} / {}",
+                            mig_fmt_bytes(done),
+                            mig_fmt_bytes(total)
+                        ))
+                        .size(12.5)
+                        .color(palette_color(TEXT_MUTED)),
+                    );
+                    ui.add_space(6.0);
+                }
+            }
+            if ui.button(tr("取消迁移")).clicked() {
+                self.mig_cancel();
+            }
+            return;
+        }
+        if !self.settings.mig_note.is_empty() {
+            ui.label(
+                egui::RichText::new(self.settings.mig_note.clone())
+                    .size(12.5)
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            ui.add_space(8.0);
+            if ui.button(tr("关闭")).clicked() {
+                self.mig_reset();
+            }
+            ui.add_space(10.0);
+        }
+        if btn_primary(ui, tr("发起迁移（生成链接）")).clicked() {
+            self.mig_start_source();
+        }
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(tr(
+                "接收迁移：把另一台电脑生成的链接粘贴到下面（需与对方登录同一账号）：",
+            ))
+            .size(12.5)
+            .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.settings.mig_link_in)
+                .desired_width(520.0)
+                .hint_text("qimu-migration://…"),
+        );
+        ui.add_space(6.0);
+        if ui.button(tr("接收迁移（输入链接）")).clicked() {
+            self.mig_start_target();
+        }
     }
 }
 

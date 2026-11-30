@@ -46,6 +46,10 @@ struct AppState {
     /// channel (not a Notify) so a flip can never be lost between
     /// the endpoint and the waiter.
     shutdown: tokio::sync::watch::Sender<bool>,
+    /// Enterprise local-migration relay (phase 2): session
+    /// registry + rendezvous windows, all in memory by design —
+    /// payload bytes are never written to disk on the server.
+    migration: MigHub,
 }
 
 type St = Arc<AppState>;
@@ -232,11 +236,19 @@ fn version_read_allowed(
     auth_res: &Result<UserRec, (StatusCode, Json<Value>)>,
     version_id: &str,
     group_id: &str,
+    unit_id: &str,
 ) -> Result<bool, (StatusCode, Json<Value>)> {
     match auth_res {
         Ok(user) => {
             let store = st.store.lock().unwrap();
-            store.can_see_group(user, group_id).map_err(bad)
+            // The owning unit's group gate, or a live share of
+            // the unit reaching this user — the share is the
+            // access grant (share extension, user ruling
+            // 2026-11-30), exactly as in `Store::unit_access`.
+            Ok(store.can_see_group(user, group_id).map_err(bad)?
+                || store
+                    .share_reaches_user(user, "unit", unit_id)
+                    .map_err(bad)?)
         }
         Err(_) => {
             if !has_guest_session(st, headers) {
@@ -1687,7 +1699,7 @@ async fn put_submission_settings(
 /// server-side truth for enterprise feature keys: PUT validation
 /// and the status signal both follow it, so a new enterprise
 /// feature starts by adding one row here.
-const ENT_FEATURES: &[(&str, &str)] = &[("migration", "本地迁移")];
+const ENT_FEATURES: &[(&str, &str)] = &[("migration", "本地迁移"), ("products", "产品下发")];
 
 fn enterprise_gates(store: &Store) -> (bool, serde_json::Map<String, Value>) {
     let subscribed = store
@@ -1806,6 +1818,610 @@ async fn get_enterprise_status(
         "subscribed": subscribed,
         "features": Value::Object(effective),
     })))
+}
+
+/// ----------------------------------------------------------------
+/// Enterprise local migration, phase 2: the relay itself (design
+/// §4). The server is a pure in-memory rendezvous — the session
+/// registry and a two-chunk window per session live in AppState,
+/// payload bytes are never written to disk, and a server restart
+/// simply ends every in-flight migration (both sides then re-run
+/// with the want-diff skipping what already landed). Every
+/// endpoint re-checks, per request: a named session (`auth`), the
+/// two enterprise gates, session participation, and expiry. The
+/// store lock is only ever taken briefly for the gate read —
+/// never on the payload path.
+/// ----------------------------------------------------------------
+
+/// Pre-connect link lifetime (design D3): the secret may connect
+/// once, within 30 minutes of the link being made.
+const MIG_LINK_TTL_MS: i64 = 30 * 60 * 1000;
+/// Post-connect transfer grace (design D3): two hours, held open
+/// by heartbeats; past it the session expires for both sides.
+const MIG_TRANSFER_TTL_MS: i64 = 2 * 60 * 60 * 1000;
+/// A side counts as online while its last heartbeat is fresher
+/// than this (design §4.4: 20 s heartbeat, 60 s lost threshold).
+const MIG_PEER_LOST_MS: i64 = 60 * 1000;
+/// Rendezvous window (design §4.5): at most this many delivered-
+/// but-not-yet-acked chunks sit in server memory per session —
+/// the bound is also the backpressure: the source's PUT waits
+/// while the window is full.
+const MIG_WINDOW: usize = 2;
+/// Chunk payload cap (design §4.5: 4 MiB of raw bytes per chunk).
+const MIG_CHUNK_MAX: usize = 4 * 1024 * 1024;
+/// Wrong-secret tolerance before a session is voided (§7).
+const MIG_SECRET_FAIL_MAX: u32 = 5;
+/// Terminal sessions stay readable this long so both sides can
+/// learn the outcome; then they are swept lazily.
+const MIG_TOMBSTONE_MS: i64 = 10 * 60 * 1000;
+
+struct MigRt {
+    /// Only the SHA-256 of the link secret is ever held (§4.2).
+    secret_hash: String,
+    source_id: String,
+    source_name: String,
+    target_id: Option<String>,
+    target_name: Option<String>,
+    /// offered → connected → transferring → done | cancelled |
+    /// failed | expired (the last four are terminal).
+    state: String,
+    created_ms: i64,
+    /// Connect-by deadline (created + MIG_LINK_TTL_MS).
+    expires_ms: i64,
+    /// Transfer deadline (connect + MIG_TRANSFER_TTL_MS); 0
+    /// until connected.
+    deadline_ms: i64,
+    s_seen_ms: i64,
+    t_seen_ms: i64,
+    secret_fails: u32,
+    manifest: Option<Value>,
+    want: Option<Vec<String>>,
+    want_total_bytes: u64,
+    acked_bytes: u64,
+    acked_chunks: u64,
+    put_chunks: std::collections::HashSet<u64>,
+    finished_ms: i64,
+    /// The rendezvous window: seq → bytes, at most MIG_WINDOW.
+    chunks: HashMap<u64, Vec<u8>>,
+}
+
+struct MigHub {
+    sessions: Mutex<HashMap<String, MigRt>>,
+    /// One shared wakeup for all chunk waiters; a spurious wake
+    /// just re-checks state, which is cheap at LAN scale.
+    notify: tokio::sync::Notify,
+}
+
+fn mig_terminal(rt: &MigRt) -> bool {
+    rt.finished_ms > 0
+}
+
+/// Lazy expiry (design §4.2/§4.4): an offered session past its
+/// link TTL, or a live session past its transfer deadline, flips
+/// to expired the next time anyone touches it.
+fn mig_touch(rt: &mut MigRt, now: i64) {
+    if mig_terminal(rt) {
+        return;
+    }
+    let expired = match rt.state.as_str() {
+        "offered" => now > rt.expires_ms,
+        "connected" | "transferring" => rt.deadline_ms > 0 && now > rt.deadline_ms,
+        _ => false,
+    };
+    if expired {
+        rt.state = "expired".to_string();
+        rt.finished_ms = now;
+        rt.chunks.clear();
+    }
+}
+
+/// The two enterprise gates, re-read from settings on every
+/// migration request (§2.3/§4.5): an admin closing either gate
+/// mid-transfer cuts the session at the very next call.
+fn mig_gate(st: &St) -> Result<(), (StatusCode, Json<Value>)> {
+    let store = st.store.lock().unwrap();
+    let (_subscribed, effective) = enterprise_effective(&store);
+    let on = effective
+        .get("migration")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if on {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "服务器未开启本地迁移功能（需企业订阅与「本地迁移」开关同时开启）",
+        ))
+    }
+}
+
+/// Participation check: Ok(true) for the source, Ok(false) for
+/// the target. Non-participants get a plain 404 — the registry
+/// does not confirm a session exists to anyone else.
+fn mig_require(rt: &MigRt, user_id: &str) -> Result<bool, (StatusCode, Json<Value>)> {
+    if rt.source_id == user_id {
+        return Ok(true);
+    }
+    if rt.target_id.as_deref() == Some(user_id) {
+        return Ok(false);
+    }
+    Err(not_found())
+}
+
+fn mig_total_chunks(rt: &MigRt) -> u64 {
+    let (Some(manifest), Some(want)) = (&rt.manifest, &rt.want) else {
+        return 0;
+    };
+    let Some(blobs) = manifest.get("blobs").and_then(|b| b.as_array()) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for hash in want {
+        if let Some(b) = blobs
+            .iter()
+            .find(|b| b.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str()))
+        {
+            total += b.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0);
+        }
+    }
+    total
+}
+
+/// The status payload both participants poll (design §4.3/§4.4):
+/// state, peer liveness, the manifest and want list, and ack
+/// progress — everything the two panels render from.
+fn mig_view(rt: &MigRt, id: &str, user_id: &str, now: i64) -> Value {
+    let is_source = rt.source_id == user_id;
+    let (peer_seen, peer_name) = if is_source {
+        (rt.t_seen_ms, rt.target_name.clone().unwrap_or_default())
+    } else {
+        (rt.s_seen_ms, rt.source_name.clone())
+    };
+    json!({
+        "session_id": id,
+        "state": rt.state,
+        "role": if is_source { "source" } else { "target" },
+        "peer_online": peer_seen > 0 && now - peer_seen <= MIG_PEER_LOST_MS,
+        "peer_name": peer_name,
+        "expires_ms": rt.expires_ms,
+        "deadline_ms": rt.deadline_ms,
+        "manifest": rt.manifest.clone(),
+        "want": rt.want.clone(),
+        "want_total_bytes": rt.want_total_bytes,
+        "acked_bytes": rt.acked_bytes,
+        "acked_chunks": rt.acked_chunks,
+        "put_chunks": rt.put_chunks.len(),
+        "total_chunks": mig_total_chunks(rt),
+    })
+}
+
+async fn mig_create_session(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    for rt in sessions.values_mut() {
+        mig_touch(rt, now);
+    }
+    sessions.retain(|_, rt| !(mig_terminal(rt) && now - rt.finished_ms > MIG_TOMBSTONE_MS));
+    // One live session per account (design §7 abuse bound).
+    if sessions
+        .values()
+        .any(|rt| rt.source_id == user.id && !mig_terminal(rt))
+    {
+        return Err(bad("已有一个进行中的迁移会话，请先完成或取消它"));
+    }
+    let id = qimu_core::auth::new_id("mig");
+    let secret = qimu_core::auth::new_token();
+    let rt = MigRt {
+        secret_hash: qimu_core::store::sha256_hex(secret.as_bytes()),
+        source_id: user.id.clone(),
+        source_name: user.display_name.clone(),
+        target_id: None,
+        target_name: None,
+        state: "offered".to_string(),
+        created_ms: now,
+        expires_ms: now + MIG_LINK_TTL_MS,
+        deadline_ms: 0,
+        s_seen_ms: now,
+        t_seen_ms: 0,
+        secret_fails: 0,
+        manifest: None,
+        want: None,
+        want_total_bytes: 0,
+        acked_bytes: 0,
+        acked_chunks: 0,
+        put_chunks: std::collections::HashSet::new(),
+        finished_ms: 0,
+        chunks: HashMap::new(),
+    };
+    let expires_ms = rt.expires_ms;
+    sessions.insert(id.clone(), rt);
+    eprintln!(
+        "[qimu-server] migration session {id} offered by {} ({})",
+        user.username, user.id
+    );
+    Ok(Json(json!({
+        "session_id": id,
+        "secret": secret,
+        "expires_ms": expires_ms,
+    })))
+}
+
+#[derive(Deserialize)]
+struct MigConnectReq {
+    secret: String,
+}
+
+async fn mig_connect(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MigConnectReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    let Some(rt) = sessions.get_mut(&id) else {
+        return Err(not_found());
+    };
+    mig_touch(rt, now);
+    if rt.state == "expired" {
+        return Err(bad("迁移链接已过期，请在源机重新生成"));
+    }
+    if rt.state != "offered" {
+        // Idempotent re-connect by the already-bound target (the
+        // secret is single-use for *binding*, not for resuming).
+        if rt.target_id.as_deref() == Some(user.id.as_str()) {
+            return Ok(Json(mig_view(rt, &id, &user.id, now)));
+        }
+        return Err(bad("该迁移链接已被使用"));
+    }
+    // Same-account only (design D2): the link alone never suffices
+    // — the receiver must be signed in as the source's account.
+    // Checked before the secret, so a foreign account learns
+    // nothing about the secret and cannot burn its attempts.
+    if rt.source_id != user.id {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "迁移只能由发起迁移的同一账号接收，请切换到源机使用的账号登录",
+        ));
+    }
+    if qimu_core::store::sha256_hex(req.secret.as_bytes()) != rt.secret_hash {
+        rt.secret_fails += 1;
+        if rt.secret_fails >= MIG_SECRET_FAIL_MAX {
+            rt.state = "failed".to_string();
+            rt.finished_ms = now;
+            rt.chunks.clear();
+            return Err(bad("链接密钥多次错误，会话已作废，请在源机重新生成"));
+        }
+        return Err(bad("链接密钥不正确，请核对链接是否完整"));
+    }
+    rt.target_id = Some(user.id.clone());
+    rt.target_name = Some(user.display_name.clone());
+    rt.state = "connected".to_string();
+    rt.deadline_ms = now + MIG_TRANSFER_TTL_MS;
+    rt.t_seen_ms = now;
+    Ok(Json(mig_view(rt, &id, &user.id, now)))
+}
+
+async fn mig_status(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    let Some(rt) = sessions.get_mut(&id) else {
+        return Err(not_found());
+    };
+    mig_touch(rt, now);
+    mig_require(rt, &user.id)?;
+    Ok(Json(mig_view(rt, &id, &user.id, now)))
+}
+
+async fn mig_heartbeat(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    let Some(rt) = sessions.get_mut(&id) else {
+        return Err(not_found());
+    };
+    mig_touch(rt, now);
+    if mig_require(rt, &user.id)? {
+        rt.s_seen_ms = now;
+    } else {
+        rt.t_seen_ms = now;
+    }
+    Ok(Json(mig_view(rt, &id, &user.id, now)))
+}
+
+#[derive(Deserialize)]
+struct MigManifestReq {
+    manifest: Value,
+}
+
+async fn mig_manifest(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MigManifestReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    let Some(rt) = sessions.get_mut(&id) else {
+        return Err(not_found());
+    };
+    mig_touch(rt, now);
+    if !mig_require(rt, &user.id)? {
+        return Err(forbidden());
+    }
+    if rt.state != "connected" {
+        return Err(bad("当前状态不能提交迁移清单"));
+    }
+    if req.manifest.get("blobs").and_then(|b| b.as_array()).is_none() {
+        return Err(bad("迁移清单格式不正确"));
+    }
+    rt.manifest = Some(req.manifest);
+    rt.s_seen_ms = now;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MigWantReq {
+    hashes: Vec<String>,
+}
+
+async fn mig_want(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MigWantReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    let Some(rt) = sessions.get_mut(&id) else {
+        return Err(not_found());
+    };
+    mig_touch(rt, now);
+    if mig_require(rt, &user.id)? {
+        return Err(forbidden());
+    }
+    if rt.state != "connected" {
+        return Err(bad("当前状态不能提交缺失清单"));
+    }
+    let Some(manifest) = rt.manifest.clone() else {
+        return Err(bad("源机尚未提交迁移清单"));
+    };
+    let blobs = manifest
+        .get("blobs")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut total: u64 = 0;
+    for hash in &req.hashes {
+        let Some(b) = blobs
+            .iter()
+            .find(|b| b.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str()))
+        else {
+            return Err(bad(format!("缺失清单含未知内容：{hash}")));
+        };
+        total += b.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    rt.want = Some(req.hashes);
+    rt.want_total_bytes = total;
+    rt.state = "transferring".to_string();
+    rt.t_seen_ms = now;
+    drop(sessions);
+    st.migration.notify.notify_waiters();
+    Ok(Json(json!({ "ok": true, "want_total_bytes": total })))
+}
+
+async fn mig_put_chunk(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, seq)): Path<(String, u64)>,
+    body: axum::body::Bytes,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    use axum::response::IntoResponse;
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    if body.len() > MIG_CHUNK_MAX {
+        return Err(bad("分片超过 4 MiB 上限"));
+    }
+    let want_sha = headers
+        .get("x-chunk-sha256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if want_sha.is_empty() || qimu_core::store::sha256_hex(&body) != want_sha {
+        return Err(bad("分片校验和不匹配"));
+    }
+    // Rendezvous: the PUT completes once the chunk sits in the
+    // window; while the window is full it waits (backpressure),
+    // bounded so a stalled receiver surfaces as a retryable 503
+    // instead of a hung request.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
+    loop {
+        let notified = st.migration.notify.notified();
+        tokio::pin!(notified);
+        {
+            let now = qimu_core::auth::now_ms();
+            let mut sessions = st.migration.sessions.lock().unwrap();
+            let Some(rt) = sessions.get_mut(&id) else {
+                return Err(not_found());
+            };
+            mig_touch(rt, now);
+            if !mig_require(rt, &user.id)? {
+                return Err(forbidden());
+            }
+            if rt.state != "transferring" {
+                return Err(bad("会话不在传输状态"));
+            }
+            rt.s_seen_ms = now;
+            if rt.chunks.contains_key(&seq) || rt.put_chunks.contains(&seq) {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            if rt.chunks.len() < MIG_WINDOW {
+                rt.chunks.insert(seq, body.to_vec());
+                rt.put_chunks.insert(seq);
+                drop(sessions);
+                st.migration.notify.notify_waiters();
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "中继窗口忙，请重试该分片",
+            ));
+        }
+        if !notified.as_mut().enable() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notified).await;
+        }
+    }
+}
+
+async fn mig_get_chunk(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, seq)): Path<(String, u64)>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    use axum::response::IntoResponse;
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    // Long poll: hold the request until the chunk lands in the
+    // window, the session ends, or the poll budget runs out (204
+    // — the receiver simply polls again).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let notified = st.migration.notify.notified();
+        tokio::pin!(notified);
+        {
+            let now = qimu_core::auth::now_ms();
+            let mut sessions = st.migration.sessions.lock().unwrap();
+            let Some(rt) = sessions.get_mut(&id) else {
+                return Err(not_found());
+            };
+            mig_touch(rt, now);
+            if mig_require(rt, &user.id)? {
+                return Err(forbidden());
+            }
+            if rt.state != "transferring" {
+                return Err(bad("会话不在传输状态"));
+            }
+            rt.t_seen_ms = now;
+            if let Some(bytes) = rt.chunks.get(&seq) {
+                let bytes = bytes.clone();
+                let sha = qimu_core::store::sha256_hex(&bytes);
+                return Ok((
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            "application/octet-stream".to_string(),
+                        ),
+                        (
+                            axum::http::HeaderName::from_static("x-chunk-sha256"),
+                            sha,
+                        ),
+                    ],
+                    bytes,
+                )
+                    .into_response());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        if !notified.as_mut().enable() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notified).await;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MigAckReq {
+    seq: u64,
+}
+
+async fn mig_ack(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MigAckReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    let Some(rt) = sessions.get_mut(&id) else {
+        return Err(not_found());
+    };
+    mig_touch(rt, now);
+    if mig_require(rt, &user.id)? {
+        return Err(forbidden());
+    }
+    // Idempotent: acking an unknown seq is a no-op, so a retried
+    // ack after a dropped response cannot double-count.
+    if let Some(bytes) = rt.chunks.remove(&req.seq) {
+        rt.acked_bytes += bytes.len() as u64;
+        rt.acked_chunks += 1;
+    }
+    rt.t_seen_ms = now;
+    let acked_bytes = rt.acked_bytes;
+    drop(sessions);
+    st.migration.notify.notify_waiters();
+    Ok(Json(json!({ "ok": true, "acked_bytes": acked_bytes })))
+}
+
+#[derive(Deserialize)]
+struct MigFinishReq {
+    outcome: String,
+}
+
+async fn mig_finish(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MigFinishReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    mig_gate(&st)?;
+    let now = qimu_core::auth::now_ms();
+    let mut sessions = st.migration.sessions.lock().unwrap();
+    let Some(rt) = sessions.get_mut(&id) else {
+        return Err(not_found());
+    };
+    mig_touch(rt, now);
+    mig_require(rt, &user.id)?;
+    if !mig_terminal(rt) {
+        rt.state = match req.outcome.as_str() {
+            "done" => "done".to_string(),
+            "cancelled" => "cancelled".to_string(),
+            _ => "failed".to_string(),
+        };
+        rt.finished_ms = now;
+        rt.chunks.clear();
+        eprintln!(
+            "[qimu-server] migration session {id} finished: {} (acked {} bytes)",
+            rt.state, rt.acked_bytes
+        );
+    }
+    drop(sessions);
+    st.migration.notify.notify_waiters();
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn get_admin_backup(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
@@ -2043,6 +2659,134 @@ async fn merge_unit_page(
         .merge_unit_page_into(&id, &req.source_id, &user.display_name)
         .map_err(bad)?;
     Ok(Json(json!({ "version": ver })))
+}
+
+#[derive(Deserialize)]
+struct PageMergePreviewReq {
+    a_id: String,
+    b_id: String,
+}
+
+#[derive(Deserialize)]
+struct PageMergeReq {
+    winner_id: String,
+    loser_id: String,
+}
+
+#[derive(Deserialize)]
+struct PageUnmergeReq {
+    loser_id: String,
+}
+
+/// POST /v1/pages/merge-preview — the page-entity merge
+/// confirmation's data (fingerprint dedup phase 2, design
+/// §5.5): both sides, the recommended winner and the
+/// live-pin guard's verdict. Read-only.
+async fn page_merge_preview(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<PageMergePreviewReq>,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let preview = store
+        .page_merge_preview(&req.a_id, &req.b_id)
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&preview).unwrap_or(Value::Null)))
+}
+
+/// POST /v1/pages/merge — merge two page entities into one
+/// (design §5): the winner stays canonical, the loser
+/// becomes its historical variant behind an alias, and all
+/// stored references resolve to the winner without any
+/// version row being rewritten. Capability posture mirrors
+/// merge-page: "publish" on the group of every unit
+/// containing either page. The store runs the remaining
+/// guards (same page, live showroom pin) before any write.
+async fn page_merge(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<PageMergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    {
+        let store = st.store.lock().unwrap();
+        let mut groups: Vec<String> = Vec::new();
+        for pid in [&req.winner_id, &req.loser_id] {
+            for g in store.page_container_groups(pid).map_err(bad)? {
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+        }
+        for g in &groups {
+            need_cap(&st, &user, g, "publish")?;
+        }
+    }
+    let store = st.store.lock().unwrap();
+    let rec = store
+        .merge_pages(&req.winner_id, &req.loser_id, &user.display_name)
+        .map_err(bad)?;
+    Ok(Json(json!({ "page": rec })))
+}
+
+/// POST /v1/pages/unmerge — restore a merged-away page as
+/// an independent entity (design §5.6, the merge's formal
+/// inverse). Same capability posture as the merge.
+async fn page_unmerge(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<PageUnmergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    {
+        let store = st.store.lock().unwrap();
+        let mut groups: Vec<String> = Vec::new();
+        for g in store.page_container_groups(&req.loser_id).map_err(bad)? {
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        for g in &groups {
+            need_cap(&st, &user, g, "publish")?;
+        }
+    }
+    let store = st.store.lock().unwrap();
+    let rec = store.undo_page_merge(&req.loser_id).map_err(bad)?;
+    Ok(Json(json!({ "page": rec })))
+}
+
+/// GET /v1/pages/suspected-pairs — phase-3 suspected
+/// near-duplicates (design §6). Hint only; nothing merges
+/// from this list without the manual merge's own guards.
+async fn page_suspected_pairs(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let pairs = store.suspected_duplicate_pairs().map_err(bad)?;
+    Ok(Json(
+        json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }),
+    ))
+}
+
+/// GET /v1/pages/:id/variants — a page's historical
+/// variants (design §5.5): pages merged into it, each
+/// restorable via POST /v1/pages/unmerge.
+async fn page_variants(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let winner = store
+        .page_alias_target(&id)
+        .map_err(bad)?
+        .unwrap_or_else(|| id.clone());
+    let variants = store.list_page_variants(&id).map_err(bad)?;
+    Ok(Json(json!({
+        "page_id": winner,
+        "variants": serde_json::to_value(&variants).unwrap_or(Value::Null),
+    })))
 }
 
 /// DELETE /v1/folders/:id — kept for compatibility; equivalent
@@ -2356,7 +3100,7 @@ async fn get_unit(State(st): State<St>, headers: HeaderMap, Path(id): Path<Strin
     };
     if !{
         let store = st.store.lock().unwrap();
-        store.can_see_group(&user, &unit.group_id).map_err(bad)?
+        store.unit_access(&user, &unit).map_err(bad)?
     } {
         return Err(not_found());
     }
@@ -2963,14 +3707,14 @@ async fn version_fragment(
     Path(id): Path<String>,
 ) -> Api<Value> {
     let auth_res = auth(&st, &headers);
-    let (ver, group_id) = {
+    let (ver, group_id, unit_id) = {
         let store = st.store.lock().unwrap();
         let ver = store.get_version(&id).map_err(|_| not_found())?;
         let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
         let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-        (ver, unit.group_id)
+        (ver, unit.group_id, unit.id)
     };
-    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id)? {
+    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id)? {
         return Err(match auth_res {
             Ok(_) => not_found(),
             Err(e) => e,
@@ -3067,14 +3811,14 @@ async fn version_thumb(
 ) -> Api<Value> {
     let auth_res = auth(&st, &headers);
     let (root, ver) = {
-        let (ver, group_id) = {
+        let (ver, group_id, unit_id) = {
             let store = st.store.lock().unwrap();
             let ver = store.get_version(&id).map_err(|_| not_found())?;
             let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
             let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-            (ver, unit.group_id)
+            (ver, unit.group_id, unit.id)
         };
-        if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id)? {
+        if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id)? {
             return Err(match auth_res {
                 Ok(_) => not_found(),
                 Err(e) => e,
@@ -3157,7 +3901,7 @@ async fn list_page_bindings(
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     let unit = store.get_unit(&id).map_err(|_| not_found())?;
-    if !store.can_see_group(&user, &unit.group_id).map_err(bad)? {
+    if !store.unit_access(&user, &unit).map_err(bad)? {
         return Err(not_found());
     }
     let bindings = store.list_page_bindings(&id).map_err(bad)?;
@@ -3213,14 +3957,14 @@ async fn get_version(
     Path(id): Path<String>,
 ) -> Api<Value> {
     let auth_res = auth(&st, &headers);
-    let (v, group_id) = {
+    let (v, group_id, unit_id) = {
         let store = st.store.lock().unwrap();
         let v = store.get_version(&id).map_err(|_| not_found())?;
         let rend = store.get_rendition(&v.rendition_id).map_err(bad)?;
         let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-        (v, unit.group_id)
+        (v, unit.group_id, unit.id)
     };
-    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id)? {
+    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id)? {
         return Err(match auth_res {
             Ok(_) => not_found(),
             Err(e) => e,
@@ -3491,7 +4235,7 @@ async fn get_index(
         Ok(user) => {
             let store = st.store.lock().unwrap();
             let index = store.get_index(&id).map_err(|_| not_found())?;
-            if !store.can_see_group(&user, &index.group_id).map_err(bad)? {
+            if !store.index_access(&user, &index).map_err(bad)? {
                 return Err(not_found());
             }
             let branches = store.list_branches(&id).map_err(bad)?;
@@ -4383,13 +5127,13 @@ fn attachment_parent_check(
     match parent_type {
         "unit" => {
             let unit = store.get_unit(parent_id).map_err(|_| not_found())?;
-            if !store.can_see_group(user, &unit.group_id).map_err(bad)? {
+            if !store.unit_access(user, &unit).map_err(bad)? {
                 return Err(not_found());
             }
         }
         "index" => {
             let index = store.get_index(parent_id).map_err(|_| not_found())?;
-            if !store.can_see_group(user, &index.group_id).map_err(bad)? {
+            if !store.index_access(user, &index).map_err(bad)? {
                 return Err(not_found());
             }
         }
@@ -5482,7 +6226,7 @@ async fn version_page_text(
         let ver = store.get_version(&id).map_err(|_| not_found())?;
         let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
         let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-        if !store.can_see_group(&user, &unit.group_id).map_err(bad)? {
+        if !store.unit_access(&user, &unit).map_err(bad)? {
             return Err(not_found());
         }
         let bytes = store.version_fragment_bytes(&ver).map_err(bad)?;
@@ -5891,11 +6635,15 @@ async fn remove_custom_group_member(
 
 #[derive(Deserialize)]
 struct ShareReq {
-    item_kind: String, // showroom | assembly
+    item_kind: String, // showroom | assembly | unit | index | product
     item_id: String,
     target_kind: String, // user | dept | group
     target_id: String,
     note: Option<String>,
+    // Group-share lifetime in days (share-code ruling
+    // 2026-11-30): absent or non-positive = never expires.
+    // Only group shares carry an expiry in this phase.
+    valid_days: Option<i64>,
 }
 
 fn validate_share_target(
@@ -5963,11 +6711,62 @@ async fn create_share(
                 .ok_or_else(|| not_found())?;
             a["name"].as_str().unwrap_or("组装").to_string()
         }
-        _ => return Err(bad("item_kind 只能是 showroom 或 assembly")),
+        "unit" => {
+            let unit = store
+                .list_units(None)
+                .map_err(bad)?
+                .into_iter()
+                .find(|u| u.id == req.item_id)
+                .ok_or_else(|| not_found())?;
+            if !store.unit_access(&user, &unit).map_err(bad)? {
+                return Err(forbidden());
+            }
+            unit.name.clone()
+        }
+        "index" => {
+            let index = store
+                .list_indexes(None)
+                .map_err(bad)?
+                .into_iter()
+                .find(|x| x.id == req.item_id)
+                .ok_or_else(|| not_found())?;
+            if !store.index_access(&user, &index).map_err(bad)? {
+                return Err(forbidden());
+            }
+            index.name.clone()
+        }
+        "product" => {
+            // Product module phase 1: the sharer must hold the
+            // product under the same funnel its reads use
+            // (owner / dispatched / a share reaching them).
+            let p = match store.get_product(&req.item_id) {
+                Ok(p) => p,
+                Err(_) => return Err(not_found()),
+            };
+            if !store.product_access(&user, &p).map_err(bad)? {
+                return Err(forbidden());
+            }
+            p.name.clone()
+        }
+        _ => return Err(bad("item_kind 只能是 showroom、assembly、unit、index 或 product")),
+
     };
     validate_share_target(&store, &user, &req.target_kind, &req.target_id)?;
-    let id = store
-        .create_share(
+    // Share expiry (share-code ruling 2026-11-30): only group
+    // shares carry one — the client's presets are 1 / 5 / 7 /
+    // 30 days, absent or non-positive keeps the share open.
+    // Person / dept shares never expire in this phase, and
+    // the link form has no server record at all.
+    let expires_ms = if req.target_kind == "group" {
+        match req.valid_days {
+            Some(d) if d > 0 => qimu_core::auth::now_ms() + d.min(3650) * 86_400_000,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let (id, code) = store
+        .create_share_coded(
             &req.item_kind,
             &req.item_id,
             &title,
@@ -5975,9 +6774,10 @@ async fn create_share(
             &req.target_kind,
             &req.target_id,
             req.note.as_deref().unwrap_or("").trim(),
+            expires_ms,
         )
         .map_err(bad)?;
-    Ok(Json(json!({ "share_id": id })))
+    Ok(Json(json!({ "share_id": id, "code": code, "expires_ms": expires_ms })))
 }
 
 /// Revalidate a share's payload at read / accept time: the share
@@ -5985,10 +6785,19 @@ async fn create_share(
 /// items must still exist and pass the same access funnel the read
 /// surfaces use (`showroom_item_access` — a rejected, deleted or
 /// no-longer-reachable item fails it); assemblies must still exist
-/// in their owner's list (the share itself is the access grant).
+/// in their owner's list (the share itself is the access grant);
+/// units and indexes must still exist (not deleted or trashed) —
+/// for them, too, the share itself is the access grant, and their
+/// read funnels count it (`unit_access` / `index_access`).
 fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResult<bool> {
     let item_id = share["item_id"].as_str().unwrap_or("");
     match share["item_kind"].as_str() {
+        Some("product") => {
+            // Existence only (assembly-style): the share itself
+            // is the access grant, and product_access honors it
+            // at read time.
+            Ok(store.get_product(item_id).is_ok())
+        }
         Some("assembly") => {
             let from = share["from_user"].as_str().unwrap_or("");
             Ok(store
@@ -5996,6 +6805,14 @@ fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResu
                 .iter()
                 .any(|a| a["id"] == item_id))
         }
+        Some("unit") => Ok(store
+            .list_units(None)?
+            .iter()
+            .any(|u| u.id == item_id)),
+        Some("index") => Ok(store
+            .list_indexes(None)?
+            .iter()
+            .any(|x| x.id == item_id)),
         _ => match store.get_showroom(item_id)? {
             Some(item) => store.showroom_item_access(user, &item),
             None => Ok(false),
@@ -6031,7 +6848,7 @@ async fn list_inbox(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
             }
             _ => false,
         };
-        if visible && share_item_still_valid(&store, &user, &s).map_err(bad)? {
+        if visible && !share_expired(&s) && share_item_still_valid(&store, &user, &s).map_err(bad)? {
             let mut s = s;
             s["in_library"] = json!(library.iter().any(|e| e["item_id"] == s["item_id"]));
             out.push(s);
@@ -6049,6 +6866,7 @@ fn group_space_items(store: &Store, user: &UserRec) -> SResult<Vec<Value>> {
         for s in &shares {
             if s["target_kind"] == "group"
                 && s["target_id"] == g["id"]
+                && !share_expired(s)
                 && share_item_still_valid(store, user, s)?
             {
                 items.push(s.clone());
@@ -6086,6 +6904,13 @@ async fn accept_share(
         .into_iter()
         .find(|s| s["id"] == id)
         .ok_or_else(|| not_found())?;
+    // An expired share is closed (share-code ruling
+    // 2026-11-30): the row stays for the record, but it can
+    // no longer be accepted — by targeted recipients or by
+    // code claimers alike.
+    if share_expired(&share) {
+        return Err(bad("分享已过期"));
+    }
     // must be a legitimate recipient (same rules as inbox / group space)
     let my_depts = store.user_dept_ids(&user.id).map_err(bad)?;
     let recipient = match share["target_kind"].as_str() {
@@ -6108,13 +6933,18 @@ async fn accept_share(
             .any(|m| m == &user.id),
         _ => false,
     };
+    // A user who resolved this share by its code claimed it
+    // (resolve_share records the claim): the code is the
+    // credential, so a claimer accepts on the same footing
+    // as a targeted recipient.
+    let recipient = recipient || store.share_claimed_by(&id, &user.id).map_err(bad)?;
     if !recipient {
         return Err(forbidden());
     }
     // The share record alone is not proof: revalidate the payload
     // the way save_to_library does — gone is 404, unreachable is 403.
     match share["item_kind"].as_str() {
-        Some("assembly") => {
+        Some("assembly" | "unit" | "index" | "product") => {
             if !share_item_still_valid(&store, &user, &share).map_err(bad)? {
                 return Err(not_found());
             }
@@ -6139,6 +6969,80 @@ async fn accept_share(
         )
         .map_err(bad)?;
     Ok(Json(json!({ "library_id": lib_id })))
+}
+
+#[derive(Deserialize)]
+struct ResolveShareReq {
+    code: String,
+}
+
+/// Normalize a typed share code: case-insensitive, with
+/// grouping separators (hyphens, spaces) ignored.
+fn normalize_share_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+/// Resolve a share by its code (share-code ruling
+/// 2026-11-30): any signed-in org member holding the code
+/// may resolve it — the code is the credential. Resolving
+/// claims the share for the caller, after which it reaches
+/// them exactly like a targeted share (open + accept run
+/// through the usual funnels). Expired codes answer with
+/// the named cause; the share row itself is never deleted.
+async fn resolve_share(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ResolveShareReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let code = normalize_share_code(&req.code);
+    if code.len() < 6 {
+        return Err(bad("分享码无效"));
+    }
+    let share = store
+        .list_shares()
+        .map_err(bad)?
+        .into_iter()
+        .find(|s| s["code"].as_str() == Some(code.as_str()));
+    let Some(share) = share else {
+        return Err(bad("分享码无效"));
+    };
+    if share_expired(&share) {
+        return Err(bad("分享已过期"));
+    }
+    // The payload must still exist. Existence only — access
+    // is what the code itself grants, so the recipient-based
+    // funnels do not apply here.
+    let item_id = share["item_id"].as_str().unwrap_or("");
+    let exists = match share["item_kind"].as_str() {
+        Some("assembly") => store
+            .list_assemblies(share["from_user"].as_str().unwrap_or(""))
+            .map_err(bad)?
+            .iter()
+            .any(|a| a["id"] == item_id),
+        Some("unit") => store
+            .list_units(None)
+            .map_err(bad)?
+            .iter()
+            .any(|u| u.id == item_id),
+        Some("index") => store
+            .list_indexes(None)
+            .map_err(bad)?
+            .iter()
+            .any(|x| x.id == item_id),
+        _ => store.get_showroom(item_id).map_err(bad)?.is_some(),
+    };
+    if !exists {
+        return Err(bad("分享内容已不存在"));
+    }
+    store
+        .claim_share(share["id"].as_str().unwrap_or(""), &user.id)
+        .map_err(bad)?;
+    Ok(Json(json!({ "share": share })))
 }
 
 #[derive(Deserialize)]
@@ -6470,6 +7374,308 @@ struct AssemblyReq {
     entries: Vec<IndexEntry>,
 }
 
+// ---------------- products (product module phase 1) ----------------
+//
+// Products are working data in the same Store the local
+// library uses; this face serves the organization side: a
+// member's own products held here, products a share grants
+// them, and the dispatched (admin-origin) catalog behind the
+// enterprise gate. Personal CRUD is NOT subscription-gated
+// (it is the base the share funnel stands on, like units);
+// the DISPATCH sync face is: `products` must be effective in
+// the enterprise gates or it fails closed.
+
+fn product_json(store: &Store, p: &ProductRec, with_materials: bool) -> SResult<Value> {
+    let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
+    let materials = store.list_product_materials(&p.id)?;
+    if with_materials {
+        v["materials"] = serde_json::to_value(&materials).unwrap_or(Value::Null);
+    } else {
+        v["material_count"] = json!(materials.len());
+        let mut kinds = serde_json::Map::new();
+        for m in &materials {
+            let n = kinds.get(&m.kind).and_then(|x| x.as_i64()).unwrap_or(0);
+            kinds.insert(m.kind.clone(), json!(n + 1));
+        }
+        v["material_kinds"] = Value::Object(kinds);
+    }
+    Ok(v)
+}
+
+/// The caller's own product (owner posture, the assembly
+/// rule): someone else's product id reads as not found —
+/// sharing, not id-guessing, is the access channel.
+fn own_product(
+    store: &Store,
+    user: &UserRec,
+    id: &str,
+) -> Result<ProductRec, (StatusCode, Json<Value>)> {
+    match store.get_product(id) {
+        Ok(p) if p.owner_id == user.id || user.role == "super" => Ok(p),
+        _ => Err(not_found()),
+    }
+}
+
+async fn list_products_h(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let mut out = Vec::new();
+    for p in store.list_products().map_err(bad)? {
+        if store.product_access(&user, &p).map_err(bad)? {
+            out.push(product_json(&store, &p, false).map_err(bad)?);
+        }
+    }
+    Ok(Json(json!({ "products": out })))
+}
+
+#[derive(Deserialize)]
+struct ProductReq {
+    name: String,
+    #[serde(default)]
+    intro: String,
+    folder_id: Option<String>,
+}
+
+async fn create_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ProductReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad("产品名称不能为空"));
+    }
+    let store = st.store.lock().unwrap();
+    let p = store
+        .create_product(
+            name,
+            req.intro.trim(),
+            "personal",
+            &user.id,
+            req.folder_id.as_deref(),
+        )
+        .map_err(bad)?;
+    Ok(Json(product_json(&store, &p, true).map_err(bad)?))
+}
+
+async fn get_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let p = match store.get_product(&id) {
+        Ok(p) => p,
+        Err(_) => return Err(not_found()),
+    };
+    if !store.product_access(&user, &p).map_err(bad)? {
+        return Err(not_found());
+    }
+    Ok(Json(json!({
+        "product": serde_json::to_value(&p).unwrap_or(Value::Null),
+        "materials": serde_json::to_value(store.list_product_materials(&p.id).map_err(bad)?).unwrap_or(Value::Null),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ProductPatchReq {
+    name: Option<String>,
+    intro: Option<String>,
+    cover_ref: Option<String>,
+    // Absent = keep, null = clear, string = set.
+    folder_id: Option<Value>,
+}
+
+async fn patch_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductPatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    let folder = match &req.folder_id {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(v.as_str()),
+    };
+    let p = store
+        .update_product(
+            &id,
+            req.name.as_deref().map(str::trim),
+            req.intro.as_deref(),
+            req.cover_ref.as_deref(),
+            folder,
+        )
+        .map_err(bad)?;
+    Ok(Json(product_json(&store, &p, true).map_err(bad)?))
+}
+
+async fn delete_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    store.delete_product(&id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ProductMaterialReq {
+    kind: String, // ppt | pdf | link
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    ref_kind: String, // ppt: deck | index
+    #[serde(default)]
+    ref_id: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    url: String,
+}
+
+async fn add_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductMaterialReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    match req.kind.as_str() {
+        "ppt" => {
+            if !matches!(req.ref_kind.as_str(), "deck" | "index") || req.ref_id.trim().is_empty() {
+                return Err(bad("PPT 材料必须指向一个演示或索引"));
+            }
+        }
+        "pdf" => {
+            if req.path.trim().is_empty() {
+                return Err(bad("PDF 材料必须带文件路径"));
+            }
+        }
+        "link" => {
+            if req.url.trim().is_empty() {
+                return Err(bad("链接材料必须带 URL"));
+            }
+        }
+        _ => return Err(bad("材料类型只能是 ppt、pdf 或 link")),
+    }
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    let m = store
+        .add_product_material(
+            &id,
+            &req.kind,
+            req.title.trim(),
+            &req.ref_kind,
+            &req.ref_id,
+            &req.path,
+            &req.url,
+        )
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
+}
+
+async fn delete_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    own_product(&store, &user, &id)?;
+    let m = store.get_product_material(&mid).map_err(|_| not_found())?;
+    if m.product_id != id {
+        return Err(not_found());
+    }
+    store.delete_product_material(&mid).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_product_folders_h(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let out: Vec<Value> = store
+        .list_product_folders()
+        .map_err(bad)?
+        .into_iter()
+        .filter(|f| f.owner_id == user.id || f.origin == "admin")
+        .map(|f| serde_json::to_value(&f).unwrap_or(Value::Null))
+        .collect();
+    Ok(Json(json!({ "folders": out })))
+}
+
+#[derive(Deserialize)]
+struct ProductFolderReq {
+    name: String,
+}
+
+async fn create_product_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ProductFolderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad("文件夹名称不能为空"));
+    }
+    let store = st.store.lock().unwrap();
+    let f = store
+        .create_product_folder(name, &user.id, "personal")
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&f).unwrap_or(Value::Null)))
+}
+
+async fn delete_product_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let f = store.get_product_folder(&id).map_err(|_| not_found())?;
+    if f.owner_id != user.id && user.role != "super" {
+        return Err(not_found());
+    }
+    store.delete_product_folder(&id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The dispatch sync face (phase 2 pulls this; phase 1 ships
+/// the gate and the payload shape): every admin-origin
+/// product with its materials. Fail-closed — the enterprise
+/// `products` feature must be effective, or the face refuses
+/// outright, subscription or not.
+async fn dispatched_products_h(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let (_subscribed, effective) = enterprise_effective(&store);
+    let on = effective
+        .get("products")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !on {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "产品下发未开启（需要企业订阅并打开「产品下发」开关）",
+        ));
+    }
+    let mut out = Vec::new();
+    for p in store.list_products().map_err(bad)? {
+        if p.origin == "admin" {
+            out.push(product_json(&store, &p, true).map_err(bad)?);
+        }
+    }
+    Ok(Json(json!({ "products": out })))
+}
+
 async fn list_assemblies(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
@@ -6779,6 +7985,169 @@ mod collaboration_tests {
         assert!(group_space_items(&store, &outsider)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn unit_and_index_group_shares_reach_members_and_validate() {
+        let dir = TestDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        store.ensure_seed("test-password").unwrap();
+        let alice = store
+            .create_user("alice", "Alice", "test-password", None, "member")
+            .unwrap();
+        let bob = store
+            .create_user("bob", "Bob", "test-password", None, "member")
+            .unwrap();
+        let outsider = store
+            .create_user("outsider", "Outsider", "test-password", None, "member")
+            .unwrap();
+        let team = store.create_custom_group(&alice.id, "项目组").unwrap();
+        store.add_custom_group_member(&team, &bob.id).unwrap();
+
+        // The content group is visible to none of them through
+        // capabilities, so only a share can grant access.
+        let content = store.create_group("内容组").unwrap();
+        let unit = store
+            .create_unit("内容块", None, &content.id, "Alice", "zh", "")
+            .unwrap();
+        let index = store
+            .create_index("索引", None, &content.id, "Alice", "private", Vec::new())
+            .unwrap();
+        assert!(!store.unit_access(&bob, &unit).unwrap());
+        assert!(!store.index_access(&bob, &index).unwrap());
+
+        store
+            .create_share(
+                "unit",
+                &unit.id,
+                &unit.name,
+                &alice.id,
+                "group",
+                &team,
+                "",
+            )
+            .unwrap();
+        store
+            .create_share(
+                "index",
+                &index.id,
+                &index.name,
+                &alice.id,
+                "group",
+                &team,
+                "",
+            )
+            .unwrap();
+
+        // The member's group space lists both kinds; the share
+        // itself grants him read access; the outsider gets
+        // neither.
+        let bob_spaces = group_space_items(&store, &bob).unwrap();
+        assert_eq!(bob_spaces.len(), 1);
+        let kinds: Vec<&str> = bob_spaces[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["item_kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"unit") && kinds.contains(&"index"));
+        assert!(store.unit_access(&bob, &unit).unwrap());
+        assert!(store.index_access(&bob, &index).unwrap());
+        assert!(group_space_items(&store, &outsider)
+            .unwrap()
+            .is_empty());
+        assert!(!store.unit_access(&outsider, &unit).unwrap());
+
+        // Once the unit is trashed, its share stops validating
+        // and drops out of the group space; the index share is
+        // unaffected.
+        store
+            .trash_add("unit", &unit.id, &unit.name, "", &alice.id)
+            .unwrap();
+        let bob_spaces = group_space_items(&store, &bob).unwrap();
+        let remaining: Vec<&str> = bob_spaces[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["item_kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(remaining, vec!["index"]);
+    }
+
+    #[test]
+    fn group_share_expiry_closes_and_code_claims_reach() {
+        let dir = TestDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        store.ensure_seed("test-password").unwrap();
+        let alice = store
+            .create_user("alice", "Alice", "test-password", None, "member")
+            .unwrap();
+        let bob = store
+            .create_user("bob", "Bob", "test-password", None, "member")
+            .unwrap();
+        let outsider = store
+            .create_user("outsider", "Outsider", "test-password", None, "member")
+            .unwrap();
+        let group_id = store.create_custom_group(&alice.id, "项目组").unwrap();
+        store.add_custom_group_member(&group_id, &bob.id).unwrap();
+        let item = store
+            .insert_showroom("演示稿", "", None, None, "Alice", "live")
+            .unwrap();
+        let now = qimu_core::auth::now_ms();
+
+        // A live coded group share reaches members and carries
+        // an 8-char unambiguous code.
+        let (live_id, live_code) = store
+            .create_share_coded(
+                "showroom",
+                &item.id,
+                &item.title,
+                &alice.id,
+                "group",
+                &group_id,
+                "",
+                now + 60_000,
+            )
+            .unwrap();
+        assert_eq!(live_code.len(), 8);
+        assert!(live_code
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+        assert!(!live_code.chars().any(|c| "0O1IL".contains(c)));
+        let bob_spaces = group_space_items(&store, &bob).unwrap();
+        assert_eq!(bob_spaces[0]["items"].len(), 1);
+        assert_eq!(bob_spaces[0]["items"][0]["code"], live_code);
+
+        // An already-expired share is closed from birth:
+        // invisible in the group space and no access grant —
+        // a code claim on it changes nothing.
+        let (dead_id, dead_code) = store
+            .create_share_coded(
+                "showroom",
+                &item.id,
+                &item.title,
+                &alice.id,
+                "group",
+                &group_id,
+                "",
+                now - 1_000,
+            )
+            .unwrap();
+        assert_ne!(live_code, dead_code);
+        let bob_spaces = group_space_items(&store, &bob).unwrap();
+        assert_eq!(bob_spaces[0]["items"].len(), 1);
+        let shares = store.list_shares().unwrap();
+        let dead = shares.iter().find(|s| s["id"] == dead_id).unwrap();
+        assert!(share_expired(dead));
+        let live = shares.iter().find(|s| s["id"] == live_id).unwrap();
+        assert!(!share_expired(live));
+        store.claim_share(&dead_id, &outsider.id).unwrap();
+        assert!(!store.showroom_item_access(&outsider, &item).unwrap());
+
+        // Claiming the live share by code makes it reach the
+        // claimer like a targeted recipient.
+        store.claim_share(&live_id, &outsider.id).unwrap();
+        assert!(store.showroom_item_access(&outsider, &item).unwrap());
     }
 
     #[test]
@@ -7097,6 +8466,10 @@ async fn main() {
         login_guard: Mutex::new(HashMap::new()),
         guest_guard: Mutex::new(HashMap::new()),
         shutdown: shutdown_tx,
+        migration: MigHub {
+            sessions: Mutex::new(HashMap::new()),
+            notify: tokio::sync::Notify::new(),
+        },
     });
     let app = Router::new()
         .route(
@@ -7156,6 +8529,18 @@ async fn main() {
         .route("/v1/translate-jobs/:job_id", get(get_translate_job))
         .route("/v1/ai/status", get(get_ai_status))
         .route("/v1/enterprise/status", get(get_enterprise_status))
+        .route("/v1/migration/sessions", post(mig_create_session))
+        .route("/v1/migration/sessions/:id/connect", post(mig_connect))
+        .route("/v1/migration/sessions/:id", get(mig_status))
+        .route("/v1/migration/sessions/:id/heartbeat", post(mig_heartbeat))
+        .route("/v1/migration/sessions/:id/manifest", post(mig_manifest))
+        .route("/v1/migration/sessions/:id/want", post(mig_want))
+        .route(
+            "/v1/migration/sessions/:id/chunks/:seq",
+            axum::routing::put(mig_put_chunk).get(mig_get_chunk),
+        )
+        .route("/v1/migration/sessions/:id/ack", post(mig_ack))
+        .route("/v1/migration/sessions/:id/finish", post(mig_finish))
         .route("/v1/folders", get(folders).post(create_folder))
         .route("/v1/folders/:id/rename", post(rename_folder))
         .route("/v1/folders/:id/note", post(set_folder_note))
@@ -7186,6 +8571,11 @@ async fn main() {
         .route("/v1/import/propose", post(import_propose))
         .route("/v1/units/:id/publish", post(publish))
         .route("/v1/units/:id/merge-page", post(merge_unit_page))
+        .route("/v1/pages/merge-preview", post(page_merge_preview))
+        .route("/v1/pages/merge", post(page_merge))
+        .route("/v1/pages/unmerge", post(page_unmerge))
+        .route("/v1/pages/suspected-pairs", get(page_suspected_pairs))
+        .route("/v1/pages/:id/variants", get(page_variants))
         .route("/v1/versions/:id/recall", post(recall_version))
         .route(
             "/v1/versions/:id/publish-draft",
@@ -7288,10 +8678,28 @@ async fn main() {
         )
         .route("/v1/shares", post(create_share))
         .route("/v1/shares/inbox", get(list_inbox))
+        .route("/v1/shares/resolve", post(resolve_share))
         .route("/v1/shares/:id/accept", post(accept_share))
         .route("/v1/group-space", get(group_space))
         .route("/v1/library", get(list_library).post(save_to_library))
         .route("/v1/library/:id/delete", post(remove_library_entry))
+        .route("/v1/products", get(list_products_h).post(create_product_h))
+        .route("/v1/products/dispatched", get(dispatched_products_h))
+        .route(
+            "/v1/products/:id",
+            get(get_product_h).patch(patch_product_h),
+        )
+        .route("/v1/products/:id/delete", post(delete_product_h))
+        .route("/v1/products/:id/materials", post(add_product_material_h))
+        .route(
+            "/v1/products/:id/materials/:mid/delete",
+            post(delete_product_material_h),
+        )
+        .route(
+            "/v1/product-folders",
+            get(list_product_folders_h).post(create_product_folder_h),
+        )
+        .route("/v1/product-folders/:id/delete", post(delete_product_folder_h))
         .route("/v1/assemblies", get(list_assemblies).post(create_assembly))
         .route("/v1/assemblies/:id/export", post(export_assembly))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))

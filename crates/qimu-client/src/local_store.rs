@@ -1392,6 +1392,24 @@ impl LocalStore {
         store.undo_merge(source, pre, post)
     }
 
+    /// Page-entity merge undo (fingerprint phase 2): the
+    /// core alias rollback — no snapshot rides along because
+    /// the store's variant row IS the loser's pre-image.
+    pub fn page_merge_undo(&self, loser_id: &str) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.undo_page_merge(loser_id).map(|_| ())
+    }
+
+    /// Page-entity merge redo: re-apply the merge under the
+    /// store's own guards (same-page, live pin) with this
+    /// library's owner as author.
+    pub fn page_merge_redo(&self, winner_id: &str, loser_id: &str) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store
+            .merge_pages(winner_id, loser_id, &self.owner.display_name)
+            .map(|_| ())
+    }
+
     pub fn undo_trash_find(&self, kind: &str, object_id: &str) -> Option<TrashRec> {
         let store = self.store.lock().unwrap();
         store.trash_find(kind, object_id).ok().flatten()
@@ -1919,6 +1937,22 @@ impl LocalStore {
         store.file_get(hash).ok()
     }
 
+    /// The on-disk path a content hash lives at in this library's
+    /// file store (migration receive side: existence checks for the
+    /// want-diff and staged-blob ingest by rename, neither of which
+    /// should pull whole blobs through memory).
+    pub fn file_path_for(&self, hash: &str) -> PathBuf {
+        let store = self.store.lock().unwrap();
+        store.file_path(hash)
+    }
+
+    /// Store bytes in this library's file store, returning their
+    /// content hash (migration receive side, small blobs).
+    pub fn file_put(&self, bytes: &[u8]) -> Result<String, String> {
+        let store = self.store.lock().unwrap();
+        store.file_put(bytes)
+    }
+
     /// (units, folders, indexes) counts for the settings diagnostic.
     pub fn counts(&self) -> (usize, usize, usize) {
         let store = self.store.lock().unwrap();
@@ -2312,6 +2346,67 @@ impl LocalStore {
                         &self.owner.display_name,
                     )?;
                     Ok(json!({ "version": serde_json::to_value(&ver).unwrap_or(Value::Null) }))
+                }
+                ("POST", ["v1", "pages", "merge-preview"]) => {
+                    // Page-entity merge confirmation data
+                    // (fingerprint phase 2, design §5.5): both
+                    // sides' labels, reference counts and
+                    // thumbnail sources, the recommended
+                    // winner and the live-pin guard's verdict.
+                    let store = self.store.lock().unwrap();
+                    let preview = store.page_merge_preview(
+                        &str_field(&body, "a_id").unwrap_or_default(),
+                        &str_field(&body, "b_id").unwrap_or_default(),
+                    )?;
+                    Ok(serde_json::to_value(&preview).unwrap_or(Value::Null))
+                }
+                ("POST", ["v1", "pages", "merge"]) => {
+                    // Page-entity merge (design §5): alias +
+                    // variant in the store; the store runs
+                    // every guard (same page, live pin) before
+                    // any write.
+                    let store = self.store.lock().unwrap();
+                    let rec = store.merge_pages(
+                        &str_field(&body, "winner_id").unwrap_or_default(),
+                        &str_field(&body, "loser_id").unwrap_or_default(),
+                        &self.owner.display_name,
+                    )?;
+                    Ok(json!({ "page": serde_json::to_value(&rec).unwrap_or(Value::Null) }))
+                }
+                ("POST", ["v1", "pages", "unmerge"]) => {
+                    // Restore a merged-away page as an
+                    // independent entity (design §5.6 — the
+                    // merge's formal inverse, also the #406
+                    // variant section's restore action).
+                    let store = self.store.lock().unwrap();
+                    let rec =
+                        store.undo_page_merge(&str_field(&body, "loser_id").unwrap_or_default())?;
+                    Ok(json!({ "page": serde_json::to_value(&rec).unwrap_or(Value::Null) }))
+                }
+                ("GET", ["v1", "pages", "suspected-pairs"]) => {
+                    // Phase-3 suspected near-duplicates
+                    // (design §6): same normalized text,
+                    // same aspect ratio, different content
+                    // fingerprints. Hint only.
+                    let store = self.store.lock().unwrap();
+                    let pairs = store.suspected_duplicate_pairs()?;
+                    Ok(json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }))
+                }
+                ("GET", ["v1", "pages", id, "variants"]) => {
+                    // A page's historical variants (design
+                    // §5.5): pages merged into it, each
+                    // restorable via the unmerge arm. The
+                    // resolved (winner) id rides along so the
+                    // caller can key its cache on the survivor.
+                    let store = self.store.lock().unwrap();
+                    let winner = store
+                        .page_alias_target(id)?
+                        .unwrap_or_else(|| id.to_string());
+                    let variants = store.list_page_variants(id)?;
+                    Ok(json!({
+                        "page_id": winner,
+                        "variants": serde_json::to_value(&variants).unwrap_or(Value::Null),
+                    }))
                 }
                 ("POST", ["v1", "units", id, "publish"]) => {
                     let store = self.store.lock().unwrap();
@@ -3369,6 +3464,158 @@ impl LocalStore {
                         days,
                     )?;
                     Ok(json!({ "removed": removed }))
+                }
+                // ---- products (product module phase 1) ----
+                // Products are working data: the local face
+                // owns the products this library holds (owner =
+                // the machine owner, plus any admin-origin rows
+                // a future dispatch pull lands here). A product
+                // this library does NOT hold may live on the
+                // organization server (shared to the signed-in
+                // user, or dispatched) — those calls fall
+                // through to REST per the P4 discipline, exactly
+                // like single-unit reads.
+                ("GET", ["v1", "products"]) => {
+                    let store = self.store.lock().unwrap();
+                    let mut out = Vec::new();
+                    for p in store.list_products()? {
+                        if p.owner_id == self.owner.id || p.origin == "admin" {
+                            let mut v = serde_json::to_value(&p).unwrap_or(Value::Null);
+                            let mats = store.list_product_materials(&p.id)?;
+                            v["material_count"] = json!(mats.len());
+                            let mut kinds = serde_json::Map::new();
+                            for m in &mats {
+                                let n = kinds.get(&m.kind).and_then(|x| x.as_i64()).unwrap_or(0);
+                                kinds.insert(m.kind.clone(), json!(n + 1));
+                            }
+                            v["material_kinds"] = Value::Object(kinds);
+                            out.push(v);
+                        }
+                    }
+                    Ok(json!({ "products": out }))
+                }
+                ("POST", ["v1", "products"]) => {
+                    let store = self.store.lock().unwrap();
+                    let p = store.create_product(
+                        &str_field(&body, "name").unwrap_or_default(),
+                        &str_field(&body, "intro").unwrap_or_default(),
+                        "personal",
+                        &self.owner.id,
+                        opt_str_field(&body, "folder_id"),
+                    )?;
+                    let mut v = serde_json::to_value(&p).unwrap_or(Value::Null);
+                    v["materials"] = json!([]);
+                    Ok(v)
+                }
+                ("GET", ["v1", "products", id]) => {
+                    let store = self.store.lock().unwrap();
+                    let p = match store.get_product(id) {
+                        Ok(p) => p,
+                        Err(_) => return Err(UNHANDLED.to_string()),
+                    };
+                    Ok(json!({
+                        "product": serde_json::to_value(&p).unwrap_or(Value::Null),
+                        "materials": serde_json::to_value(
+                            store.list_product_materials(id)?,
+                        )
+                        .unwrap_or(Value::Null),
+                        "local": true,
+                    }))
+                }
+                ("PATCH", ["v1", "products", id]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let folder_id = match body.get("folder_id") {
+                        None => None,
+                        Some(Value::Null) => Some(None),
+                        Some(v) => Some(v.as_str()),
+                    };
+                    let p = store.update_product(
+                        id,
+                        str_field(&body, "name").as_deref(),
+                        str_field(&body, "intro").as_deref(),
+                        str_field(&body, "cover_ref").as_deref(),
+                        folder_id,
+                    )?;
+                    Ok(json!({
+                        "product": serde_json::to_value(&p).unwrap_or(Value::Null),
+                        "materials": serde_json::to_value(
+                            store.list_product_materials(id)?,
+                        )
+                        .unwrap_or(Value::Null),
+                        "local": true,
+                    }))
+                }
+                ("POST", ["v1", "products", id, "delete"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    store.delete_product(id)?;
+                    Ok(json!({ "ok": true }))
+                }
+                ("POST", ["v1", "products", id, "materials"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let m = store.add_product_material(
+                        id,
+                        &str_field(&body, "kind").unwrap_or_default(),
+                        &str_field(&body, "title").unwrap_or_default(),
+                        &str_field(&body, "ref_kind").unwrap_or_default(),
+                        &str_field(&body, "ref_id").unwrap_or_default(),
+                        &str_field(&body, "path").unwrap_or_default(),
+                        &str_field(&body, "url").unwrap_or_default(),
+                    )?;
+                    Ok(serde_json::to_value(&m).unwrap_or(Value::Null))
+                }
+                ("POST", ["v1", "products", id, "materials", mid, "delete"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let m = store
+                        .get_product_material(mid)
+                        .map_err(|_| NOT_FOUND.to_string())?;
+                    if m.product_id != id {
+                        return Err(NOT_FOUND.to_string());
+                    }
+                    store.delete_product_material(mid)?;
+                    Ok(json!({ "ok": true }))
+                }
+                ("GET", ["v1", "product-folders"]) => {
+                    let store = self.store.lock().unwrap();
+                    let out: Vec<Value> = store
+                        .list_product_folders()?
+                        .into_iter()
+                        .filter(|f| f.owner_id == self.owner.id || f.origin == "admin")
+                        .map(|f| serde_json::to_value(&f).unwrap_or(Value::Null))
+                        .collect();
+                    Ok(json!({ "folders": out }))
+                }
+                ("POST", ["v1", "product-folders"]) => {
+                    let store = self.store.lock().unwrap();
+                    let f = store.create_product_folder(
+                        &str_field(&body, "name").unwrap_or_default(),
+                        &self.owner.id,
+                        "personal",
+                    )?;
+                    Ok(serde_json::to_value(&f).unwrap_or(Value::Null))
+                }
+                ("POST", ["v1", "product-folders", id, "delete"]) => {
+                    let store = self.store.lock().unwrap();
+                    let f = match store.get_product_folder(id) {
+                        Ok(f) => f,
+                        Err(_) => return Err(UNHANDLED.to_string()),
+                    };
+                    if f.owner_id != self.owner.id {
+                        return Err(NOT_FOUND.to_string());
+                    }
+                    store.delete_product_folder(id)?;
+                    Ok(json!({ "ok": true }))
                 }
                 _ => Err(UNHANDLED.to_string()),
             }

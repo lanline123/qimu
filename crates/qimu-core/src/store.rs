@@ -5,7 +5,7 @@
 //! group they hold at least one capability on; everything else does not
 //! exist as far as queries are concerned.
 
-use crate::auth::{hash_password, new_id, new_token, now_ms, verify_password};
+use crate::auth::{hash_password, new_id, new_share_code, new_token, now_ms, verify_password};
 use crate::model::IndexEntry;
 use crate::pptx::Package;
 use crate::semver::SemVer;
@@ -247,6 +247,43 @@ pub fn page_id_for_fp(fp: &str) -> String {
     format!("pg_{}", &fp[..take])
 }
 
+/// The phase-3 suspected-duplicate signal for one page
+/// (design §6): SHA-256 over the slide's normalized visible
+/// text — alphanumeric characters only, case folded — so two
+/// saves of the same page whose bytes drifted (attribute
+/// order, revision marks) still produce the same text
+/// fingerprint while any wording change produces another.
+/// Empty when the package yields no text at all: such pages
+/// never take part in suspected pairing. This is a hint
+/// signal only, never an identity (identities are the exact
+/// content fingerprint's business).
+pub fn page_text_fp(single: &[u8]) -> String {
+    let Ok(pkg) = Package::load(single) else {
+        return String::new();
+    };
+    let Ok(slides) = crate::pptx::slides(&pkg) else {
+        return String::new();
+    };
+    let Some(first) = slides.first() else {
+        return String::new();
+    };
+    let Ok(xml) = pkg.get_text(&first.part) else {
+        return String::new();
+    };
+    let text = crate::text::slide_full_text(&xml);
+    let normalized: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    h.update(normalized.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
 /// One page entity: a single slide as an independently stored,
 /// independently referenceable unit of content. The entity's bytes
 /// are a single-page PPTX package in the file store (`hash`); the
@@ -264,6 +301,110 @@ pub struct PageRec {
     /// (see PageInfo::desc). First registration is canonical,
     /// so a stock page keeps the empty desc it was born with.
     pub desc: String,
+}
+
+/// One historical variant of a page entity (fingerprint dedup
+/// phase 2, design §5.2): when two page entities are merged by
+/// hand, the loser is not deleted — its record moves here under
+/// the winner's id, viewable in the page detail and restorable
+/// as an independent page (Store::undo_page_merge). `loser_id`
+/// is the merged-away page's entity id, re-derived from `fp`
+/// (page ids derive from fingerprints, so it is never stored).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageVariantRec {
+    pub id: String,
+    /// The surviving page entity this variant hangs under.
+    pub page_id: String,
+    /// The merged-away page's entity id (derived from `fp`).
+    pub loser_id: String,
+    pub fp: String,
+    pub hash: String,
+    pub title: String,
+    pub desc: String,
+    /// Where the loser lived when it was merged (its first
+    /// containing unit's name), snapshotted at merge time.
+    pub origin: String,
+    /// When the merge happened (ms).
+    pub created_ms: i64,
+}
+
+/// One side of the page-merge confirmation (design §5.5): the
+/// page entity plus everything the dialog shows about it —
+/// when it was first registered, how many version slots
+/// reference it, which units contain it, and where its
+/// thumbnail comes from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageMergeSide {
+    #[serde(flatten)]
+    pub page: PageRec,
+    /// First-registration time (ms); 0 on rows registered
+    /// before the column existed (presented as unknown).
+    pub created_ms: i64,
+    /// Version slots whose reference sequence includes this
+    /// page (the merge dialog's "referenced in N places").
+    pub ref_count: i64,
+    /// Names of units containing this page, first few.
+    pub containers: Vec<String>,
+    /// A version + slot whose resolved package is this page,
+    /// for thumbnail rendering; empty when unreferenced.
+    pub thumb_version_id: String,
+    pub thumb_pos: i64,
+    /// The single-page wrapper unit presenting this page, if
+    /// one exists (the page wall's own presentation of it).
+    pub unit_id: Option<String>,
+    pub unit_name: String,
+}
+
+/// The merge confirmation's data (design §5.5): both sides,
+/// the recommended winner (more references wins; ties go to
+/// the earlier-registered page), and the live-showroom pin
+/// guard's verdict — the title of a live showroom whose
+/// pinned version references either page, when blocked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageMergePreview {
+    pub a: PageMergeSide,
+    pub b: PageMergeSide,
+    pub default_winner: String,
+    pub pinned_by: Option<String>,
+}
+
+/// One page of a suspected near-duplicate pair (phase 3,
+/// design §6), shaped for the pair list: identity, label and
+/// thumbnail source, plus its single-page wrapper unit when
+/// it has one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageBrief {
+    pub page_id: String,
+    pub title: String,
+    pub desc: String,
+    pub thumb_version_id: String,
+    pub thumb_pos: i64,
+    pub unit_id: Option<String>,
+    pub unit_name: String,
+}
+
+/// One version slot referencing a page entity: the row
+/// shape of Store::page_ref_slots' scan (merge surface
+/// bookkeeping — reference counts, containers, thumbnails).
+#[derive(Debug, Clone)]
+pub struct PageRefSlot {
+    pub version_id: String,
+    pub page_count: i64,
+    pub first_pos: usize,
+    pub occurrences: i64,
+    pub unit_id: String,
+    pub unit_name: String,
+    pub unit_group_id: String,
+}
+
+/// A suspected same-page-different-version pair (phase 3):
+/// same normalized text fingerprint and same slide aspect
+/// ratio, different content fingerprints. A hint only — the
+/// pair becomes one page only through the manual merge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuspectedPair {
+    pub a: PageBrief,
+    pub b: PageBrief,
 }
 
 /// One page of a deck whose import is still splitting (lazy
@@ -932,6 +1073,17 @@ fn dir_tree_bytes(path: &std::path::Path) -> u64 {
     total
 }
 
+/// Whether a share row (as serialized by `list_shares`) is
+/// past its expiry instant. Expired shares stay in the table
+/// for the record but are closed (share-code ruling
+/// 2026-11-30): invisible on every read path, no longer an
+/// access grant, and no longer acceptable. An `expires_ms`
+/// of 0 (or a row predating the column) never expires.
+pub fn share_expired(share: &serde_json::Value) -> bool {
+    let exp = share["expires_ms"].as_i64().unwrap_or(0);
+    exp > 0 && now_ms() >= exp
+}
+
 pub fn scope_allows_guest(scope: &str) -> bool {
     scope == SCOPE_ORG_PUBLIC
 }
@@ -1021,6 +1173,85 @@ pub struct NotificationRec {
     /// server | local
     #[serde(default)]
     pub source: String,
+}
+
+/// One row of the products table (product module phase 1,
+/// 2026-11-30): a product is a named bundle of related
+/// materials (decks / indexes / PDF documents / links). The
+/// `origin` stamp is load-bearing from day one: `personal`
+/// products belong to their `owner_id`; `admin` products are
+/// the server-dispatched catalog (phase 2 writes them; the
+/// read funnel already treats them as org-readable). Products
+/// are working data — the same Store backs the client's local
+/// library and the organization server, so a product lives in
+/// whichever store serves it and sharing only ever carries a
+/// reference, never a copy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductRec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub intro: String,
+    /// Cover version id: the cover paints that version's first
+    /// page through the existing thumbnail pipeline. Empty =
+    /// placeholder cover.
+    #[serde(default)]
+    pub cover_ref: String,
+    /// personal | admin (server-dispatched)
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub owner_id: String,
+    pub folder_id: Option<String>,
+    pub created_ms: i64,
+    #[serde(default)]
+    pub updated_ms: i64,
+    #[serde(default)]
+    pub sort: i64,
+}
+
+/// One row of the product_folders table: a per-owner
+/// organization device for the product wall (the showroom's
+/// folder-tree posture, scoped to products).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductFolderRec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub owner_id: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub sort: i64,
+    #[serde(default)]
+    pub created_ms: i64,
+}
+
+/// One row of the product_materials table: one related
+/// material of a product. `kind` says what it is and which
+/// reference field carries it: ppt -> ref_kind (deck | index)
+/// + ref_id; pdf -> path (a local file path, reference only —
+/// the file itself is never copied into the store); link ->
+/// url.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductMaterialRec {
+    pub id: String,
+    pub product_id: String,
+    pub kind: String, // ppt | pdf | link
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub ref_kind: String,
+    #[serde(default)]
+    pub ref_id: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sort: i64,
+    #[serde(default)]
+    pub created_ms: i64,
 }
 
 /// The content manifest of a submission package (design §6.3):
@@ -1141,10 +1372,13 @@ CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
 CREATE TABLE IF NOT EXISTS assemblies(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, entries_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', author TEXT NOT NULL, created_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', text_fp TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS page_aliases(loser_id TEXT PRIMARY KEY, winner_id TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS page_variants(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, text_fp TEXT NOT NULL DEFAULT '', orig_created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS custom_groups(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS custom_group_members(group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(group_id, user_id));
-CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, from_user TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, from_user TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, code TEXT NOT NULL DEFAULT '', expires_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS share_claims(share_id TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, PRIMARY KEY(share_id, user_id));
 CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, folder TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -1152,6 +1386,9 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT);
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, name TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', cover_ref TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', owner_id TEXT NOT NULL DEFAULT '', folder_id TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS product_folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS product_materials(id TEXT PRIMARY KEY, product_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
 ";
 
 pub struct Store {
@@ -1240,11 +1477,15 @@ impl Store {
             ("showroom", "reviewed_by", "TEXT NOT NULL DEFAULT ''"),
             ("showroom", "reviewed_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("shares", "note", "TEXT NOT NULL DEFAULT ''"),
+            ("shares", "code", "TEXT NOT NULL DEFAULT ''"),
+            ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("page_bindings", "from_page_id", "TEXT NOT NULL DEFAULT ''"),
             ("page_bindings", "to_page_id", "TEXT NOT NULL DEFAULT ''"),
             ("showroom_pins", "commit_id", "TEXT NOT NULL DEFAULT ''"),
             ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
             ("pages", "desc", "TEXT NOT NULL DEFAULT ''"),
+            ("pages", "text_fp", "TEXT NOT NULL DEFAULT ''"),
+            ("pages", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("units", "sort", "INTEGER NOT NULL DEFAULT 0"),
             ("versions", "line_pos", "INTEGER"),
             ("versions", "pub_reason", "TEXT NOT NULL DEFAULT ''"),
@@ -1439,19 +1680,65 @@ impl Store {
     ) -> SResult<PageRec> {
         let id = page_id_for_fp(fp);
         if let Some(rec) = self.get_page(&id)? {
+            // Alias-followed hit (phase 2): this fingerprint
+            // was merged into a winner by hand — return the
+            // winner and never resurrect the loser row.
+            if rec.id != id {
+                return Ok(rec);
+            }
+            // The same page registered again: backfill the
+            // phase-3 text fingerprint on rows that predate
+            // the column (design §6 — an empty text_fp simply
+            // stays out of suspected pairing until then).
+            let tfp: String = self
+                .conn
+                .query_row("SELECT text_fp FROM pages WHERE id=?1", params![id], |r| {
+                    r.get(0)
+                })
+                .unwrap_or_default();
+            if tfp.is_empty() {
+                let t = page_text_fp(single);
+                if !t.is_empty() {
+                    self.conn
+                        .execute("UPDATE pages SET text_fp=?2 WHERE id=?1", params![id, t])
+                        .map_err(db_err)?;
+                }
+            }
             return Ok(rec);
         }
         let hash = self.file_put(single)?;
+        let text_fp = page_text_fp(single);
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO pages(id, fp, hash, title, desc) VALUES(?1,?2,?3,?4,?5)",
-                params![id, fp, hash, title, desc],
+                "INSERT OR IGNORE INTO pages(id, fp, hash, title, desc, text_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![id, fp, hash, title, desc, text_fp, now_ms()],
             )
             .map_err(db_err)?;
-        self.get_page(&id)?.ok_or_else(|| "页实体登记失败".to_string())
+        self.get_page(&id)?
+            .ok_or_else(|| "页实体登记失败".to_string())
     }
 
+    /// Read a page entity, following a merge alias (phase 2,
+    /// design §5.2): a merged-away page id resolves to its
+    /// winner's record, so every consumer that reads pages
+    /// through here — version page resolution above all —
+    /// sees the surviving page without knowing a merge
+    /// happened. Aliases never chain (merge re-points them),
+    /// so one hop always lands on a live row.
     pub fn get_page(&self, id: &str) -> SResult<Option<PageRec>> {
+        if let Some(rec) = self.get_page_row(id)? {
+            return Ok(Some(rec));
+        }
+        match self.page_alias_target(id)? {
+            Some(winner) => self.get_page_row(&winner),
+            None => Ok(None),
+        }
+    }
+
+    /// The page row exactly as stored, with no alias
+    /// following: the merge machinery's own read (a loser
+    /// must still be a live row to be mergeable at all).
+    fn get_page_row(&self, id: &str) -> SResult<Option<PageRec>> {
         self.conn
             .query_row(
                 "SELECT id, fp, hash, title, desc FROM pages WHERE id=?1",
@@ -1465,6 +1752,19 @@ impl Store {
                         desc: r.get(4)?,
                     })
                 },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// The winner a merged-away page id now resolves to, if
+    /// it was merged (design §5.2's `get_page_aliased`).
+    pub fn page_alias_target(&self, id: &str) -> SResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT winner_id FROM page_aliases WHERE loser_id=?1",
+                params![id],
+                |r| r.get(0),
             )
             .optional()
             .map_err(db_err)
@@ -1564,6 +1864,467 @@ impl Store {
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    // ---------- page entity merge (fingerprint phase 2) ----------
+
+    /// Every version slot referencing this page: the scan
+    /// behind reference counting, container listing, pin
+    /// guarding and thumbnail sourcing for the merge surface.
+    /// A LIKE prefilter narrows candidates; membership is
+    /// verified on the parsed page sequence, so a page id
+    /// appearing inside another field never counts.
+    fn page_ref_slots(&self, page_id: &str) -> SResult<Vec<PageRefSlot>> {
+        let pat = format!("%\"id\":\"{page_id}\"%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT v.id, v.page_count, v.pages_json, u.id, u.name, u.group_id \
+                 FROM versions v \
+                 JOIN renditions r ON r.id = v.rendition_id \
+                 JOIN units u ON u.id = r.unit_id \
+                 WHERE v.pages_json LIKE ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![pat], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (version_id, page_count, pages_json, unit_id, unit_name, unit_group_id) =
+                row.map_err(db_err)?;
+            let pages: Vec<PageInfo> = serde_json::from_str(&pages_json).unwrap_or_default();
+            let mut first_pos: Option<usize> = None;
+            let mut occurrences: i64 = 0;
+            for (pos, p) in pages.iter().enumerate() {
+                if p.id == page_id {
+                    if first_pos.is_none() {
+                        first_pos = Some(pos);
+                    }
+                    occurrences += 1;
+                }
+            }
+            if let Some(first_pos) = first_pos {
+                out.push(PageRefSlot {
+                    version_id,
+                    page_count,
+                    first_pos,
+                    occurrences,
+                    unit_id,
+                    unit_name,
+                    unit_group_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Thumbnail source for a page from its reference slots:
+    /// a single-page version (its wrapper unit) when one
+    /// exists, else the first referencing version. The unit
+    /// rides along only in the wrapper case.
+    fn thumb_source(slots: &[PageRefSlot]) -> (String, i64, Option<String>, String) {
+        if let Some(s) = slots.iter().find(|s| s.page_count == 1) {
+            return (
+                s.version_id.clone(),
+                s.first_pos as i64,
+                Some(s.unit_id.clone()),
+                s.unit_name.clone(),
+            );
+        }
+        if let Some(s) = slots.first() {
+            return (
+                s.version_id.clone(),
+                s.first_pos as i64,
+                None,
+                String::new(),
+            );
+        }
+        (String::new(), 0, None, String::new())
+    }
+
+    /// The distinct group ids of units containing this page
+    /// (the server's capability check for page merges). The
+    /// scan runs on the id as stored in version rows — a
+    /// merged-away page's references still carry its own id
+    /// (versions are never rewritten), so resolving the
+    /// alias first would miss exactly its containers.
+    pub fn page_container_groups(&self, page_id: &str) -> SResult<Vec<String>> {
+        let slots = self.page_ref_slots(page_id)?;
+        let mut out: Vec<String> = Vec::new();
+        for s in &slots {
+            if !out.contains(&s.unit_group_id) {
+                out.push(s.unit_group_id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The live-showroom pin guard (design §5.4, same posture
+    /// as the single-page merge-in guard): the title of the
+    /// first live showroom whose pinned version references
+    /// any of these pages, if one does. Merging would
+    /// retroactively change what a published showroom plays
+    /// at that slot, so it is refused outright.
+    fn page_pinned_by(&self, page_ids: &[&str]) -> SResult<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT p.version_id, s.title FROM showroom_pins p \
+                 JOIN showroom s ON s.id = p.showroom_id WHERE s.state = 'live'",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            let (version_id, title) = row.map_err(db_err)?;
+            if let Ok(v) = self.get_version(&version_id) {
+                if v.pages.iter().any(|p| page_ids.contains(&p.id.as_str())) {
+                    return Ok(Some(title));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn page_merge_side(&self, rec: &PageRec) -> SResult<PageMergeSide> {
+        let created_ms: i64 = self
+            .conn
+            .query_row(
+                "SELECT created_ms FROM pages WHERE id=?1",
+                params![rec.id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let slots = self.page_ref_slots(&rec.id)?;
+        let ref_count: i64 = slots.iter().map(|s| s.occurrences).sum();
+        let mut containers: Vec<String> = Vec::new();
+        for s in &slots {
+            if !containers.contains(&s.unit_name) {
+                containers.push(s.unit_name.clone());
+            }
+        }
+        containers.truncate(3);
+        let (thumb_version_id, thumb_pos, unit_id, unit_name) = Self::thumb_source(&slots);
+        Ok(PageMergeSide {
+            page: rec.clone(),
+            created_ms,
+            ref_count,
+            containers,
+            thumb_version_id,
+            thumb_pos,
+            unit_id,
+            unit_name,
+        })
+    }
+
+    /// The merge confirmation's data (design §5.5). Both ids
+    /// resolve through aliases first — pointing at an
+    /// already-merged page means pointing at its winner, and
+    /// two ids resolving to the same page are refused here
+    /// with the reason the dialog would have shown.
+    pub fn page_merge_preview(&self, a_id: &str, b_id: &str) -> SResult<PageMergePreview> {
+        let a_rec = self
+            .get_page(a_id)?
+            .ok_or_else(|| "页面不存在".to_string())?;
+        let b_rec = self
+            .get_page(b_id)?
+            .ok_or_else(|| "页面不存在".to_string())?;
+        if a_rec.id == b_rec.id {
+            return Err("这两页已是同一页".into());
+        }
+        let a = self.page_merge_side(&a_rec)?;
+        let b = self.page_merge_side(&b_rec)?;
+        // Default winner (design §5.5): the more-referenced
+        // page; ties go to the earlier registration (a legacy
+        // created_ms of 0 predates the column, so it counts
+        // as earliest); a full tie keeps the first page.
+        let default_winner = if a.ref_count != b.ref_count {
+            if a.ref_count > b.ref_count {
+                a.page.id.clone()
+            } else {
+                b.page.id.clone()
+            }
+        } else if a.created_ms != b.created_ms {
+            if a.created_ms < b.created_ms {
+                a.page.id.clone()
+            } else {
+                b.page.id.clone()
+            }
+        } else {
+            a.page.id.clone()
+        };
+        let pinned_by = self.page_pinned_by(&[&a_rec.id, &b_rec.id])?;
+        Ok(PageMergePreview {
+            a,
+            b,
+            default_winner,
+            pinned_by,
+        })
+    }
+
+    /// Merge two page entities into one (design §5): the
+    /// winner keeps its id, fingerprint and package as the
+    /// canonical page; the loser is NOT deleted — its record
+    /// moves into the winner's variant list, an alias row
+    /// points its id at the winner, and every stored
+    /// reference (version page sequences above all) resolves
+    /// to the winner from now on without a single version
+    /// row being rewritten. Variants the loser itself had
+    /// collected move over with it, and aliases that pointed
+    /// at the loser are re-pointed at the winner, so aliases
+    /// never chain. One transaction.
+    pub fn merge_pages(&self, winner_id: &str, loser_id: &str, author: &str) -> SResult<PageRec> {
+        if winner_id == loser_id {
+            return Err("这两页已是同一页".into());
+        }
+        let winner = self
+            .get_page_row(winner_id)?
+            .ok_or_else(|| "主页面不存在".to_string())?;
+        let loser = self
+            .get_page_row(loser_id)?
+            .ok_or_else(|| "被并页不存在或已被合并".to_string())?;
+        if winner.fp == loser.fp {
+            return Err("这两页已是同一页".into());
+        }
+        if let Some(title) = self.page_pinned_by(&[winner_id, loser_id])? {
+            return Err(format!(
+                "该页正被演示《{title}》钉为正式版引用，请先更新该演示或将其下架"
+            ));
+        }
+        let origin = self
+            .page_ref_slots(loser_id)?
+            .first()
+            .map(|s| s.unit_name.clone())
+            .unwrap_or_default();
+        let (loser_text_fp, loser_created_ms): (String, i64) = self
+            .conn
+            .query_row(
+                "SELECT text_fp, created_ms FROM pages WHERE id=?1",
+                params![loser_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_err)?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        // The loser's own variants move under the winner, and
+        // aliases that named the loser as their winner are
+        // re-pointed — the no-chain invariant is maintained
+        // by construction, not by reader-side walking.
+        tx.execute(
+            "UPDATE page_variants SET page_id=?2 WHERE page_id=?1",
+            params![loser_id, winner_id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "UPDATE page_aliases SET winner_id=?2 WHERE winner_id=?1",
+            params![loser_id, winner_id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO page_variants(id, page_id, fp, hash, title, desc, origin, created_ms, text_fp, orig_created_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                new_id("pgv"),
+                winner_id,
+                loser.fp,
+                loser.hash,
+                loser.title,
+                loser.desc,
+                origin,
+                now_ms(),
+                loser_text_fp,
+                loser_created_ms
+            ],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO page_aliases(loser_id, winner_id, author, created_ms, note) VALUES(?1,?2,?3,?4,'')",
+            params![loser_id, winner_id, author, now_ms()],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM pages WHERE id=?1", params![loser_id])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(winner)
+    }
+
+    /// Undo a page merge (design §5.6): drop the alias row
+    /// and move the loser's variant row back into `pages`
+    /// verbatim. No version row was ever rewritten, so this
+    /// is a pure rollback with no staleness guard — it stays
+    /// available until the winner itself is merged away (the
+    /// outer merge must be undone first, which the client's
+    /// undo stack order already guarantees).
+    pub fn undo_page_merge(&self, loser_id: &str) -> SResult<PageRec> {
+        let winner_id = self
+            .page_alias_target(loser_id)?
+            .ok_or_else(|| "该页没有合并记录，无法还原".to_string())?;
+        if self.get_page_row(&winner_id)?.is_none() {
+            return Err("主页面已被合并，请先撤销外层合并".into());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, fp, hash, title, desc, text_fp, orig_created_ms \
+                 FROM page_variants WHERE page_id=?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![winner_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut found: Option<(String, String, String, String, String, String, i64)> = None;
+        for row in rows {
+            let v = row.map_err(db_err)?;
+            if page_id_for_fp(&v.1) == loser_id {
+                found = Some(v);
+                break;
+            }
+        }
+        let (variant_id, fp, hash, title, desc, text_fp, orig_created_ms) =
+            found.ok_or_else(|| "被并页的历史版本记录缺失，无法还原".to_string())?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO pages(id, fp, hash, title, desc, text_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![loser_id, fp, hash, title, desc, text_fp, orig_created_ms],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM page_variants WHERE id=?1", params![variant_id])
+            .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM page_aliases WHERE loser_id=?1",
+            params![loser_id],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        self.get_page_row(loser_id)?
+            .ok_or_else(|| "还原页面失败".to_string())
+    }
+
+    /// A page's historical variants (design §5.5's page
+    /// detail section): records merged into it, oldest
+    /// first. A merged-away id resolves to its winner first,
+    /// so the section shows the same list from either side.
+    pub fn list_page_variants(&self, page_id: &str) -> SResult<Vec<PageVariantRec>> {
+        let winner = self
+            .page_alias_target(page_id)?
+            .unwrap_or_else(|| page_id.to_string());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, fp, hash, title, desc, origin, created_ms \
+                 FROM page_variants WHERE page_id=?1 ORDER BY created_ms, id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![winner], |r| {
+                let fp: String = r.get(1)?;
+                Ok(PageVariantRec {
+                    id: r.get(0)?,
+                    page_id: winner.clone(),
+                    loser_id: page_id_for_fp(&fp),
+                    fp,
+                    hash: r.get(2)?,
+                    title: r.get(3)?,
+                    desc: r.get(4)?,
+                    origin: r.get(5)?,
+                    created_ms: r.get(6)?,
+                })
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    fn page_brief(&self, rec: &PageRec) -> SResult<PageBrief> {
+        let slots = self.page_ref_slots(&rec.id)?;
+        let (thumb_version_id, thumb_pos, unit_id, unit_name) = Self::thumb_source(&slots);
+        Ok(PageBrief {
+            page_id: rec.id.clone(),
+            title: rec.title.clone(),
+            desc: rec.desc.clone(),
+            thumb_version_id,
+            thumb_pos,
+            unit_id,
+            unit_name,
+        })
+    }
+
+    /// Suspected same-page pairs (phase 3, design §6): page
+    /// entities sharing a normalized text fingerprint with
+    /// different content fingerprints and the same slide
+    /// aspect ratio. A hint only — nothing here merges or
+    /// rewrites anything; the pair becomes one page only
+    /// through the manual merge. Pages without text (empty
+    /// text_fp) never pair, and neither do exact duplicates
+    /// (same fp is already the same entity by definition).
+    pub fn suspected_duplicate_pairs(&self) -> SResult<Vec<SuspectedPair>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.id, b.id FROM pages a JOIN pages b \
+                 ON a.text_fp = b.text_fp AND a.id < b.id \
+                 WHERE a.text_fp <> '' AND a.fp <> b.fp \
+                 ORDER BY a.id, b.id LIMIT 200",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for row in rows {
+            candidates.push(row.map_err(db_err)?);
+        }
+        let mut out = Vec::new();
+        for (x, y) in candidates {
+            let (Some(rx), Some(ry)) = (self.get_page_row(&x)?, self.get_page_row(&y)?) else {
+                continue;
+            };
+            let (Ok(bx), Ok(by)) = (self.file_get(&rx.hash), self.file_get(&ry.hash)) else {
+                continue;
+            };
+            let (Ok(px), Ok(py)) = (Package::load(&bx), Package::load(&by)) else {
+                continue;
+            };
+            let (w1, h1) = crate::pptx::slide_size(&px);
+            let (w2, h2) = crate::pptx::slide_size(&py);
+            if w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0 {
+                continue;
+            }
+            if w1 * h2 != w2 * h1 {
+                continue;
+            }
+            out.push(SuspectedPair {
+                a: self.page_brief(&rx)?,
+                b: self.page_brief(&ry)?,
+            });
+            if out.len() >= 50 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     // ---------- pending imports (lazy import) ----------
@@ -9905,6 +10666,293 @@ impl Store {
         Ok(out)
     }
 
+    // ---------------- products (product module phase 1) ----------------
+
+    fn row_to_product(r: &rusqlite::Row) -> rusqlite::Result<ProductRec> {
+        Ok(ProductRec {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            intro: r.get(2)?,
+            cover_ref: r.get(3)?,
+            origin: r.get(4)?,
+            owner_id: r.get(5)?,
+            folder_id: r.get(6)?,
+            created_ms: r.get(7)?,
+            updated_ms: r.get(8)?,
+            sort: r.get(9)?,
+        })
+    }
+
+    pub fn create_product(
+        &self,
+        name: &str,
+        intro: &str,
+        origin: &str,
+        owner_id: &str,
+        folder_id: Option<&str>,
+    ) -> SResult<ProductRec> {
+        let id = new_id("prd");
+        let sort: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort),0)+1 FROM products", [], |r| {
+                r.get(0)
+            })
+            .map_err(db_err)?;
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort) VALUES(?1,?2,?3,'',?4,?5,?6,?7,?7,?8)",
+                params![id, name, intro, origin, owner_id, folder_id, now, sort],
+            )
+            .map_err(db_err)?;
+        self.get_product(&id)
+    }
+
+    pub fn get_product(&self, id: &str) -> SResult<ProductRec> {
+        self.conn
+            .query_row(
+                "SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort FROM products WHERE id=?1",
+                params![id],
+                Self::row_to_product,
+            )
+            .map_err(db_err)
+    }
+
+    /// Every product row in the store, wall order. Visibility
+    /// is the caller's business (owner / origin / share funnel
+    /// — see product_access); this is the raw list both faces
+    /// filter from.
+    pub fn list_products(&self) -> SResult<Vec<ProductRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort FROM products ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], Self::row_to_product)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Field patch for a product header: absent fields keep
+    /// their values; folder_id keeps the double-option
+    /// semantics (absent = keep, null = clear, string = set).
+    pub fn update_product(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        intro: Option<&str>,
+        cover_ref: Option<&str>,
+        folder_id: Option<Option<&str>>,
+    ) -> SResult<ProductRec> {
+        let cur = self.get_product(id)?;
+        self.conn
+            .execute(
+                "UPDATE products SET name=?2, intro=?3, cover_ref=?4, folder_id=?5, updated_ms=?6 WHERE id=?1",
+                params![
+                    id,
+                    name.unwrap_or(&cur.name),
+                    intro.unwrap_or(&cur.intro),
+                    cover_ref.unwrap_or(&cur.cover_ref),
+                    folder_id.unwrap_or(cur.folder_id.as_deref()),
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
+        self.get_product(id)
+    }
+
+    /// Delete a product and its materials (the materials are
+    /// the product's own rows — references they pointed at are
+    /// untouched).
+    pub fn delete_product(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM product_materials WHERE product_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM products WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn create_product_folder(
+        &self,
+        name: &str,
+        owner_id: &str,
+        origin: &str,
+    ) -> SResult<ProductFolderRec> {
+        let id = new_id("prf");
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_folders",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO product_folders(id, name, owner_id, origin, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, name, owner_id, origin, sort, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_folder(&id)
+    }
+
+    pub fn get_product_folder(&self, id: &str) -> SResult<ProductFolderRec> {
+        self.conn
+            .query_row(
+                "SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(ProductFolderRec {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        owner_id: r.get(2)?,
+                        origin: r.get(3)?,
+                        sort: r.get(4)?,
+                        created_ms: r.get(5)?,
+                    })
+                },
+            )
+            .map_err(db_err)
+    }
+
+    pub fn list_product_folders(&self) -> SResult<Vec<ProductFolderRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProductFolderRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    owner_id: r.get(2)?,
+                    origin: r.get(3)?,
+                    sort: r.get(4)?,
+                    created_ms: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Delete a product folder: member products are unfiled,
+    /// never deleted with it.
+    pub fn delete_product_folder(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE products SET folder_id=NULL WHERE folder_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM product_folders WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn add_product_material(
+        &self,
+        product_id: &str,
+        kind: &str,
+        title: &str,
+        ref_kind: &str,
+        ref_id: &str,
+        path: &str,
+        url: &str,
+    ) -> SResult<ProductMaterialRec> {
+        let id = new_id("prm");
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_materials WHERE product_id=?1",
+                params![product_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![id, product_id, kind, title, ref_kind, ref_id, path, url, sort, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE products SET updated_ms=?2 WHERE id=?1",
+                params![product_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_material(&id)
+    }
+
+    pub fn get_product_material(&self, id: &str) -> SResult<ProductMaterialRec> {
+        self.conn
+            .query_row(
+                "SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE id=?1",
+                params![id],
+                Self::row_to_product_material,
+            )
+            .map_err(db_err)
+    }
+
+    fn row_to_product_material(r: &rusqlite::Row) -> rusqlite::Result<ProductMaterialRec> {
+        Ok(ProductMaterialRec {
+            id: r.get(0)?,
+            product_id: r.get(1)?,
+            kind: r.get(2)?,
+            title: r.get(3)?,
+            ref_kind: r.get(4)?,
+            ref_id: r.get(5)?,
+            path: r.get(6)?,
+            url: r.get(7)?,
+            sort: r.get(8)?,
+            created_ms: r.get(9)?,
+        })
+    }
+
+    pub fn list_product_materials(&self, product_id: &str) -> SResult<Vec<ProductMaterialRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE product_id=?1 ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![product_id], Self::row_to_product_material)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn delete_product_material(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute("DELETE FROM product_materials WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Can this user access a product: they own it, it is a
+    /// server-dispatched (admin) catalog product, or a product
+    /// share reaches them (the share itself is the grant — the
+    /// shareext posture for unit/index). A library reference
+    /// never grants access.
+    pub fn product_access(&self, user: &UserRec, product: &ProductRec) -> SResult<bool> {
+        if user.role == "super" || product.owner_id == user.id {
+            return Ok(true);
+        }
+        if product.origin == "admin" {
+            return Ok(true);
+        }
+        self.share_reaches_user(user, "product", &product.id)
+    }
+
     pub fn create_share(
         &self,
         item_kind: &str,
@@ -9915,14 +10963,94 @@ impl Store {
         target_id: &str,
         note: &str,
     ) -> SResult<String> {
+        Ok(self
+            .create_share_coded(
+                item_kind,
+                item_id,
+                title,
+                from_user,
+                target_kind,
+                target_id,
+                note,
+                0,
+            )?
+            .0)
+    }
+
+    /// Create a share carrying its org share code and expiry
+    /// (share-code ruling 2026-11-30). Every server share gets
+    /// a code: 8 characters from the unambiguous alphabet in
+    /// `auth`, unique among live (unexpired) shares —
+    /// generation retries on collision, and a code freed by
+    /// expiry may be handed out again. `expires_ms` of 0
+    /// means the share never expires. Returns (id, code).
+    pub fn create_share_coded(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+        title: &str,
+        from_user: &str,
+        target_kind: &str,
+        target_id: &str,
+        note: &str,
+        expires_ms: i64,
+    ) -> SResult<(String, String)> {
+        let now = now_ms();
+        let mut code = String::new();
+        for _ in 0..32 {
+            let candidate = new_share_code();
+            let clash: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM shares WHERE code=?1 AND (expires_ms=0 OR expires_ms>?2)",
+                    params![candidate, now],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if clash == 0 {
+                code = candidate;
+                break;
+            }
+        }
+        if code.is_empty() {
+            return Err("分享码生成失败，请重试".into());
+        }
         let id = new_id("shr2");
         self.conn
             .execute(
-                "INSERT INTO shares(id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![id, item_kind, item_id, title, from_user, target_kind, target_id, note, now_ms()],
+                "INSERT INTO shares(id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms, code, expires_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![id, item_kind, item_id, title, from_user, target_kind, target_id, note, now, code, expires_ms],
             )
             .map_err(db_err)?;
-        Ok(id)
+        Ok((id, code))
+    }
+
+    /// Record that `user_id` resolved this share by its code.
+    /// A claim makes the share reach the claimer exactly as
+    /// if it had been targeted at them — the code is the
+    /// credential (share-code ruling 2026-11-30). A claim
+    /// never extends the share's life: past expiry the share
+    /// is closed to recipients and claimers alike.
+    pub fn claim_share(&self, share_id: &str, user_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO share_claims(share_id, user_id, claimed_ms) VALUES(?1,?2,?3)",
+                params![share_id, user_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn share_claimed_by(&self, share_id: &str, user_id: &str) -> SResult<bool> {
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM share_claims WHERE share_id=?1 AND user_id=?2",
+                params![share_id, user_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(n > 0)
     }
 
     pub fn list_shares(&self) -> SResult<Vec<serde_json::Value>> {
@@ -9936,7 +11064,7 @@ impl Store {
         };
         let mut stmt = self
             .conn
-            .prepare("SELECT id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms FROM shares ORDER BY created_ms DESC")
+            .prepare("SELECT id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms, code, expires_ms FROM shares ORDER BY created_ms DESC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -9951,6 +11079,8 @@ impl Store {
                     "target_id": r.get::<_, String>(6)?,
                     "note": r.get::<_, String>(7)?,
                     "created_ms": r.get::<_, i64>(8)?,
+                    "code": r.get::<_, String>(9)?,
+                    "expires_ms": r.get::<_, i64>(10)?,
                 }))
             })
             .map_err(db_err)?
@@ -10044,15 +11174,54 @@ impl Store {
         if source_visible {
             return Ok(true);
         }
+        self.share_reaches_user(user, "showroom", &item.id)
+    }
+
+    /// Does a live share of (item_kind, item_id) reach this
+    /// user — targeted at them directly, at a department they
+    /// belong to (sub-departments included), or at a custom
+    /// group they are a member of? This is the share-as-grant
+    /// scan the showroom access funnel has always run; the
+    /// unit / index funnels run it under their own kinds
+    /// (share extension, user ruling 2026-11-30). Only share
+    /// records are scanned — a library reference never grants
+    /// access.
+    pub fn share_reaches_user(
+        &self,
+        user: &UserRec,
+        item_kind: &str,
+        item_id: &str,
+    ) -> SResult<bool> {
         let my_depts = self.user_dept_ids(&user.id)?;
         let my_groups: Vec<String> = self
             .list_custom_groups_for(&user.id)?
             .iter()
             .filter_map(|g| g["id"].as_str().map(|s| s.to_string()))
             .collect();
+        let claimed: HashSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT share_id FROM share_claims WHERE user_id=?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![user.id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows.into_iter().collect()
+        };
         for s in self.list_shares()? {
-            if s["item_kind"] != "showroom" || s["item_id"] != item.id {
+            if s["item_kind"] != item_kind || s["item_id"] != item_id {
                 continue;
+            }
+            // An expired share is closed (share-code ruling
+            // 2026-11-30): it grants access to no one, not
+            // even to users who claimed it while it lived.
+            if share_expired(&s) {
+                continue;
+            }
+            if claimed.contains(s["id"].as_str().unwrap_or("")) {
+                return Ok(true);
             }
             match s["target_kind"].as_str() {
                 Some("user") if s["target_id"] == user.id => return Ok(true),
@@ -10076,6 +11245,22 @@ impl Store {
             }
         }
         Ok(false)
+    }
+
+    /// Can this user access a content unit: its group is
+    /// visible to them, or a live share of the unit reaches
+    /// them — the share itself is the access grant, the same
+    /// caliber `showroom_item_access` applies to showroom
+    /// items.
+    pub fn unit_access(&self, user: &UserRec, unit: &UnitRec) -> SResult<bool> {
+        Ok(self.can_see_group(user, &unit.group_id)?
+            || self.share_reaches_user(user, "unit", &unit.id)?)
+    }
+
+    /// The index twin of `unit_access`.
+    pub fn index_access(&self, user: &UserRec, index: &IndexRec) -> SResult<bool> {
+        Ok(self.can_see_group(user, &index.group_id)?
+            || self.share_reaches_user(user, "index", &index.id)?)
     }
 
     /// Guest (anonymous) visibility of a showroom item (org-model
@@ -10397,6 +11582,145 @@ mod version_management_tests {
             .reorder_versions_recorded("r1", &["a".to_string()], "tester")
             .is_err());
         assert_eq!(store.version_line_order("r1").unwrap().len(), 3);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// SHA-256 of an in-memory byte string, lowercase hex — the same
+/// digest the file store uses for content addresses. Shared by the
+/// migration relay (chunk digests, link-secret hashing) so every
+/// side computes it identically.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+/// SHA-256 of a file's contents, lowercase hex, computed by
+/// streaming the file in 1 MiB reads — for blobs too large to
+/// hold in memory (migration receive-side verification).
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn store() -> (Store, PathBuf) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("qimu-product-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        (store, root)
+    }
+
+    fn insert_user(store: &Store, id: &str, role: &str) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO users(id, username, display_name, password_hash, role) VALUES(?1,?2,?2,'x',?3)",
+                params![id, id, role],
+            )
+            .unwrap();
+    }
+
+    fn user(store: &Store, id: &str) -> UserRec {
+        store
+            .list_users()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn product_crud_materials_and_access() {
+        let (store, root) = store();
+        insert_user(&store, "alice", "member");
+        insert_user(&store, "bob", "member");
+        let alice = user(&store, "alice");
+        let bob = user(&store, "bob");
+
+        let folder = store
+            .create_product_folder("旗舰系列", "alice", "personal")
+            .unwrap();
+        let p = store
+            .create_product(
+                "储能柜 A1",
+                "工商业储能",
+                "personal",
+                "alice",
+                Some(&folder.id),
+            )
+            .unwrap();
+        assert_eq!(p.origin, "personal");
+        assert_eq!(p.folder_id.as_deref(), Some(folder.id.as_str()));
+
+        let m1 = store
+            .add_product_material(&p.id, "ppt", "产品演示", "index", "idx1", "", "")
+            .unwrap();
+        let _m2 = store
+            .add_product_material(&p.id, "pdf", "规格书", "", "", "/tmp/spec.pdf", "")
+            .unwrap();
+        let _m3 = store
+            .add_product_material(&p.id, "link", "官网", "", "", "", "https://example.com")
+            .unwrap();
+        assert_eq!(store.list_product_materials(&p.id).unwrap().len(), 3);
+
+        // Access: owner yes, stranger no; admin origin reads for all.
+        assert!(store.product_access(&alice, &p).unwrap());
+        assert!(!store.product_access(&bob, &p).unwrap());
+        let dispatched = store
+            .create_product("下发产品", "", "admin", "", None)
+            .unwrap();
+        assert!(store.product_access(&bob, &dispatched).unwrap());
+
+        // A group share reaching bob grants him the personal product.
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO custom_groups(id, name, owner_id, created_ms) VALUES('g1','组','alice',1);
+                 INSERT INTO custom_group_members(group_id, user_id) VALUES('g1','bob');",
+            )
+            .unwrap();
+        store
+            .create_share("product", &p.id, &p.name, "alice", "group", "g1", "")
+            .unwrap();
+        assert!(store.product_access(&bob, &p).unwrap());
+
+        // Patch + folder delete unfiles but keeps the product.
+        let p2 = store
+            .update_product(&p.id, Some("储能柜 A2"), None, None, None)
+            .unwrap();
+        assert_eq!(p2.name, "储能柜 A2");
+        store.delete_product_folder(&folder.id).unwrap();
+        assert_eq!(store.get_product(&p.id).unwrap().folder_id, None);
+
+        // Material delete, then product delete cascades materials.
+        store.delete_product_material(&m1.id).unwrap();
+        assert_eq!(store.list_product_materials(&p.id).unwrap().len(), 2);
+        store.delete_product(&p.id).unwrap();
+        assert_eq!(store.list_product_materials(&p.id).unwrap().len(), 0);
+        assert!(store.get_product(&p.id).is_err());
+
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

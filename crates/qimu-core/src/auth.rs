@@ -28,6 +28,23 @@ pub fn new_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Alphabet for human-typed share codes (share-code ruling
+/// 2026-11-30): 23 letters + 8 digits with the confusable
+/// glyphs removed (0/O, 1/I/L) — 31 symbols, 8 characters,
+/// ~8.5e11 combinations.
+pub const SHARE_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+/// A fresh 8-character share code. Uniqueness among live
+/// (unexpired) shares is the caller's job — the store
+/// retries generation on collision.
+pub fn new_share_code() -> String {
+    let mut buf = [0u8; 8];
+    OsRng.fill_bytes(&mut buf);
+    buf.iter()
+        .map(|b| SHARE_CODE_ALPHABET[(*b as usize) % SHARE_CODE_ALPHABET.len()] as char)
+        .collect()
+}
+
 pub fn new_id(prefix: &str) -> String {
     let mut buf = [0u8; 8];
     OsRng.fill_bytes(&mut buf);

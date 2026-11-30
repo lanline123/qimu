@@ -5,9 +5,10 @@ use super::*;
 const SIDEBAR_WIDTH: f32 = 268.0;
 
 impl Page {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Home,
         Self::Showroom,
+        Self::Products,
         Self::Index,
         Self::Content,
         Self::Trash,
@@ -18,6 +19,7 @@ impl Page {
         match self {
             Self::Home => "主页",
             Self::Showroom => "演示厅",
+            Self::Products => "产品",
             Self::Content => "页面",
             Self::Index => "索引页",
             Self::Trash => "回收站",
@@ -30,6 +32,7 @@ impl Page {
         match self {
             Self::Home => ChromeIcon::Home,
             Self::Showroom => ChromeIcon::Showroom,
+            Self::Products => ChromeIcon::Product,
             Self::Index => ChromeIcon::Index,
             Self::Content => ChromeIcon::Content,
             Self::Trash => ChromeIcon::Trash,
@@ -84,6 +87,7 @@ impl App {
                 ui.push_id(self.page.label(), |ui| match self.page {
                     Page::Home => self.page_home(ui),
                     Page::Showroom => self.sr_main_body(ui),
+                    Page::Products => self.pd_main_body(ui),
                     Page::Content => self.ct_main_body(ui),
                     Page::Index => self.ix_main_body(ui),
                     Page::Trash => self.page_trash(ui),
@@ -128,6 +132,12 @@ impl App {
                 // scroll: the reset above changes the selection
                 // only (user ruling 2026-11-26, direction B).
                 self.content.scroll_intent = None;
+            }
+            Page::Products => {
+                self.products.source_filter = 0;
+                self.products.folder_sel = None;
+                self.products.search.clear();
+                self.products.stale = true;
             }
             _ => {}
         }
@@ -174,6 +184,7 @@ impl App {
                     Page::Index => 52.0,
                     Page::Content => 52.0,
                     Page::Showroom | Page::Trash => 52.0,
+                    Page::Products => 52.0,
                     // Message center: the 清除消息 button takes
                     // the same single-button sizing as the other
                     // one-button pages.
@@ -206,6 +217,7 @@ impl App {
                             match page {
                                 Page::Home => self.home_nav_body(ui),
                                 Page::Showroom => self.sr_nav_body(ui),
+                                Page::Products => self.pd_nav_body(ui),
                                 Page::Content => self.ct_nav_body(ui),
                                 Page::Index => self.ix_nav_body(ui),
                                 Page::Trash => self.trash_nav_body(ui),
@@ -325,6 +337,20 @@ impl App {
             if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
                 self.content.stack.pop_to(0);
                 self.content.cache_open = !self.content.cache_open;
+            }
+        }
+        if page == Page::Products {
+            let label = if self.products.create_open {
+                tr("正在新建 · 点此收起")
+            } else {
+                tr("新建产品")
+            };
+            let button = egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
+                .fill(ACCENT)
+                .corner_radius(6);
+            if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
+                self.products.stack.pop_to(0);
+                self.products.create_open = !self.products.create_open;
             }
         }
         if page == Page::Trash {
@@ -560,6 +586,17 @@ impl App {
                         Page::Index => {
                             if self.tool_slot(ui, true, false, tr("新建索引"), ChromeIcon::NewIndex) {
                                 self.act_new_index();
+                            }
+                        }
+                        Page::Products => {
+                            if self.tool_slot(ui, true, false, tr("刷新"), ChromeIcon::Refresh) {
+                                self.products.stale = true;
+                            }
+                            ui.add_space(2.0);
+                            if self.tool_slot(ui, true, false, tr("新建产品"), ChromeIcon::NewIndex)
+                            {
+                                self.products.stack.pop_to(0);
+                                self.products.create_open = true;
                             }
                         }
                         Page::Home | Page::Trash | Page::Messages => {}
@@ -1189,6 +1226,7 @@ impl App {
                         title: format!("{} · 第 {} 页", s(&it, "title"), p + 1),
                         meta: "演示稿所选页面 · 1 页".to_string(),
                         pages: vec![pg],
+                        unit_id: None,
                     }),
                     None => Some(super::prototype_dialogs::ShareSubject::Item(it)),
                 },
@@ -1197,6 +1235,7 @@ impl App {
                         title: format!("{} · 第 {} 页", s(&it, "title"), st.selected_page + 1),
                         meta: "演示稿所选页面 · 1 页".to_string(),
                         pages: vec![pg.clone()],
+                        unit_id: None,
                     }),
                     None => Some(super::prototype_dialogs::ShareSubject::Item(it)),
                 },
@@ -1247,6 +1286,7 @@ impl App {
                                     pages.len()
                                 ),
                                 pages,
+                                unit_id: None,
                             })
                         }
                     }
@@ -1304,6 +1344,17 @@ impl App {
                             },
                             meta: format!("{} 页", pages.len()),
                             pages,
+                            // A selection of exactly one block
+                            // is that unit: the share dialog's
+                            // server forms can share it by
+                            // reference. A multi-block sequence
+                            // has no single referent and rides
+                            // the link form only.
+                            unit_id: if ordered.len() == 1 {
+                                Some(ordered[0].clone())
+                            } else {
+                                None
+                            },
                         })
                     }
                 }
@@ -1313,6 +1364,11 @@ impl App {
                             .detail
                             .get("unit")
                             .map(|u| s(u, "name"))
+                            .unwrap_or_default();
+                        let unit_id = st
+                            .detail
+                            .get("unit")
+                            .map(|u| s(u, "id"))
                             .unwrap_or_default();
                         let (title, meta) = match only_page {
                             Some(slot) => (
@@ -1344,11 +1400,33 @@ impl App {
                         super::prototype_dialogs::ShareSubject::Version {
                             title,
                             meta,
+                            unit_id,
                             version,
                             only_page,
                         }
                     },
                 ),
+            }
+        } else if self.page == Page::Products {
+            match self.products.stack.top() {
+                ProductsFrame::Detail(st) => {
+                    let p = &st.detail["product"];
+                    Some(super::prototype_dialogs::ShareSubject::Product {
+                        title: s(p, "name"),
+                        meta: "整个产品".to_string(),
+                        product_id: s(p, "id"),
+                    })
+                }
+                ProductsFrame::Wall => self
+                    .products
+                    .selected
+                    .as_deref()
+                    .and_then(|id| self.products.items.iter().find(|p| s(p, "id") == id))
+                    .map(|p| super::prototype_dialogs::ShareSubject::Product {
+                        title: s(p, "name"),
+                        meta: "整个产品".to_string(),
+                        product_id: s(p, "id"),
+                    }),
             }
         } else {
             None
@@ -1371,6 +1449,8 @@ impl App {
             "分享给…（先选中要分享的内容块）"
         } else if self.page == Page::Content {
             "分享给…（内容块尚无可分享的版本）"
+        } else if self.page == Page::Products {
+            "分享给…（先选中一个产品）"
         } else {
             "分享给…（当前页面没有可分享的内容）"
         };
@@ -1406,6 +1486,8 @@ impl App {
             "先选中要打开的内容块"
         } else if self.page == Page::Content {
             "内容块尚无可打开的版本"
+        } else if self.page == Page::Products {
+            "先选中一个产品"
         } else {
             "当前页面没有可打开的内容"
         };
@@ -2013,23 +2095,41 @@ impl App {
                     subject => {
                         // Non-item subjects carry their own
                         // title/meta in the variant; item_id is
-                        // the server referent, which only an
-                        // index subject has (its index id) —
-                        // page sequences and unit versions have
-                        // none and ride the link form only.
+                        // the server referent the server forms
+                        // share by reference: an index subject
+                        // its index id, a unit subject (a #101
+                        // version, or a one-block wall
+                        // selection) its unit id. A bare page
+                        // sequence has none and rides the link
+                        // form only.
                         let (item_id, title, meta) = match &subject {
-                            ShareSubject::Pages { title, meta, .. } => {
-                                (String::new(), title.clone(), meta.clone())
-                            }
+                            ShareSubject::Pages {
+                                title,
+                                meta,
+                                unit_id,
+                                ..
+                            } => (
+                                unit_id.clone().unwrap_or_default(),
+                                title.clone(),
+                                meta.clone(),
+                            ),
                             ShareSubject::Index {
                                 title,
                                 meta,
                                 index_id,
                                 ..
                             } => (index_id.clone(), title.clone(), meta.clone()),
-                            ShareSubject::Version { title, meta, .. } => {
-                                (String::new(), title.clone(), meta.clone())
-                            }
+                            ShareSubject::Version {
+                                title,
+                                meta,
+                                unit_id,
+                                ..
+                            } => (unit_id.clone(), title.clone(), meta.clone()),
+                            ShareSubject::Product {
+                                title,
+                                meta,
+                                product_id,
+                            } => (product_id.clone(), title.clone(), meta.clone()),
                             ShareSubject::Item(_) => unreachable!(),
                         };
                         self.open_share_dialog_subject(subject, item_id, title, meta);
@@ -2548,6 +2648,10 @@ impl App {
             id.dialog("433", "重复导入提示");
         } else if self.folder_delete_confirm.is_some() {
             id.dialog("434", "删除文件夹");
+        } else if self.page_merge.is_some() {
+            id.dialog("435", "合并页面");
+        } else if self.suspected_prompt.is_some() {
+            id.dialog("436", "疑似重复提示");
         }
         id
     }
@@ -2687,6 +2791,30 @@ impl App {
                     } else {
                         PageIdentity::new(Some("7"), "索引页".into(), vec!["索引总览".into()])
                     }
+                }
+            },
+            Page::Products => match self.products.stack.top() {
+                // Product pages (user ruling 2026-11-30, phase
+                // 1): the top segment 1-10 is full (see the
+                // showroom wall arm), so the product family
+                // takes the next top number #11, and its drill
+                // detail the family's first letter suffix #11b
+                // (the #9 -> #9b pattern).
+                ProductsFrame::Detail(st) => {
+                    let name = s(&st.detail["product"], "name");
+                    let name = if name.is_empty() {
+                        "产品详情".to_string()
+                    } else {
+                        name
+                    };
+                    PageIdentity::new(
+                        Some("11b"),
+                        format!("产品 · {name} · 详情页"),
+                        vec!["产品".into(), name],
+                    )
+                }
+                ProductsFrame::Wall => {
+                    PageIdentity::new(Some("11"), "产品".into(), vec!["产品".into()])
                 }
             },
             Page::Trash => match self.trash.stack.top() {
@@ -2864,6 +2992,10 @@ impl App {
                     Some("回主页")
                 }
             }
+            Page::Products => match self.products.stack.top() {
+                ProductsFrame::Detail(_) => Some("返回上一层"),
+                ProductsFrame::Wall => Some("回主页"),
+            },
             Page::Messages => Some("回主页"),
         }
     }
@@ -3008,6 +3140,13 @@ impl App {
                     )
                 {
                     self.review.stack.pop();
+                } else {
+                    self.navigate_to(Page::Home);
+                }
+            }
+            Page::Products => {
+                if matches!(self.products.stack.top(), ProductsFrame::Detail(_)) {
+                    self.products.stack.pop();
                 } else {
                     self.navigate_to(Page::Home);
                 }

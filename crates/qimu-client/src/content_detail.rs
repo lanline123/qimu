@@ -103,6 +103,15 @@ pub(super) struct LightState {
     /// mismatch reloads it (page and version switches reuse
     /// this same LightState).
     pub my_note_key: Option<(String, usize)>,
+    /// Page historical variants (fingerprint dedup phase 2,
+    /// design §5.5): the pages merged into the page on show,
+    /// each restorable as an independent page. Loaded per
+    /// page id like the personal note.
+    pub variants: Option<Vec<Value>>,
+    /// The page id `variants` was loaded for; a mismatch
+    /// reloads (page and version switches reuse this same
+    /// LightState). A restore clears it to force a reload.
+    pub variants_for: Option<String>,
 }
 
 /// One rendition of the detail payload, governance fields
@@ -699,6 +708,8 @@ impl App {
             note_mine: false,
             my_note: None,
             my_note_key: None,
+            variants: None,
+            variants_for: None,
         }));
     }
 
@@ -5152,6 +5163,129 @@ impl App {
                                                 }
                                             });
                                         });
+                                }
+                                // Page historical variants
+                                // (fingerprint dedup phase 2,
+                                // design §5.5): pages merged
+                                // into the page on show, listed
+                                // under the stage column with a
+                                // per-variant restore. Loaded
+                                // per page id like the personal
+                                // note; a restore clears the key
+                                // so the list reloads without
+                                // the restored page.
+                                let cur_page_id = light
+                                    .version
+                                    .get("pages")
+                                    .and_then(|ps| ps.get(light.slot))
+                                    .map(|p| s(p, "id"))
+                                    .unwrap_or_default();
+                                if !cur_page_id.is_empty()
+                                    && light.variants_for.as_deref()
+                                        != Some(cur_page_id.as_str())
+                                {
+                                    let loaded = self
+                                        .call_work(
+                                            "GET",
+                                            &format!("/v1/pages/{cur_page_id}/variants"),
+                                            None,
+                                        )
+                                        .ok()
+                                        .and_then(|v| {
+                                            v.get("variants")
+                                                .and_then(|a| a.as_array())
+                                                .cloned()
+                                        });
+                                    light.variants = Some(loaded.unwrap_or_default());
+                                    light.variants_for = Some(cur_page_id.clone());
+                                }
+                                let variants = light.variants.clone().unwrap_or_default();
+                                if !variants.is_empty() {
+                                    ui.add_space(10.0);
+                                    let mut restore: Option<String> = None;
+                                    egui::Frame::NONE
+                                        .fill(palette_color(PANEL_BG))
+                                        .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width((left_width - 26.0).max(120.0));
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "历史版本（含合并来的变体）",
+                                                    )
+                                                    .size(12.5)
+                                                    .strong(),
+                                                );
+                                                ui.add_space(4.0);
+                                                for var in &variants {
+                                                    let vtitle = s(var, "title");
+                                                    let vtitle = if vtitle.is_empty() {
+                                                        "（无标题）"
+                                                    } else {
+                                                        vtitle.as_str()
+                                                    };
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(vtitle)
+                                                                .size(12.5)
+                                                                .color(palette_color(
+                                                                    TEXT_MAIN,
+                                                                )),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Min,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .button("还原为独立页")
+                                                                    .clicked()
+                                                                {
+                                                                    restore = Some(s(
+                                                                        var,
+                                                                        "loser_id",
+                                                                    ));
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    let vorigin = s(var, "origin");
+                                                    let merged = i(var, "created_ms");
+                                                    let mut meta =
+                                                        format!("合并于 {}", fmt_time(merged));
+                                                    if !vorigin.is_empty() {
+                                                        meta = format!(
+                                                            "来源：{vorigin} · {meta}"
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new(meta)
+                                                            .size(12.0)
+                                                            .color(palette_color(TEXT_FAINT)),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                }
+                                            });
+                                        });
+                                    if let Some(loser_id) = restore {
+                                        match self.call_work(
+                                            "POST",
+                                            "/v1/pages/unmerge",
+                                            Some(json!({ "loser_id": loser_id })),
+                                        ) {
+                                            Ok(_) => {
+                                                light.variants_for = None;
+                                                self.thumbs.clear();
+                                                self.changed(Change::Units);
+                                                self.msg = "已还原为独立页".into();
+                                            }
+                                            Err(e) => {
+                                                self.msg = format!("还原失败：{e}")
+                                            }
+                                        }
+                                    }
                                 }
                             });
 
