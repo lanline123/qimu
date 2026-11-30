@@ -599,7 +599,7 @@ impl App {
                         .color(palette_color(TEXT_MAIN)),
                 );
                 if ui.button(tr("检查局域网更新")).clicked() {
-                    self.check_lan_update(true);
+                    self.check_update(true);
                 }
             });
             if let Some(note) = &self.upd_note {
