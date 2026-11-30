@@ -47,7 +47,11 @@ use std::sync::Mutex;
 /// same floor: one that reads *empty* runs the same discovery
 /// before it is adopted, so a configured-but-empty library can
 /// never silently short-circuit the scan (2026-11-25 rescan line).
-/// The whole resolution runs once per process.
+/// The whole resolution runs once per process. After it, a
+/// count comparison (`rescue_compare`) weighs the resolved
+/// library against every discoverable candidate on every
+/// launch, so a candidate one launch had to skip (a live
+/// lock, a hot journal) is deferred, never stranded.
 pub fn library_dir() -> PathBuf {
     library_resolution().dir
 }
@@ -110,6 +114,21 @@ pub struct PendingRelocate {
     pub to: String,
 }
 
+/// One entry of the rescue deferral ledger (see
+/// `Bootstrap::rescue_deferred`): a candidate library the
+/// count comparison had to skip at a launch, and why. A skip
+/// is a deferral, never an abandonment — the comparison runs
+/// on every launch and re-reads the ledger's candidates.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeferredCandidate {
+    pub path: String,
+    /// `in_use` (a live process holds the library) or
+    /// `probe_failed` (its database would not open read-only,
+    /// e.g. a hot journal a dead writer left behind).
+    pub reason: String,
+    pub last_ms: i64,
+}
+
 /// The bootstrap config's contents; absent fields read as `None`.
 #[derive(Clone, Default)]
 pub struct Bootstrap {
@@ -135,6 +154,22 @@ pub struct Bootstrap {
     /// itself (a relocation still requires the resolved library
     /// to be empty and a candidate to hold content).
     pub app_version: Option<String>,
+    /// A Tier-B rescue switch the user confirmed at the offer
+    /// prompt (see `rescue_compare` in this module): the
+    /// candidate library to switch to at the next launch.
+    /// Executed inside library resolution, before any store
+    /// opens; one-shot — the execution consumes it whatever
+    /// the outcome.
+    pub pending_rescue: Option<String>,
+    /// Fingerprint of the last Tier-B rescue offer shown
+    /// (candidate path + counts + database mtime): the offer
+    /// is made at most once per fingerprint, so dismissing
+    /// it does not nag on every launch; a materially changed
+    /// candidate (its counts moved) may re-offer.
+    pub rescue_offer_seen: Option<String>,
+    /// The rescue deferral ledger: candidates the last
+    /// launch's count comparison had to skip, with reasons.
+    pub rescue_deferred: Vec<DeferredCandidate>,
 }
 
 impl Bootstrap {
@@ -181,6 +216,29 @@ pub fn read_bootstrap() -> Bootstrap {
             .get("app_version")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string()),
+        pending_rescue: v
+            .get("pending_rescue")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
+        rescue_offer_seen: v
+            .get("rescue_offer_seen")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
+        rescue_deferred: v
+            .get("rescue_deferred")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        Some(DeferredCandidate {
+                            path: e.get("path")?.as_str()?.to_string(),
+                            reason: e.get("reason")?.as_str()?.to_string(),
+                            last_ms: e.get("last_ms")?.as_i64()?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -212,6 +270,22 @@ pub fn write_bootstrap(b: &Bootstrap) {
     }
     if let Some(v) = &b.app_version {
         obj.insert("app_version".to_string(), json!(v));
+    }
+    if let Some(p) = &b.pending_rescue {
+        obj.insert("pending_rescue".to_string(), json!(p));
+    }
+    if let Some(s) = &b.rescue_offer_seen {
+        obj.insert("rescue_offer_seen".to_string(), json!(s));
+    }
+    if !b.rescue_deferred.is_empty() {
+        obj.insert(
+            "rescue_deferred".to_string(),
+            json!(b
+                .rescue_deferred
+                .iter()
+                .map(|d| json!({ "path": d.path, "reason": d.reason, "last_ms": d.last_ms }))
+                .collect::<Vec<_>>()),
+        );
     }
     let dir = crate::qimu_home();
     let _ = std::fs::create_dir_all(&dir);
@@ -556,6 +630,18 @@ pub enum LibraryOrigin {
     FallbackSource,
 }
 
+/// A Tier-B rescue offer carried by the resolution (see
+/// `rescue_compare`): a candidate library holding decisively
+/// more content than the one that was resolved. The app
+/// surfaces it as a prompt; nothing moves unless the user
+/// confirms, and the switch itself runs at the next launch.
+#[derive(Clone)]
+pub struct RescueOffer {
+    pub candidate: PathBuf,
+    pub candidate_counts: LibraryCounts,
+    pub current_counts: LibraryCounts,
+}
+
 /// The outcome of the once-per-process library resolution.
 #[derive(Clone)]
 pub struct LibraryResolution {
@@ -566,6 +652,9 @@ pub struct LibraryResolution {
     /// act on. Never set on the fallback path: there the source
     /// IS the live library and no policy may delete it.
     pub migrated_from: Option<PathBuf>,
+    /// A Tier-B rescue offer (see `rescue_compare`), if the
+    /// count comparison produced one this launch.
+    pub rescue_offer: Option<RescueOffer>,
 }
 
 pub fn library_resolution() -> LibraryResolution {
@@ -650,6 +739,7 @@ fn rescue_into_configured(
             dir: target.to_path_buf(),
             origin,
             migrated_from: Some(src),
+            rescue_offer: None,
         }),
         Err(e) => {
             eprintln!(
@@ -667,7 +757,327 @@ fn rescue_into_configured(
                 dir: src,
                 origin: LibraryOrigin::FallbackSource,
                 migrated_from: None,
+                rescue_offer: None,
             })
+        }
+    }
+}
+
+/// Milliseconds since the unix epoch (ledger timestamps).
+fn rescue_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn candidate_db_mtime(dir: &std::path::Path) -> std::time::SystemTime {
+    std::fs::metadata(dir.join("qimu.db"))
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+/// The Tier-B dominance rule (see `rescue_compare`): the
+/// candidate must out-rank the current library on the
+/// "fullest" ordering and hold at least twice its content
+/// (plus a small absolute margin), with a floor so trivial
+/// libraries never trigger anything.
+fn rescue_dominates(candidate: LibraryCounts, current: LibraryCounts) -> bool {
+    let total = |c: LibraryCounts| c.units + c.versions + c.indexes;
+    candidate.rank() > current.rank()
+        && total(candidate) >= 2 * total(current) + 8
+        && total(candidate) >= 16
+}
+
+/// The count-comparison rescue (Tier B, 2026-11-30 librescue
+/// line; the move semantics are the user ruling 2026-11-25).
+/// The 2026-11-25 floor only ever rescues into a library
+/// that reads *empty*: once the opened library holds any
+/// content at all, candidates were never compared again —
+/// so a candidate skipped on the one launch that mattered
+/// (a live lock, a hot journal) was stranded forever as
+/// soon as the new library gained its first deck. This pass
+/// therefore runs on EVERY launch, after the ordinary
+/// resolution: it weighs the resolved library against every
+/// discoverable candidate by content counts, keeps a
+/// persisted ledger of the candidates it had to skip (the
+/// deferral is on disk, so the next launch re-weighs them),
+/// and when one candidate holds decisively more, it starts
+/// the rescue flow.
+///
+/// It never moves anything on its own authority. A dominant
+/// candidate is *offered* — once per fingerprint (path +
+/// counts + mtime, see `Bootstrap::rescue_offer_seen`) — and
+/// only a user-confirmed switch, registered as
+/// `Bootstrap::pending_rescue`, executes here at the next
+/// launch, before any store opens.
+///
+/// Why counts decide and timestamps do not veto: in the
+/// stranding scenario the old library is *necessarily* the
+/// older file — it stopped being written when the user
+/// reinstalled — and the fresh library's newer mtime is the
+/// expected shape of the accident, not evidence of
+/// deliberate new work. The protections for genuinely new
+/// work in the current library are the significance bar in
+/// `rescue_dominates` (a library rebuilt to a comparable
+/// scale never triggers), the explicit prompt, and the
+/// execution itself: the displaced library is renamed aside
+/// intact — never deleted, never merged — and the startup
+/// notice names where it went.
+fn rescue_compare(res: LibraryResolution) -> LibraryResolution {
+    // A Tier-A relocation already landed this launch, or the
+    // directory was pinned by an explicit environment
+    // override (a deliberate pointer, not an accident of
+    // resolution): no comparison either way.
+    if res.migrated_from.is_some() || res.origin == LibraryOrigin::Env {
+        return res;
+    }
+    let cur_dir = res.dir.clone();
+    let Some(cur) = probe_library(&cur_dir) else {
+        // The resolved library will not even probe (corrupt,
+        // hot journal): it is adopted as-is and Store::open
+        // surfaces the problem — there are no trustworthy
+        // counts to weigh a switch against.
+        return res;
+    };
+    // Weigh every discoverable candidate: the historical
+    // locations plus the standard directory (the configured
+    // flow's last-resort source), the resolved directory
+    // itself excluded.
+    let mut dirs = candidate_library_dirs();
+    let std_dir = standard_library_dir();
+    if std_dir != cur_dir && !dirs.contains(&std_dir) {
+        dirs.push(std_dir);
+    }
+    dirs.retain(|d| *d != cur_dir);
+    let now = rescue_epoch_ms();
+    let mut boot = read_bootstrap();
+    let mut deferred: Vec<DeferredCandidate> = Vec::new();
+    let mut best: Option<(LibraryCounts, std::time::SystemTime, PathBuf)> = None;
+    for cand in &dirs {
+        if library_in_use(cand) {
+            deferred.push(DeferredCandidate {
+                path: cand.to_string_lossy().into_owned(),
+                reason: "in_use".to_string(),
+                last_ms: now,
+            });
+            continue;
+        }
+        let probed = probe_library(cand).or_else(|| {
+            // Bounded in-launch retry: a database a dead
+            // writer left a hot journal on refuses the
+            // read-only probe. When no live process holds
+            // the library, one recovery pass (the same
+            // checkpoint a relocation performs on its
+            // source) folds the journal back and the probe
+            // is retried once — after that the candidate is
+            // deferred to the next launch, not forced.
+            if cand.join("qimu.db").is_file() && cand.join("qimu.db-journal").is_file() {
+                checkpoint_db(cand);
+                probe_library(cand)
+            } else {
+                None
+            }
+        });
+        let Some(c) = probed else {
+            if cand.join("qimu.db").is_file() {
+                deferred.push(DeferredCandidate {
+                    path: cand.to_string_lossy().into_owned(),
+                    reason: "probe_failed".to_string(),
+                    last_ms: now,
+                });
+            }
+            continue;
+        };
+        if !c.has_content() {
+            continue;
+        }
+        let mtime = candidate_db_mtime(cand);
+        let better = match &best {
+            None => true,
+            Some((bc, bm, _)) => (c.rank(), mtime) > (bc.rank(), *bm),
+        };
+        if better {
+            best = Some((c, mtime, cand.clone()));
+        }
+    }
+    if boot.rescue_deferred != deferred {
+        boot.rescue_deferred = deferred;
+        write_bootstrap(&boot);
+    }
+    // A user-confirmed switch executes before anything else:
+    // it re-validates against the same dominance rule (an
+    // empty current library needs no dominance — switching
+    // to the fullest candidate is what the floor itself
+    // would do) before touching a byte. The registration is
+    // one-shot whatever happens next.
+    if let Some(pending) = boot.pending_rescue.take() {
+        write_bootstrap(&boot);
+        let pend_dir = PathBuf::from(&pending);
+        let still_valid = match &best {
+            Some((cc, _, cd)) => {
+                *cd == pend_dir && (!cur.has_content() || rescue_dominates(*cc, cur))
+            }
+            None => false,
+        };
+        if still_valid {
+            let (_, _, cand_dir) = best.clone().unwrap();
+            if let Some(switch) = execute_rescue_switch(&res, &cand_dir) {
+                return switch;
+            }
+            // Execution failed (its notice is on record):
+            // clear the shown-fingerprint so the offer can
+            // re-fire next launch and the user can retry;
+            // dismissing that re-offer snoozes it again.
+            let mut nb = read_bootstrap();
+            nb.rescue_offer_seen = None;
+            write_bootstrap(&nb);
+            return res;
+        }
+        let mut nb = read_bootstrap();
+        if nb.relocate_notice.is_none() {
+            nb.relocate_notice = Some(format!(
+                "旧库切换已取消：{} 的内容已不再明显多于当前库，未做任何改动",
+                pend_dir.display()
+            ));
+        }
+        write_bootstrap(&nb);
+        return res;
+    }
+    if !cur.has_content() {
+        // Tier A territory: the inner resolution's discovery
+        // floor already ran for this shape.
+        return res;
+    }
+    let Some((cand_counts, cand_mtime, cand_dir)) = best else {
+        return res;
+    };
+    if !rescue_dominates(cand_counts, cur) {
+        return res;
+    }
+    // Offer once per fingerprint.
+    let fingerprint = format!(
+        "{}|{}|{}|{}|{}",
+        cand_dir.display(),
+        cand_counts.units,
+        cand_counts.versions,
+        cand_counts.indexes,
+        cand_mtime
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    if boot.rescue_offer_seen.as_deref() == Some(fingerprint.as_str()) {
+        return res;
+    }
+    boot.rescue_offer_seen = Some(fingerprint);
+    write_bootstrap(&boot);
+    LibraryResolution {
+        rescue_offer: Some(RescueOffer {
+            candidate: cand_dir,
+            candidate_counts: cand_counts,
+            current_counts: cur,
+        }),
+        ..res
+    }
+}
+
+/// Execute a user-confirmed Tier-B switch (see
+/// `rescue_compare`): the fullest old library takes the
+/// resolved directory's place, with the ruling's mechanics
+/// — copy, count verification, source preserved — and the
+/// one addition a non-empty target forces: the library
+/// being displaced is first renamed aside, intact, to a
+/// timestamped sibling (`<name>-superseded-<unix secs>`),
+/// never deleted and never merged; the startup notice
+/// names it, and pointing the data directory at it undoes
+/// the switch. Any failure before the copy verifies puts
+/// the displaced library back and leaves the candidate
+/// untouched. On success the resolution carries
+/// `migrated_from`, so the stored disposition policy
+/// applies to the source exactly as after a Tier-A
+/// relocation. Returns the resolution to use, or None when
+/// the switch did not happen.
+fn execute_rescue_switch(
+    res: &LibraryResolution,
+    candidate: &std::path::Path,
+) -> Option<LibraryResolution> {
+    let target = res.dir.clone();
+    let parent = target.parent()?.to_path_buf();
+    let name = target.file_name()?.to_string_lossy().into_owned();
+    let stamp = rescue_epoch_ms() / 1000;
+    let mut backup = parent.join(format!("{name}-superseded-{stamp}"));
+    let mut n = 2;
+    while backup.exists() {
+        backup = parent.join(format!("{name}-superseded-{stamp}-{n}"));
+        n += 1;
+    }
+    let fail = |e: String| -> Option<LibraryResolution> {
+        eprintln!("[qimu] 旧库切换失败（{e}），当前库未做改动");
+        let mut nb = read_bootstrap();
+        if nb.relocate_notice.is_none() {
+            nb.relocate_notice = Some(format!(
+                "切换到旧库 {} 失败（{e}）；当前库未做任何改动，仍在使用当前库",
+                candidate.display()
+            ));
+        }
+        write_bootstrap(&nb);
+        None
+    };
+    if let Err(e) = std::fs::rename(&target, &backup) {
+        return fail(format!("当前库改名保留失败：{e}"));
+    }
+    match relocate_library(candidate, &target) {
+        Ok(counts) => {
+            eprintln!(
+                "[qimu] 旧库切换完成：{} -> {}（切换前的库保留在 {}）",
+                candidate.display(),
+                target.display(),
+                backup.display()
+            );
+            let mut nb = read_bootstrap();
+            nb.relocate_notice = Some(format!(
+                "已切换到旧库 {}（内容核对通过：{} 内容块 / {} 版本 / {} 索引）；切换前的库完整保留在 {}，未删除——如需换回，在设置里把数据目录指到该目录即可",
+                candidate.display(),
+                counts.units,
+                counts.versions,
+                counts.indexes,
+                backup.display()
+            ));
+            write_bootstrap(&nb);
+            Some(LibraryResolution {
+                dir: target,
+                origin: res.origin,
+                migrated_from: Some(candidate.to_path_buf()),
+                rescue_offer: None,
+            })
+        }
+        Err(e) => {
+            // relocate_library already removed its partial
+            // copies; put the displaced library back.
+            if target.exists() {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+            match std::fs::rename(&backup, &target) {
+                Ok(()) => fail(e),
+                Err(re) => {
+                    // The worst case, and it must not be
+                    // silent: the user's library sits at the
+                    // backup path, complete, under a
+                    // different name — say exactly where.
+                    eprintln!(
+                        "[qimu] 旧库切换失败且当前库放回原位失败（{re}）：库在 {}",
+                        backup.display()
+                    );
+                    let mut nb = read_bootstrap();
+                    nb.relocate_notice = Some(format!(
+                        "切换到旧库失败（{e}），且当前库自动放回原位失败（{re}）；你的库完整保留在 {}，请在设置里把数据目录指到该目录",
+                        backup.display()
+                    ));
+                    write_bootstrap(&nb);
+                    None
+                }
+            }
         }
     }
 }
@@ -687,6 +1097,7 @@ fn stamp_app_version() {
 
 fn resolve_library() -> LibraryResolution {
     let resolved = resolve_library_inner();
+    let resolved = rescue_compare(resolved);
     stamp_app_version();
     resolved
 }
@@ -697,6 +1108,7 @@ fn resolve_library_inner() -> LibraryResolution {
             dir,
             origin,
             migrated_from,
+            rescue_offer: None,
         }
     };
     // 0. A settings-registered data-directory move executes

@@ -1,0 +1,526 @@
+//! Shared chrome widgets: dialog frames, the page title bar,
+//! tree rows, frame helpers, the button family and the
+//! segmented controls.
+//!
+//! Split out of main.rs (2026-11-30, pure move — no behaviour change).
+
+use super::*;
+
+/// Native-dialog frame (component C30): the prototype's <dialog>
+/// surface — --panel fill, 1px --line stroke, 10px radius (the
+/// 18 → 14 → 10 cascade), the shared --shadow token, and
+/// .modal-body's 20px padding on all four sides. The global style
+/// already resolves radius/shadow for the default window frame;
+/// dialogs that draw their own title row (title_bar(false)) pass
+/// this frame explicitly so the surface tier is --panel rather
+/// than the generic window CARD_BG. Shadow values mirror
+/// apply_modern_style's window_shadow per theme.
+pub(super) fn dlg_frame() -> egui::Frame {
+    let shadow_color = if LIGHT_THEME.get() {
+        egui::Color32::from_rgba_unmultiplied(20, 25, 40, 26)
+    } else {
+        egui::Color32::from_black_alpha(128)
+    };
+    egui::Frame::NONE
+        .fill(palette_color(PANEL_BG))
+        .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(20))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 14],
+            blur: 34,
+            spread: 0,
+            color: shadow_color,
+        })
+}
+
+/// The ✕ for dialogs that draw their own title row: it keeps the
+/// close path the egui title-bar X used to provide (dismiss, no
+/// action taken). Wire it to the same flag the X fed — the
+/// dialog's cancel/dismissed flag — never to a confirm action.
+pub(super) fn dlg_close_x(ui: &mut egui::Ui) -> bool {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new("✕")
+                .size(13.0)
+                .color(palette_color(TEXT_WEAK)),
+        )
+        .frame(false)
+        .min_size(egui::vec2(28.0, 28.0)),
+    )
+    .clicked()
+}
+
+/// Ink compensation for the hand-painted #7c title-bar name
+/// (diagnosis 2026-11-30): the name's layout box already sits
+/// exactly on the bar's centre line, but the glyph ink rides
+/// high inside the box — the baseline is placed by the font's
+/// ascent while the box also carries descent and line gap —
+/// so the ink centre sits an estimated 1–3px above the box
+/// centre at 17px. The name is painted by hand (chip()'s
+/// construction), centred in the 28px row and shifted down
+/// by this amount, so the INK centre meets the bar centre.
+/// One named constant for the whole client, tuned on the
+/// user's machine: fonts are system fonts and differ per
+/// machine, so re-tune HERE if a machine disagrees. The
+/// value is the diagnosis estimate's midpoint (1–2px).
+pub(super) const TITLE_NAME_INK_DY: f32 = 1.5;
+
+/// Width reserve for the #7c backbar's right tab cluster
+/// (five tabs + the repick button, ≈430–470px per the
+/// diagnosis): the name/note editor's adaptive width
+/// (idx_edit_field) caps at the available width minus this
+/// reserve, so a long edit never grows under the cluster.
+pub(super) const IDX_BAR_CLUSTER_RESERVE: f32 = 470.0;
+
+/// Page title bar (standard part, user ruling 2026-11-30): the
+/// framed header row that tops a page — extracted from #7c's
+/// backbar so every page head shares ONE recipe: PANEL_BG
+/// fill, 1.0 FIELD_BORDER stroke, radius 8, inner margins
+/// 12 sides / 8 top-bottom. The content is forced to the
+/// frame's full inner width, so the bar always spans the
+/// body edge to edge — its left and right edges ride on the
+/// content box's edges even when the caller's row anchors
+/// only the left side; a caller whose row already anchors
+/// the right (the #7c backbar's right-to-left tab cluster)
+/// is unaffected. Callers add their own row inside.
+pub(super) fn page_title_bar<R>(
+    ui: &mut egui::Ui,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(palette_color(PANEL_BG))
+        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
+}
+
+/// Ghost text action — the boards draw secondary actions as plain text
+/// (no box): 开始演示 in accent, the rest in main/weak text color.
+pub(super) fn text_action(ui: &mut egui::Ui, label: &str, color: egui::Color32, size: f32) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(size).color(color))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(egui::CornerRadius::same(6)),
+    )
+    .clicked()
+}
+
+pub(super) fn text_action_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    color: egui::Color32,
+    size: f32,
+) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(label).size(size).color(color))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(egui::CornerRadius::same(6)),
+    )
+    .clicked()
+}
+
+/// Full-width panel row (folder tree / settings nav): the
+/// prototype's .tree button — 28px min height (final compact
+/// layer), 6px radius (tightening layer), ink text at rest, hover
+/// --panel2, selected = --accent-soft fill with accent text. An
+/// optional IconPark glyph (15px, the tree's mask-icon size) leads
+/// the label. Returns the row's response (click + right-click
+/// context menu both hang off it).
+pub(super) fn tree_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    indent: f32,
+    icon: Option<ChromeIcon>,
+    label: &str,
+    size: f32,
+) -> egui::Response {
+    tree_row_ex(
+        ui,
+        selected,
+        indent,
+        icon,
+        None,
+        label,
+        size,
+        egui::Sense::click(),
+    )
+}
+
+/// tree_row with an explicit icon tint and sense. Selected rows
+/// always dye BOTH the label and the icon with the accent — the
+/// same color as the primary button's fill (user ruling
+/// 2026-11-24; the prototype's .tree.active pairs the accent-soft
+/// fill with accent text, and SEL_BG's own note says so). At rest
+/// the icon takes `icon_color` when one is given (a folder's
+/// custom color) and the default tint otherwise; the label keeps
+/// its normal color either way.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tree_row_ex(
+    ui: &mut egui::Ui,
+    selected: bool,
+    indent: f32,
+    icon: Option<ChromeIcon>,
+    icon_color: Option<egui::Color32>,
+    label: &str,
+    size: f32,
+    sense: egui::Sense,
+) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), sense);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 6.0, palette_color(SEL_BG));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
+    }
+    let mut tx = rect.min.x + 10.0 + indent;
+    if let Some(icon) = icon {
+        let ir = egui::Rect::from_min_size(
+            egui::pos2(tx, rect.center().y - 7.5),
+            egui::vec2(15.0, 15.0),
+        );
+        let tint = if selected {
+            palette_color(ACCENT)
+        } else {
+            icon_color.unwrap_or_else(|| palette_color(ICON_TINT))
+        };
+        icon.image(15.0, tint).paint_at(ui, ir);
+        tx += 15.0 + 6.0;
+    }
+    let font = egui::FontId::new(size, egui::FontFamily::Proportional);
+    let color = if selected {
+        palette_color(ACCENT)
+    } else {
+        palette_color(TEXT_MAIN)
+    };
+    let galley = painter.layout_no_wrap(label.to_string(), font, color);
+    let ty = rect.center().y - galley.size().y / 2.0;
+    painter.galley(egui::pos2(tx, ty), galley, color);
+    resp
+}
+
+/// Page body padding inside the shared content area: the prototype's main
+/// padding — 22px sides, 20px top — with 46px at the bottom, the
+/// --bottombar-h the prototype's content column reserves. The fill
+/// is the canvas fill used by the prototype's content column.
+pub(super) fn body_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(palette_color(APP_BG))
+        .inner_margin(egui::Margin {
+            left: PAGE_PAD_L as i8,
+            right: 22,
+            top: 20,
+            bottom: 14,
+        })
+}
+
+/// The page side inset (22px) as a standalone frame, for
+/// content that rides the page line without the body frame's
+/// vertical padding: the #101 pick bar and the #101 body below
+/// its title box. The title box's own horizontal 22px is its
+/// style definition (UNIT_HEADER_SIDE_INSET) and is applied by
+/// the title box itself, so the #101 mount takes its vertical
+/// padding from body_frame with the sides zeroed, and what
+/// rides the page line takes its sides from here.
+pub(super) fn page_side_frame() -> egui::Frame {
+    egui::Frame::NONE.inner_margin(egui::Margin {
+        left: PAGE_PAD_L as i8,
+        right: 22,
+        top: 0,
+        bottom: 0,
+    })
+}
+
+/// The tool row's vertical separator: 20 high, #343434, with the
+/// framework's 6px breathing room on each side.
+/// Toolbar separator: the prototype's .tool-sep — 1×18px --line
+/// with 5px side margins.
+pub(super) fn tool_vsep(ui: &mut egui::Ui) {
+    ui.add_space(5.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.y_range(),
+        egui::Stroke::new(1.0, palette_color(LINE_34)),
+    );
+    ui.add_space(5.0);
+}
+
+pub(super) fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 4], interactive: bool) -> egui::Response {
+    let sense = if interactive {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), sense);
+    let painter = ui.painter();
+    if interactive && response.hovered() {
+        painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
+    }
+    let mut x = rect.min.x + 2.0;
+    for (index, (text, fraction)) in columns.into_iter().zip([2.2, 1.1, 1.0, 1.0]).enumerate() {
+        let width = rect.width() * fraction / 5.3;
+        let color = if interactive && index == 0 {
+            palette_color(TEXT_MAIN)
+        } else {
+            palette_color(TEXT_WEAK)
+        };
+        let column = egui::Rect::from_min_size(
+            egui::pos2(x, rect.min.y),
+            egui::vec2((width - 10.0).max(0.0), rect.height()),
+        );
+        painter
+            .with_clip_rect(painter.clip_rect().intersect(column))
+            .text(
+                column.left_center(),
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::proportional(12.0),
+                color,
+            );
+        x += width;
+    }
+    if !interactive {
+        painter.hline(
+            rect.x_range(),
+            rect.max.y - 0.5,
+            egui::Stroke::new(1.0, palette_color(SEPARATOR)),
+        );
+    }
+    response
+}
+
+pub(super) fn showroom_columns(ui: &egui::Ui, minimum_width: f32) -> (usize, f32) {
+    let available = ui.available_width();
+    let columns = ((available + 12.0) / (minimum_width + 12.0))
+        .floor()
+        .max(1.0) as usize;
+    let width = ((available + 12.0) / columns as f32 - 12.0).floor();
+    (columns, width.max(1.0))
+}
+
+pub(super) fn client_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The device-local recent-use record (home launcher, A27): newest
+/// first, entries are {kind, id, title, ver, ms}.
+pub(super) fn recent_items() -> Vec<Value> {
+    client_settings()
+        .get("recent_items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Prototype primary, default and danger controls.
+pub(super) fn btn_primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    q_primary_button(ui, label)
+}
+
+pub(super) fn btn_default(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    btn_default_enabled(ui, true, label)
+}
+
+pub(super) fn btn_default_enabled(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(palette_color(TEXT_MAIN)),
+        )
+        .fill(palette_color(BTN_BG))
+        .corner_radius(6)
+        .min_size(egui::vec2(0.0, 28.0)),
+    )
+}
+
+pub(super) fn btn_danger(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(egui::Color32::WHITE),
+        )
+        .fill(DANGER_BG)
+        .corner_radius(6)
+        .min_size(egui::vec2(0.0, 28.0)),
+    )
+}
+
+/// The weak form, for dialog cancels: no fill, no border — muted
+/// text only (the prototype's transparent ghost tier, .sp-ghost;
+/// the .btn family itself has no ghost form). Min height matches
+/// the .btn row (28) so mixed button rows stay aligned.
+pub(super) fn btn_weak(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(palette_color(TEXT_WEAK)),
+        )
+        .frame(false)
+        .min_size(egui::vec2(0.0, 28.0)),
+    )
+}
+
+/// Segmented selected-state styles (A6), following the
+/// prototype's own division of labour: Soft is the segctl form
+/// （视图/页签切换 — a --panel2 container, neutral --panel3
+/// selected fill); Solid is the accent-filled pill （筛选激活，
+/// the .idx-toolbar filter form) through q_seg_pills. The third
+/// paradigm (accent-soft) belongs to .show-seg, which the
+/// showroom sidebar draws directly.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SegStyle {
+    Solid,
+    Soft,
+}
+
+pub(super) fn segmented(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    selected: usize,
+    style: SegStyle,
+) -> Option<usize> {
+    match style {
+        SegStyle::Solid => q_seg_pills(ui, labels, selected),
+        SegStyle::Soft => {
+            // The prototype's segctl: a --panel2 container with a
+            // 1px --line border and a 2px inset; buttons at 6px
+            // radius / 26px min height, selected = --panel3 fill
+            // with ink text, resting = transparent with muted text.
+            let mut changed = None;
+            egui::Frame::NONE
+                .fill(palette_color(HOVER_BG))
+                .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (i, label) in labels.iter().enumerate() {
+                            let active = i == selected;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(tr(*label)).size(12.5).color(if active {
+                                    palette_color(TEXT_MAIN)
+                                } else {
+                                    palette_color(TEXT_WEAK)
+                                }),
+                            )
+                            .fill(if active {
+                                palette_color(PRESSED_BG)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .min_size(egui::vec2(0.0, 26.0));
+                            if ui.add(btn).clicked() && !active {
+                                changed = Some(i);
+                            }
+                        }
+                    });
+                });
+            changed
+        }
+    }
+}
+
+/// Badge (A7): the semantic tone table — one place decides what
+/// ok / warn / bad / info / pin look like (chip geometry underneath).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum BadgeTone {
+    Neutral,
+    Ok,
+    Warn,
+    Bad,
+    Info,
+    Pin,
+}
+
+pub(super) fn badge(ui: &mut egui::Ui, text: &str, tone: BadgeTone) {
+    let (fg, bg) = match tone {
+        BadgeTone::Neutral => (palette_color(CHIP_GRAY_FG), palette_color(CHIP_GRAY_BG)),
+        BadgeTone::Ok => (palette_color(CHIP_GREEN_FG), CHIP_GREEN_BG),
+        BadgeTone::Warn | BadgeTone::Pin => (palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG),
+        BadgeTone::Bad => (palette_color(BADGE_BAD_FG), BADGE_BAD_BG),
+        BadgeTone::Info => (palette_color(ACCENT_DEEP), CHIP_BLUE_BG),
+    };
+    chip(ui, text, fg, bg);
+}
+
+/// Dashed separator rule (B4): the card family's row divider —
+/// 1px dashed line in a 9px strip.
+pub(super) fn dashed_rule(ui: &mut egui::Ui) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let y = rect.center().y;
+    let stroke = egui::Stroke::new(1.0, palette_color(SEPARATOR));
+    let mut x = rect.min.x;
+    while x < rect.max.x {
+        let x2 = (x + 4.0).min(rect.max.x);
+        painter.line_segment([egui::pos2(x, y), egui::pos2(x2, y)], stroke);
+        x += 7.0;
+    }
+}
+
+/// === Phase-1 unified components (2026-11-23) ===
+/// The HTML prototype grew five button flavours and four segmented
+/// controls; the client standardises on ONE primary button, ONE
+/// ghost button and ONE segmented-pills control. New surfaces (Home,
+/// Trash) are built only from these plus `card_frame()`; the four
+/// legacy pages migrate onto them page by page (see phase-1 report).
+pub(super) fn q_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(egui::Color32::WHITE),
+        )
+        .fill(ACCENT)
+        .corner_radius(6)
+        .min_size(egui::vec2(0.0, 28.0)),
+    )
+}
+
+/// Segmented pills: returns the newly selected index when changed.
+pub(super) fn q_seg_pills(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let mut changed = None;
+    ui.horizontal(|ui| {
+        for (i, label) in labels.iter().enumerate() {
+            let active = i == selected;
+            let btn =
+                egui::Button::new(egui::RichText::new(tr(*label)).size(12.0).color(if active {
+                    egui::Color32::WHITE
+                } else {
+                    palette_color(TEXT_WEAK)
+                }))
+                .fill(if active {
+                    ACCENT
+                } else {
+                    palette_color(BTN_BG)
+                })
+                .corner_radius(255)
+                .min_size(egui::vec2(0.0, 26.0));
+            if ui.add(btn).clicked() && !active {
+                changed = Some(i);
+            }
+        }
+    });
+    changed
+}

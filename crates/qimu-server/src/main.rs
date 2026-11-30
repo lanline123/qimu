@@ -7045,6 +7045,178 @@ async fn resolve_share(
     Ok(Json(json!({ "share": share })))
 }
 
+// ---------------- true-link shares (token links, 2026-11-30) ----------------
+//
+// The link channel's real form (true-link ruling
+// 2026-11-30, DESIGN in qimu-truelink): the sender uploads
+// the share package, the server holds it in the
+// content-addressed file store, and the shareable string
+// is `qimu://s/<token>` — the token is the credential.
+// All three doors sit behind the same named `auth()` as
+// the share-code channel (DESIGN §4): the token works for
+// any org member who holds it, and for nobody else.
+
+/// True-link lifetime: a fixed 30 days (DESIGN §3).
+const LINK_SHARE_TTL_MS: i64 = 30 * 86_400_000;
+
+/// Decoded package cap for one link share (DESIGN §2).
+const LINK_SHARE_MAX_BYTES: usize = 200 * 1024 * 1024;
+
+/// Extract the token from whatever the caller pasted: the
+/// full `qimu://s/<token>` string or the bare token. The
+/// stored form is validated by shape (32 lowercase hex).
+fn link_token_of(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let candidate = match text.find("qimu://s/") {
+        Some(at) => text[at + "qimu://s/".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or(""),
+        None => text.split_whitespace().next().unwrap_or(""),
+    };
+    let token = candidate.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ','));
+    if token.len() == 32 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_lowercase())
+    } else {
+        None
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateLinkShareReq {
+    title: String,
+    kind: String, // deck | index | version | pages | product
+    note: Option<String>,
+    file_name: Option<String>,
+    data_base64: String,
+}
+
+async fn create_link_share(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<CreateLinkShareReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if !matches!(
+        req.kind.as_str(),
+        "deck" | "index" | "version" | "pages" | "product"
+    ) {
+        return Err(bad("kind 只能是 deck、index、version、pages 或 product"));
+    }
+    let bytes = b64d(&req.data_base64)?;
+    if bytes.is_empty() {
+        return Err(bad("分享包为空"));
+    }
+    if bytes.len() > LINK_SHARE_MAX_BYTES {
+        return Err(bad("分享包超过 200 MB 上限"));
+    }
+    let store = st.store.lock().unwrap();
+    let file_hash = store.file_put(&bytes).map_err(bad)?;
+    let token = qimu_core::auth::new_link_token();
+    let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+    let expires_ms = qimu_core::auth::now_ms() + LINK_SHARE_TTL_MS;
+    let file_name = req
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("share.pptx")
+        .to_string();
+    store
+        .create_link_share(
+            &token_hash,
+            req.title.trim(),
+            &req.kind,
+            req.note.as_deref().unwrap_or("").trim(),
+            &user.id,
+            &file_hash,
+            &file_name,
+            bytes.len() as i64,
+            expires_ms,
+        )
+        .map_err(bad)?;
+    // Lazy expiry sweep (DESIGN §3): creation keeps the
+    // table clean without a background job.
+    let _ = store.sweep_expired_link_shares();
+    Ok(Json(json!({
+        "link": format!("qimu://s/{token}"),
+        "token": token,
+        "expires_ms": expires_ms,
+    })))
+}
+
+#[derive(Deserialize)]
+struct LinkTokenReq {
+    token: String,
+}
+
+/// Shared lookup for resolve / claim: extract the token,
+/// hash it, load the row, and enforce expiry (an expired
+/// link is deleted on first touch and answers as expired,
+/// DESIGN §3).
+fn live_link_share(store: &Store, raw: &str) -> Result<(String, Value), (StatusCode, Json<Value>)> {
+    let token = link_token_of(raw).ok_or_else(|| bad("链接无效"))?;
+    let token_hash = qimu_core::store::sha256_hex(token.as_bytes());
+    let share = store
+        .get_link_share(&token_hash)
+        .map_err(bad)?
+        .ok_or_else(|| bad("链接无效或已被删除"))?;
+    if share["expires_ms"].as_i64().unwrap_or(0) > 0
+        && share["expires_ms"].as_i64().unwrap_or(0) <= qimu_core::auth::now_ms()
+    {
+        let _ = store.delete_link_share(&token_hash);
+        return Err(bad("分享已过期"));
+    }
+    Ok((token, share))
+}
+
+/// Resolve a true link to its summary (DESIGN §2): the
+/// token is the credential; any named org member holding
+/// it may resolve. Nothing is recorded — possession is
+/// the whole grant, and claiming is the download itself.
+async fn resolve_link_share(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<LinkTokenReq>,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let (_token, share) = live_link_share(&store, &req.token)?;
+    Ok(Json(json!({
+        "share": {
+            "title": share["title"],
+            "kind": share["kind"],
+            "note": share["note"],
+            "from_name": share["from_name"],
+            "size": share["size"],
+            "created_ms": share["created_ms"],
+            "expires_ms": share["expires_ms"],
+        }
+    })))
+}
+
+/// Claim a true link: download the package (DESIGN §2).
+/// The client lands it through its local import pipeline,
+/// the same door a pasted file link takes.
+async fn claim_link_share(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<LinkTokenReq>,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let (_token, share) = live_link_share(&store, &req.token)?;
+    let bytes = store
+        .file_get(share["file_hash"].as_str().unwrap_or(""))
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "title": share["title"],
+        "kind": share["kind"],
+        "file_name": share["file_name"],
+        "data_base64": b64e(&bytes),
+    })))
+}
+
 #[derive(Deserialize)]
 struct SaveLibraryReq {
     item_kind: String, // showroom only, for now
@@ -8679,6 +8851,9 @@ async fn main() {
         .route("/v1/shares", post(create_share))
         .route("/v1/shares/inbox", get(list_inbox))
         .route("/v1/shares/resolve", post(resolve_share))
+        .route("/v1/link-shares", post(create_link_share))
+        .route("/v1/link-shares/resolve", post(resolve_link_share))
+        .route("/v1/link-shares/claim", post(claim_link_share))
         .route("/v1/shares/:id/accept", post(accept_share))
         .route("/v1/group-space", get(group_space))
         .route("/v1/library", get(list_library).post(save_to_library))

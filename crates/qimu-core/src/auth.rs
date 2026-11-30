@@ -45,6 +45,18 @@ pub fn new_share_code() -> String {
         .collect()
 }
 
+/// A fresh true-link token (true-link ruling 2026-11-30):
+/// 16 random bytes as 32 lowercase hex characters — 128
+/// bits of entropy, unguessable and unenumerable. The
+/// shareable string is `qimu://s/<token>`; servers store
+/// only the token's SHA-256 (see store::create_link_share),
+/// so a database leak is not a link leak.
+pub fn new_link_token() -> String {
+    let mut buf = [0u8; 16];
+    OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn new_id(prefix: &str) -> String {
     let mut buf = [0u8; 8];
     OsRng.fill_bytes(&mut buf);

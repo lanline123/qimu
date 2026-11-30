@@ -8,6 +8,11 @@ enum ShareMode {
     Department,
     Group,
     Link,
+    /// LAN direct share (user ruling 2026-11-30): no
+    /// server — the offer lives on this machine and a
+    /// same-subnet peer saves it while this client runs
+    /// with the feature on (see lan_share.rs).
+    Lan,
 }
 
 /// What the share dialog is sharing (user ruling
@@ -104,12 +109,28 @@ pub(super) struct ShareDialogState {
     reload_contacts: bool,
     link: String,
     link_error: String,
+    /// Honest-channel note under a generated link (true-link
+    /// ruling 2026-11-30): set when the link could only be
+    /// produced as a local file because no server channel
+    /// was available at generation time.
+    link_note: String,
+    /// LAN tab results once generated: the verbal code
+    /// and the true-link text (lan_share.rs, design §9).
+    lan_code: String,
+    lan_link: String,
+    lan_error: String,
 }
 
 pub(super) struct ShareCodeState {
     input: String,
     resolved: Option<Value>,
     error: String,
+    /// A resolved true-link summary (token channel), kept
+    /// apart from `resolved`: its save/open claims a
+    /// package download instead of a library reference.
+    link_resolved: Option<Value>,
+    /// The token behind `link_resolved`, for the claim.
+    link_token: String,
 }
 
 pub(super) struct ShareSentState {
@@ -127,11 +148,128 @@ fn format_share_code(code: &str) -> String {
     }
 }
 
+/// What the merged fetch dialog's input turned out to be
+/// (prototype 粘贴链接 + share-code entry merged into one,
+/// user ruling 2026-11-30).
+enum ShareFetch {
+    /// An 8-character share code, normalized (uppercase,
+    /// separators stripped) for /v1/shares/resolve.
+    Code(String),
+    /// A true link's token (true-link ruling 2026-11-30):
+    /// 32 lowercase hex characters lifted out of a
+    /// `qimu://s/<token>` string (or pasted bare), resolved
+    /// through /v1/link-shares/resolve.
+    Token(String),
+    /// A legacy file link. Before the true-link ruling the
+    /// link channel's artifact WAS the generated PPTX
+    /// (generate_share_link wrote the file and handed over
+    /// its file:// path); those strings still resolve to
+    /// the file they point at — the import fallback.
+    Link(std::path::PathBuf),
+}
+
+/// The token inside a pasted true link: the segment after
+/// `qimu://s/`, or a bare whitespace-delimited 32-hex
+/// token standing in the text. Returns the normalized
+/// (lowercase) token.
+fn link_token_in(text: &str) -> Option<String> {
+    let segment = match text.find("qimu://s/") {
+        Some(at) => text[at + "qimu://s/".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or(""),
+        None => text
+            .split_whitespace()
+            .find(|t| t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit()))
+            .unwrap_or(""),
+    };
+    let token = segment.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ','));
+    if token.len() == 32 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Percent-decode a pasted file:// URL (%XX triplets);
+/// anything malformed passes through untouched.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Classify the fetch dialog's one input: link-shaped
+/// text (a file:// URL, or a path ending in .pptx) goes
+/// down the legacy file channel; a true link
+/// (`qimu://s/<token>`) goes down the token channel;
+/// anything else is tried as a share code — the whole
+/// input normalized, else one whitespace-separated token
+/// within it, so a code pasted inside a sentence still
+/// resolves. Err carries the user-facing reason the
+/// input is none of them.
+fn classify_share_input(raw: &str) -> Result<ShareFetch, String> {
+    let text = raw.trim();
+    let lower = text.to_lowercase();
+    if lower.starts_with("file://") || lower.ends_with(".pptx") {
+        let mut path = if lower.starts_with("file://") {
+            text[7..].to_string()
+        } else {
+            text.to_string()
+        };
+        // file:///C:/… → C:/… (the generated links carry a
+        // raw local path; a browser-copied one may add the
+        // extra slash before the drive letter).
+        if path.len() > 2 && path.starts_with('/') && path.as_bytes()[2] == b':' {
+            path.remove(0);
+        }
+        return Ok(ShareFetch::Link(std::path::PathBuf::from(percent_decode(
+            &path,
+        ))));
+    }
+    if let Some(token) = link_token_in(text) {
+        return Ok(ShareFetch::Token(token));
+    }
+    let normalized = |t: &str| -> String {
+        t.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_uppercase())
+            .collect()
+    };
+    let whole = normalized(text);
+    if whole.len() == 8 {
+        return Ok(ShareFetch::Code(whole));
+    }
+    for token in text.split_whitespace() {
+        let code = normalized(token);
+        if code.len() == 8 {
+            return Ok(ShareFetch::Code(code));
+        }
+    }
+    Err("无法识别：请粘贴分享链接（qimu:// 链接或 .pptx 文件链接）或 8 位分享码".into())
+}
+
 fn share_kind_label(kind: &str) -> &'static str {
     match kind {
         "assembly" => "组装",
-        "unit" => "内容块",
+        "unit" | "version" => "内容块",
         "index" => "索引",
+        "pages" => "页面序列",
+        "product" => "产品",
+        "lan" => "局域网分享",
         _ => "演示稿",
     }
 }
@@ -154,6 +292,72 @@ fn share_expiry_text(expires_ms: i64) -> String {
     } else {
         "还剩不到 1 小时".into()
     }
+}
+
+/// Record a created true-link token in the local link
+/// registry (DESIGN §6): `cache_dir()/share/link_tokens.json`,
+/// a JSON array of {token, title, path, created_ms} capped
+/// at the newest 100. This is the LAN line's hook — a
+/// peer listener on this machine can answer resolve /
+/// claim for a registered token from the cached artifact
+/// at `path`. Best-effort: a registry failure never fails
+/// the share itself.
+fn record_link_token(token: &str, title: &str, path: &std::path::Path) {
+    if token.is_empty() {
+        return;
+    }
+    let file = cache_dir().join("share").join("link_tokens.json");
+    let mut entries: Vec<Value> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    entries.retain(|e| s(e, "token") != token);
+    entries.push(json!({
+        "token": token,
+        "title": title,
+        "path": path.display().to_string(),
+        "created_ms": client_now_ms(),
+    }));
+    if entries.len() > 100 {
+        let drop = entries.len() - 100;
+        entries.drain(..drop);
+    }
+    if let Ok(text) = serde_json::to_string(&entries) {
+        let _ = std::fs::write(&file, text);
+    }
+}
+
+/// Human size for a true-link package summary.
+fn share_size_text(size: i64) -> String {
+    if size >= 1024 * 1024 {
+        format!("{:.1} MB", size as f64 / 1_048_576.0)
+    } else if size >= 1024 {
+        format!("{:.0} KB", size as f64 / 1024.0)
+    } else {
+        format!("{size} B")
+    }
+}
+
+/// Shape a LAN offer reply into the resolved-item form
+/// the share-code dialog renders (lan_share.rs): kind
+/// "lan", the pending-save key in `lan_code` (the verbal
+/// code, or a link share's locator), and the full token
+/// in `lan_token` when the share arrived by link — the
+/// save-time worker presents it on the direct
+/// connection (design §9).
+fn lan_resolved_item(offer: &Value, key: &str, token: &str) -> Value {
+    json!({
+        "id": format!("lan:{key}"),
+        "item_kind": "lan",
+        "title": s(offer, "title"),
+        "from_name": s(offer, "name"),
+        "note": s(offer, "note"),
+        "expires_ms": 0,
+        "created_ms": i(offer, "created_ms"),
+        "lan_code": key,
+        "lan_token": token,
+        "lan_addr": s(offer, "lan_addr"),
+    })
 }
 
 pub(super) struct PullDialogState {
@@ -323,6 +527,10 @@ impl App {
             reload_contacts: server_ready && server_subject,
             link: String::new(),
             link_error: String::new(),
+            link_note: String::new(),
+            lan_code: String::new(),
+            lan_link: String::new(),
+            lan_error: String::new(),
         };
         if server_ready && server_subject {
             if let Ok(response) = self.call("GET", "/v1/org/contacts", None) {
@@ -345,6 +553,8 @@ impl App {
         };
         let mut submit = false;
         let mut copy_link = false;
+        let mut copy_lan_code = false;
+        let mut copy_lan_link = false;
         let mut want_link_gen = false;
         let subtitle = format!("「{}」 · {}", state.title, state.meta);
         let dialog = super::modal_kit::show(
@@ -364,12 +574,13 @@ impl App {
                 let previous_mode = state.mode;
                 if let Some(view) = segmented(
                     ui,
-                    &["个人", "部门", "群组", "链接"],
+                    &["个人", "部门", "群组", "链接", "局域网"],
                     match state.mode {
                         ShareMode::Person => 0,
                         ShareMode::Department => 1,
                         ShareMode::Group => 2,
                         ShareMode::Link => 3,
+                        ShareMode::Lan => 4,
                     },
                     SegStyle::Soft,
                 ) {
@@ -377,7 +588,8 @@ impl App {
                         0 => ShareMode::Person,
                         1 => ShareMode::Department,
                         2 => ShareMode::Group,
-                        _ => ShareMode::Link,
+                        3 => ShareMode::Link,
+                        _ => ShareMode::Lan,
                     };
                 }
                 if state.mode != previous_mode {
@@ -395,6 +607,7 @@ impl App {
                     && state.link_error.is_empty();
                 if state.subject.server_share_kind().is_none()
                     && state.mode != ShareMode::Link
+                    && state.mode != ShareMode::Lan
                 {
                     ui.label(
                         egui::RichText::new(tr(
@@ -594,16 +807,32 @@ impl App {
                                     );
                                     ui.add_space(10.0);
                                     ui.vertical(|ui| {
+                                        // The header follows the
+                                        // channel the generated
+                                        // link actually rides
+                                        // (true-link ruling
+                                        // 2026-11-30): a token
+                                        // link when a named
+                                        // session produced one,
+                                        // the local file
+                                        // otherwise.
+                                        let token_link = state.link.starts_with("qimu://");
                                         ui.label(
-                                            egui::RichText::new(tr("本地分享文件"))
-                                                .strong()
-                                                .size(13.5)
-                                                .color(palette_color(TEXT_MAIN)),
+                                            egui::RichText::new(tr(if token_link {
+                                                "分享链接"
+                                            } else {
+                                                "本地分享文件"
+                                            }))
+                                            .strong()
+                                            .size(13.5)
+                                            .color(palette_color(TEXT_MAIN)),
                                         );
                                         ui.label(
-                                            egui::RichText::new(tr(
-                                                "无需登录，把文件发给同事后导入即可打开。",
-                                            ))
+                                            egui::RichText::new(tr(if token_link {
+                                                "把链接发给同事，对方在演示厅「粘贴链接 / 分享码」获取即可保存或打开，30 天内有效。"
+                                            } else {
+                                                "无需登录，把文件发给同事后导入即可打开。"
+                                            }))
                                             .size(11.5)
                                             .color(palette_color(TEXT_WEAK)),
                                         );
@@ -621,6 +850,14 @@ impl App {
                                             copy_link = true;
                                         }
                                     });
+                                    if !state.link_note.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(state.link_note.clone())
+                                                .size(11.5)
+                                                .color(palette_color(TEXT_WEAK)),
+                                        );
+                                    }
                                 } else if !state.link_error.is_empty() {
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -636,10 +873,82 @@ impl App {
                                 } else {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
-                                        ui.label(tr("正在生成分享文件…"));
+                                        ui.label(tr("正在生成分享链接…"));
                                     });
                                 }
                             });
+                    }
+                    ShareMode::Lan => {
+                        // LAN direct share (user ruling
+                        // 2026-11-30): generation is never
+                        // gated — the offer registers on this
+                        // machine either way; the gate sits
+                        // at the receiver's save, which needs
+                        // this client running with the
+                        // feature on (lan_share.rs).
+                        if state.lan_code.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "同一局域网内、没有服务器也能分享。生成后把分享码或链接告诉同事，对方在演示厅「输入分享码」里输入即可加入待保存。",
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            if !self.lan_share_on {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "你已在设置中关闭局域网分享：仍可生成，但对方现在无法保存；你在设置里开启后，对方即可保存。",
+                                    ))
+                                    .size(11.5)
+                                    .color(palette_color(CHIP_ORANGE_FG)),
+                                );
+                            }
+                            if !state.lan_error.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(state.lan_error.clone())
+                                        .size(12.0)
+                                        .color(palette_color(ROSE)),
+                                );
+                            }
+                        } else {
+                            super::modal_kit::section_label(ui, tr("分享码"));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format_share_code(&state.lan_code))
+                                        .strong()
+                                        .size(22.0)
+                                        .color(palette_color(TEXT_MAIN)),
+                                );
+                                ui.add_space(10.0);
+                                if ui.button(tr("复制分享码")).clicked() {
+                                    copy_lan_code = true;
+                                }
+                            });
+                            ui.add_space(10.0);
+                            super::modal_kit::section_label(ui, tr("分享链接"));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let mut shown = state.lan_link.clone();
+                                ui.add_sized(
+                                    [ui.available_width() - 92.0, 30.0],
+                                    egui::TextEdit::singleline(&mut shown),
+                                );
+                                if ui.button(tr("复制链接")).clicked() {
+                                    copy_lan_link = true;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "对方保存前，请保持启幕运行且局域网分享开启。",
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
                     }
                 }
                 if state.mode != ShareMode::Link {
@@ -661,6 +970,11 @@ impl App {
                 }
                 let can_send = if state.mode == ShareMode::Link {
                     !state.link.is_empty()
+                } else if state.mode == ShareMode::Lan {
+                    // Generation is never gated (user
+                    // ruling 2026-11-30); the gate sits at
+                    // the receiver's save.
+                    true
                 } else {
                     // The server forms share a subject by
                     // reference; a subject with no server
@@ -672,6 +986,12 @@ impl App {
                     ui,
                     if state.mode == ShareMode::Link {
                         tr("复制链接")
+                    } else if state.mode == ShareMode::Lan {
+                        if state.lan_code.is_empty() {
+                            tr("生成局域网分享")
+                        } else {
+                            tr("完成")
+                        }
                     } else {
                         tr("发送分享")
                     },
@@ -681,6 +1001,14 @@ impl App {
         );
         if copy_link {
             ctx.copy_text(state.link.clone());
+            self.msg = "链接已复制".into();
+        }
+        if copy_lan_code {
+            ctx.copy_text(state.lan_code.clone());
+            self.msg = "分享码已复制".into();
+        }
+        if copy_lan_link {
+            ctx.copy_text(state.lan_link.clone());
             self.msg = "链接已复制".into();
         }
         if state.reload_contacts {
@@ -720,6 +1048,19 @@ impl App {
             if state.mode == ShareMode::Link {
                 ctx.copy_text(state.link.clone());
                 self.msg = "链接已复制".into();
+                return;
+            }
+            // The 局域网 form: the first submit generates
+            // and registers the offer, then re-opens the
+            // dialog on the generated code/link; the
+            // second (完成） just closes. No server, no
+            // identity gate — the offer lives on this
+            // machine (lan_share.rs).
+            if state.mode == ShareMode::Lan {
+                if state.lan_code.is_empty() {
+                    self.generate_lan_share(&mut state);
+                    self.share_dialog = Some(state);
+                }
                 return;
             }
             // Execution-point re-check (audit issue 4): the
@@ -786,20 +1127,23 @@ impl App {
         self.share_dialog = Some(state);
     }
 
-    /// Open the share-code entry dialog (share-code ruling
-    /// 2026-11-30). The entry lives in the showroom sidebar;
-    /// resolving needs a named org identity, like saving.
-    pub(super) fn open_share_code_dialog(&mut self) {
-        if !self.require_org_online("输入分享码") {
-            return;
-        }
-        if !self.need_identity("输入分享码") {
-            return;
-        }
+    /// Open the merged fetch dialog (prototype 粘贴链接 +
+    /// share-code entry merged into one, user ruling
+    /// 2026-11-30). The entry lives in the showroom
+    /// sidebar's bottom action slot, 分享 zone only. The
+    /// dialog opens ungated: the legacy file-link arm is
+    /// login-free and offline (it resolves to a PPTX file
+    /// on disk); the code and true-link token arms keep
+    /// their org gates, checked at fetch time in
+    /// share_code_dialog_ui — the pull dialog's
+    /// confirm-time pattern.
+    pub(super) fn open_share_fetch_dialog(&mut self) {
         self.share_code_dialog = Some(ShareCodeState {
             input: String::new(),
             resolved: None,
             error: String::new(),
+            link_resolved: None,
+            link_token: String::new(),
         });
     }
 
@@ -807,31 +1151,35 @@ impl App {
         let Some(mut state) = self.share_code_dialog.take() else {
             return;
         };
-        let mut want_resolve = false;
+        let mut want_fetch = false;
         let mut do_save = false;
+        let mut do_link_save = false;
         let mut do_open = false;
         let dialog = super::modal_kit::show(
             ctx,
             super::modal_kit::ModalSpec::new(
                 egui::Id::unique("share-code-open"),
-                tr("输入分享码"),
+                tr("粘贴链接 / 分享码"),
                 ChromeIcon::Share,
             )
-            .subtitle(tr("组织内同事给你的分享码，解析后可保存或直接打开"))
+            .subtitle(tr(
+                "粘贴同事发来的分享链接或 8 位分享码，获取后保存到你的库或直接打开",
+            ))
             .width(520.0),
             |ui| {
-                super::modal_kit::section_label(ui, tr("分享码"));
+                super::modal_kit::section_label(ui, tr("链接或分享码"));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let response = ui.add_sized(
                         [ui.available_width() - 78.0, 30.0],
-                        egui::TextEdit::singleline(&mut state.input).hint_text(tr("如 K7QX-9MDP")),
+                        egui::TextEdit::singleline(&mut state.input)
+                            .hint_text(tr("粘贴分享链接，或输入如 K7QX-9MDP 的分享码")),
                     );
                     if (response.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                        || ui.button(tr("解析")).clicked()
+                        || ui.button(tr("获取")).clicked()
                     {
-                        want_resolve = true;
+                        want_fetch = true;
                     }
                 });
                 if !state.error.is_empty() {
@@ -861,7 +1209,54 @@ impl App {
                                     "{} · 来自 {} · {}",
                                     share_kind_label(&s(item, "item_kind")),
                                     s(item, "from_name"),
+                                    if s(item, "item_kind") == "lan" {
+                                        tr("对方在线时可保存").to_string()
+                                    } else {
+                                        share_expiry_text(i(item, "expires_ms"))
+                                    },
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            if !s(item, "note").is_empty() {
+                                ui.label(
+                                    egui::RichText::new(s(item, "note"))
+                                        .size(11.5)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            // A LAN share has no reference
+                            // save: its one action is 加入
+                            // 待保存， on the footer below.
+                            if s(item, "item_kind") != "lan"
+                                && ui.button(tr("保存到我的库")).clicked()
+                            {
+                                do_save = true;
+                            }
+                        });
+                }
+                if let Some(item) = &state.link_resolved {
+                    ui.add_space(12.0);
+                    egui::Frame::new()
+                        .fill(palette_color(FIELD_BG))
+                        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(s(item, "title"))
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · 来自 {} · {} · {}",
+                                    share_kind_label(&s(item, "kind")),
+                                    s(item, "from_name"),
                                     share_expiry_text(i(item, "expires_ms")),
+                                    share_size_text(i(item, "size")),
                                 ))
                                 .size(11.5)
                                 .color(palette_color(TEXT_WEAK)),
@@ -875,41 +1270,253 @@ impl App {
                             }
                             ui.add_space(8.0);
                             if ui.button(tr("保存到我的库")).clicked() {
-                                do_save = true;
+                                do_link_save = true;
                             }
                         });
                 }
-                do_open = super::modal_kit::footer(ui, tr("打开"), state.resolved.is_some());
+                let resolved_lan = state
+                    .resolved
+                    .as_ref()
+                    .is_some_and(|item| s(item, "item_kind") == "lan");
+                do_open = super::modal_kit::footer(
+                    ui,
+                    if resolved_lan {
+                        tr("加入待保存")
+                    } else {
+                        tr("打开")
+                    },
+                    state.resolved.is_some() || state.link_resolved.is_some(),
+                );
             },
         );
         if dialog.should_close() {
             return;
         }
-        if want_resolve {
-            match self.call(
-                "POST",
-                "/v1/shares/resolve",
-                Some(json!({ "code": state.input.trim() })),
-            ) {
-                Ok(response) => {
-                    state.resolved = Some(response["share"].clone());
-                    state.error.clear();
+        if want_fetch {
+            match classify_share_input(&state.input) {
+                Ok(ShareFetch::Code(code)) => {
+                    // The code channel: the server resolves
+                    // first when it is reachable — its gates
+                    // run at fetch time (see
+                    // open_share_fetch_dialog) and a failed
+                    // gate keeps the dialog open with its
+                    // input intact. The LAN answers when
+                    // there is no server, or when the server
+                    // does not know the code (LAN ruling
+                    // 2026-11-30: resolving a LAN code needs
+                    // neither org gate).
+                    let mut resolved: Option<Value> = None;
+                    let mut server_error = String::new();
+                    if self.org_online() {
+                        if !self.require_org_online("粘贴链接 / 分享码")
+                            || !self.need_identity("粘贴链接 / 分享码")
+                        {
+                            self.share_code_dialog = Some(state);
+                            return;
+                        }
+                        match self.call(
+                            "POST",
+                            "/v1/shares/resolve",
+                            Some(json!({ "code": code })),
+                        ) {
+                            Ok(response) => {
+                                resolved = Some(response["share"].clone());
+                            }
+                            Err(error) => server_error = error,
+                        }
+                    }
+                    if resolved.is_none() && self.lan_share_on {
+                        if let Some(offer) = super::lan_share::lan_resolve_code(
+                            &code,
+                            std::time::Duration::from_millis(1500),
+                        ) {
+                            let c = s(&offer, "code");
+                            resolved = Some(lan_resolved_item(&offer, &c, ""));
+                        }
+                    }
+                    match resolved {
+                        Some(item) => {
+                            state.resolved = Some(item);
+                            state.link_resolved = None;
+                            state.link_token.clear();
+                            state.error.clear();
+                        }
+                        None => {
+                            state.resolved = None;
+                            state.error = if self.org_online() {
+                                server_error
+                            } else if self.lan_share_on {
+                                super::lan_share::LAN_NOT_FOUND_MSG.into()
+                            } else {
+                                "无法解析：服务器未连接，局域网分享未开启".into()
+                            };
+                        }
+                    }
                 }
-                Err(error) => {
+                Ok(ShareFetch::Token(token)) => {
+                    // The true-link channel: the server
+                    // resolves first when it is reachable —
+                    // its gates run at fetch time like the
+                    // code channel's (DESIGN §4). The LAN
+                    // resolves the same token by its public
+                    // locator when there is no server, or
+                    // when the server does not know it
+                    // (lan_share.rs design §9).
+                    let mut link_resolved: Option<Value> = None;
+                    let mut server_error = String::new();
+                    if self.org_online() {
+                        if !self.require_org_online("粘贴链接 / 分享码")
+                            || !self.need_identity("粘贴链接 / 分享码")
+                        {
+                            self.share_code_dialog = Some(state);
+                            return;
+                        }
+                        match self.call(
+                            "POST",
+                            "/v1/link-shares/resolve",
+                            Some(json!({ "token": token })),
+                        ) {
+                            Ok(response) => {
+                                link_resolved = Some(response["share"].clone());
+                            }
+                            Err(error) => server_error = error,
+                        }
+                    }
+                    if let Some(item) = link_resolved {
+                        state.link_token = token;
+                        state.link_resolved = Some(item);
+                        state.resolved = None;
+                        state.error.clear();
+                    } else if self.lan_share_on {
+                        let locator = super::lan_share::lan_locator_of(&token);
+                        match super::lan_share::lan_resolve_link(
+                            &locator,
+                            std::time::Duration::from_millis(1500),
+                        ) {
+                            Some(offer) => {
+                                state.resolved = Some(lan_resolved_item(
+                                    &offer,
+                                    &locator,
+                                    &token,
+                                ));
+                                state.link_resolved = None;
+                                state.link_token.clear();
+                                state.error.clear();
+                            }
+                            None => {
+                                state.link_resolved = None;
+                                state.link_token.clear();
+                                state.error = if self.org_online() {
+                                    server_error
+                                } else {
+                                    super::lan_share::LAN_NOT_FOUND_MSG.into()
+                                };
+                            }
+                        }
+                    } else {
+                        state.link_resolved = None;
+                        state.link_token.clear();
+                        state.error = if server_error.is_empty() {
+                            "无法解析：服务器未连接，局域网分享未开启".into()
+                        } else {
+                            server_error
+                        };
+                    }
+                }
+Ok(ShareFetch::Link(path)) => {
+                    // The link channel: fetching the link IS
+                    // importing the PPTX it points at, under
+                    // the import gates, into the content
+                    // wall's current folder — act_import_ppt's
+                    // own target choice.
+                    if !path.exists() {
+                        state.error = format!("链接指向的文件不存在：{}", path.display());
+                    } else if self.need_identity_local("导入 PPT") {
+                        if self.importing.is_some() {
+                            state.error = "正在导入，请稍候…".into();
+                        } else {
+                            let folder_id = self.content.folder_filter.clone();
+                            self.import_ppt_path(path, folder_id);
+                            return;
+                        }
+                    }
+                }
+Err(error) => {
                     state.resolved = None;
                     state.error = error;
                 }
             }
         }
+        if do_link_save {
+            // Saving a true link = claiming the package
+            // into my library through the import pipeline
+            // (DESIGN §2). On failure the dialog stays open
+            // with the summary intact.
+            if !self.need_identity_local("保存分享链接") {
+                self.share_code_dialog = Some(state);
+                return;
+            }
+            if self.importing.is_some() {
+                state.error = "正在导入，请稍候…".into();
+                self.share_code_dialog = Some(state);
+                return;
+            }
+            match self.claim_link_and_import(&state.link_token.clone()) {
+                Ok(title) => {
+                    self.msg = format!("「{title}」已保存到我的库");
+                }
+                Err(error) => {
+                    state.error = error;
+                    self.share_code_dialog = Some(state);
+                }
+            }
+            return;
+        }
         if do_save {
             if let Some(item) = state.resolved.clone() {
+                if s(&item, "item_kind") == "lan" {
+                    self.lan_add_pending(&item);
+                    return;
+                }
                 let share_id = s(&item, "id");
                 self.open_pull_dialog(&item, Some(share_id));
             }
             return;
         }
         if do_open {
+            if state.link_resolved.is_some() {
+                // Opening a true link claims and imports it
+                // the same way saving does — the package
+                // becomes a local deck either way; the
+                // import lands it on the content wall.
+                if !self.need_identity_local("打开分享链接") {
+                    self.share_code_dialog = Some(state);
+                    return;
+                }
+                if self.importing.is_some() {
+                    state.error = "正在导入，请稍候…".into();
+                    self.share_code_dialog = Some(state);
+                    return;
+                }
+                match self.claim_link_and_import(&state.link_token.clone()) {
+                    Ok(title) => {
+                        self.msg = format!("「{title}」已获取，正在导入，导入后可在内容墙打开");
+                    }
+                    Err(error) => {
+                        state.error = error;
+                        self.share_code_dialog = Some(state);
+                    }
+                }
+                return;
+            }
             if let Some(item) = state.resolved.clone() {
+                if s(&item, "item_kind") == "lan" {
+                    // The footer's 加入待保存 for a LAN
+                    // share: metadata lands in 待保存；
+                    // the content moves at save time.
+                    self.lan_add_pending(&item);
+                    return;
+                }
                 self.open_resolved_share(&item);
             }
             return;
@@ -932,6 +1539,14 @@ impl App {
             "index" => {
                 self.page = Page::Index;
                 self.open_index_detail_as(&item_id, "main".to_string());
+            }
+            // A product share lands on the product detail
+            // (#11b) through the shared-card door — the
+            // deck door below rejects non-showroom kinds
+            // (merge-line small fix, 2026-11-30; watch
+            // report 2026-11-30-c60de862).
+            "product" => {
+                self.open_shared_product(&item_id);
             }
             _ => {
                 if self.org_online() && !self.showroom_live.iter().any(|x| s(x, "id") == item_id) {
@@ -956,7 +1571,7 @@ impl App {
                 ChromeIcon::Share,
             )
             .subtitle(tr(
-                "把分享码告诉同事，对方在演示厅左栏「输入分享码」即可保存或打开",
+                "把分享码告诉同事，对方在演示厅「分享」左栏「粘贴链接 / 分享码」粘贴即可保存或打开",
             ))
             .width(460.0),
             |ui| {
@@ -1001,18 +1616,80 @@ impl App {
     }
 
     /// The 链接 share form (the prototype shareDlg's fourth
-    /// tab, restored 2026-11-24): generate the share artifact
-    /// locally — the deck's PPTX, acquired exactly the way
-    /// export_showroom_pptx acquires it, minus the save
-    /// dialog — write it into the share folder under the
-    /// cache dir, and present its file:// link for copying.
-    /// The prototype's link pointed at a LAN server that
-    /// would serve the share; this phase has no anonymous
-    /// share-serving endpoint, so the link points at the
-    /// generated file itself: the user sends the file on,
-    /// the recipient imports it. No login and no online
-    /// gate — with the deck in the local library the whole
-    /// form works offline.
+    /// The 局域网 share form (user ruling 2026-11-30):
+    /// assemble the subject's artifact exactly the way
+    /// the link form acquires it, park it in the LAN
+    /// cache, and register the offer on this machine
+    /// under a fresh code AND a true-link token
+    /// (lan_share.rs design §9). Generation is never
+    /// gated — with the settings switch off the offer
+    /// registers all the same and simply cannot be saved
+    /// until the sender turns the feature on.
+    fn generate_lan_share(&mut self, state: &mut ShareDialogState) {
+        let acquired = match &state.subject {
+            ShareSubject::Item(_) => self.share_link_bytes(&state.item_id),
+            ShareSubject::Pages { pages, .. } => self.share_pages_bytes(pages),
+            ShareSubject::Index {
+                index_id, branch, ..
+            } => self.share_index_bytes(index_id, branch),
+            ShareSubject::Version {
+                version, only_page, ..
+            } => self.share_version_bytes(version, *only_page),
+            ShareSubject::Product { product_id, .. } => self.share_product_bytes(product_id),
+        };
+        let bytes = match acquired {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                state.lan_error = format!("分享内容组装失败：{e}");
+                return;
+            }
+        };
+        let code = qimu_core::auth::new_share_code();
+        let (locator, token) = super::lan_share::lan_mint_token();
+        let dir = cache_dir().join("share-lan");
+        let path = dir.join(format!("{code}.pptx"));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes)) {
+            state.lan_error = format!("分享文件写入失败：{e}");
+            return;
+        }
+        let kind_label = match &state.subject {
+            ShareSubject::Item(_) => "演示稿",
+            ShareSubject::Pages { .. } => "演示稿",
+            ShareSubject::Index { .. } => "索引",
+            ShareSubject::Version { .. } => "内容块",
+            ShareSubject::Product { .. } => "产品",
+        };
+        self.lan_service.register_offer(super::lan_share::LanOffer {
+            code: code.clone(),
+            locator,
+            token: token.clone(),
+            title: state.title.clone(),
+            kind_label: kind_label.to_string(),
+            note: state.note.trim().to_string(),
+            path,
+            size: bytes.len() as u64,
+            created_ms: client_now_ms(),
+        });
+        state.lan_code = code;
+        state.lan_link = super::lan_share::lan_link_for(&token);
+        state.lan_error.clear();
+    }
+
+    /// tab, restored 2026-11-24; true-link form since the
+    /// 2026-11-30 ruling): acquire the share artifact
+    /// exactly the way export_showroom_pptx acquires it,
+    /// minus the save dialog, and write it into the share
+    /// folder under the cache dir. With a named org session
+    /// live, the package is then uploaded and the form
+    /// presents the token link (`qimu://s/<token>`) the
+    /// server hands back — the link that actually resolves
+    /// (DESIGN §2). Without one, generation is never
+    /// blocked: the form falls back to the legacy file://
+    /// link to the local artifact and says honestly, in
+    /// the dialog, that a resolvable link needs a channel
+    /// (DESIGN §4). A created token is also recorded in
+    /// the local link registry — the LAN line's hook for
+    /// resolving the same token peer-to-peer (DESIGN §6).
     fn generate_share_link(&mut self, state: &mut ShareDialogState) {
         let acquired = match &state.subject {
             ShareSubject::Item(_) => self.share_link_bytes(&state.item_id),
@@ -1025,26 +1702,101 @@ impl App {
             } => self.share_version_bytes(version, *only_page),
             ShareSubject::Product { product_id, .. } => self.share_product_bytes(product_id),
         };
-        match acquired {
-            Ok(bytes) => {
-                let dir = cache_dir().join("share");
-                let path = dir.join(format!("{}.pptx", sanitize_file_stem(&state.title)));
-                match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes))
-                {
-                    Ok(()) => {
-                        let shown = path.display().to_string().replace('\\', "/");
-                        state.link = if shown.starts_with('/') {
-                            format!("file://{shown}")
-                        } else {
-                            format!("file:///{shown}")
-                        };
-                        state.link_error.clear();
+        let bytes = match acquired {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                state.link_error = e;
+                return;
+            }
+        };
+        let dir = cache_dir().join("share");
+        let file_name = format!("{}.pptx", sanitize_file_stem(&state.title));
+        let path = dir.join(&file_name);
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes)) {
+            state.link_error = format!("写入失败：{e}");
+            return;
+        }
+        let shown = path.display().to_string().replace('\\', "/");
+        let file_link = if shown.starts_with('/') {
+            format!("file://{shown}")
+        } else {
+            format!("file:///{shown}")
+        };
+        state.link_error.clear();
+        if self.named_session_active() {
+            let kind = match &state.subject {
+                ShareSubject::Item(_) => "deck",
+                ShareSubject::Pages { .. } => "pages",
+                ShareSubject::Index { .. } => "index",
+                ShareSubject::Version { .. } => "version",
+                ShareSubject::Product { .. } => "product",
+            };
+            match self.call(
+                "POST",
+                "/v1/link-shares",
+                Some(json!({
+                    "title": state.title,
+                    "kind": kind,
+                    "file_name": file_name,
+                    "data_base64": b64e(&bytes),
+                })),
+            ) {
+                Ok(response) => {
+                    let link = s(&response, "link");
+                    if link.is_empty() {
+                        state.link = file_link;
+                        state.link_note = "服务器未返回链接，已生成本地文件链接。".into();
+                    } else {
+                        state.link = link;
+                        state.link_note.clear();
+                        record_link_token(&s(&response, "token"), &state.title, &path);
                     }
-                    Err(e) => state.link_error = format!("写入失败：{e}"),
+                }
+                Err(error) => {
+                    state.link = file_link;
+                    state.link_note = format!("上传服务器失败（{error}），已生成本地文件链接。");
                 }
             }
-            Err(e) => state.link_error = e,
+        } else {
+            state.link = file_link;
+            state.link_note =
+                "当前未连接服务器，此链接需在连接服务器或与分享方同一局域网时打开；本地文件链接可直接发送文件导入。"
+                    .into();
         }
+    }
+
+    /// Claim a resolved true link (true-link ruling
+    /// 2026-11-30): download the package from the server,
+    /// land it in the share cache, and put it through the
+    /// same import pipeline a pasted file link takes — the
+    /// caller's gates (identity, already-importing) have
+    /// already run. Returns the share's title.
+    fn claim_link_and_import(&mut self, token: &str) -> Result<String, String> {
+        let response = self.call(
+            "POST",
+            "/v1/link-shares/claim",
+            Some(json!({ "token": token })),
+        )?;
+        let data = response
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "服务端未返回分享包".to_string())?;
+        let bytes = b64d(data).map_err(|_| "分享包数据损坏".to_string())?;
+        let title = s(&response, "title");
+        let named = s(&response, "file_name");
+        let file_name = if named.is_empty() {
+            format!("{}.pptx", sanitize_file_stem(&title))
+        } else {
+            named
+        };
+        let dir = cache_dir().join("share");
+        let path = dir.join(file_name);
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&path, &bytes))
+            .map_err(|e| format!("写入失败：{e}"))?;
+        let folder_id = self.content.folder_filter.clone();
+        self.import_ppt_path(path, folder_id);
+        Ok(title)
     }
 
     /// The bytes + display title behind the bottom bar's

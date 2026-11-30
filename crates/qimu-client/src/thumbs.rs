@@ -1,0 +1,620 @@
+//! Slide thumbnails and PDF page rendering: the thumbnail
+//! state types, the PdfCraft page renderer, and the App
+//! thumbnail channel methods.
+//!
+//! Split out of main.rs (2026-11-30, pure move — no behaviour change).
+
+use super::*;
+
+pub(super) enum ThumbState {
+    Loading,
+    Ready(egui::TextureHandle),
+    /// Carries when the fetch failed (audit2 E-M2): a failure is
+    /// retried after a bounded delay instead of pinning the card
+    /// to its placeholder for the rest of the session.
+    Failed(std::time::Instant),
+}
+
+/// One rendered PDF page (PdfCraft / hayro raster), ready to upload as a
+/// texture. `rgba` is unpremultiplied RGBA8 (full pages clear to white, so
+/// hayro's premultiplied output is identical in practice).
+pub(super) struct PdfImg {
+    pub(super) w: usize,
+    pub(super) h: usize,
+    pub(super) rgba: Vec<u8>,
+    pub(super) pages: usize,
+}
+
+/// In-client PDF attachment preview state. The downloaded bytes are kept so
+/// page flips re-render locally without another download.
+pub(super) struct PdfView {
+    pub(super) att_id: String,
+    pub(super) filename: String,
+    pub(super) bytes: Option<std::sync::Arc<Vec<u8>>>,
+    pub(super) page: usize,
+    pub(super) pages: usize,
+    pub(super) tex: Option<egui::TextureHandle>,
+    pub(super) note: String,
+    /// Generation of the latest render request (audit M3): a
+    /// result arriving with an older generation is a page the
+    /// user has already flipped away from.
+    pub(super) seq: u64,
+}
+
+/// Render one page of a PDF with PdfCraft's rasterizer (off the UI thread).
+pub(super) fn render_pdf_page(bytes: &std::sync::Arc<Vec<u8>>, page: usize) -> Result<PdfImg, String> {
+    let mut renderer = pdfcraft_render::PageRenderer::new(
+        bytes.clone(),
+        pdfcraft_render::RenderConfig::default().on_screen(),
+    );
+    let pages = renderer.page_count();
+    if pages == 0 {
+        return Err("PDF 没有可渲染的页面".into());
+    }
+    let out = renderer.render(pdfcraft_render::RenderRequest {
+        page: page.min(pages - 1),
+        kind: pdfcraft_render::RequestKind::Pixels,
+        tile: None,
+        scale: 1.6,
+        tag: 0,
+        preview: false,
+    });
+    if let Some(e) = out.error {
+        return Err(e);
+    }
+    let words = out.rgba.into_words();
+    let mut rgba = Vec::with_capacity(words.len() * 4);
+    for w in &words {
+        rgba.extend_from_slice(&w.to_le_bytes());
+    }
+    Ok(PdfImg {
+        w: out.width as usize,
+        h: out.height as usize,
+        rgba,
+        pages,
+    })
+}
+
+impl App {
+    /// Real slide thumbnail, resolved on a background thread: a
+    /// version that lives in the local library is rendered
+    /// in-process (transplant T0, local_render) and served from the
+    /// shared deckcraft-v2 cache; anything else is fetched from the
+    /// server, which renders it once via DeckCraft and caches it on
+    /// disk under the same layout.
+    pub(super) fn thumb(&mut self, version_id: &str, page: usize) -> Option<egui::TextureHandle> {
+        if version_id.is_empty() {
+            return None;
+        }
+        let key = format!("{version_id}:{page}");
+        match self.thumbs.get(&key) {
+            Some(ThumbState::Ready(t)) => Some(t.clone()),
+            Some(ThumbState::Loading) => None,
+            Some(ThumbState::Failed(at))
+                if at.elapsed() < std::time::Duration::from_secs(30) =>
+            {
+                None
+            }
+            _ => {
+                self.thumbs.insert(key.clone(), ThumbState::Loading);
+                let (server, token, tx) = (
+                    self.server.clone(),
+                    self.token.clone(),
+                    self.thumb_tx.clone(),
+                );
+                let url = format!("{server}/v1/versions/{version_id}/thumb/{page}");
+                // Transplant T0: with the local library open, try the
+                // in-process render first; a version that is not
+                // local (org content) or a local failure falls back
+                // to the server fetch below, unchanged.
+                let local = self.local.clone();
+                let bundle = self.cache_bundle_block(version_id);
+                let version_id = version_id.to_string();
+                std::thread::spawn(move || {
+                    // Audit2 E-M2: the whole fetch runs under
+                    // catch_unwind — a panic in here (a poisoned
+                    // store lock inside the render path, a renderer
+                    // edge) used to kill the worker silently and
+                    // pin the card at Loading forever. A panic now
+                    // reports as an ordinary failure, which the
+                    // bounded retry in thumb() re-attempts.
+                    let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || -> Option<Vec<u8>> {
+                            if let Some(local) = &local {
+                                if let Some(bytes) =
+                                    local_render::local_thumb(local, &version_id, page)
+                                {
+                                    return Some(bytes);
+                                }
+                            }
+                            // Offline cache bundle (T1): a cached deck's
+                            // blocks render in-process from their cached
+                            // fragments when the server is unreachable.
+                            if let Some((frag_file, thumb_dir)) = &bundle {
+                                let frag = cache_key().and_then(|ck| {
+                                    std::fs::read(frag_file)
+                                        .ok()
+                                        .and_then(|data| decrypt_bytes(&ck, &data))
+                                });
+                                if let Some(frag) = frag {
+                                    if let Some(bytes) =
+                                        local_render::cached_thumb(&frag, thumb_dir, page)
+                                    {
+                                        return Some(bytes);
+                                    }
+                                }
+                            }
+                            let mut req = thumb_agent().get(&url);
+                            if let Some(t) = &token {
+                                req = req.set("Authorization", &format!("Bearer {t}"));
+                            }
+                            req.call()
+                                .ok()
+                                .and_then(|r| r.into_json::<Value>().ok())
+                                .and_then(|v| {
+                                    v.get("image_base64")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::to_string)
+                                })
+                                .and_then(|s| b64d(&s).ok())
+                        },
+                    ));
+                    let _ = tx.send((key, work.unwrap_or(None)));
+                });
+                None
+            }
+        }
+    }
+
+    /// Full-resolution real slide stage texture for #406 (never reuses
+    /// the 0.75x thumbnail cache). Renders directly from the PPTX package
+    /// in a background worker at `target_px_w` (bucketed to 256px steps).
+    pub(super) fn stage_slide(
+        &mut self,
+        version_id: &str,
+        page: usize,
+        target_px_w: u32,
+    ) -> ThumbState {
+        if version_id.is_empty() {
+            return ThumbState::Failed(std::time::Instant::now());
+        }
+        let bucket_px = (target_px_w.div_ceil(256) * 256).clamp(1280, 2560);
+        let key = format!("stage:{version_id}:{page}:{bucket_px}");
+        match self.stage_slides.get(&key) {
+            Some(ThumbState::Ready(t)) => ThumbState::Ready(t.clone()),
+            Some(ThumbState::Loading) => ThumbState::Loading,
+            Some(ThumbState::Failed(at)) if at.elapsed() < std::time::Duration::from_secs(30) => {
+                ThumbState::Failed(*at)
+            }
+            _ => {
+                self.stage_slides.insert(key.clone(), ThumbState::Loading);
+                let (server, token, tx) = (
+                    self.server.clone(),
+                    self.token.clone(),
+                    self.stage_tx.clone(),
+                );
+                let local = self.local.clone();
+                let bundle = self.cache_bundle_block(version_id);
+                let version_id = version_id.to_string();
+                let ctx = self.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || -> Option<(u32, u32, Vec<u8>)> {
+                            if let Some(local) = &local {
+                                if let Some(img) = local_render::local_stage_image(
+                                    local,
+                                    &version_id,
+                                    page,
+                                    bucket_px,
+                                ) {
+                                    return Some(img);
+                                }
+                            }
+                            if let Some((frag_file, _thumb_dir)) = &bundle {
+                                let frag = cache_key().and_then(|ck| {
+                                    std::fs::read(frag_file)
+                                        .ok()
+                                        .and_then(|data| decrypt_bytes(&ck, &data))
+                                });
+                                if let Some(frag) = frag {
+                                    if let Some(img) = local_render::render_stage_image(
+                                        &frag,
+                                        page,
+                                        bucket_px,
+                                    ) {
+                                        return Some(img);
+                                    }
+                                }
+                            }
+                            let url = format!("{server}/v1/versions/{version_id}/fragment");
+                            let mut req = thumb_agent().get(&url);
+                            if let Some(t) = &token {
+                                req = req.set("Authorization", &format!("Bearer {t}"));
+                            }
+                            let resp = req.call().ok()?.into_json::<Value>().ok()?;
+                            let data_b64 = resp.get("data_base64").and_then(|x| x.as_str())?;
+                            let frag = b64d(data_b64).ok()?;
+                            local_render::render_stage_image(&frag, page, bucket_px)
+                        },
+                    ));
+                    let _ = tx.send((key, work.unwrap_or(None)));
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                });
+                ThumbState::Loading
+            }
+        }
+    }
+
+    pub(super) fn thumb_ui(&mut self, ui: &mut egui::Ui, version_id: &str, page: usize, width: f32) {
+        let h = width * 9.0 / 16.0;
+        if let Some(tex) = self.thumb(version_id, page) {
+            ui.image((tex.id(), egui::vec2(width, h)));
+        } else {
+            ui.allocate_ui(egui::vec2(width, h), |ui| {
+                egui::Frame::NONE
+                    .fill(palette_color(HOVER_BG))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(width, h));
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("第 {} 页", page + 1))
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        });
+                    });
+            });
+        }
+    }
+
+    /// Thumbnail for one page of a staged submission fragment
+    /// (F1 review preview): the same worker/channel machinery as
+    /// `thumb`, keyed by fragment hash; the worker fetches the
+    /// fragment bytes from the submission's own staging zone
+    /// (GET /v1/submissions/:id/files/:hash) and renders them
+    /// in-process, so the preview shows the package's pages —
+    /// never a library version's. Once the submission is decided
+    /// its staging is cleared (F5) and pages simply stay
+    /// unrendered.
+    pub(super) fn sub_thumb(
+        &mut self,
+        sub_id: &str,
+        hash: &str,
+        page: usize,
+    ) -> Option<egui::TextureHandle> {
+        if hash.is_empty() {
+            return None;
+        }
+        let key = format!("sub:{hash}:{page}");
+        match self.thumbs.get(&key) {
+            Some(ThumbState::Ready(t)) => Some(t.clone()),
+            Some(_) => None,
+            None => {
+                self.thumbs.insert(key.clone(), ThumbState::Loading);
+                let (server, token, tx) = (
+                    self.server.clone(),
+                    self.token.clone(),
+                    self.thumb_tx.clone(),
+                );
+                let url = format!("{server}/v1/submissions/{sub_id}/files/{hash}");
+                let dir = cache_dir()
+                    .join("subprev")
+                    .join(hash.chars().take(16).collect::<String>());
+                std::thread::spawn(move || {
+                    let mut req = ureq::get(&url);
+                    if let Some(t) = &token {
+                        req = req.set("Authorization", &format!("Bearer {t}"));
+                    }
+                    let out = req
+                        .call()
+                        .ok()
+                        .and_then(|r| r.into_json::<Value>().ok())
+                        .and_then(|v| {
+                            v.get("data_base64")
+                                .and_then(|x| x.as_str())
+                                .map(str::to_string)
+                        })
+                        .and_then(|b64| b64d(&b64).ok())
+                        .and_then(|frag| local_render::cached_thumb(&frag, &dir, page));
+                    let _ = tx.send((key, out));
+                });
+                None
+            }
+        }
+    }
+
+    pub(super) fn sub_thumb_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        sub_id: &str,
+        hash: &str,
+        page: usize,
+        width: f32,
+    ) {
+        let h = width * 9.0 / 16.0;
+        if let Some(tex) = self.sub_thumb(sub_id, hash, page) {
+            ui.image((tex.id(), egui::vec2(width, h)));
+        } else {
+            ui.allocate_ui(egui::vec2(width, h), |ui| {
+                egui::Frame::NONE
+                    .fill(palette_color(HOVER_BG))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(width, h));
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("第 {} 页", page + 1))
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        });
+                    });
+            });
+        }
+    }
+
+    /// Clickable thumbnail (quick-switch strip / version popup). The
+    /// currently resolved version gets an accent outline.
+    pub(super) fn thumb_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        current: bool,
+    ) -> bool {
+        self.thumb_response(ui, version_id, page, width, current)
+            .clicked()
+    }
+
+    pub(super) fn thumb_response(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        current: bool,
+    ) -> egui::Response {
+        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true)
+    }
+
+    /// thumb_response with the slide-art placeholder (visual
+    /// pass 2026-11-26, T2): while a page has no rendered
+    /// thumbnail yet, the prototype never shows a bare flat
+    /// block — its thumbs ARE slide art (kicker + title over a
+    /// tinted ground, the form `slide_cover` already paints
+    /// for card covers). #101's wall / history / kid-cover
+    /// call sites pass the page's kicker and title; every
+    /// other caller keeps the plain fill through
+    /// thumb_response. Every art call site sits flush at the
+    /// top of a radius-6 / 1.5-stroke frame (the #101 thumb
+    /// frames, the #406 binding-picker cards), so the art
+    /// variant always paints its image and ground on the
+    /// frame's inner arc (flush_top).
+    pub(super) fn thumb_response_art(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        current: bool,
+        eyebrow: &str,
+        title: &str,
+    ) -> egui::Response {
+        self.thumb_response_impl(
+            ui,
+            version_id,
+            page,
+            width,
+            current,
+            true,
+            Some((eyebrow, title)),
+            true,
+        )
+    }
+
+    /// thumb_response_art without the flush-top frame fit: the
+    /// slide-art placeholder and the rendered texture paint the
+    /// FULL allocation with square corners — no 1.5 inset, no
+    /// top radius. Sole caller: the #101 version cards'
+    /// thumbnail strips (user rulings 2026-11-30, both rounds:
+    /// version-card thumbnails wear no rounded top corners and
+    /// no border of their own in ANY state — the strip paints
+    /// no frame around them, and the impl's current / hover
+    /// outlines are suppressed for this caller).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn thumb_response_art_flat(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        current: bool,
+        eyebrow: &str,
+        title: &str,
+    ) -> egui::Response {
+        self.thumb_response_impl(
+            ui,
+            version_id,
+            page,
+            width,
+            current,
+            false,
+            Some((eyebrow, title)),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn thumb_response_impl(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        current: bool,
+        flush_top: bool,
+        art: Option<(&str, &str)>,
+        outline: bool,
+    ) -> egui::Response {
+        let h = width * 9.0 / 16.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
+        // Bare tiles (outline && !flush_top): the painted image
+        // leaves the outer 1.5px band of the allocation empty in
+        // EVERY state, and the current outline below is drawn
+        // inside that band — the wall cards' frame geometry at
+        // tile scale (cover_top_rect insets a card's cover clear
+        // of its frame stroke the same way). The overlay this
+        // replaces centred the 1.5 stroke on the full-bleed
+        // image's own edge: the inner half of the line lay on
+        // arbitrary slide art and washed out against photos and
+        // mid-tone edges, which is why a selected #211 tile read
+        // faint in the dark theme while a selected #6 card —
+        // same ACCENT, same 1.5 — read clearly (user report
+        // 2026-11-30). The allocation, the response and every
+        // drag rect stay exactly as they were; selection still
+        // changes the stroke colour only. outline=false callers
+        // (the #101 version-card strips) keep the full-bleed
+        // paint they were ruled to have.
+        let tile_rect = if outline && !flush_top {
+            rect.shrink(1.5)
+        } else {
+            rect
+        };
+        if let Some(tex) = self.thumb(version_id, page) {
+            if flush_top {
+                // Flush at the top of a radius-6 / 1.5-stroke
+                // frame: the square Painter::image quad covered
+                // the frame's rounded top corners (user report
+                // 2026-11-30) — paint the texture on the frame's
+                // inner arc instead, clear of its stroke.
+                paint_tex_rounded(
+                    ui.painter(),
+                    tex.id(),
+                    cover_top_rect(rect),
+                    COVER_TOP_RADIUS,
+                );
+            } else {
+                ui.painter().image(
+                    tex.id(),
+                    tile_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+        } else if let Some((eyebrow, title)) = art {
+            // Slide-art placeholder, painted in slide_cover's
+            // language (same ground, same 8px inset, eyebrow
+            // over title) so a wall of not-yet-rendered pages
+            // reads as art, not as flat gray blocks.
+            let painter = ui.painter();
+            if flush_top {
+                // Same inner-arc ground as the rendered texture,
+                // so the placeholder and the thumbnail that
+                // replaces it wear one corner geometry.
+                painter.rect_filled(
+                    cover_top_rect(rect),
+                    COVER_TOP_RADIUS,
+                    palette_color(HOVER_BG),
+                );
+            } else {
+                painter.rect_filled(rect, 0.0, palette_color(HOVER_BG));
+            }
+            let inner = rect.shrink(8.0);
+            let text_painter = painter.with_clip_rect(inner);
+            let mut title_y = inner.min.y;
+            let mut title_bottom = title_y;
+            if !eyebrow.is_empty() {
+                let g = text_painter.layout_no_wrap(
+                    eyebrow.to_string(),
+                    egui::FontId::new(9.0, egui::FontFamily::Proportional),
+                    palette_color(TEXT_FAINT),
+                );
+                text_painter.galley(inner.min, g, palette_color(TEXT_FAINT));
+                title_y += 14.0;
+                title_bottom = title_y;
+            }
+            if !title.is_empty() {
+                let g = text_painter.layout(
+                    title.to_string(),
+                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                    palette_color(TEXT_MAIN),
+                    inner.width(),
+                );
+                title_bottom = title_y + g.size().y;
+                text_painter.galley(
+                    egui::pos2(inner.min.x, title_y),
+                    g,
+                    palette_color(TEXT_MAIN),
+                );
+            }
+            if rect.height() >= 72.0 {
+                let line_y = (rect.max.y - 24.0).max(title_bottom + 8.0);
+                if line_y < rect.max.y - 10.0 {
+                    painter.line_segment(
+                        [
+                            egui::pos2(inner.min.x, line_y),
+                            egui::pos2(inner.max.x, line_y),
+                        ],
+                        egui::Stroke::new(
+                            1.5,
+                            palette_color(TEXT_FAINT).gamma_multiply(0.35),
+                        ),
+                    );
+                }
+            }
+        } else if flush_top {
+            ui.painter().rect_filled(
+                cover_top_rect(rect),
+                COVER_TOP_RADIUS,
+                palette_color(HOVER_BG),
+            );
+        } else {
+            ui.painter().rect_filled(tile_rect, 0.0, palette_color(HOVER_BG));
+        }
+        // The current / hover outlines hug the painted image:
+        // on a flush tile that is the inset, top-rounded rect,
+        // not the square allocation, or the outline would cross
+        // the rounded corners it is meant to trace. Callers
+        // whose thumbnails wear no line in any state (the #101
+        // version-card strips, user rulings 2026-11-30) pass
+        // outline=false and skip both strokes entirely. On a
+        // bare tile the current stroke sits INSIDE the
+        // allocation, in the band the inset image vacates, so
+        // the whole 1.5px rests on the uniform surface behind
+        // the tile (the page canvas on the #211 wall, the card
+        // fill in the notes rows) — never on the slide art.
+        // The hover stroke keeps its centred form: with the
+        // image inset it no longer touches the art either.
+        if outline {
+            let (outline_rect, outline_radius) = if flush_top {
+                (cover_top_rect(rect), COVER_TOP_RADIUS)
+            } else {
+                (rect, egui::CornerRadius::ZERO)
+            };
+            if current {
+                let stroke_kind = if flush_top {
+                    egui::StrokeKind::Middle
+                } else {
+                    egui::StrokeKind::Inside
+                };
+                ui.painter().rect_stroke(
+                    outline_rect,
+                    outline_radius,
+                    egui::Stroke::new(1.5, ACCENT),
+                    stroke_kind,
+                );
+            } else if resp.hovered() {
+                // hover outline sits in the selected-fill tier (#2E2F36),
+                // not the text gray — a #9E9E9E stroke reads as a bright
+                // white line against the dark panels.
+                ui.painter().rect_stroke(
+                    outline_rect,
+                    outline_radius,
+                    egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+        resp
+    }
+}

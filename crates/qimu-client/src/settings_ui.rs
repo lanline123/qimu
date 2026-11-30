@@ -682,6 +682,48 @@ impl App {
 
         ui.add_space(12.0);
         settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "局域网分享",
+                "同一局域网内、没有服务器也能互相分享：两台启幕同时开着即可。开启后本机在后台静默待命，不打扰使用；关闭后本机不会被附近设备发现，你发出的局域网分享对方也无法保存。",
+            );
+            let mut on = self.lan_share_on;
+            if ui.checkbox(&mut on, tr("开启局域网分享")).changed() {
+                self.lan_share_on = on;
+                self.lan_service.set_enabled(on);
+                save_client_settings(json!({ "lan_share": on }));
+                self.say(if on {
+                    "局域网分享已开启"
+                } else {
+                    "局域网分享已关闭"
+                });
+            }
+            ui.add_space(4.0);
+            let status = if self.lan_share_on {
+                format!(
+                    "本机「{}」· 附近已发现 {} 台开启的设备",
+                    self.lan_service.device_name(),
+                    self.lan_service.peer_count(),
+                )
+            } else {
+                "当前已关闭".to_string()
+            };
+            ui.label(
+                egui::RichText::new(status)
+                    .size(12.0)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+            ui.label(
+                egui::RichText::new(tr(
+                    "首次开启时，系统防火墙可能询问是否允许启幕联网，请允许。",
+                ))
+                .size(11.5)
+                .color(palette_color(TEXT_WEAK)),
+            );
+        });
+
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
             section_title(ui, "关于与更新", "");
             ui.horizontal(|ui| {
                 ui.label(
@@ -1046,10 +1088,17 @@ impl App {
                 ),
             },
         };
+        // A failed local library is an error state, not a
+        // footnote (hole 3, 2026-11-30 librescue line): while
+        // it lasts, the walls are server-fed and the user's
+        // local content is invisible — this line renders as
+        // an error, and startup raises the same failure as a
+        // modal (see App::new).
+        let local_failed = self.local.is_none();
         ui.label(
             egui::RichText::new(local_diag)
-                .size(11.5)
-                .color(palette_color(TEXT_WEAK)),
+                .size(if local_failed { 12.5 } else { 11.5 })
+                .color(palette_color(if local_failed { ROSE } else { TEXT_WEAK })),
         );
         ui.add_space(12.0);
         ui.label(

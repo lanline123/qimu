@@ -448,9 +448,9 @@ impl App {
         };
         let selected = self.products.selected.as_deref() == Some(id.as_str())
             || self.products.multi.contains(&id);
-        let resp = self.wall_card(
+        let resp = self.std_card(
             ui,
-            WallCard {
+            StdCard {
                 width,
                 min_height: width * 9.0 / 16.0 + CARD_BODY_H,
                 title: &name,
@@ -485,7 +485,7 @@ impl App {
         self.products.frame_rects.push(resp.response.rect);
         if cover.is_empty() {
             // Placeholder cover: the product glyph centered on
-            // the cover ground wall_cover painted.
+            // the cover ground std_card_cover painted.
             ChromeIcons.paint(
                 ui,
                 ChromeIcon::Product,

@@ -6,17 +6,31 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod account_menu;
+mod cards;
 mod chrome_icons;
+mod community;
 mod content_detail;
+mod deck_bar;
+mod drag;
+mod ext_open;
+mod fonts;
 mod index_controls;
 mod index_history;
 mod index_lineage;
+mod menu_bar;
+mod palette;
 mod page_editor;
 mod products_ui;
 mod prototype_dialogs;
 mod server_menu;
 mod settings_ui;
+mod select;
 mod shell;
+mod sidebar;
+mod thumbs;
+mod toolbar;
+mod update_check;
+mod widgets;
 mod workspace_controls;
 
 use page_editor::*;
@@ -24,23 +38,38 @@ use page_editor::*;
 mod hosted_show;
 mod hosted_audio;
 mod local_render;
+mod lan_share;
 mod local_store;
 mod modal_kit;
 use prototype_dialogs::{
     PullDialogState, PushDialogState, ShareCodeState, ShareDialogState, ShareSentState,
 };
 
+use cards::*;
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
+use community::*;
 use content_detail::{
     binding_targets, BindPanelState, DetailAct, LightState, PageBindingPick,
     PageBindingRequest,
 };
+use deck_bar::*;
+use drag::*;
+use ext_open::*;
+use fonts::*;
 use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope};
 use index_lineage::IndexGraphs;
+use menu_bar::*;
+use palette::*;
 use qimu_core::store::{
     FolderDeleteSnapshot, FolderPosition, IndexGraph, TrashRec, UnitPosition, UnitSnapshot,
     VersionRowSnap,
 };
+use select::*;
+use sidebar::*;
+use thumbs::*;
+use toolbar::*;
+use update_check::*;
+use widgets::*;
 use workspace_controls::{
     palette_color, query_component, WorkspaceControls, ENGLISH_UI, LIGHT_THEME,
 };
@@ -50,173 +79,7 @@ use eframe::egui;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-fn install_system_fonts(ctx: &egui::Context) {
-    use egui::epaint::text::{FallbackRequest, FontProvider};
-    use egui::{FontDefinitions, FontFamily};
-    use std::sync::Arc;
 
-    let provider = Arc::new(egui_system_font_provider::SystemFontProvider::new());
-    let mut fonts = FontDefinitions::default();
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        let face = if family == FontFamily::Proportional {
-            system_ui_font()
-        } else {
-            None
-        }
-        .or_else(|| {
-            let font = provider.font_for(&FallbackRequest {
-                cluster: "A",
-                family: &family,
-            })?;
-            Some((font.name, font.data))
-        });
-        let Some((name, data)) = face else {
-            // Keep this family's framework defaults if the system has no usable font.
-            continue;
-        };
-        fonts.font_data.insert(name.clone(), Arc::new(data));
-        // Install the default face before discovering CJK and other fallback glyphs.
-        // egui's private-use control symbols still need their icon face.
-        fonts
-            .families
-            .insert(family, vec![name, "egui-icons".into()]);
-    }
-    fonts
-        .font_data
-        .retain(|name, _| fonts.families.values().any(|chain| chain.contains(name)));
-    ctx.set_fonts(fonts);
-    ctx.add_font_provider(provider);
-}
-
-fn system_ui_font() -> Option<(String, egui::FontData)> {
-    use fontique::{
-        Collection, CollectionOptions, GenericFamily, QueryFamily, QueryStatus, SourceCache,
-    };
-
-    let mut collection = Collection::new(CollectionOptions {
-        shared: false,
-        system_fonts: true,
-    });
-    let mut sources = SourceCache::default();
-    let mut query = collection.query(&mut sources);
-    query.set_families([QueryFamily::Generic(GenericFamily::SystemUi)]);
-    let mut face = None;
-    query.matches_with(|font| {
-        if font.charmap().and_then(|map| map.map('A')).is_none() {
-            return QueryStatus::Continue;
-        }
-        let (bytes, _) = font.blob.clone().into_raw_parts();
-        face = Some((
-            "system-ui".into(),
-            egui::FontData::from_blob(bytes, font.index),
-        ));
-        QueryStatus::Stop
-    });
-    face
-}
-
-/// The shared palette uses the prototype's surfaces and accent. Text and
-/// icon colors provide higher contrast in both themes.
-///
-/// Contrast step (user report 2026-11-30: card / background / border
-/// layers read as one wash): the neutral ladder was widened one step
-/// in BOTH themes — the canvas family (CHROME / APP_BG / HEADER_BG,
-/// one value, matched as one by palette_color) and PANEL_BG sank,
-/// CARD_BG rose, and the light theme's border tiers darkened (see
-/// palette_color). Accent, selection washes and status colors were
-/// deliberately left alone; card stroke width stays 1.5px.
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2F, 0x6B, 0xF5);
-/// Secondary blue — the prototype's --blue (info text, version meta).
-pub const ACCENT_DEEP: egui::Color32 = egui::Color32::from_rgb(0x5B, 0x8C, 0xFF);
-/// Canvas / panel fill — the prototype's --bg: side panels and page
-/// canvases sit directly on it (the prototype's bars and aside are
-/// transparent over --bg).
-pub const CHROME: egui::Color32 = egui::Color32::from_rgb(0x07, 0x07, 0x09);
-pub const APP_BG: egui::Color32 = egui::Color32::from_rgb(0x07, 0x07, 0x09);
-pub const CARD_BG: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x1E, 0x25);
-pub const CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(0x38, 0x38, 0x42);
-/// 「我维护」 card fill (prototype --mine-bg): the panel bg mixed
-/// 10% toward the accent — #181E2F on the dark theme, mapped to
-/// #EAF0FE on the light theme by palette_color.
-pub const MINE_BG: egui::Color32 = egui::Color32::from_rgb(0x18, 0x1E, 0x2F);
-pub const SEPARATOR: egui::Color32 = egui::Color32::from_rgb(0x28, 0x28, 0x30);
-pub const TEXT_MAIN: egui::Color32 = egui::Color32::WHITE;
-pub const TEXT_WEAK: egui::Color32 = egui::Color32::from_rgb(0xC4, 0xC4, 0xCC);
-/// Metadata, placeholders and lower-emphasis labels.
-pub const TEXT_FAINT: egui::Color32 = egui::Color32::from_rgb(0xAA, 0xAA, 0xB4);
-/// Row/ghost hover fill — the prototype's --panel2 (.tree button:hover).
-pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1D, 0x23);
-/// Button hover / pressed / open fill — the prototype's --panel3
-/// (.btn:hover; segmented .on).
-pub const PRESSED_BG: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x2E);
-/// Menu/tool row fill — the prototype's bars sit on --bg.
-pub const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x07, 0x07, 0x09);
-/// Dock panel fill — the prototype's --panel: tab strips and panel
-/// bodies share it.
-pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0x11, 0x11, 0x16);
-/// Dock tab text: inactive --muted / active --ink (color-only
-/// difference — no fill, no underline on panel tabs).
-pub const TAB_TEXT: egui::Color32 = TEXT_WEAK;
-pub const TAB_TEXT_ACTIVE: egui::Color32 = TEXT_MAIN;
-/// Workspace-tab active blue — EffectCraft hot_text #3D8FF5; used
-/// ONLY on the tool row's workspace tabs (text + 2px underline).
-/// Aligned to the prototype accent #2f6bf5 in phase 1 (was
-/// EffectCraft's #3D8FF5) so tabs and accents speak one blue.
-pub const HOT: egui::Color32 = egui::Color32::from_rgb(0x2F, 0x6B, 0xF5);
-/// Strong border — the prototype's --line2 (toast outline, hover
-/// outlines).
-pub const FIELD_BORDER: egui::Color32 = egui::Color32::from_rgb(0x3A, 0x3A, 0x44);
-/// Tool-row vertical separator — the prototype's --line.
-pub const LINE_34: egui::Color32 = egui::Color32::from_rgb(0x28, 0x28, 0x30);
-/// Foreground for monochrome controls on neutral surfaces.
-pub const ICON_TINT: egui::Color32 = TEXT_MAIN;
-/// Icon-slot hover fill — the prototype's --panel3 (.icon-btn:hover).
-pub const ICON_HOVER: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x2E);
-/// Text-field fill — the prototype's --panel2 (skin layer §5:
-/// inputs sit on --panel2 with a 1px --line2 border).
-pub const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1D, 0x23);
-/// Secondary button fill — the prototype's --panel2 (skin layer
-/// §5: .btn rests on --panel2 with a 1px --line2 border, hover
-/// steps to --panel3).
-pub const BTN_BG: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1D, 0x23);
-/// Selected list-row fill — the prototype's --accent-soft
-/// (rgba(47,107,245,.16); .tree button.active pairs it with accent
-/// text).
-pub const SEL_BG: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(0x2F, 0x6B, 0xF5, 41);
-/// Preset folder colors (user ruling 2026-11-24): picked from the
-/// client's context menu, stored on the folder as the hex string,
-/// and used to dye the folder's icon (the name keeps its normal
-/// color). The values sit with the accent and the standard
-/// card's scope-edge colors (company blue / ancestor purple /
-/// dept-sub green / dept orange). No entry = the default tint.
-pub const FOLDER_COLORS: [(&str, &str); 7] = [
-    ("红", "#D95F5F"),
-    ("橙", "#D08A3E"),
-    ("黄", "#D9B23A"),
-    ("绿", "#4DA674"),
-    ("青", "#3AA6A0"),
-    ("蓝", "#3B82C4"),
-    ("紫", "#8B7CC9"),
-];
-
-/// A folder's stored color, parsed. Anything unparseable (no
-/// color set, a hand-edited database) falls back to the default
-/// tint.
-fn folder_color_of(f: &Value) -> Option<egui::Color32> {
-    parse_folder_hex(&s(f, "color"))
-}
-
-/// Parse a "#RRGGBB" hex string (the FOLDER_COLORS storage form).
-fn parse_folder_hex(hex: &str) -> Option<egui::Color32> {
-    let hex = hex.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
-    let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
-    let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
-    Some(egui::Color32::from_rgb(r, g, b))
-}
 /// Layout tokens: page content inset inside a dock frame — the
 /// prototype's main padding (20px top / 22px sides); the sidebar
 /// column is 268px on every page (.appbody grid).
@@ -384,224 +247,10 @@ fn apply_modern_style(ctx: &egui::Context) {
     ctx.set_global_style(style);
 }
 
-/// Native-dialog frame (component C30): the prototype's <dialog>
-/// surface — --panel fill, 1px --line stroke, 10px radius (the
-/// 18 → 14 → 10 cascade), the shared --shadow token, and
-/// .modal-body's 20px padding on all four sides. The global style
-/// already resolves radius/shadow for the default window frame;
-/// dialogs that draw their own title row (title_bar(false)) pass
-/// this frame explicitly so the surface tier is --panel rather
-/// than the generic window CARD_BG. Shadow values mirror
-/// apply_modern_style's window_shadow per theme.
-fn dlg_frame() -> egui::Frame {
-    let shadow_color = if LIGHT_THEME.get() {
-        egui::Color32::from_rgba_unmultiplied(20, 25, 40, 26)
-    } else {
-        egui::Color32::from_black_alpha(128)
-    };
-    egui::Frame::NONE
-        .fill(palette_color(PANEL_BG))
-        .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(20))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 14],
-            blur: 34,
-            spread: 0,
-            color: shadow_color,
-        })
-}
 
-/// The ✕ for dialogs that draw their own title row: it keeps the
-/// close path the egui title-bar X used to provide (dismiss, no
-/// action taken). Wire it to the same flag the X fed — the
-/// dialog's cancel/dismissed flag — never to a confirm action.
-fn dlg_close_x(ui: &mut egui::Ui) -> bool {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new("✕")
-                .size(13.0)
-                .color(palette_color(TEXT_WEAK)),
-        )
-        .frame(false)
-        .min_size(egui::vec2(28.0, 28.0)),
-    )
-    .clicked()
-}
 
-/// The one standard card: a raised dark surface over the --bg
-/// canvas, a 1.5px --line hairline as the only finish (user
-/// ruling 2026-11-27: card borders are a constant 1.5px in
-/// every state), 6px radius
-/// (the final tightening layer puts .std-card and every panel-class
-/// surface at 6px), NO shadow (the final .std-card rule sets
-/// box-shadow:none) — cover-first layout. Inner margin follows the
-/// prototype's .show-body padding (11px top / 12px sides / 12px bottom).
-fn card_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(palette_color(CARD_BG))
-        .stroke(egui::Stroke::new(1.5, palette_color(CARD_BORDER)))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 12,
-            top: 11,
-            bottom: 12,
-        })
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 0],
-            blur: 0,
-            spread: 0,
-            color: egui::Color32::TRANSPARENT,
-        })
-}
 
-/// Index entry (PPT) card variant: the same 6px card tier as every
-/// other card under the prototype's tightening layer; kept as a
-/// named variant for its call site.
-fn card_frame_square() -> egui::Frame {
-    card_frame().corner_radius(egui::CornerRadius::same(6))
-}
 
-/// Ink compensation for the hand-painted #7c title-bar name
-/// (diagnosis 2026-11-30): the name's layout box already sits
-/// exactly on the bar's centre line, but the glyph ink rides
-/// high inside the box — the baseline is placed by the font's
-/// ascent while the box also carries descent and line gap —
-/// so the ink centre sits an estimated 1–3px above the box
-/// centre at 17px. The name is painted by hand (chip()'s
-/// construction), centred in the 28px row and shifted down
-/// by this amount, so the INK centre meets the bar centre.
-/// One named constant for the whole client, tuned on the
-/// user's machine: fonts are system fonts and differ per
-/// machine, so re-tune HERE if a machine disagrees. The
-/// value is the diagnosis estimate's midpoint (1–2px).
-const TITLE_NAME_INK_DY: f32 = 1.5;
-
-/// Width reserve for the #7c backbar's right tab cluster
-/// (five tabs + the repick button, ≈430–470px per the
-/// diagnosis): the name/note editor's adaptive width
-/// (idx_edit_field) caps at the available width minus this
-/// reserve, so a long edit never grows under the cluster.
-const IDX_BAR_CLUSTER_RESERVE: f32 = 470.0;
-
-/// Page title bar (standard part, user ruling 2026-11-30): the
-/// framed header row that tops a page — extracted from #7c's
-/// backbar so every page head shares ONE recipe: PANEL_BG
-/// fill, 1.0 FIELD_BORDER stroke, radius 8, inner margins
-/// 12 sides / 8 top-bottom. The content is forced to the
-/// frame's full inner width, so the bar always spans the
-/// body edge to edge — its left and right edges ride on the
-/// content box's edges even when the caller's row anchors
-/// only the left side; a caller whose row already anchors
-/// the right (the #7c backbar's right-to-left tab cluster)
-/// is unaffected. Callers add their own row inside.
-fn page_title_bar<R>(
-    ui: &mut egui::Ui,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::InnerResponse<R> {
-    egui::Frame::new()
-        .fill(palette_color(PANEL_BG))
-        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-        .corner_radius(8)
-        .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add(ui)
-        })
-}
-
-/// Small tinted pill for statuses (version policy, excerpt, version no).
-/// Painted manually with an exact-size allocation: a Frame here inherits
-/// whatever layout surrounds it and stretches/wraps unpredictably.
-fn chip(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
-    // Badge geometry (prototype .badge, final cascade): 11px text,
-    // 2px/7px padding, 4px radius (tightening layer).
-    let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let size = egui::vec2(galley.size().x + 14.0, 20.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, palette_color(bg));
-    painter.galley(
-        egui::pos2(rect.min.x + 7.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        fg,
-    );
-}
-
-/// The tag row of the unified picture card (user ruling
-/// 2026-11-28: the three walls' cards are one card — thumbnail
-/// on top, the name in the middle, tags at the bottom). The
-/// page-count chip leads, the caller's status chips follow, in
-/// the one shared construction and the chip vocabulary the
-/// content wall and the index overview already use — no wall
-/// improvises its own bottom row any more.
-fn card_tag_row(ui: &mut egui::Ui, pages: Option<i64>, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal_wrapped(|ui| {
-        if let Some(n) = pages {
-            if n > 0 {
-                chip(
-                    ui,
-                    &format!("{n} 页"),
-                    palette_color(CHIP_GRAY_FG),
-                    CHIP_GRAY_BG,
-                );
-            }
-        }
-        add(ui);
-    });
-}
-
-/// The 全部 wall's source marker (user ruling 2026-11-30):
-/// merged entries carry their owning zone's label in `_src`,
-/// and each zone card's tag row leads its caller chips with
-/// it, so a card on the merged wall says where it lives
-/// （公共 / 我的 / 分享 / 群组）. Zone walls never stamp
-/// `_src`, so this is a no-op there. The chip rides the tag
-/// row only — the content area grows no zone heading.
-fn src_zone_chip(ui: &mut egui::Ui, item: &Value) {
-    let label = s(item, "_src");
-    if !label.is_empty() {
-        chip(ui, &label, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-    }
-}
-
-/// Card tag rows (user ruling 2026-11-30, withdrawing the
-/// 2026-11-25 unit_kind_tag presentation rule): #6 cards and
-/// the insert-order overlay show the page count 「{n} 页」 as
-/// the only page-count expression — no 单页/内容块 type tag,
-/// no folder name, no maintainer on the card (the folder name
-/// already heads the wall section; the maintainer field itself
-/// is unchanged and still drives the Mine-card check).
-
-/// Status chips: the prototype's semantic pairs (fg over its *-soft
-/// bg; gray = --muted on --panel2).
-pub const CHIP_GREEN_FG: egui::Color32 = egui::Color32::from_rgb(0x3F, 0xAE, 0x74);
-pub const CHIP_GREEN_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(0x3F, 0xAE, 0x74, 38);
-pub const CHIP_ORANGE_FG: egui::Color32 = egui::Color32::from_rgb(0xE0, 0x91, 0x3A);
-pub const CHIP_ORANGE_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(0xE0, 0x91, 0x3A, 36);
-pub const CHIP_BLUE_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(0x5B, 0x8C, 0xFF, 41);
-pub const CHIP_GRAY_FG: egui::Color32 = TEXT_WEAK;
-pub const CHIP_GRAY_BG: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1D, 0x23);
-/// Danger pair — the prototype's --rose / --rose-soft.
-pub const ROSE: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x72, 0x76);
-pub const ROSE_SOFT_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(0xF2, 0x55, 0x5A, 36);
-/// Accent-soft fill (prototype --accent-soft — the same value as
-/// SEL_BG): the .show-seg selected state and accent-tinted fills.
-pub const ACCENT_SOFT: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(0x2F, 0x6B, 0xF5, 41);
-/// Badge Bad tone: the prototype's --rose over its soft pair
-/// (identical values to ROSE / ROSE_SOFT_BG above).
-pub const BADGE_BAD_FG: egui::Color32 = ROSE;
-pub const BADGE_BAD_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(0xF2, 0x55, 0x5A, 36);
-/// Solid danger button fill with white text.
-pub const DANGER_BG: egui::Color32 = egui::Color32::from_rgb(0xB9, 0x1C, 0x1C);
 
 /// Message-center kinds (full version, user ruling 2026-11-25):
 /// the sidebar directory rows and the clear dialog's type list
@@ -661,146 +310,6 @@ fn msg_kind_soft(kind: &str) -> egui::Color32 {
     }
 }
 
-/// Ghost text action — the boards draw secondary actions as plain text
-/// (no box): 开始演示 in accent, the rest in main/weak text color.
-fn text_action(ui: &mut egui::Ui, label: &str, color: egui::Color32, size: f32) -> bool {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).size(size).color(color))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(egui::CornerRadius::same(6)),
-    )
-    .clicked()
-}
-
-fn text_action_enabled(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    label: &str,
-    color: egui::Color32,
-    size: f32,
-) -> bool {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(label).size(size).color(color))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(egui::CornerRadius::same(6)),
-    )
-    .clicked()
-}
-
-/// Full-width panel row (folder tree / settings nav): the
-/// prototype's .tree button — 28px min height (final compact
-/// layer), 6px radius (tightening layer), ink text at rest, hover
-/// --panel2, selected = --accent-soft fill with accent text. An
-/// optional IconPark glyph (15px, the tree's mask-icon size) leads
-/// the label. Returns the row's response (click + right-click
-/// context menu both hang off it).
-fn tree_row(
-    ui: &mut egui::Ui,
-    selected: bool,
-    indent: f32,
-    icon: Option<ChromeIcon>,
-    label: &str,
-    size: f32,
-) -> egui::Response {
-    tree_row_ex(
-        ui,
-        selected,
-        indent,
-        icon,
-        None,
-        label,
-        size,
-        egui::Sense::click(),
-    )
-}
-
-/// tree_row with an explicit icon tint and sense. Selected rows
-/// always dye BOTH the label and the icon with the accent — the
-/// same color as the primary button's fill (user ruling
-/// 2026-11-24; the prototype's .tree.active pairs the accent-soft
-/// fill with accent text, and SEL_BG's own note says so). At rest
-/// the icon takes `icon_color` when one is given (a folder's
-/// custom color) and the default tint otherwise; the label keeps
-/// its normal color either way.
-#[allow(clippy::too_many_arguments)]
-fn tree_row_ex(
-    ui: &mut egui::Ui,
-    selected: bool,
-    indent: f32,
-    icon: Option<ChromeIcon>,
-    icon_color: Option<egui::Color32>,
-    label: &str,
-    size: f32,
-    sense: egui::Sense,
-) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), sense);
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, 6.0, palette_color(SEL_BG));
-    } else if resp.hovered() {
-        painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
-    }
-    let mut tx = rect.min.x + 10.0 + indent;
-    if let Some(icon) = icon {
-        let ir = egui::Rect::from_min_size(
-            egui::pos2(tx, rect.center().y - 7.5),
-            egui::vec2(15.0, 15.0),
-        );
-        let tint = if selected {
-            palette_color(ACCENT)
-        } else {
-            icon_color.unwrap_or_else(|| palette_color(ICON_TINT))
-        };
-        icon.image(15.0, tint).paint_at(ui, ir);
-        tx += 15.0 + 6.0;
-    }
-    let font = egui::FontId::new(size, egui::FontFamily::Proportional);
-    let color = if selected {
-        palette_color(ACCENT)
-    } else {
-        palette_color(TEXT_MAIN)
-    };
-    let galley = painter.layout_no_wrap(label.to_string(), font, color);
-    let ty = rect.center().y - galley.size().y / 2.0;
-    painter.galley(egui::pos2(tx, ty), galley, color);
-    resp
-}
-
-/// Page body padding inside the shared content area: the prototype's main
-/// padding — 22px sides, 20px top — with 46px at the bottom, the
-/// --bottombar-h the prototype's content column reserves. The fill
-/// is the canvas fill used by the prototype's content column.
-fn body_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(palette_color(APP_BG))
-        .inner_margin(egui::Margin {
-            left: PAGE_PAD_L as i8,
-            right: 22,
-            top: 20,
-            bottom: 14,
-        })
-}
-
-/// The page side inset (22px) as a standalone frame, for
-/// content that rides the page line without the body frame's
-/// vertical padding: the #101 pick bar and the #101 body below
-/// its title box. The title box's own horizontal 22px is its
-/// style definition (UNIT_HEADER_SIDE_INSET) and is applied by
-/// the title box itself, so the #101 mount takes its vertical
-/// padding from body_frame with the sides zeroed, and what
-/// rides the page line takes its sides from here.
-fn page_side_frame() -> egui::Frame {
-    egui::Frame::NONE.inner_margin(egui::Margin {
-        left: PAGE_PAD_L as i8,
-        right: 22,
-        top: 0,
-        bottom: 0,
-    })
-}
 
 /// Local per-machine state lives under ~/.qimu: the saved server
 /// connections (servers.json), small client settings (client-settings.json)
@@ -972,37 +481,6 @@ fn cache_dir() -> std::path::PathBuf {
         .unwrap_or_else(default_cache_dir)
 }
 
-/// Smallest plausible size for a real assembled deck, in
-/// bytes: the assembler's output always carries the source
-/// package's theme and master parts (many KB), so anything
-/// under this floor is an empty shell, not a deck.
-const EXT_OPEN_MIN_BYTES: u64 = 1024;
-
-/// Read-back validation for the external-open cache file
-/// (user ruling 2026-11-30): the file must sit at a
-/// plausible size, parse as a PPTX package and contain at
-/// least one slide. Returns the slide count on success.
-fn ext_open_validate(path: &std::path::Path) -> Result<usize, String> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("回读校验失败：读取文件信息失败：{e}"))?
-        .len();
-    if len < EXT_OPEN_MIN_BYTES {
-        return Err(format!(
-            "回读校验失败：文件只有 {len} 字节，不是完整的演示文件"
-        ));
-    }
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("回读校验失败：回读文件失败：{e}"))?;
-    let pkg = qimu_core::pptx::Package::load(&bytes)
-        .map_err(|e| format!("回读校验失败：文件结构不可读：{e}"))?;
-    let count = qimu_core::pptx::slides(&pkg)
-        .map(|v| v.len())
-        .map_err(|e| format!("回读校验失败：读取页数失败：{e}"))?;
-    if count == 0 {
-        return Err("回读校验失败：文件中没有幻灯片".to_string());
-    }
-    Ok(count)
-}
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
@@ -1338,294 +816,6 @@ struct DcSession {
     auto_quit: bool,
 }
 
-/// Which of the bottom bar's external-open applications
-/// （用 PowerPoint / WPS / DeckCraft 打开, user ruling
-/// 2026-11-30) this machine has. Probed ONCE at startup
-/// (`detect_ext_apps`) and cached on the App for the whole
-/// session: the deck bar reads the cache every frame and
-/// never re-probes — the probes are cheap, but a frame loop
-/// is not their place. A `None` path greys the button with
-/// a 未检测到 reason; the launch handlers re-check the
-/// cache and report rather than fail silently.
-#[derive(Clone)]
-struct ExtAppPresence {
-    powerpoint: Option<std::path::PathBuf>,
-    wps: Option<std::path::PathBuf>,
-    deckcraft: Option<std::path::PathBuf>,
-}
-
-fn detect_ext_apps() -> ExtAppPresence {
-    ExtAppPresence {
-        powerpoint: powerpoint_app_path(),
-        wps: wps_app_path(),
-        deckcraft: deckcraft_app_path(),
-    }
-}
-
-/// The `(Default)` value of an App Paths registry key, read
-/// through reg.exe — the one registry read this client
-/// needs, kept std-only (no new dependency for a startup
-/// probe). Any failure (no reg.exe, key absent, unparsable
-/// output) is simply "not found there": the file probes
-/// behind this one still get their turn.
-#[cfg(windows)]
-fn app_paths_value(exe: &str) -> Option<std::path::PathBuf> {
-    use std::os::windows::process::CommandExt;
-    for hive in ["HKLM", "HKCU"] {
-        let key =
-            format!("{hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe}");
-        let Ok(out) = std::process::Command::new("reg")
-            .args(["query", key.as_str(), "/ve"])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()
-        else {
-            continue;
-        };
-        if !out.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some((_, path)) = line.split_once("REG_SZ") {
-                let path = std::path::PathBuf::from(path.trim().trim_matches('"'));
-                if path.is_file() {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(windows))]
-fn app_paths_value(_exe: &str) -> Option<std::path::PathBuf> {
-    None
-}
-
-/// An executable by bare name on PATH (the tail probe of
-/// the three locators below, mirroring the PATH leg of
-/// deckcraft_app_path).
-fn exe_on_path(name: &str) -> Option<std::path::PathBuf> {
-    if let Ok(paths) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let p = dir.join(name);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-/// Locate Microsoft PowerPoint (external-open group,
-/// ruling 2026-11-30): the App Paths registry value first
-/// (the canonical install record), then the standard
-/// Office install layouts under Program Files (the
-/// ClickToRun root\Office16 tree and the MSI OfficeNN
-/// folders), then PATH. Only an existing POWERPNT.EXE
-/// counts — the same discipline deckcraft_app_path
-/// applies to its env var.
-fn powerpoint_app_path() -> Option<std::path::PathBuf> {
-    if let Some(p) = app_paths_value("POWERPNT.EXE") {
-        return Some(p);
-    }
-    const LAYOUTS: &[&[&str]] = &[
-        &["root", "Office16"],
-        &["Office16"],
-        &["root", "Office15"],
-        &["Office15"],
-        &["Office14"],
-    ];
-    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-        let Ok(pf) = std::env::var(var) else {
-            continue;
-        };
-        if pf.is_empty() {
-            continue;
-        }
-        let root = std::path::PathBuf::from(pf).join("Microsoft Office");
-        for layout in LAYOUTS {
-            let mut p = root.clone();
-            for seg in *layout {
-                p.push(seg);
-            }
-            p.push("POWERPNT.EXE");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    exe_on_path("POWERPNT.EXE")
-}
-
-/// Locate WPS 演示 (external-open group, ruling
-/// 2026-11-30): the App Paths registry value for wpp.exe,
-/// then the Kingsoft install trees — WPS installs per-user
-/// under LocalAppData\Kingsoft\WPS Office\<version>
-/// \office6 (the version folder's name varies, so the
-/// tree is scanned one level), with the machine-wide
-/// Program Files trees behind it — then PATH. Only an
-/// existing wpp.exe counts.
-fn wps_app_path() -> Option<std::path::PathBuf> {
-    if let Some(p) = app_paths_value("wpp.exe") {
-        return Some(p);
-    }
-    let mut bases: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.is_empty() {
-            bases.push(
-                std::path::PathBuf::from(local)
-                    .join("Kingsoft")
-                    .join("WPS Office"),
-            );
-        }
-    }
-    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Ok(pf) = std::env::var(var) {
-            if !pf.is_empty() {
-                bases.push(
-                    std::path::PathBuf::from(pf)
-                        .join("Kingsoft")
-                        .join("WPS Office"),
-                );
-            }
-        }
-    }
-    for base in &bases {
-        // The direct layout first (office6 straight under
-        // the base), then one version level down.
-        let direct = base.join("office6").join("wpp.exe");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Ok(entries) = std::fs::read_dir(base) {
-            for entry in entries.flatten() {
-                let p = entry.path().join("office6").join("wpp.exe");
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    exe_on_path("wpp.exe")
-}
-
-/// Locate the DeckCraft desktop app: $QIMU_DECKCRAFT_APP, then a
-/// deckcraft executable next to this client, then PATH. This mirrors
-/// the server's deckcraft-cli convention (deckcraft_cli_bin).
-fn deckcraft_app_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("QIMU_DECKCRAFT_APP") {
-        // Audit2 E-L6: a stale env path used to be trusted blindly —
-        // every door then believed DeckCraft was installed, skipped
-        // the install prompt and failed opaquely in the jump. Only
-        // an existing file counts.
-        if !p.is_empty() {
-            let path = std::path::PathBuf::from(p);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    let name = format!("deckcraft{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe() {
-        let p = exe.with_file_name(&name);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    if let Ok(paths) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let p = dir.join(&name);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-/// Free loopback port for a fresh DeckCraft control channel.
-fn dc_free_port() -> Option<u16> {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .ok()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
-}
-
-/// Content stamp for disposable present copies: FNV-1a of the deck
-/// bytes, 8 hex chars. The export response carries no commit id, so
-/// the stamp stands in for the design's "{commit 短戳}" — the name
-/// changes exactly when the content does.
-fn dc_content_stamp(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in bytes {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{:08x}", (h ^ (h >> 32)) as u32)
-}
-
-/// Full-width (64-bit) content stamp for the unified opener's
-/// disposable copies (audit2 E-N3): those names carry no item
-/// scope, so the folded 32-bit stamp alone made collisions between
-/// different decks a matter of volume; the full hash plus the byte
-/// length is the name.
-fn dc_content_stamp64(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in bytes {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}-{}", bytes.len())
-}
-
-/// Device-local preference. Preserve explicit choices from the old settings file.
-fn load_dc_auto_quit() -> bool {
-    client_settings()["deckcraft_auto_quit"]
-        .as_bool()
-        .or_else(|| {
-            let text = std::fs::read_to_string(qimu_home().join("present.json")).ok()?;
-            serde_json::from_str::<Value>(&text).ok()?["auto_quit"].as_bool()
-        })
-        .unwrap_or(false)
-}
-
-/// Which engine the unified view opener presents with
-/// （设置 → 演示偏好「放映打开方式」, user ruling 2026-11-25).
-/// Device-local preference in client-settings.json, persisted and
-/// loaded exactly like `deckcraft_auto_quit` next door.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PresentEngine {
-    /// The in-process hosted show; the DeckCraft jump remains its
-    /// fallback (the pre-setting behaviour, and the default).
-    Builtin,
-    /// The external DeckCraft app as the PRIMARY path (the jump,
-    /// promoted from fallback). A missing app or a failed jump is
-    /// reported — never a silent switch to another engine.
-    DeckCraft,
-    /// The deck is written into the cache directory and opened in
-    /// PowerPoint through the bridge, slide show auto-started.
-    PowerPoint,
-}
-
-impl PresentEngine {
-    /// The client-settings.json spelling of this choice.
-    fn key(self) -> &'static str {
-        match self {
-            PresentEngine::Builtin => "builtin",
-            PresentEngine::DeckCraft => "deckcraft",
-            PresentEngine::PowerPoint => "powerpoint",
-        }
-    }
-}
-
-fn load_present_engine() -> PresentEngine {
-    match client_settings()["present_engine"].as_str() {
-        Some("deckcraft") => PresentEngine::DeckCraft,
-        Some("powerpoint") => PresentEngine::PowerPoint,
-        _ => PresentEngine::Builtin,
-    }
-}
 
 /// Session undo depth (Ctrl+Z, user ruling 2026-11-25): how
 /// many operations the client's undo stack keeps, newest on
@@ -1996,96 +1186,6 @@ struct FlowEdit {
     text: String,
 }
 
-/// The shared card-wall selection model (user rulings
-/// 2026-11-26 / 2026-11-30): one click semantics for every
-/// card wall in the client. The content wall and the index
-/// entry wall carry it natively; the id-keyed walls (index
-/// overview, the showroom zones) apply it through this
-/// helper so the model cannot fork.
-/// - plain click: a fresh single selection — the multi
-///   set clears and the anchor moves to the clicked card;
-/// - Ctrl/⌘+click: toggle the card in the multi set
-///   (click order); the anchor moves to it;
-/// - Shift+click: the display-order range from the anchor
-///   to the clicked card replaces the multi set
-///   (Ctrl+Shift appends it); the anchor stays. With no
-///   usable anchor — unset, or either end outside the
-///   current display order — it falls back to a plain
-///   click.
-fn apply_wall_select(
-    anchor: &mut Option<String>,
-    multi: &mut Vec<String>,
-    order: &[String],
-    id: &str,
-    mods: egui::Modifiers,
-) {
-    let multi_key = mods.command || mods.ctrl;
-    if mods.shift {
-        let range = anchor.as_ref().and_then(|a| {
-            let (Some(lo), Some(hi)) = (
-                order.iter().position(|x| x == a),
-                order.iter().position(|x| x == id),
-            ) else {
-                return None;
-            };
-            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            Some(order[lo..=hi].to_vec())
-        });
-        match range {
-            Some(range) => {
-                if multi_key {
-                    for x in range {
-                        if !multi.contains(&x) {
-                            multi.push(x);
-                        }
-                    }
-                } else {
-                    *multi = range;
-                }
-            }
-            None => {
-                multi.clear();
-                *anchor = Some(id.to_string());
-            }
-        }
-        return;
-    }
-    if multi_key {
-        if let Some(pos) = multi.iter().position(|x| x == id) {
-            multi.remove(pos);
-        } else {
-            multi.push(id.to_string());
-        }
-    } else {
-        multi.clear();
-    }
-    *anchor = Some(id.to_string());
-}
-
-/// Blank-background click test for the id-keyed walls
-/// (the #7c entry wall's shape): on a primary release,
-/// the press origin and the release point both inside
-/// the viewport, neither on any content rect, and no
-/// more than BLANK_CLICK_TRAVEL of travel between them.
-/// A press that started on content, or a release that
-/// ends on content, belongs to that content; a press
-/// that travelled is a scroll, never a click.
-fn blank_click_clear(ui: &egui::Ui, content: &[egui::Rect]) -> bool {
-    if !ui.input(|i| i.pointer.primary_released()) {
-        return false;
-    }
-    let origin = ui.input(|i| i.pointer.press_origin());
-    let release = ui.input(|i| i.pointer.interact_pos());
-    let (Some(o), Some(r)) = (origin, release) else {
-        return false;
-    };
-    let viewport = ui.clip_rect();
-    viewport.contains(o)
-        && viewport.contains(r)
-        && o.distance(r) <= BLANK_CLICK_TRAVEL
-        && !content.iter().any(|rect| rect.contains(o))
-        && !content.iter().any(|rect| rect.contains(r))
-}
 
 #[derive(Default)]
 struct WallState {
@@ -2156,11 +1256,6 @@ struct WallState {
 /// to virtualized rendering (see `App::content_wall`).
 const FLOW_VIRTUALIZE_MIN: usize = 200;
 
-/// How far a primary press may travel and still count as a
-/// click on the wall's blank background (user ruling
-/// 2026-11-26): egui's own click travel — a press that moves
-/// further is a scroll or drag gesture, never a click.
-const BLANK_CLICK_TRAVEL: f32 = 6.0;
 
 /// Layout heights the folder-flow virtualization measured from
 /// real widgets. Fonts come from the system provider, so a
@@ -4068,6 +3163,14 @@ enum ConfirmAction {
     /// affirmative answer — delete the source library a verified
     /// relocation into the standard directory left behind.
     DeleteOldLibrary(std::path::PathBuf),
+    /// Tier-B library rescue (2026-11-30 librescue line): the
+    /// affirmative answer to the "a much fuller old library
+    /// exists" prompt — registers the switch in the bootstrap
+    /// config; the switch itself executes inside the next
+    /// launch's library resolution, before any store opens
+    /// (the running session's library is never swapped under
+    /// it). Carries the candidate library's directory.
+    AcceptRescue(std::path::PathBuf),
     /// Settings → 服务器卡片「关闭服务器」 (user ruling
     /// 2026-11-25): carries the saved-connection index whose
     /// server receives POST /v1/admin/shutdown.
@@ -4102,6 +3205,12 @@ struct ShowroomState {
     all_filter: usize,
     /// The 全部 zone's sidebar search text (title match).
     all_search: String,
+    /// The 分享 (inbox) zone's 待保存 filter (user ruling
+    /// 2026-11-30): when on, the inbox wall shows only the
+    /// shares not yet saved into my library — the list the
+    /// sidebar's 待保存 · N button counts. Toggled by that
+    /// button; reset on every zone switch.
+    inbox_unsaved_only: bool,
     group_id: Option<String>,
     selected_card: Option<String>,
     /// Ctrl/⌘-click multi-selection, in click order, over
@@ -4129,6 +3238,7 @@ impl Default for ShowroomState {
             share_source: 0,
             all_filter: 0,
             all_search: String::new(),
+            inbox_unsaved_only: false,
             group_id: None,
             selected_card: None,
             multi: Vec::new(),
@@ -4378,72 +3488,6 @@ struct SrPreviewState {
     closed: bool,
 }
 
-/// The pages the deck detail displays: the working reorder
-/// when one is in progress, else the item's pinned pages.
-fn deck_display_pages(st: &DeckState) -> Vec<ShowroomPage> {
-    st.reorder.clone().unwrap_or_else(|| st.pages.clone())
-}
-
-/// Whether the working order actually differs from the pinned
-/// order (same pages, different sequence).
-fn deck_reorder_changed(st: &DeckState) -> bool {
-    match &st.reorder {
-        Some(order) => {
-            order.len() != st.pages.len()
-                || order
-                    .iter()
-                    .zip(st.pages.iter())
-                    .any(|(a, b)| a.version_id != b.version_id || a.slot != b.slot)
-        }
-        None => false,
-    }
-}
-
-/// Move one page of the working order: `target_insert` is the
-/// insertion index in the pre-move sequence (the drag's drop
-/// seam; the move buttons pass the adjacent seam). Starts the
-/// working order from the pinned pages on the first move;
-/// landing back on the pinned sequence retires the working
-/// order entirely, so an unchanged arrangement never offers a
-/// save. A fresh move also retires the previous save's note.
-fn deck_move_page(st: &mut DeckState, from: usize, target_insert: usize) {
-    let mut order = deck_display_pages(st);
-    if from >= order.len() {
-        return;
-    }
-    let page = order.remove(from);
-    let mut at = target_insert;
-    if at > from {
-        at -= 1;
-    }
-    at = at.min(order.len());
-    order.insert(at, page);
-    st.selected_page = Some(at);
-    st.saved_copy = None;
-    let same = order.len() == st.pages.len()
-        && order
-            .iter()
-            .zip(st.pages.iter())
-            .all(|(a, b)| a.version_id == b.version_id && a.slot == b.slot);
-    st.reorder = if same { None } else { Some(order) };
-}
-
-/// The insertion seam a drag pointer indicates on the
-/// thumbnails wall: the first card whose center the pointer
-/// has not passed in reading order (row by row, left to
-/// right); a pointer above a row aims at that row's first
-/// card, and past the last card the seam is the end.
-fn deck_drag_target(rects: &[(usize, egui::Rect)], pos: egui::Pos2) -> usize {
-    for (idx, r) in rects {
-        if pos.y < r.top() {
-            return *idx;
-        }
-        if pos.y <= r.bottom() && pos.x < r.center().x {
-            return *idx;
-        }
-    }
-    rects.len()
-}
 
 /// The deck's view pages (user ruling 2026-11-30: a page
 /// number belongs to the view, not to the object — every
@@ -5198,6 +4242,16 @@ struct App {
     // 取消经 mig_cmd_tx 下达；面板状态在 SettingsState。
     mig_rx: Option<std::sync::mpsc::Receiver<MigEvent>>,
     mig_cmd_tx: Option<std::sync::mpsc::Sender<MigCmd>>,
+    // 局域网分享（2026-11-30）：后台发现/监听服务 + 保存
+    // 结果通道 + 待保存（局域网）列表；开关存量
+    // client-settings 的 lan_share（默认开）。
+    lan_service: lan_share::LanService,
+    lan_tx: std::sync::mpsc::Sender<lan_share::LanEvent>,
+    lan_rx: std::sync::mpsc::Receiver<lan_share::LanEvent>,
+    lan_share_on: bool,
+    lan_pending: Vec<Value>,
+    lan_saving: std::collections::HashSet<String>,
+    lan_import: Option<(u64, String)>,
     index_covers: std::collections::HashMap<String, String>,
     index_tags: std::collections::HashMap<String, String>,
     index_search_tags: BTreeMap<String, Vec<String>>,
@@ -5414,193 +4468,7 @@ struct App {
     share_sent_dialog: Option<ShareSentState>,
 }
 
-enum ThumbState {
-    Loading,
-    Ready(egui::TextureHandle),
-    /// Carries when the fetch failed (audit2 E-M2): a failure is
-    /// retried after a bounded delay instead of pinning the card
-    /// to its placeholder for the rest of the session.
-    Failed(std::time::Instant),
-}
 
-/// One rendered PDF page (PdfCraft / hayro raster), ready to upload as a
-/// texture. `rgba` is unpremultiplied RGBA8 (full pages clear to white, so
-/// hayro's premultiplied output is identical in practice).
-struct PdfImg {
-    w: usize,
-    h: usize,
-    rgba: Vec<u8>,
-    pages: usize,
-}
-
-/// In-client PDF attachment preview state. The downloaded bytes are kept so
-/// page flips re-render locally without another download.
-struct PdfView {
-    att_id: String,
-    filename: String,
-    bytes: Option<std::sync::Arc<Vec<u8>>>,
-    page: usize,
-    pages: usize,
-    tex: Option<egui::TextureHandle>,
-    note: String,
-    /// Generation of the latest render request (audit M3): a
-    /// result arriving with an older generation is a page the
-    /// user has already flipped away from.
-    seq: u64,
-}
-
-/// Render one page of a PDF with PdfCraft's rasterizer (off the UI thread).
-fn render_pdf_page(bytes: &std::sync::Arc<Vec<u8>>, page: usize) -> Result<PdfImg, String> {
-    let mut renderer = pdfcraft_render::PageRenderer::new(
-        bytes.clone(),
-        pdfcraft_render::RenderConfig::default().on_screen(),
-    );
-    let pages = renderer.page_count();
-    if pages == 0 {
-        return Err("PDF 没有可渲染的页面".into());
-    }
-    let out = renderer.render(pdfcraft_render::RenderRequest {
-        page: page.min(pages - 1),
-        kind: pdfcraft_render::RequestKind::Pixels,
-        tile: None,
-        scale: 1.6,
-        tag: 0,
-        preview: false,
-    });
-    if let Some(e) = out.error {
-        return Err(e);
-    }
-    let words = out.rgba.into_words();
-    let mut rgba = Vec::with_capacity(words.len() * 4);
-    for w in &words {
-        rgba.extend_from_slice(&w.to_le_bytes());
-    }
-    Ok(PdfImg {
-        w: out.width as usize,
-        h: out.height as usize,
-        rgba,
-        pages,
-    })
-}
-
-/// The update channel a check runs against (user ruling
-/// 2026-11-30, login-state split): a named (real-name) session
-/// is served by its organization server's LAN mirror; every
-/// other state — anonymous, unconnected — is served by the
-/// project's GitHub Releases.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UpdateChannel {
-    LanMirror,
-    Github,
-}
-
-/// Whether a server address points at this machine. The
-/// client's built-in default server is a loopback address
-/// (http://127.0.0.1:8730), and the channel ruling bars it as
-/// an update source: a fresh, unconnected client must never
-/// probe its own loopback for releases.
-fn server_is_loopback(server: &str) -> bool {
-    let rest = server
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    rest.starts_with("127.")
-        || rest.starts_with("localhost")
-        || rest.starts_with("[::1]")
-        || rest.starts_with("::1")
-}
-
-/// One GitHub Releases probe for the not-logged-in update
-/// channel (user ruling 2026-11-30): the same craft-update
-/// protocol layer as the LAN mirror, read from the public
-/// API — prompt only, nothing is downloaded or installed.
-fn github_update_check() -> Result<Option<String>, String> {
-    let text = ureq::get("https://api.github.com/repos/lanline123/qimu/releases")
-        .timeout(std::time::Duration::from_secs(5))
-        .set("User-Agent", "qimu-client")
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("读取 GitHub 发布列表失败：{e}"))?
-        .into_string()
-        .map_err(|e| format!("读取 GitHub 发布列表失败：{e}"))?;
-    let latest = craft_update::parse_github_release_list(&text, "lanline123/qimu", false)
-        .map_err(|e| format!("解析 GitHub 发布列表失败：{e}"))?;
-    let Some(rel) = latest else { return Ok(None) };
-    let (Some(rel_v), Some(cur_v)) = (
-        rel.version.as_ref(),
-        craft_update::parse_version(env!("CARGO_PKG_VERSION")),
-    ) else {
-        return Ok(None);
-    };
-    if !craft_update::version::offers_update(rel_v, &cur_v) {
-        return Ok(None);
-    }
-    let mut note = format!(
-        "发现新版本 {}（当前 v{}）：{}",
-        rel.version_label(),
-        env!("CARGO_PKG_VERSION"),
-        rel.name
-    );
-    // The release carries the server installer next to the
-    // client's; offer the client's (the parser has already
-    // confined every asset URL to this repo's own downloads).
-    let asset = rel
-        .assets
-        .iter()
-        .find(|a| a.name.ends_with(".exe") && !a.name.contains("服务端"))
-        .or_else(|| rel.assets.first());
-    if let Some(asset) = asset {
-        note += &format!("；安装包 {} 可从 GitHub 下载：{}", asset.name, asset.url);
-    }
-    note += "（仅提示，不会自动下载安装）";
-    Ok(Some(note))
-}
-
-/// One LAN update-mirror probe against a qimu-server's /update/ endpoints,
-/// using craft-update's protocol layer (storytold/craft-libs, MIT OR
-/// Apache-2.0): the mirror serves a GitHub-shaped release list; we parse
-/// it, compare versions, and map the first asset back under the mirror —
-/// prompt only, nothing is downloaded or installed here.
-/// Ok(Some(note)) = a newer release is offered; Ok(None) = up to date (or
-/// the mirror has no releases); Err = the probe itself failed.
-fn lan_update_check(server: &str) -> Result<Option<String>, String> {
-    let base = format!("{}/update/", server.trim_end_matches('/'));
-    let text = ureq::get(&format!("{base}releases.json"))
-        .timeout(std::time::Duration::from_secs(5))
-        .call()
-        .map_err(|e| format!("读取镜像发布列表失败：{e}"))?
-        .into_string()
-        .map_err(|e| format!("读取镜像发布列表失败：{e}"))?;
-    // Audit2 X7: the slug was mistyped "lanline136" — craft-update
-    // filters assets by exact release URL, so every mirrored asset
-    // was filtered out and the prompt never carried a download.
-    let latest = craft_update::parse_github_release_list(&text, "lanline123/qimu", false)
-        .map_err(|e| format!("解析镜像发布列表失败：{e}"))?;
-    let Some(rel) = latest else { return Ok(None) };
-    let (Some(rel_v), Some(cur_v)) = (
-        rel.version.as_ref(),
-        craft_update::parse_version(env!("CARGO_PKG_VERSION")),
-    ) else {
-        return Ok(None);
-    };
-    if !craft_update::version::offers_update(rel_v, &cur_v) {
-        return Ok(None);
-    }
-    let mut note = format!(
-        "发现新版本 {}（当前 v{}）：{}",
-        rel.version_label(),
-        env!("CARGO_PKG_VERSION"),
-        rel.name
-    );
-    if let Some(asset) = rel.assets.first() {
-        let url = format!("{}{}/{}", base, rel.tag, asset.name);
-        if craft_update::release::download_url_under_mirror(&url, &base) {
-            note += &format!("；安装包 {} 可从本服务器下载：{}", asset.name, url);
-        }
-    }
-    note += "（仅提示，不会自动下载安装）";
-    Ok(Some(note))
-}
 
 /// IconPark action icons (James 2026-11-15: icon-only actions on the
 /// showroom deck header). Official SVGs from github.com/bytedance/IconPark
@@ -5775,73 +4643,6 @@ struct FolderEdit {
     scope: String,
 }
 
-/// Drag-and-drop payload for the sidebar folder tree: the id of
-/// the folder being dragged (see `App::folder_tree`).
-#[derive(Clone)]
-struct FolderDrag(String);
-
-/// Drag-and-drop payload for the content wall's card drag: the
-/// unit ids being dragged, in display order (see
-/// `App::content_wall`). A separate payload type from
-/// FolderDrag, so the two drags can never read each other.
-#[derive(Clone)]
-struct CardDrag {
-    ids: Vec<String>,
-}
-
-/// One in-progress press on a content-wall card, tracked by
-/// `App::content_wall` — the folder tree's FolderPress pattern
-/// applied to cards (user ruling 2026-11-25): the press must
-/// rest for LONG_PRESS_SECS within
-/// FOLDER_PRESS_MOVE_TOLERANCE before the drag arms, so plain
-/// clicks and scroll starts never become drags. `ids` is the
-/// dragged set in display order — the deck bar's effective
-/// selection (multi when non-empty, else the single selection)
-/// when the pressed card belongs to it, the pressed card alone
-/// otherwise. `grab` is the pointer's offset from the pressed
-/// card's top-left corner, so the ghost keeps the same grip;
-/// `size` is the pressed card's size, which the ghost wears.
-#[derive(Clone)]
-struct CardPress {
-    ids: Vec<String>,
-    title: String,
-    gate: LongPressGate,
-    grab: egui::Vec2,
-    size: egui::Vec2,
-}
-
-#[derive(Clone)]
-struct EntryPress {
-    pos: usize,
-    title: String,
-    gate: LongPressGate,
-    grab: egui::Vec2,
-    size: egui::Vec2,
-}
-
-/// One in-progress press on a page card of a deck-style page
-/// wall — #211's DeckState wall and #101's UnitState wall share
-/// the shape: the display slot the press started on, and its
-/// long-press gate. Until the gate arms the press is only a
-/// candidate: a click or a scroll start kills it without ever
-/// becoming a drag. (Both walls were movement-armed until the
-/// 2026-11-30 convergence ruling put them under the shared
-/// gate; only the trigger changed, never the drop semantics.)
-#[derive(Clone)]
-struct PagePress {
-    slot: usize,
-    gate: LongPressGate,
-}
-
-/// One in-progress press on a #101 history (version) card: the
-/// card's key ("working" or a version id) and its long-press
-/// gate. Same convergence ruling as PagePress — the version
-/// card's drag arms on the shared rest, not on movement.
-#[derive(Clone)]
-struct VhPress {
-    key: String,
-    gate: LongPressGate,
-}
 
 /// A finished folder delete, posted by its worker thread:
 /// (generation, folder id, mode, result). See
@@ -5856,167 +4657,6 @@ type FolderDeleteEvent = (u64, String, String, Result<Value, String>);
 /// exactly as App::call would have.
 type TrashOrgEvent = (u64, Result<Vec<Value>, CallFail>);
 
-/// THE long-press duration of the whole client (user ruling
-/// 2026-11-30: one site-wide value — it began as the folder
-/// tree's 0.4s, which felt too long on #7c, so every gate now
-/// shares 0.25s): folder rows, content-wall cards, #7c entries,
-/// insert-order cards, the #211 deck page wall and #101's page
-/// and version-card drags all arm their drags through
-/// LongPressGate, whose only duration read is this constant.
-/// The 2026-11-24 ruling stands: a plain press must never
-/// start a drag — the rest is what separates a click (or a
-/// scroll start) from a drag. (The deck/#101 drags were
-/// movement-armed by prototype design until the 2026-11-30
-/// convergence ruling brought them under the same gate; the
-/// trigger rhythm is a declared difference from the
-/// prototype — every drop semantic is unchanged.)
-const LONG_PRESS_SECS: f64 = 0.25;
-
-/// How far the pointer may wander from the press point while the
-/// long-press is still pending. Beyond this the gesture is a
-/// scroll (or a click-drag elsewhere) and the pending press is
-/// cancelled, so the sidebar keeps scrolling exactly as before.
-const FOLDER_PRESS_MOVE_TOLERANCE: f32 = 10.0;
-
-#[derive(Clone, Copy)]
-struct LongPressGate {
-    since: f64,
-    origin: egui::Pos2,
-    armed: bool,
-}
-
-enum LongPressStep {
-    Keep,
-    Cancel,
-    Arm,
-}
-
-impl LongPressGate {
-    fn start(now: f64, origin: egui::Pos2) -> Self {
-        Self {
-            since: now,
-            origin,
-            armed: false,
-        }
-    }
-
-    fn update(&mut self, ctx: &egui::Context) -> LongPressStep {
-        if self.armed {
-            return LongPressStep::Keep;
-        }
-        let (down, pos, now) = ctx.input(|i| {
-            (
-                i.pointer.primary_down(),
-                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-                i.time,
-            )
-        });
-        if !down {
-            return LongPressStep::Cancel;
-        }
-        if pos.is_some_and(|p| p.distance(self.origin) > FOLDER_PRESS_MOVE_TOLERANCE) {
-            return LongPressStep::Cancel;
-        }
-        if now - self.since >= LONG_PRESS_SECS {
-            self.armed = true;
-            LongPressStep::Arm
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
-            LongPressStep::Keep
-        }
-    }
-}
-
-/// One in-progress press on a folder row, tracked by
-/// `App::folder_tree`. Created on the primary-press frame;
-/// `gate.armed` flips when the long-press threshold is reached —
-/// only then is the DragAndDrop payload set and the floating row
-/// painted. Cleared on release, on an early move (scroll), or
-/// when the drag is aborted (Escape clears the payload).
-struct FolderPress {
-    id: String,
-    name: String,
-    depth: usize,
-    gate: LongPressGate,
-}
-
-fn paint_drag_ghost(ui: &egui::Ui, ghost: egui::Rect, title: &str, count: usize) {
-    let painter = ui.painter();
-    painter.rect_stroke(
-        ghost,
-        6.0,
-        egui::Stroke::new(1.0, palette_color(ACCENT)),
-        egui::StrokeKind::Inside,
-    );
-    let font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
-    let galley = painter.layout_no_wrap(title.to_string(), font.clone(), palette_color(ACCENT));
-    painter.galley(ghost.min + egui::vec2(12.0, 10.0), galley, palette_color(ACCENT));
-    if count > 1 {
-        let galley = painter.layout_no_wrap(
-            format!("共 {count} 张"),
-            font,
-            palette_color(ACCENT),
-        );
-        painter.galley(
-            ghost.min + egui::vec2(12.0, 30.0),
-            galley,
-            palette_color(ACCENT),
-        );
-    }
-}
-
-fn paint_insert_affordance(ui: &egui::Ui, rect: egui::Rect, active: bool) {
-    let color = if active {
-        palette_color(ACCENT)
-    } else {
-        palette_color(TEXT_WEAK)
-    };
-    let line_color = if active {
-        palette_color(ACCENT)
-    } else {
-        palette_color(CARD_BORDER)
-    };
-    let cy = rect.center().y;
-    let cx = rect.center().x;
-    let radius = 11.0;
-    let stroke = egui::Stroke::new(1.0, line_color);
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left() + 2.0, cy),
-            egui::pos2(cx - radius - 4.0, cy),
-        ],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [
-            egui::pos2(cx + radius + 4.0, cy),
-            egui::pos2(rect.right() - 2.0, cy),
-        ],
-        stroke,
-    );
-    let button = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(22.0, 22.0));
-    ui.painter().rect_filled(button, radius, palette_color(PANEL_BG));
-    ui.painter().rect_stroke(
-        button,
-        radius,
-        egui::Stroke::new(1.0, color),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().line_segment(
-        [
-            egui::pos2(cx - 3.5, cy),
-            egui::pos2(cx + 3.5, cy),
-        ],
-        egui::Stroke::new(1.4, color),
-    );
-    ui.painter().line_segment(
-        [
-            egui::pos2(cx, cy - 3.5),
-            egui::pos2(cx, cy + 3.5),
-        ],
-        egui::Stroke::new(1.4, color),
-    );
-}
 
 // ---------------- server connections (multi-server) -----------------
 
@@ -7887,6 +6527,10 @@ impl App {
         let (dc_tx, dc_rx) = std::sync::mpsc::channel();
         let (folder_del_tx, folder_del_rx) = std::sync::mpsc::channel();
         let (trash_org_tx, trash_org_rx) = std::sync::mpsc::channel();
+        let (lan_tx, lan_rx) = std::sync::mpsc::channel();
+        let lan_share_on = lan_share::load_lan_share_on();
+        let lan_service = lan_share::LanService::new(lan_share_on);
+        let lan_pending = lan_share::load_lan_pending();
         let mut app = App {
             server: env_login_seed().0,
             current_server_name: String::new(),
@@ -8054,6 +6698,13 @@ impl App {
             dc_rx,
             mig_rx: None,
             mig_cmd_tx: None,
+            lan_service,
+            lan_tx,
+            lan_rx,
+            lan_share_on,
+            lan_pending,
+            lan_saving: std::collections::HashSet::new(),
+            lan_import: None,
             dc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dc_auto_quit: load_dc_auto_quit(),
             present_engine: load_present_engine(),
@@ -8129,6 +6780,54 @@ impl App {
                     local_store::OldLibraryPolicy::Keep => {}
                 }
             }
+        }
+        // Tier-B rescue offer (2026-11-30 librescue line): the
+        // launch's count comparison found an old library holding
+        // decisively more than the one just opened. The offer
+        // was recorded as shown when the resolution produced
+        // it, so dismissing this prompt is final for that
+        // candidate fingerprint — it re-offers only if the
+        // candidate's content changes materially.
+        if app.local.is_some() {
+            let resolution = local_store::library_resolution();
+            if let Some(offer) = &resolution.rescue_offer {
+                app.overlays.push(Overlay::Confirm(ConfirmState {
+                    title: "发现内容更多的旧库".to_string(),
+                    body: format!(
+                        "在旧位置 {} 找到一个旧版本数据库，内容明显多于当前库（旧库：{} 内容块 / {} 版本 / {} 索引；当前库：{} / {} / {}）。切换不会删除当前库：下次启动切换时，它会被完整保留到同目录下的备份文件夹。要在下次启动时切换到旧库吗？",
+                        offer.candidate.display(),
+                        offer.candidate_counts.units,
+                        offer.candidate_counts.versions,
+                        offer.candidate_counts.indexes,
+                        offer.current_counts.units,
+                        offer.current_counts.versions,
+                        offer.current_counts.indexes,
+                    ),
+                    confirm_label: "下次启动时切换".to_string(),
+                    danger: false,
+                    action: ConfirmAction::AcceptRescue(offer.candidate.clone()),
+                }));
+            }
+        }
+        // Local library failed to open (hole 3, 2026-11-30
+        // librescue line): the walls are about to be fed by
+        // the server face, which must never pass silently for
+        // a healthy local library — the user's imported
+        // content is not in the server data, and its absence
+        // has to be explained at startup, not discovered. The
+        // settings page carries the same error, rendered as
+        // an error (see settings_ui's local-library section).
+        if let Some(e) = app.local_open_error.clone() {
+            app.overlays.push(Overlay::Confirm(ConfirmState {
+                title: "本地库打开失败".to_string(),
+                body: format!(
+                    "本地库（{}）这次没能打开：{e}。现在界面显示的是服务器数据，你本地导入的单页、PPT 和索引不在其中——它们没有丢，还在本地库里，只是这次打不开。处理办法在设置页「数据目录」一节（错误详情也在那里），或先重启软件再试。",
+                    local_store::library_dir().display()
+                ),
+                confirm_label: "知道了".to_string(),
+                danger: false,
+                action: ConfirmAction::Acknowledge,
+            }));
         }
         // Lazy import resume (2026-11-25): decks that were still
         // splitting when the client last closed pick up where
@@ -13210,483 +11909,8 @@ fn i(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(|x| x.as_i64()).unwrap_or(0)
 }
 
-/// The tool row's vertical separator: 20 high, #343434, with the
-/// framework's 6px breathing room on each side.
-/// Toolbar separator: the prototype's .tool-sep — 1×18px --line
-/// with 5px side margins.
-fn tool_vsep(ui: &mut egui::Ui) {
-    ui.add_space(5.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
-    ui.painter().vline(
-        rect.center().x,
-        rect.y_range(),
-        egui::Stroke::new(1.0, palette_color(LINE_34)),
-    );
-    ui.add_space(5.0);
-}
 
-fn home_recent_row(ui: &mut egui::Ui, columns: [&str; 4], interactive: bool) -> egui::Response {
-    let sense = if interactive {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), sense);
-    let painter = ui.painter();
-    if interactive && response.hovered() {
-        painter.rect_filled(rect, 6.0, palette_color(HOVER_BG));
-    }
-    let mut x = rect.min.x + 2.0;
-    for (index, (text, fraction)) in columns.into_iter().zip([2.2, 1.1, 1.0, 1.0]).enumerate() {
-        let width = rect.width() * fraction / 5.3;
-        let color = if interactive && index == 0 {
-            palette_color(TEXT_MAIN)
-        } else {
-            palette_color(TEXT_WEAK)
-        };
-        let column = egui::Rect::from_min_size(
-            egui::pos2(x, rect.min.y),
-            egui::vec2((width - 10.0).max(0.0), rect.height()),
-        );
-        painter
-            .with_clip_rect(painter.clip_rect().intersect(column))
-            .text(
-                column.left_center(),
-                egui::Align2::LEFT_CENTER,
-                text,
-                egui::FontId::proportional(12.0),
-                color,
-            );
-        x += width;
-    }
-    if !interactive {
-        painter.hline(
-            rect.x_range(),
-            rect.max.y - 0.5,
-            egui::Stroke::new(1.0, palette_color(SEPARATOR)),
-        );
-    }
-    response
-}
 
-fn showroom_columns(ui: &egui::Ui, minimum_width: f32) -> (usize, f32) {
-    let available = ui.available_width();
-    let columns = ((available + 12.0) / (minimum_width + 12.0))
-        .floor()
-        .max(1.0) as usize;
-    let width = ((available + 12.0) / columns as f32 - 12.0).floor();
-    (columns, width.max(1.0))
-}
-
-fn client_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// The device-local recent-use record (home launcher, A27): newest
-/// first, entries are {kind, id, title, ver, ms}.
-fn recent_items() -> Vec<Value> {
-    client_settings()
-        .get("recent_items")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// Prototype primary, default and danger controls.
-fn btn_primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    q_primary_button(ui, label)
-}
-
-fn btn_default(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    btn_default_enabled(ui, true, label)
-}
-
-fn btn_default_enabled(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(
-            egui::RichText::new(label)
-                .size(12.5)
-                .color(palette_color(TEXT_MAIN)),
-        )
-        .fill(palette_color(BTN_BG))
-        .corner_radius(6)
-        .min_size(egui::vec2(0.0, 28.0)),
-    )
-}
-
-fn btn_danger(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .size(12.5)
-                .color(egui::Color32::WHITE),
-        )
-        .fill(DANGER_BG)
-        .corner_radius(6)
-        .min_size(egui::vec2(0.0, 28.0)),
-    )
-}
-
-/// The weak form, for dialog cancels: no fill, no border — muted
-/// text only (the prototype's transparent ghost tier, .sp-ghost;
-/// the .btn family itself has no ghost form). Min height matches
-/// the .btn row (28) so mixed button rows stay aligned.
-fn btn_weak(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .size(12.5)
-                .color(palette_color(TEXT_WEAK)),
-        )
-        .frame(false)
-        .min_size(egui::vec2(0.0, 28.0)),
-    )
-}
-
-/// Segmented selected-state styles (A6), following the
-/// prototype's own division of labour: Soft is the segctl form
-/// （视图/页签切换 — a --panel2 container, neutral --panel3
-/// selected fill); Solid is the accent-filled pill （筛选激活，
-/// the .idx-toolbar filter form) through q_seg_pills. The third
-/// paradigm (accent-soft) belongs to .show-seg, which the
-/// showroom sidebar draws directly.
-#[derive(Clone, Copy, PartialEq)]
-enum SegStyle {
-    Solid,
-    Soft,
-}
-
-fn segmented(
-    ui: &mut egui::Ui,
-    labels: &[&str],
-    selected: usize,
-    style: SegStyle,
-) -> Option<usize> {
-    match style {
-        SegStyle::Solid => q_seg_pills(ui, labels, selected),
-        SegStyle::Soft => {
-            // The prototype's segctl: a --panel2 container with a
-            // 1px --line border and a 2px inset; buttons at 6px
-            // radius / 26px min height, selected = --panel3 fill
-            // with ink text, resting = transparent with muted text.
-            let mut changed = None;
-            egui::Frame::NONE
-                .fill(palette_color(HOVER_BG))
-                .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (i, label) in labels.iter().enumerate() {
-                            let active = i == selected;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(tr(*label)).size(12.5).color(if active {
-                                    palette_color(TEXT_MAIN)
-                                } else {
-                                    palette_color(TEXT_WEAK)
-                                }),
-                            )
-                            .fill(if active {
-                                palette_color(PRESSED_BG)
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::NONE)
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .min_size(egui::vec2(0.0, 26.0));
-                            if ui.add(btn).clicked() && !active {
-                                changed = Some(i);
-                            }
-                        }
-                    });
-                });
-            changed
-        }
-    }
-}
-
-/// Badge (A7): the semantic tone table — one place decides what
-/// ok / warn / bad / info / pin look like (chip geometry underneath).
-#[derive(Clone, Copy, PartialEq)]
-enum BadgeTone {
-    Neutral,
-    Ok,
-    Warn,
-    Bad,
-    Info,
-    Pin,
-}
-
-fn badge(ui: &mut egui::Ui, text: &str, tone: BadgeTone) {
-    let (fg, bg) = match tone {
-        BadgeTone::Neutral => (palette_color(CHIP_GRAY_FG), palette_color(CHIP_GRAY_BG)),
-        BadgeTone::Ok => (palette_color(CHIP_GREEN_FG), CHIP_GREEN_BG),
-        BadgeTone::Warn | BadgeTone::Pin => (palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG),
-        BadgeTone::Bad => (palette_color(BADGE_BAD_FG), BADGE_BAD_BG),
-        BadgeTone::Info => (palette_color(ACCENT_DEEP), CHIP_BLUE_BG),
-    };
-    chip(ui, text, fg, bg);
-}
-
-/// Dashed separator rule (B4): the card family's row divider —
-/// 1px dashed line in a 9px strip.
-fn dashed_rule(ui: &mut egui::Ui) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::hover());
-    let painter = ui.painter();
-    let y = rect.center().y;
-    let stroke = egui::Stroke::new(1.0, palette_color(SEPARATOR));
-    let mut x = rect.min.x;
-    while x < rect.max.x {
-        let x2 = (x + 4.0).min(rect.max.x);
-        painter.line_segment([egui::pos2(x, y), egui::pos2(x2, y)], stroke);
-        x += 7.0;
-    }
-}
-
-/// StdCard (A1): the one card skeleton — cover slot, title, badge
-/// row, meta row (below the dashed rule), sub row, action row. The
-/// caller fills the slots in order inside the closure. `selected`
-/// draws the accent outline (the prototype's selected state).
-fn standard_card<R>(
-    ui: &mut egui::Ui,
-    selected: bool,
-    scope: Option<egui::Color32>,
-    flush: bool,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::InnerResponse<R> {
-    standard_card_v(ui, selected, scope, flush, CardVariant::Normal, add)
-}
-
-/// Card variants (the prototype's .std-card modifiers): `Mine`
-/// is the 「我维护」 fill (--mine-bg); `Rejected` is the rose
-/// frame a rejected card wears until it is opened. Stroke
-/// priority: selected > rejected > scope colour. Every state
-/// stroke is 1.5 wide (user ruling 2026-11-27, superseding
-/// the 2026-11-26 session's 1.0 figure): state shows in the
-/// stroke COLOUR only, never the width — egui Frame
-/// geometry counts the stroke, so a wider selected stroke
-/// shifted every neighbouring card by the difference.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CardVariant {
-    Normal,
-    Mine,
-    Rejected,
-}
-
-fn standard_card_v<R>(
-    ui: &mut egui::Ui,
-    selected: bool,
-    scope: Option<egui::Color32>,
-    flush: bool,
-    variant: CardVariant,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::InnerResponse<R> {
-    let mut frame = card_frame();
-    if variant == CardVariant::Mine {
-        frame = frame.fill(palette_color(MINE_BG));
-    }
-    if flush {
-        frame = frame.inner_margin(0);
-    }
-    if selected {
-        frame = frame.stroke(egui::Stroke::new(1.5, ACCENT));
-    } else if variant == CardVariant::Rejected {
-        frame = frame.stroke(egui::Stroke::new(1.5, palette_color(ROSE)));
-    } else if let Some(color) = scope {
-        frame = frame.stroke(egui::Stroke::new(1.5, color));
-    }
-    frame.show(ui, |ui| {
-        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), add)
-            .inner
-    })
-}
-
-fn std_card(ui: &mut egui::Ui, selected: bool, add: impl FnOnce(&mut egui::Ui)) {
-    standard_card(ui, selected, None, false, add);
-}
-
-/// The one body height of the unified picture card (user
-/// ruling 2026-11-28): every wall's card is cover + this much
-/// body — title line, tag row, and the frame's padding. The
-/// index overview's long-standing value; the content wall's
-/// larger allowance and the showroom's zero both converge here.
-const CARD_BODY_H: f32 = 74.0;
-
-struct WallCard<'a> {
-    width: f32,
-    min_height: f32,
-    title: &'a str,
-    cover: &'a str,
-    selected: bool,
-    scope: Option<egui::Color32>,
-    variant: CardVariant,
-}
-
-/// The meta slot of a StdCard: content below the dashed rule.
-fn std_card_meta(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    dashed_rule(ui);
-    add(ui);
-}
-
-/// The one rounded-texture painter (user report 2026-11-30:
-/// on most cards the slide image's square corners sat on top of
-/// the card's rounded corners, eating the top-left / top-right
-/// arcs). `Painter::image` can only paint a square-cornered
-/// quad, so a texture laid flush inside a rounded card always
-/// pokes its corners over the frame drawn beneath it; egui's
-/// own image widget solves this with a textured RectShape
-/// (paint_texture_at), and this helper is that same shape,
-/// shared by every flush cover / tile painter in the client —
-/// no site hand-rolls its own mesh.
-fn paint_tex_rounded(
-    painter: &egui::Painter,
-    tex: egui::TextureId,
-    rect: egui::Rect,
-    corner_radius: egui::CornerRadius,
-) {
-    painter.add(
-        egui::epaint::RectShape::filled(rect, corner_radius, egui::Color32::WHITE)
-            .with_texture(
-                tex,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            ),
-    );
-}
-
-/// Corner radii of an image laid flush against the top of a
-/// radius-6 card: the card's inner arc is 6 - 1.5 (the constant
-/// stroke width) = 4.5, and CornerRadius stores u8, so the
-/// value is 5 — at the 1.5 inset below its arc stays inside the
-/// stroke's inner edge everywhere (a 4 would poke ~0.15px into
-/// the stroke band at the diagonals). The bottom corners stay
-/// square: the cover's bottom edge is interior, it meets the
-/// card body, not the frame.
-const COVER_TOP_RADIUS: egui::CornerRadius = egui::CornerRadius {
-    nw: 5,
-    ne: 5,
-    sw: 0,
-    se: 0,
-};
-
-/// The rect a flush-top image is painted into: the allocated
-/// cover rect pulled in by the card's 1.5 stroke on the three
-/// sides that touch the frame, so the image never paints over
-/// the border line in any state (normal / selected / rejected —
-/// the stroke only ever changes colour, never width). The
-/// bottom side is not inset: no frame line runs there.
-fn cover_top_rect(rect: egui::Rect) -> egui::Rect {
-    egui::Rect::from_min_max(
-        egui::pos2(rect.min.x + 1.5, rect.min.y + 1.5),
-        egui::pos2(rect.max.x - 1.5, rect.max.y),
-    )
-}
-
-/// SlideCover (A2): a slide's face — the real page thumbnail when
-/// one is available, otherwise the prototype's drawn slide (colour
-/// block + eyebrow + title + foot row), at card scale.
-fn slide_cover(
-    ui: &mut egui::Ui,
-    tex: Option<egui::TextureHandle>,
-    eyebrow: &str,
-    title: &str,
-    foot: &str,
-    width: f32,
-) {
-    let h = width * 9.0 / 16.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
-    let painter = ui.painter();
-    if let Some(tex) = tex {
-        painter.image(
-            tex.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-        return;
-    }
-    painter.rect_filled(rect, 4.0, palette_color(HOVER_BG));
-    let inner = rect.shrink(8.0);
-    let eyebrow_font = egui::FontId::new(9.0, egui::FontFamily::Proportional);
-    let g = painter.layout_no_wrap(eyebrow.to_string(), eyebrow_font, palette_color(TEXT_FAINT));
-    painter.galley(
-        egui::pos2(inner.min.x, inner.min.y),
-        g,
-        palette_color(TEXT_FAINT),
-    );
-    let title_font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
-    let g = painter.layout(
-        title.to_string(),
-        title_font,
-        palette_color(TEXT_MAIN),
-        inner.width(),
-    );
-    painter.galley(
-        egui::pos2(inner.min.x, inner.min.y + 14.0),
-        g,
-        palette_color(TEXT_MAIN),
-    );
-    if !foot.is_empty() {
-        let foot_font = egui::FontId::new(9.0, egui::FontFamily::Proportional);
-        let g = painter.layout_no_wrap(foot.to_string(), foot_font, palette_color(TEXT_FAINT));
-        painter.galley(
-            egui::pos2(inner.min.x, inner.max.y - g.size().y),
-            g,
-            palette_color(TEXT_FAINT),
-        );
-    }
-}
-
-/// === Phase-1 unified components (2026-11-23) ===
-/// The HTML prototype grew five button flavours and four segmented
-/// controls; the client standardises on ONE primary button, ONE
-/// ghost button and ONE segmented-pills control. New surfaces (Home,
-/// Trash) are built only from these plus `card_frame()`; the four
-/// legacy pages migrate onto them page by page (see phase-1 report).
-fn q_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .size(12.5)
-                .color(egui::Color32::WHITE),
-        )
-        .fill(ACCENT)
-        .corner_radius(6)
-        .min_size(egui::vec2(0.0, 28.0)),
-    )
-}
-
-/// Segmented pills: returns the newly selected index when changed.
-fn q_seg_pills(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
-    let mut changed = None;
-    ui.horizontal(|ui| {
-        for (i, label) in labels.iter().enumerate() {
-            let active = i == selected;
-            let btn =
-                egui::Button::new(egui::RichText::new(tr(*label)).size(12.0).color(if active {
-                    egui::Color32::WHITE
-                } else {
-                    palette_color(TEXT_WEAK)
-                }))
-                .fill(if active {
-                    ACCENT
-                } else {
-                    palette_color(BTN_BG)
-                })
-                .corner_radius(255)
-                .min_size(egui::vec2(0.0, 26.0));
-            if ui.add(btn).clicked() && !active {
-                changed = Some(i);
-            }
-        }
-    });
-    changed
-}
 
 impl App {
     fn home_nav_body(&mut self, ui: &mut egui::Ui) {
@@ -13782,6 +12006,7 @@ impl App {
         ui.horizontal(|ui| {
             if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
                 self.showroom.zone = zones[next].to_string();
+                self.showroom.inbox_unsaved_only = false;
                 self.showroom.selected_card = None;
                 self.showroom.multi.clear();
                 self.showroom.stack.pop_to(0);
@@ -13806,20 +12031,6 @@ impl App {
                 }
             }
         });
-        ui.add_space(8.0);
-        // Share-code entry (share-code ruling 2026-11-30):
-        // a code a colleague hands over resolves right here
-        // in the showroom, where shares live — visible in
-        // every zone, above the zone's own sidebar body.
-        if ui
-            .add_sized(
-                [ui.available_width(), 26.0],
-                egui::Button::new(tr("输入分享码")),
-            )
-            .clicked()
-        {
-            self.open_share_code_dialog();
-        }
         ui.add_space(8.0);
         match self.showroom.zone.as_str() {
             "all" => {
@@ -15774,7 +13985,7 @@ impl App {
                 let by = s(t, "deleted_by");
                 let at = fmt_time(i(t, "deleted_ms"));
                 let mut check_change = false;
-                std_card(ui, checked, |ui| {
+                std_list_card(ui, checked, |ui| {
                     ui.horizontal(|ui| {
                         let mut c = checked;
                         if ui.checkbox(&mut c, "").changed() {
@@ -15806,7 +14017,7 @@ impl App {
                             });
                         });
                     });
-                    std_card_meta(ui, |ui| {
+                    std_list_card_meta(ui, |ui| {
                         ui.label(
                             egui::RichText::new(format!(
                                 "{}「{}」 · {} {} · {}",
@@ -16395,6 +14606,9 @@ impl eframe::App for App {
         // Land a finished org-trash merge (worker thread; see
         // trash_load / drain_trash_org).
         self.drain_trash_org();
+        // Collect LAN share save results (worker threads;
+        // see lan_share::drain_lan_events).
+        self.drain_lan_events();
         // Collect a finished folder delete (worker thread; the
         // dialog closed the moment the user picked a mode — see
         // folder_delete_window). Applies exactly what the old
@@ -16584,6 +14798,9 @@ impl eframe::App for App {
                         // (design §6).
                         self.check_suspected_after_import(&opened_units);
                     }
+                    // A LAN share save that imported cleanly
+                    // leaves 待保存 (lan_share.rs).
+                    self.lan_on_import_done(g);
                 }
                 ImportEvent::Done(g, Err(m)) => {
                     if g == self.import_gen {
@@ -16609,6 +14826,9 @@ impl eframe::App for App {
                             self.prune_wall_selection();
                         }
                     }
+                    // A failed LAN save import keeps its
+                    // 待保存 entry for a retry (lan_share.rs).
+                    self.lan_on_import_failed(g);
                 }
                 ImportEvent::LazyOpened(pending_id, dup) => {
                     // The deck is open: its pages are on the wall
@@ -16782,547 +15002,6 @@ impl eframe::App for App {
 }
 
 impl App {
-    /// Real slide thumbnail, resolved on a background thread: a
-    /// version that lives in the local library is rendered
-    /// in-process (transplant T0, local_render) and served from the
-    /// shared deckcraft-v2 cache; anything else is fetched from the
-    /// server, which renders it once via DeckCraft and caches it on
-    /// disk under the same layout.
-    fn thumb(&mut self, version_id: &str, page: usize) -> Option<egui::TextureHandle> {
-        if version_id.is_empty() {
-            return None;
-        }
-        let key = format!("{version_id}:{page}");
-        match self.thumbs.get(&key) {
-            Some(ThumbState::Ready(t)) => Some(t.clone()),
-            Some(ThumbState::Loading) => None,
-            Some(ThumbState::Failed(at))
-                if at.elapsed() < std::time::Duration::from_secs(30) =>
-            {
-                None
-            }
-            _ => {
-                self.thumbs.insert(key.clone(), ThumbState::Loading);
-                let (server, token, tx) = (
-                    self.server.clone(),
-                    self.token.clone(),
-                    self.thumb_tx.clone(),
-                );
-                let url = format!("{server}/v1/versions/{version_id}/thumb/{page}");
-                // Transplant T0: with the local library open, try the
-                // in-process render first; a version that is not
-                // local (org content) or a local failure falls back
-                // to the server fetch below, unchanged.
-                let local = self.local.clone();
-                let bundle = self.cache_bundle_block(version_id);
-                let version_id = version_id.to_string();
-                std::thread::spawn(move || {
-                    // Audit2 E-M2: the whole fetch runs under
-                    // catch_unwind — a panic in here (a poisoned
-                    // store lock inside the render path, a renderer
-                    // edge) used to kill the worker silently and
-                    // pin the card at Loading forever. A panic now
-                    // reports as an ordinary failure, which the
-                    // bounded retry in thumb() re-attempts.
-                    let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                        || -> Option<Vec<u8>> {
-                            if let Some(local) = &local {
-                                if let Some(bytes) =
-                                    local_render::local_thumb(local, &version_id, page)
-                                {
-                                    return Some(bytes);
-                                }
-                            }
-                            // Offline cache bundle (T1): a cached deck's
-                            // blocks render in-process from their cached
-                            // fragments when the server is unreachable.
-                            if let Some((frag_file, thumb_dir)) = &bundle {
-                                let frag = cache_key().and_then(|ck| {
-                                    std::fs::read(frag_file)
-                                        .ok()
-                                        .and_then(|data| decrypt_bytes(&ck, &data))
-                                });
-                                if let Some(frag) = frag {
-                                    if let Some(bytes) =
-                                        local_render::cached_thumb(&frag, thumb_dir, page)
-                                    {
-                                        return Some(bytes);
-                                    }
-                                }
-                            }
-                            let mut req = thumb_agent().get(&url);
-                            if let Some(t) = &token {
-                                req = req.set("Authorization", &format!("Bearer {t}"));
-                            }
-                            req.call()
-                                .ok()
-                                .and_then(|r| r.into_json::<Value>().ok())
-                                .and_then(|v| {
-                                    v.get("image_base64")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::to_string)
-                                })
-                                .and_then(|s| b64d(&s).ok())
-                        },
-                    ));
-                    let _ = tx.send((key, work.unwrap_or(None)));
-                });
-                None
-            }
-        }
-    }
-
-    /// Full-resolution real slide stage texture for #406 (never reuses
-    /// the 0.75x thumbnail cache). Renders directly from the PPTX package
-    /// in a background worker at `target_px_w` (bucketed to 256px steps).
-    fn stage_slide(
-        &mut self,
-        version_id: &str,
-        page: usize,
-        target_px_w: u32,
-    ) -> ThumbState {
-        if version_id.is_empty() {
-            return ThumbState::Failed(std::time::Instant::now());
-        }
-        let bucket_px = (target_px_w.div_ceil(256) * 256).clamp(1280, 2560);
-        let key = format!("stage:{version_id}:{page}:{bucket_px}");
-        match self.stage_slides.get(&key) {
-            Some(ThumbState::Ready(t)) => ThumbState::Ready(t.clone()),
-            Some(ThumbState::Loading) => ThumbState::Loading,
-            Some(ThumbState::Failed(at)) if at.elapsed() < std::time::Duration::from_secs(30) => {
-                ThumbState::Failed(*at)
-            }
-            _ => {
-                self.stage_slides.insert(key.clone(), ThumbState::Loading);
-                let (server, token, tx) = (
-                    self.server.clone(),
-                    self.token.clone(),
-                    self.stage_tx.clone(),
-                );
-                let local = self.local.clone();
-                let bundle = self.cache_bundle_block(version_id);
-                let version_id = version_id.to_string();
-                let ctx = self.egui_ctx.clone();
-                std::thread::spawn(move || {
-                    let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                        || -> Option<(u32, u32, Vec<u8>)> {
-                            if let Some(local) = &local {
-                                if let Some(img) = local_render::local_stage_image(
-                                    local,
-                                    &version_id,
-                                    page,
-                                    bucket_px,
-                                ) {
-                                    return Some(img);
-                                }
-                            }
-                            if let Some((frag_file, _thumb_dir)) = &bundle {
-                                let frag = cache_key().and_then(|ck| {
-                                    std::fs::read(frag_file)
-                                        .ok()
-                                        .and_then(|data| decrypt_bytes(&ck, &data))
-                                });
-                                if let Some(frag) = frag {
-                                    if let Some(img) = local_render::render_stage_image(
-                                        &frag,
-                                        page,
-                                        bucket_px,
-                                    ) {
-                                        return Some(img);
-                                    }
-                                }
-                            }
-                            let url = format!("{server}/v1/versions/{version_id}/fragment");
-                            let mut req = thumb_agent().get(&url);
-                            if let Some(t) = &token {
-                                req = req.set("Authorization", &format!("Bearer {t}"));
-                            }
-                            let resp = req.call().ok()?.into_json::<Value>().ok()?;
-                            let data_b64 = resp.get("data_base64").and_then(|x| x.as_str())?;
-                            let frag = b64d(data_b64).ok()?;
-                            local_render::render_stage_image(&frag, page, bucket_px)
-                        },
-                    ));
-                    let _ = tx.send((key, work.unwrap_or(None)));
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                });
-                ThumbState::Loading
-            }
-        }
-    }
-
-    fn thumb_ui(&mut self, ui: &mut egui::Ui, version_id: &str, page: usize, width: f32) {
-        let h = width * 9.0 / 16.0;
-        if let Some(tex) = self.thumb(version_id, page) {
-            ui.image((tex.id(), egui::vec2(width, h)));
-        } else {
-            ui.allocate_ui(egui::vec2(width, h), |ui| {
-                egui::Frame::NONE
-                    .fill(palette_color(HOVER_BG))
-                    .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(width, h));
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("第 {} 页", page + 1))
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
-                        });
-                    });
-            });
-        }
-    }
-
-    /// Thumbnail for one page of a staged submission fragment
-    /// (F1 review preview): the same worker/channel machinery as
-    /// `thumb`, keyed by fragment hash; the worker fetches the
-    /// fragment bytes from the submission's own staging zone
-    /// (GET /v1/submissions/:id/files/:hash) and renders them
-    /// in-process, so the preview shows the package's pages —
-    /// never a library version's. Once the submission is decided
-    /// its staging is cleared (F5) and pages simply stay
-    /// unrendered.
-    fn sub_thumb(
-        &mut self,
-        sub_id: &str,
-        hash: &str,
-        page: usize,
-    ) -> Option<egui::TextureHandle> {
-        if hash.is_empty() {
-            return None;
-        }
-        let key = format!("sub:{hash}:{page}");
-        match self.thumbs.get(&key) {
-            Some(ThumbState::Ready(t)) => Some(t.clone()),
-            Some(_) => None,
-            None => {
-                self.thumbs.insert(key.clone(), ThumbState::Loading);
-                let (server, token, tx) = (
-                    self.server.clone(),
-                    self.token.clone(),
-                    self.thumb_tx.clone(),
-                );
-                let url = format!("{server}/v1/submissions/{sub_id}/files/{hash}");
-                let dir = cache_dir()
-                    .join("subprev")
-                    .join(hash.chars().take(16).collect::<String>());
-                std::thread::spawn(move || {
-                    let mut req = ureq::get(&url);
-                    if let Some(t) = &token {
-                        req = req.set("Authorization", &format!("Bearer {t}"));
-                    }
-                    let out = req
-                        .call()
-                        .ok()
-                        .and_then(|r| r.into_json::<Value>().ok())
-                        .and_then(|v| {
-                            v.get("data_base64")
-                                .and_then(|x| x.as_str())
-                                .map(str::to_string)
-                        })
-                        .and_then(|b64| b64d(&b64).ok())
-                        .and_then(|frag| local_render::cached_thumb(&frag, &dir, page));
-                    let _ = tx.send((key, out));
-                });
-                None
-            }
-        }
-    }
-
-    fn sub_thumb_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        sub_id: &str,
-        hash: &str,
-        page: usize,
-        width: f32,
-    ) {
-        let h = width * 9.0 / 16.0;
-        if let Some(tex) = self.sub_thumb(sub_id, hash, page) {
-            ui.image((tex.id(), egui::vec2(width, h)));
-        } else {
-            ui.allocate_ui(egui::vec2(width, h), |ui| {
-                egui::Frame::NONE
-                    .fill(palette_color(HOVER_BG))
-                    .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(width, h));
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("第 {} 页", page + 1))
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
-                        });
-                    });
-            });
-        }
-    }
-
-    /// Clickable thumbnail (quick-switch strip / version popup). The
-    /// currently resolved version gets an accent outline.
-    fn thumb_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        current: bool,
-    ) -> bool {
-        self.thumb_response(ui, version_id, page, width, current)
-            .clicked()
-    }
-
-    fn thumb_response(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        current: bool,
-    ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true)
-    }
-
-    /// thumb_response with the slide-art placeholder (visual
-    /// pass 2026-11-26, T2): while a page has no rendered
-    /// thumbnail yet, the prototype never shows a bare flat
-    /// block — its thumbs ARE slide art (kicker + title over a
-    /// tinted ground, the form `slide_cover` already paints
-    /// for card covers). #101's wall / history / kid-cover
-    /// call sites pass the page's kicker and title; every
-    /// other caller keeps the plain fill through
-    /// thumb_response. Every art call site sits flush at the
-    /// top of a radius-6 / 1.5-stroke frame (the #101 thumb
-    /// frames, the #406 binding-picker cards), so the art
-    /// variant always paints its image and ground on the
-    /// frame's inner arc (flush_top).
-    fn thumb_response_art(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        current: bool,
-        eyebrow: &str,
-        title: &str,
-    ) -> egui::Response {
-        self.thumb_response_impl(
-            ui,
-            version_id,
-            page,
-            width,
-            current,
-            true,
-            Some((eyebrow, title)),
-            true,
-        )
-    }
-
-    /// thumb_response_art without the flush-top frame fit: the
-    /// slide-art placeholder and the rendered texture paint the
-    /// FULL allocation with square corners — no 1.5 inset, no
-    /// top radius. Sole caller: the #101 version cards'
-    /// thumbnail strips (user rulings 2026-11-30, both rounds:
-    /// version-card thumbnails wear no rounded top corners and
-    /// no border of their own in ANY state — the strip paints
-    /// no frame around them, and the impl's current / hover
-    /// outlines are suppressed for this caller).
-    #[allow(clippy::too_many_arguments)]
-    fn thumb_response_art_flat(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        current: bool,
-        eyebrow: &str,
-        title: &str,
-    ) -> egui::Response {
-        self.thumb_response_impl(
-            ui,
-            version_id,
-            page,
-            width,
-            current,
-            false,
-            Some((eyebrow, title)),
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn thumb_response_impl(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        current: bool,
-        flush_top: bool,
-        art: Option<(&str, &str)>,
-        outline: bool,
-    ) -> egui::Response {
-        let h = width * 9.0 / 16.0;
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
-        // Bare tiles (outline && !flush_top): the painted image
-        // leaves the outer 1.5px band of the allocation empty in
-        // EVERY state, and the current outline below is drawn
-        // inside that band — the wall cards' frame geometry at
-        // tile scale (cover_top_rect insets a card's cover clear
-        // of its frame stroke the same way). The overlay this
-        // replaces centred the 1.5 stroke on the full-bleed
-        // image's own edge: the inner half of the line lay on
-        // arbitrary slide art and washed out against photos and
-        // mid-tone edges, which is why a selected #211 tile read
-        // faint in the dark theme while a selected #6 card —
-        // same ACCENT, same 1.5 — read clearly (user report
-        // 2026-11-30). The allocation, the response and every
-        // drag rect stay exactly as they were; selection still
-        // changes the stroke colour only. outline=false callers
-        // (the #101 version-card strips) keep the full-bleed
-        // paint they were ruled to have.
-        let tile_rect = if outline && !flush_top {
-            rect.shrink(1.5)
-        } else {
-            rect
-        };
-        if let Some(tex) = self.thumb(version_id, page) {
-            if flush_top {
-                // Flush at the top of a radius-6 / 1.5-stroke
-                // frame: the square Painter::image quad covered
-                // the frame's rounded top corners (user report
-                // 2026-11-30) — paint the texture on the frame's
-                // inner arc instead, clear of its stroke.
-                paint_tex_rounded(
-                    ui.painter(),
-                    tex.id(),
-                    cover_top_rect(rect),
-                    COVER_TOP_RADIUS,
-                );
-            } else {
-                ui.painter().image(
-                    tex.id(),
-                    tile_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            }
-        } else if let Some((eyebrow, title)) = art {
-            // Slide-art placeholder, painted in slide_cover's
-            // language (same ground, same 8px inset, eyebrow
-            // over title) so a wall of not-yet-rendered pages
-            // reads as art, not as flat gray blocks.
-            let painter = ui.painter();
-            if flush_top {
-                // Same inner-arc ground as the rendered texture,
-                // so the placeholder and the thumbnail that
-                // replaces it wear one corner geometry.
-                painter.rect_filled(
-                    cover_top_rect(rect),
-                    COVER_TOP_RADIUS,
-                    palette_color(HOVER_BG),
-                );
-            } else {
-                painter.rect_filled(rect, 0.0, palette_color(HOVER_BG));
-            }
-            let inner = rect.shrink(8.0);
-            let text_painter = painter.with_clip_rect(inner);
-            let mut title_y = inner.min.y;
-            let mut title_bottom = title_y;
-            if !eyebrow.is_empty() {
-                let g = text_painter.layout_no_wrap(
-                    eyebrow.to_string(),
-                    egui::FontId::new(9.0, egui::FontFamily::Proportional),
-                    palette_color(TEXT_FAINT),
-                );
-                text_painter.galley(inner.min, g, palette_color(TEXT_FAINT));
-                title_y += 14.0;
-                title_bottom = title_y;
-            }
-            if !title.is_empty() {
-                let g = text_painter.layout(
-                    title.to_string(),
-                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                    palette_color(TEXT_MAIN),
-                    inner.width(),
-                );
-                title_bottom = title_y + g.size().y;
-                text_painter.galley(
-                    egui::pos2(inner.min.x, title_y),
-                    g,
-                    palette_color(TEXT_MAIN),
-                );
-            }
-            if rect.height() >= 72.0 {
-                let line_y = (rect.max.y - 24.0).max(title_bottom + 8.0);
-                if line_y < rect.max.y - 10.0 {
-                    painter.line_segment(
-                        [
-                            egui::pos2(inner.min.x, line_y),
-                            egui::pos2(inner.max.x, line_y),
-                        ],
-                        egui::Stroke::new(
-                            1.5,
-                            palette_color(TEXT_FAINT).gamma_multiply(0.35),
-                        ),
-                    );
-                }
-            }
-        } else if flush_top {
-            ui.painter().rect_filled(
-                cover_top_rect(rect),
-                COVER_TOP_RADIUS,
-                palette_color(HOVER_BG),
-            );
-        } else {
-            ui.painter().rect_filled(tile_rect, 0.0, palette_color(HOVER_BG));
-        }
-        // The current / hover outlines hug the painted image:
-        // on a flush tile that is the inset, top-rounded rect,
-        // not the square allocation, or the outline would cross
-        // the rounded corners it is meant to trace. Callers
-        // whose thumbnails wear no line in any state (the #101
-        // version-card strips, user rulings 2026-11-30) pass
-        // outline=false and skip both strokes entirely. On a
-        // bare tile the current stroke sits INSIDE the
-        // allocation, in the band the inset image vacates, so
-        // the whole 1.5px rests on the uniform surface behind
-        // the tile (the page canvas on the #211 wall, the card
-        // fill in the notes rows) — never on the slide art.
-        // The hover stroke keeps its centred form: with the
-        // image inset it no longer touches the art either.
-        if outline {
-            let (outline_rect, outline_radius) = if flush_top {
-                (cover_top_rect(rect), COVER_TOP_RADIUS)
-            } else {
-                (rect, egui::CornerRadius::ZERO)
-            };
-            if current {
-                let stroke_kind = if flush_top {
-                    egui::StrokeKind::Middle
-                } else {
-                    egui::StrokeKind::Inside
-                };
-                ui.painter().rect_stroke(
-                    outline_rect,
-                    outline_radius,
-                    egui::Stroke::new(1.5, ACCENT),
-                    stroke_kind,
-                );
-            } else if resp.hovered() {
-                // hover outline sits in the selected-fill tier (#2E2F36),
-                // not the text gray — a #9E9E9E stroke reads as a bright
-                // white line against the dark panels.
-                ui.painter().rect_stroke(
-                    outline_rect,
-                    outline_radius,
-                    egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
-                    egui::StrokeKind::Middle,
-                );
-            }
-        }
-        resp
-    }
 
     /// Switch one index entry to a specific version: picking the latest
     /// restores follow-latest; a historical pick locks the entry.
@@ -21471,6 +19150,9 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("showroom-inbox")
             .show(ui, |ui| {
+                // Pending LAN shares （待保存） sit above the
+                // server-share wall (lan_share.rs).
+                self.lan_pending_section(ui);
                 self.showroom_cards(
                     ui,
                     &items,
@@ -21489,11 +19171,7 @@ impl App {
         let title = s(item, "title");
         let id = s(item, "item_id");
         let cover = self.showroom_cover(&id);
-        let saved = item["in_library"] == true
-            || self
-                .library_refs
-                .iter()
-                .any(|entry| entry["item_id"] == item["item_id"]);
+        let saved = self.share_in_library(item);
         let cover_response = self.showroom_card(
             ui,
             width,
@@ -21870,13 +19548,37 @@ impl App {
             .collect()
     }
 
+    /// Whether an inbox share already sits in my library:
+    /// the server's own in_library flag, or a library entry
+    /// pointing at the same item — the one predicate behind
+    /// the inbox card's 已在我的库 chip and the sidebar's
+    /// 待保存 count (user ruling 2026-11-30).
+    fn share_in_library(&self, item: &Value) -> bool {
+        item["in_library"] == true
+            || self
+                .library_refs
+                .iter()
+                .any(|entry| entry["item_id"] == item["item_id"])
+    }
+
+    /// Inbox shares not yet saved into my library — the
+    /// prototype's unsavedInbox count behind 待保存 · N.
+    fn inbox_unsaved_count(&self) -> usize {
+        self.inbox
+            .iter()
+            .filter(|item| !self.share_in_library(item))
+            .count()
+    }
+
     /// The inbox wall's items (inbox_view's own source
-    /// filter), shared by the wall render and the
-    /// selection display order.
+    /// filter, plus the 待保存 unsaved-only filter when the
+    /// sidebar toggle is on), shared by the wall render and
+    /// the selection display order.
     fn inbox_wall_items(&self) -> Vec<Value> {
         self.inbox
             .iter()
             .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
+            .filter(|item| !self.showroom.inbox_unsaved_only || !self.share_in_library(item))
             .cloned()
             .collect()
     }
@@ -22267,7 +19969,7 @@ impl App {
             for sub in &subs {
                 let sid = s(sub, "id");
                 let title = s(sub, "title");
-                std_card(ui, false, |ui| {
+                std_list_card(ui, false, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(
@@ -22292,7 +19994,7 @@ impl App {
                             });
                         });
                     });
-                    std_card_meta(ui, |ui| {
+                    std_list_card_meta(ui, |ui| {
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} {} · {} · {} {} · {} {}",
@@ -22363,7 +20065,7 @@ impl App {
                     .find(|x| s(x, "id") == s(item, "source_index_id"))
                     .map(|x| s(x, "name"))
                     .unwrap_or_else(|| s(item, "source_index_id"));
-                std_card(ui, false, |ui| {
+                std_list_card(ui, false, |ui| {
                     ui.horizontal(|ui| {
                         slide_cover(ui, tex, tr("演示稿"), &title, "", 84.0);
                         ui.vertical(|ui| {
@@ -22390,7 +20092,7 @@ impl App {
                             });
                         });
                     });
-                    std_card_meta(ui, |ui| {
+                    std_list_card_meta(ui, |ui| {
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} {} · {} · {} {}",
@@ -23728,7 +21430,10 @@ impl App {
             return;
         }
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-        let (columns, width) = showroom_columns(ui, 216.0);
+        // Width standard (user ruling 2026-11-30): the
+        // showroom walls take the #6 standard — the 280
+        // minimum — replacing this helper's own 216.
+        let (columns, width) = showroom_columns(ui, 280.0);
         for row in items.chunks(columns) {
             ui.horizontal_top(|ui| {
                 for item in row {
@@ -23748,9 +21453,9 @@ impl App {
         variant: CardVariant,
         body: impl FnOnce(&mut Self, &mut egui::Ui),
     ) -> egui::Rect {
-        let resp = self.wall_card(
+        let resp = self.std_card(
             ui,
-            WallCard {
+            StdCard {
                 width,
                 // The unified card height (user ruling
                 // 2026-11-28): cover + the one body height,
@@ -23788,86 +21493,6 @@ impl App {
         } else {
             CardVariant::Normal
         }
-    }
-
-    /// The unified card's flush cover slot (user report
-    /// 2026-11-30: the cover image's square corners covered the
-    /// card's rounded top corners). The cover tops a radius-6 /
-    /// 1.5-stroke card with no margin, so the image — and the
-    /// placeholder ground shown before it renders — is painted
-    /// through the shared rounded painter, inset clear of the
-    /// stroke on the three frame sides (`cover_top_rect` +
-    /// `COVER_TOP_RADIUS`). A ready thumbnail paints the rounded
-    /// texture; an unrendered cover keeps thumb_ui's centred
-    /// page label on the same rounded ground; an empty cover is
-    /// the plain rounded ground (slide_cover's empty art). This
-    /// slot is the only flush use of the two older painters:
-    /// slide_cover's remaining call sites are the inset 84px
-    /// faces in the trash / review rows, thumb_ui's are
-    /// standalone previews — neither touches a card's corners.
-    fn wall_cover(&mut self, ui: &mut egui::Ui, cover: &str, width: f32) {
-        let h = width * 9.0 / 16.0;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
-        let inner = cover_top_rect(rect);
-        let painter = ui.painter();
-        if !cover.is_empty() {
-            if let Some(tex) = self.thumb(cover, 0) {
-                paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
-                return;
-            }
-        }
-        painter.rect_filled(inner, COVER_TOP_RADIUS, palette_color(HOVER_BG));
-        if !cover.is_empty() {
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let g = painter.layout_no_wrap(
-                format!("第 {} 页", 1),
-                font,
-                palette_color(TEXT_WEAK),
-            );
-            painter.galley(
-                egui::pos2(
-                    inner.center().x - g.size().x / 2.0,
-                    inner.center().y - g.size().y / 2.0,
-                ),
-                g,
-                palette_color(TEXT_WEAK),
-            );
-        }
-    }
-
-    fn wall_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        card: WallCard<'_>,
-        body: impl FnOnce(&mut Self, &mut egui::Ui),
-    ) -> egui::InnerResponse<egui::Rect> {
-        standard_card_v(ui, card.selected, card.scope, true, card.variant, |ui| {
-            ui.set_width(card.width);
-            ui.set_min_height(card.min_height);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let cover_rect = ui
-                .allocate_ui(egui::vec2(card.width, card.width * 9.0 / 16.0), |ui| {
-                    self.wall_cover(ui, card.cover, card.width);
-                })
-                .response
-                .rect;
-            egui::Frame::NONE
-                .inner_margin(egui::Margin {
-                    left: 12,
-                    right: 12,
-                    top: 11,
-                    bottom: 12,
-                })
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(card.title).strong().size(13.0))
-                            .truncate(),
-                    );
-                    body(self, ui);
-                });
-            cover_rect
-        })
     }
 
     /// 智能分块导入 (AI-analysis split). Retained for the
@@ -24239,94 +21864,76 @@ impl App {
             .add_filter("PowerPoint", &["pptx"])
             .pick_file()
         {
-            if let Ok(bytes) = std::fs::read(&path) {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let group_id = self.content.import_group.clone();
-                let (local, server, token, tx) = (
-                    self.local.clone(),
-                    self.server.clone(),
-                    self.token.clone(),
-                    self.import_tx.clone(),
-                );
-                let gen = self.import_gen;
-                self.importing = Some(name.clone());
-                if local.is_some() {
-                    // Lazy import (user ruling 2026-11-25): open
-                    // only — the deck lands on the wall at once,
-                    // backed by the whole file, and the split
-                    // worker turns its pages into entities in the
-                    // background. The REST path below is
-                    // unchanged (server imports stay staged
-                    // one-shot this round).
-                    self.msg = format!("正在打开「{name}」…");
-                    let wake = self.lazy_wake_ctx.clone();
-                    std::thread::spawn(move || {
-                        let body = json!({
-                            "filename": name,
-                            "data_base64": b64e(&bytes),
-                            "folder_id": folder_id,
-                            "group_id": group_id,
-                        });
-                        let r = work_call_thread(
-                            &local,
-                            &server,
-                            token.as_deref(),
-                            "POST",
-                            "/v1/import/lazy-open",
-                            Some(body),
-                        );
-                        match r {
-                            Ok(v) => {
-                                let dup = v
-                                    .get("duplicate")
-                                    .cloned()
-                                    .filter(|d| !d.is_null());
-                                let _ = tx.send(ImportEvent::LazyOpened(
-                                    s(&v, "pending_id"),
-                                    dup,
-                                ));
-                            }
-                            Err(e) => {
-                                let _ =
-                                    tx.send(ImportEvent::Done(gen, Err(format!("导入失败：{e}"))));
-                            }
-                        }
-                        if let Some(ctx) = &wake {
-                            ctx.request_repaint();
-                        }
-                    });
-                    if let Some(ctx) = &self.egui_ctx {
-                        ctx.request_repaint();
-                    }
-                    return;
-                }
-                self.msg = format!("正在导入「{name}」…");
-                let wake = self.egui_ctx.clone();
+            self.import_ppt_path(path, folder_id);
+        }
+    }
+
+    /// Import one PPTX from a known path: the body the
+    /// file picker's selection lands in, shared with the
+    /// showroom sidebar's merged 粘贴链接 / 分享码 dialog
+    /// (user ruling 2026-11-30) — the link channel's
+    /// artifact IS this file (generate_share_link writes
+    /// the PPTX and hands over its file:// path), so
+    /// fetching a pasted link is importing the file it
+    /// points at. The identity / already-importing gates
+    /// stay with the callers; this body is the pipeline
+    /// itself, unchanged.
+    fn import_ppt_path(&mut self, path: std::path::PathBuf, folder_id: Option<String>) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let group_id = self.content.import_group.clone();
+            let (local, server, token, tx) = (
+                self.local.clone(),
+                self.server.clone(),
+                self.token.clone(),
+                self.import_tx.clone(),
+            );
+            let gen = self.import_gen;
+            self.importing = Some(name.clone());
+            if local.is_some() {
+                // Lazy import (user ruling 2026-11-25): open
+                // only — the deck lands on the wall at once,
+                // backed by the whole file, and the split
+                // worker turns its pages into entities in the
+                // background. The REST path below is
+                // unchanged (server imports stay staged
+                // one-shot this round).
+                self.msg = format!("正在打开「{name}」…");
+                let wake = self.lazy_wake_ctx.clone();
                 std::thread::spawn(move || {
-                    let r = staged_import_thread(
+                    let body = json!({
+                        "filename": name,
+                        "data_base64": b64e(&bytes),
+                        "folder_id": folder_id,
+                        "group_id": group_id,
+                    });
+                    let r = work_call_thread(
                         &local,
                         &server,
                         token.as_deref(),
-                        &tx,
-                        gen,
-                        &name,
-                        &bytes,
-                        &folder_id,
-                        &group_id,
-                        None,
-                        wake.as_ref(),
+                        "POST",
+                        "/v1/import/lazy-open",
+                        Some(body),
                     );
-                    let done = match r {
-                        Ok(v) => Ok(format!(
-                            "导入完成：{} 页，校验通过",
-                            v.get("slide_count").and_then(|x| x.as_i64()).unwrap_or(0)
-                        )),
-                        Err(e) => Err(format!("导入失败：{e}")),
-                    };
-                    let _ = tx.send(ImportEvent::Done(gen, done));
+                    match r {
+                        Ok(v) => {
+                            let dup = v
+                                .get("duplicate")
+                                .cloned()
+                                .filter(|d| !d.is_null());
+                            let _ = tx.send(ImportEvent::LazyOpened(
+                                s(&v, "pending_id"),
+                                dup,
+                            ));
+                        }
+                        Err(e) => {
+                            let _ =
+                                tx.send(ImportEvent::Done(gen, Err(format!("导入失败：{e}"))));
+                        }
+                    }
                     if let Some(ctx) = &wake {
                         ctx.request_repaint();
                     }
@@ -24334,6 +21941,38 @@ impl App {
                 if let Some(ctx) = &self.egui_ctx {
                     ctx.request_repaint();
                 }
+                return;
+            }
+            self.msg = format!("正在导入「{name}」…");
+            let wake = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let r = staged_import_thread(
+                    &local,
+                    &server,
+                    token.as_deref(),
+                    &tx,
+                    gen,
+                    &name,
+                    &bytes,
+                    &folder_id,
+                    &group_id,
+                    None,
+                    wake.as_ref(),
+                );
+                let done = match r {
+                    Ok(v) => Ok(format!(
+                        "导入完成：{} 页，校验通过",
+                        v.get("slide_count").and_then(|x| x.as_i64()).unwrap_or(0)
+                    )),
+                    Err(e) => Err(format!("导入失败：{e}")),
+                };
+                let _ = tx.send(ImportEvent::Done(gen, done));
+                if let Some(ctx) = &wake {
+                    ctx.request_repaint();
+                }
+            });
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
             }
         }
     }
@@ -25731,7 +23370,7 @@ impl App {
         if let Some((kind, text)) = &mut st.idx_edit {
             let font = egui::FontId::new(
                 match *kind {
-                    IdxEditKind::Name => 17.0,
+                    IdxEditKind::Name => 14.5,
                     IdxEditKind::Note => 12.5,
                 },
                 egui::FontFamily::Proportional,
@@ -25969,9 +23608,9 @@ impl App {
         // open, no insert; clicking it boosts its split.
         let lazy_page = self.lazy_unit_page.get(&uid).cloned();
         let unsplit = lazy_page.is_some();
-        let outer = self.wall_card(
+        let outer = self.std_card(
             ui,
-            WallCard {
+            StdCard {
                 width: card_w,
                 min_height: card_h,
                 title: &title,
@@ -28156,9 +25795,9 @@ impl App {
                                         .cloned()
                                         .unwrap_or(json!({}));
                                     let variant = self.card_mine(&maintainer);
-                                    let outer = self.wall_card(
+                                    let outer = self.std_card(
                                         ui,
-                                        WallCard {
+                                        StdCard {
                                             width: card_w,
                                             min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
                                             title: &title,
@@ -28542,6 +26181,20 @@ impl App {
                         }
                         Err(e) => self.msg = format!("清空失败：{e}"),
                     }
+                }
+                ConfirmAction::AcceptRescue(path) => {
+                    // Registration only (see the variant): the
+                    // switch executes at the next launch's
+                    // library resolution, which re-validates
+                    // the candidate against the current library
+                    // before touching a byte.
+                    let mut b = local_store::read_bootstrap();
+                    b.pending_rescue = Some(path.to_string_lossy().into_owned());
+                    local_store::write_bootstrap(&b);
+                    self.msg = format!(
+                        "已登记：下次启动时切换到旧库 {}，当前库会被完整保留，不会删除",
+                        path.display()
+                    );
                 }
                 ConfirmAction::DeleteOldLibrary(path) => {
                     // Execution-time revalidation (audit P2): the
@@ -31313,9 +28966,9 @@ impl App {
         let title = s(x, "name");
         let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
         let is_history = s(x, "lifecycle") == "history";
-        let resp = self.wall_card(
+        let resp = self.std_card(
             ui,
-            WallCard {
+            StdCard {
                 width: card_w,
                 min_height: card_h,
                 title: &title,
@@ -31329,7 +28982,7 @@ impl App {
                 },
             },
             |app, ui| {
-                ui.horizontal_wrapped(|ui| {
+                card_tag_row(ui, None, |ui| {
                     if let Some(tag) = app.index_tags.get(&xid) {
                         chip(
                             ui,
@@ -31428,53 +29081,10 @@ impl App {
 
     /// Index overview: folder-grouped standard cards + inline per-folder
     /// history toggle + separated bottom `我的未公开` sink (spec §§5.5-5.6).
-    /// The overview's standard title bar (user ruling
-    /// 2026-11-30): the same page_title_bar part that tops
-    /// #7c, carrying 「索引总览」, the current folder scope
-    /// and the in-scope count. It sits OUTSIDE the overview's
-    /// scroll area, so its edges ride on the content box's
-    /// edges — the line the card grid below aligns to.
-    fn index_overview_title_bar(
-        &self,
-        ui: &mut egui::Ui,
-        filter: &Option<String>,
-        count: usize,
-    ) {
-        let scope = match filter {
-            None => tr("全部").to_string(),
-            Some(f) if f.is_empty() => tr("未分类").to_string(),
-            Some(f) => self
-                .folders
-                .iter()
-                .find(|x| s(x, "id") == f.as_str())
-                .map(|x| s(x, "name"))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| tr("未分类").to_string()),
-        };
-        page_title_bar(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(tr("索引总览"))
-                        .strong()
-                        .size(17.0)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(scope)
-                        .size(12.5)
-                        .color(palette_color(TEXT_WEAK)),
-                );
-                ui.label(
-                    egui::RichText::new(format!("· {} 份", count))
-                        .size(12.0)
-                        .color(palette_color(TEXT_WEAK)),
-                );
-            });
-        });
-        ui.add_space(10.0);
-    }
-
+    /// No title bar tops this page (user ruling 2026-11-30:
+    /// the page_title_bar that carried the overview title,
+    /// folder scope and in-scope count was removed; the
+    /// standard part itself stays for #7c's backbar).
     fn index_overview(
         &mut self,
         ui: &mut egui::Ui,
@@ -31514,7 +29124,6 @@ impl App {
                 ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
                 return None;
             }
-            self.index_overview_title_bar(ui, &filter, items.len());
             self.index_overview_relationships(ui, ov, &items, action);
             return None;
         }
@@ -31553,7 +29162,6 @@ impl App {
             .chain(unpub.iter().map(|x| s(x, "id")))
             .collect();
         let mut open = None;
-        self.index_overview_title_bar(ui, &filter, scoped_items.len());
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
@@ -31571,8 +29179,8 @@ impl App {
             // Frame::widget_rect), so the content width backs
             // the ring out in full: per_row painted cards plus
             // the 12px gaps between them then total avail, and
-            // the grid's right edge lands on the title bar's
-            // right edge (user ruling 2026-11-30).
+            // the grid's right edge lands on the content
+            // box's right edge (user ruling 2026-11-30).
             let card_w = ((avail + 12.0) / per_row - 15.0).floor().max(3.0);
             let cover_h = card_w * 9.0 / 16.0;
             let card_h = cover_h + CARD_BODY_H;
@@ -31931,7 +29539,7 @@ impl App {
                             egui::WidgetText::from(
                                 egui::RichText::new(&name)
                                     .strong()
-                                    .size(17.0)
+                                    .size(14.5)
                                     .color(palette_color(TEXT_MAIN)),
                             )
                             .into_layout_job(
@@ -32464,9 +30072,9 @@ impl App {
                                     String::new()
                                 };
                                 let latest_id = s(&versions[0], "id");
-                                // 用户 2026-11-30：速览缩略图放大到 118，
-                                // 每格占位 126（118+8 间距）。
-                                let max_quick = ((ui.available_width() + 8.0) / 126.0)
+                                // 用户 2026-11-30：速览缩略图再放大到
+                                // 160（此前 118），每格占位 168（160+8 间距）。
+                                let max_quick = ((ui.available_width() + 8.0) / 168.0)
                                     .floor()
                                     .clamp(1.0, 6.0) as usize;
                                 let shown = max_quick.min(versions.len());
@@ -32476,8 +30084,8 @@ impl App {
                                         let is_cur = vid == cur_id;
                                         ui.vertical(|ui| {
                                             let thumb_resp =
-                                                // 用户 2026-11-30：速览缩略图 82 -> 118。
-                                                self.thumb_response(ui, &vid, 0, 118.0, is_cur);
+                                                // 用户 2026-11-30：速览缩略图 118 -> 160。
+                                                self.thumb_response(ui, &vid, 0, 160.0, is_cur);
                                             blocked_rects.push(thumb_resp.rect);
                                             // User ruling 2026-11-30: a
                                             // double-click previews this

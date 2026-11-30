@@ -1,0 +1,132 @@
+//! The toolbar (top row 2, 36px): page navigation tabs, then
+//! the context-specific tool slots of the current page.
+//!
+//! Split out of shell.rs (2026-11-30, pure move — no behaviour change).
+
+use super::*;
+
+impl App {
+    pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // Prototype toolbar: page navigation, then context-specific tools.
+        // Vertical inset (user ruling 2026-11-30: the buttons'
+        // distances to the bar's top and to its bottom must be
+        // equal). The bar is 36 high and its tallest resident
+        // control is the 28px page tab, so a symmetric 4px frame
+        // inset pins the content band to the bar's exact middle:
+        // tabs land 4/4 and the 26px tool slots and search box
+        // 5/5 by construction, whatever the row layout's own
+        // centering makes of the full bar height. The separator
+        // line at the end of this panel compensates by the same
+        // inset: it closes the bar's outer edge, not the inset
+        // content band's.
+        const TOOL_ROW_V_INSET: i8 = 4;
+        egui::Panel::top("tool_row")
+            .exact_size(36.0)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette_color(HEADER_BG))
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: TOOL_ROW_V_INSET,
+                        bottom: TOOL_ROW_V_INSET,
+                    }),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for page in Page::ALL {
+                        // No Settings tab in the tool row (user
+                        // ruling 2026-11-24). Settings stays
+                        // reachable through the View menu and the
+                        // menu-row entries, which iterate Page::ALL
+                        // unfiltered.
+                        if page == Page::Settings {
+                            continue;
+                        }
+                        let tab = ChromeIcons.tool(
+                            ui,
+                            page.icon(),
+                            page.label(),
+                            true,
+                            self.page == page,
+                            false,
+                        );
+                        if tab.clicked() {
+                            self.navigate_to(page);
+                        }
+                    }
+                    tool_vsep(ui);
+                    self.workspace_search_box(ui);
+                    // Page tool slots: showroom refresh and detail
+                    // actions, content imports, index creates.
+                    match self.page {
+                        Page::Showroom => {
+                            if self.tool_slot(ui, true, false, tr("刷新"), ChromeIcon::Refresh) {
+                                if self.user.is_some() {
+                                    self.refresh_all();
+                                } else {
+                                    self.refresh_guest();
+                                }
+                            }
+                            self.showroom_detail_toolbar(ui);
+                        }
+                        Page::Content => {
+                            // 智能分块导入 is the AI-analysis split
+                            // (user ruling 2026-11-24): not wired
+                            // yet, so the slot renders greyed and
+                            // inert until the AI proposer lands.
+                            // act_import_split / propose_blocks
+                            // stay in place for that feature.
+                            self.tool_slot_placeholder(
+                                ui,
+                                tr("智能分块导入（AI 即将上线）"),
+                                ChromeIcon::Split,
+                            );
+                            ui.add_space(2.0);
+                            if self.tool_slot(ui, true, false, tr("导入 PPT"), ChromeIcon::Import) {
+                                self.act_import_ppt();
+                            }
+                            ui.add_space(2.0);
+                            if self.tool_slot(ui, true, false, tr("粘贴新建"), ChromeIcon::Clipboard)
+                            {
+                                self.create_unit_from_paste();
+                            }
+                        }
+                        Page::Index => {
+                            if self.tool_slot(ui, true, false, tr("新建索引"), ChromeIcon::NewIndex) {
+                                self.act_new_index();
+                            }
+                        }
+                        Page::Products => {
+                            if self.tool_slot(ui, true, false, tr("刷新"), ChromeIcon::Refresh) {
+                                self.products.stale = true;
+                            }
+                            ui.add_space(2.0);
+                            if self.tool_slot(ui, true, false, tr("新建产品"), ChromeIcon::NewIndex)
+                            {
+                                self.products.stack.pop_to(0);
+                                self.products.create_open = true;
+                            }
+                        }
+                        Page::Home | Page::Trash | Page::Messages => {}
+                        Page::Settings => {}
+                    }
+                    self.index_toolbar(ui);
+                    // Lazy import split status (2026-11-25):
+                    // renders only while a deck is still
+                    // splitting — progress + the turbo toggle —
+                    // and removes itself when the last deck
+                    // finishes (see App::lazy_status_slot).
+                    self.lazy_status_slot(ui);
+                });
+                let r = ui.max_rect();
+                ui.painter().hline(
+                    r.x_range(),
+                    r.max.y + TOOL_ROW_V_INSET as f32 - 0.5,
+                    egui::Stroke::new(1.0, palette_color(SEPARATOR)),
+                );
+            });
+    }
+}

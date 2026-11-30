@@ -1379,6 +1379,7 @@ CREATE TABLE IF NOT EXISTS custom_groups(id TEXT PRIMARY KEY, name TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS custom_group_members(group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(group_id, user_id));
 CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, from_user TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, code TEXT NOT NULL DEFAULT '', expires_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS share_claims(share_id TEXT NOT NULL, user_id TEXT NOT NULL, claimed_ms INTEGER NOT NULL, PRIMARY KEY(share_id, user_id));
+CREATE TABLE IF NOT EXISTS link_shares(token_hash TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'deck', note TEXT NOT NULL DEFAULT '', from_user TEXT NOT NULL, file_hash TEXT NOT NULL, file_name TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, folder TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -11051,6 +11052,125 @@ impl Store {
             )
             .map_err(db_err)?;
         Ok(n > 0)
+    }
+
+    /// Create a true-link share row (true-link ruling
+    /// 2026-11-30, DESIGN §2/§3): the package bytes already
+    /// sit in the content-addressed file store under
+    /// `file_hash`; this row is the token's metadata. Only
+    /// the token's SHA-256 is stored (`token_hash`) — the
+    /// token itself never touches the database.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_link_share(
+        &self,
+        token_hash: &str,
+        title: &str,
+        kind: &str,
+        note: &str,
+        from_user: &str,
+        file_hash: &str,
+        file_name: &str,
+        size: i64,
+        expires_ms: i64,
+    ) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO link_shares(token_hash, title, kind, note, from_user, file_hash, file_name, size, created_ms, expires_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![token_hash, title, kind, note, from_user, file_hash, file_name, size, now_ms(), expires_ms],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// One true-link share by token hash, metadata only —
+    /// the resolve face. `from_name` is resolved the way
+    /// list_shares resolves it.
+    pub fn get_link_share(&self, token_hash: &str) -> SResult<Option<serde_json::Value>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT title, kind, note, from_user, file_hash, file_name, size, created_ms, expires_ms FROM link_shares WHERE token_hash=?1",
+                params![token_hash],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(db_err)?;
+        let Some((
+            title,
+            kind,
+            note,
+            from_user,
+            file_hash,
+            file_name,
+            size,
+            created_ms,
+            expires_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let from_name = self
+            .list_users()?
+            .iter()
+            .find(|u| u.id == from_user)
+            .map(|u| u.display_name.clone())
+            .unwrap_or(from_user.clone());
+        Ok(Some(serde_json::json!({
+            "title": title,
+            "kind": kind,
+            "note": note,
+            "from_user": from_user,
+            "from_name": from_name,
+            "file_hash": file_hash,
+            "file_name": file_name,
+            "size": size,
+            "created_ms": created_ms,
+            "expires_ms": expires_ms,
+        })))
+    }
+
+    /// Delete a true-link share row (expiry sweep). The
+    /// package file stays in the content-addressed store:
+    /// it is shared by hash and its reclamation is the
+    /// file store's own concern (DESIGN §3).
+    pub fn delete_link_share(&self, token_hash: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM link_shares WHERE token_hash=?1",
+                params![token_hash],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete every expired true-link share row; returns
+    /// how many were swept. Called on link creation so the
+    /// table self-cleans without a background job.
+    pub fn sweep_expired_link_shares(&self) -> SResult<usize> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM link_shares WHERE expires_ms>0 AND expires_ms<=?1",
+                params![now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(n)
     }
 
     pub fn list_shares(&self) -> SResult<Vec<serde_json::Value>> {
