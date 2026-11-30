@@ -1025,12 +1025,11 @@ impl App {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(inner_w);
-                                let response = self.thumb_response_art(
+                                let response = self.thumb_response_art_framed(
                                     ui,
                                     &version_id,
                                     slot,
                                     inner_w,
-                                    false,
                                     &format!("{} / {}", slot + 1, page_count),
                                     &page_title(&version, slot),
                                 );
@@ -2065,8 +2064,11 @@ impl App {
                     let frame_resp = egui::Frame::NONE
                         .fill(palette_color(PANEL_BG))
                         // Outer .thumb-frame turns accent when selected;
-                        // thumb_response_art keeps `current = false` so no
-                        // inner duplicate border is painted inside it.
+                        // thumb_response_art_framed paints no inner
+                        // outline in any state (its hover stroke read
+                        // as an unwanted extra border, user report
+                        // 2026-11-30), so this frame's stroke is the
+                        // only border the tile ever wears.
                         .stroke(egui::Stroke::new(
                             1.5,
                             if st.selected_page == Some(slot) {
@@ -2080,12 +2082,11 @@ impl App {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(inner_w);
-                                let response = self.thumb_response_art(
+                                let response = self.thumb_response_art_framed(
                                     ui,
                                     &version_id,
                                     slot,
                                     inner_w,
-                                    false,
                                     &format!("{} / {}", slot + 1, page_count),
                                     &page_title(&shown.version, slot),
                                 );
@@ -3000,12 +3001,11 @@ impl App {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(inner_w);
-                                let resp = self.thumb_response_art(
+                                let resp = self.thumb_response_art_framed(
                                     ui,
                                     &latest_id,
                                     0,
                                     inner_w,
-                                    false,
                                     "",
                                     &s(&cunit, "name"),
                                 );

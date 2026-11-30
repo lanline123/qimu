@@ -428,7 +428,8 @@ impl App {
     /// block — its thumbs ARE slide art (kicker + title over a
     /// tinted ground, the form `slide_cover` already paints
     /// for card covers). #101's wall / history / kid-cover
-    /// call sites pass the page's kicker and title; every
+    /// call sites (via thumb_response_art_framed) pass the
+    /// page's kicker and title; every
     /// other caller keeps the plain fill through
     /// thumb_response. Every art call site sits flush at the
     /// top of a radius-6 / 1.5-stroke frame (the #101 thumb
@@ -454,6 +455,37 @@ impl App {
             true,
             Some((eyebrow, title)),
             true,
+        )
+    }
+
+    /// thumb_response_art for tiles that sit inside a 1.5-stroke
+    /// frame which already owns the border in every state — the
+    /// #101 detail page wall, the native thumbnails deck view and
+    /// the kid covers: their frames rest LINE_34 and turn ACCENT
+    /// when selected. The impl's hover-only stroke is an extra
+    /// border that pops in around the thumbnail on hover, which
+    /// the user ruled unwanted on #101 (report 2026-11-30), so
+    /// this variant passes outline=false. Every call site passed
+    /// current=false anyway, so the only stroke dropped is the
+    /// hover one; flush-top art painting is unchanged.
+    pub(super) fn thumb_response_art_framed(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        eyebrow: &str,
+        title: &str,
+    ) -> egui::Response {
+        self.thumb_response_impl(
+            ui,
+            version_id,
+            page,
+            width,
+            false,
+            true,
+            Some((eyebrow, title)),
+            false,
         )
     }
 
