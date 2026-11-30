@@ -917,6 +917,212 @@ impl App {
             _ => plaza_item.clone().map(|it| (it, None)),
         };
         let copy_deck: Option<Value> = item.clone().or(plaza_item);
+        // sdShare target (user ruling 2026-11-30): a page
+        // with a current whole object shares the whole when
+        // nothing is selected and only the selection when
+        // something is — the open deck (a picked page
+        // shares that page alone), the open index (picked
+        // entries share their pages alone), the open
+        // content block (a picked page shares that page
+        // alone). The walls have no whole: the showroom
+        // wall shares the selected card's deck, the index
+        // overview the selected index, the content wall
+        // the selected blocks' pages in wall order — and
+        // without a selection they grey out (share_label
+        // below states why on hover). Pages with no
+        // shareable object at all (主页 / 回收站 / 设置 /
+        // 消息) stay grey.
+        let share_target: Option<super::prototype_dialogs::ShareSubject> = if let SrFrame::Present(st) =
+            self.showroom.stack.top()
+        {
+            Some(super::prototype_dialogs::ShareSubject::Item(st.item.clone()))
+        } else if deck_open {
+            let it = item.clone().unwrap();
+            match self.showroom.stack.top() {
+                SrFrame::Deck(st) => match st.selected_page.and_then(|p| {
+                    deck_display_pages(st).get(p).cloned().map(|pg| (p, pg))
+                }) {
+                    Some((p, pg)) => Some(super::prototype_dialogs::ShareSubject::Pages {
+                        title: format!("{} · 第 {} 页", s(&it, "title"), p + 1),
+                        meta: "演示稿所选页面 · 1 页".to_string(),
+                        pages: vec![pg],
+                    }),
+                    None => Some(super::prototype_dialogs::ShareSubject::Item(it)),
+                },
+                _ => Some(super::prototype_dialogs::ShareSubject::Item(it)),
+            }
+        } else if self.page == Page::Showroom {
+            self.showroom
+                .selected_card
+                .as_deref()
+                .and_then(|id| self.find_showroom_item(id))
+                .map(super::prototype_dialogs::ShareSubject::Item)
+        } else if self.page == Page::Index {
+            match self.index.stack.top() {
+                IndexFrame::Overview(ov) => ov.selected.as_deref().and_then(|id| {
+                    self.indexes
+                        .iter()
+                        .find(|index| s(index, "id") == id)
+                        .map(|index| super::prototype_dialogs::ShareSubject::Index {
+                            title: s(index, "name"),
+                            meta: "整个索引".to_string(),
+                            index_id: id.to_string(),
+                            branch: "main".to_string(),
+                        })
+                }),
+                IndexFrame::Detail(d) => {
+                    let targets = d.entry_targets();
+                    if targets.is_empty() {
+                        Some(super::prototype_dialogs::ShareSubject::Index {
+                            title: s(&d.detail["index"], "name"),
+                            meta: "整个索引".to_string(),
+                            index_id: d.index_id.clone(),
+                            branch: if d.branch.is_empty() {
+                                "main".to_string()
+                            } else {
+                                d.branch.clone()
+                            },
+                        })
+                    } else {
+                        let pages = detail_entry_pages(&d.detail, &targets);
+                        if pages.is_empty() {
+                            None
+                        } else {
+                            Some(super::prototype_dialogs::ShareSubject::Pages {
+                                title: s(&d.detail["index"], "name"),
+                                meta: format!(
+                                    "所选 {} 个条目 · {} 页",
+                                    targets.len(),
+                                    pages.len()
+                                ),
+                                pages,
+                            })
+                        }
+                    }
+                }
+                _ => None,
+            }
+        } else if self.page == Page::Content {
+            match self.content.stack.top() {
+                ContentFrame::Wall(w) => {
+                    // The effective selection (the multi
+                    // set, else the anchor as a one-block
+                    // set — the copy/cut target rule),
+                    // sequenced in WALL order: card_rects is
+                    // rebuilt in display order every render;
+                    // selected blocks the virtualized wall
+                    // never built keep their selection order
+                    // at the tail.
+                    let wanted: Vec<String> = if !w.multi.is_empty() {
+                        w.multi.clone()
+                    } else if let Some(sel) = &w.selected {
+                        vec![sel.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut ordered: Vec<String> = Vec::new();
+                    for (uid, _, _) in &w.card_rects {
+                        if wanted.contains(uid) && !ordered.contains(uid) {
+                            ordered.push(uid.clone());
+                        }
+                    }
+                    for uid in &wanted {
+                        if !ordered.contains(uid) {
+                            ordered.push(uid.clone());
+                        }
+                    }
+                    let mut pages: Vec<ShowroomPage> = Vec::new();
+                    let mut blocks = 0usize;
+                    for uid in &ordered {
+                        if let Some(version) = self.unit_latest_version(uid) {
+                            let vp = version_pages(&version);
+                            if !vp.is_empty() {
+                                blocks += 1;
+                                pages.extend(vp);
+                            }
+                        }
+                    }
+                    if pages.is_empty() {
+                        None
+                    } else {
+                        Some(super::prototype_dialogs::ShareSubject::Pages {
+                            title: if ordered.len() == 1 {
+                                self.unit_name(&ordered[0])
+                            } else {
+                                format!("所选 {blocks} 个内容块")
+                            },
+                            meta: format!("{} 页", pages.len()),
+                            pages,
+                        })
+                    }
+                }
+                ContentFrame::Unit(st) => super::content_detail::resolve_unit_share(st).map(
+                    |(version, only_page, non_latest)| {
+                        let name = st
+                            .detail
+                            .get("unit")
+                            .map(|u| s(u, "name"))
+                            .unwrap_or_default();
+                        let (title, meta) = match only_page {
+                            Some(slot) => (
+                                format!("{name} · 第 {} 页", slot + 1),
+                                "所选页面 · 1 页".to_string(),
+                            ),
+                            None => {
+                                let title = if non_latest {
+                                    let ver_tag = if s(&version, "status") == "working"
+                                        || s(&version, "semver").is_empty()
+                                    {
+                                        "草稿".to_string()
+                                    } else {
+                                        format!("v{}", s(&version, "semver"))
+                                    };
+                                    format!("{name} · {ver_tag}")
+                                } else {
+                                    name
+                                };
+                                (
+                                    title,
+                                    format!(
+                                        "{} 页 · 当前版本",
+                                        i(&version, "page_count").max(0)
+                                    ),
+                                )
+                            }
+                        };
+                        super::prototype_dialogs::ShareSubject::Version {
+                            title,
+                            meta,
+                            version,
+                            only_page,
+                        }
+                    },
+                ),
+            }
+        } else {
+            None
+        };
+        let share_label: &str = if share_target.is_some() {
+            "分享给…"
+        } else if self.page == Page::Showroom {
+            "分享给…（先选中一份演示）"
+        } else if self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
+        {
+            "分享给…（先选中一个索引）"
+        } else if self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Detail(_))
+        {
+            "分享给…（所选条目尚无可分享的页面）"
+        } else if self.page == Page::Content
+            && matches!(self.content.stack.top(), ContentFrame::Wall(_))
+        {
+            "分享给…（先选中要分享的内容块）"
+        } else if self.page == Page::Content {
+            "分享给…（内容块尚无可分享的版本）"
+        } else {
+            "分享给…（当前页面没有可分享的内容）"
+        };
         // sdClose — the global back button. It keeps its own
         // availability and never follows the group's grey state.
         // Its glyph is the redrawn back arrow in the theme
@@ -1447,17 +1653,33 @@ impl App {
             let item = item.clone().unwrap();
             self.cache_showroom_deck(&item);
         }
-        // sdShare: enabled whenever a deck is open, like
-        // sdExport/sdExportPdf — the share dialog's 链接 form
-        // is export-style and works offline and without login
-        // (user ruling 2026-11-24); its server forms gate
-        // themselves at their send point.
+        // sdShare (user ruling 2026-11-30): the target is
+        // the share_target resolved above — the page's
+        // whole object or its selection. The dialog's
+        // forms are the historical pair (2026-11-24): a
+        // showroom item shares by reference on the server
+        // forms and assembles for the link form; every
+        // other subject rides the link form's locally
+        // assembled file. (sdExport / sdExportPdf keep
+        // their own deck-open availability above — they do
+        // not follow this resolution.)
         if ChromeIcons
-            .tool(ui, ChromeIcon::Share, "分享给…", deck_open, false, true)
+            .tool(
+                ui,
+                ChromeIcon::Share,
+                share_label,
+                share_target.is_some(),
+                false,
+                true,
+            )
             .clicked()
         {
-            let item = item.clone().unwrap();
-            self.open_share_dialog(&item);
+            if let Some(subject) = share_target {
+                match subject {
+                    super::prototype_dialogs::ShareSubject::Item(deck_item) => self.open_share_dialog(&deck_item),
+                    subject => self.open_share_dialog_subject(subject),
+                }
+            }
         }
     }
 

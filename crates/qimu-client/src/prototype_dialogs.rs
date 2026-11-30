@@ -10,8 +10,44 @@ enum ShareMode {
     Link,
 }
 
+/// What the share dialog is sharing (user ruling
+/// 2026-11-30): the bottom bar resolves one subject per
+/// page context. A showroom `Item` is the historical
+/// subject — the server forms (个人 / 部门 / 群组) share
+/// its reference via POST /v1/shares (the server accepts
+/// only showroom / assembly item kinds, and the recipient
+/// side opens showroom references), and the link form
+/// assembles the item's deck. Every other subject is a
+/// locally resolved whole or a temporary page sequence:
+/// it has no server-side referent, so it rides the link
+/// form only — its PPTX is assembled locally from the
+/// very pages the user is looking at, and nothing is
+/// persisted (no new document, no showroom entry, no
+/// change of ownership for other people's content).
+pub(super) enum ShareSubject {
+    Item(Value),
+    Pages {
+        title: String,
+        meta: String,
+        pages: Vec<ShowroomPage>,
+    },
+    Index {
+        title: String,
+        meta: String,
+        index_id: String,
+        branch: String,
+    },
+    Version {
+        title: String,
+        meta: String,
+        version: Value,
+        only_page: Option<usize>,
+    },
+}
+
 pub(super) struct ShareDialogState {
     item_id: String,
+    subject: ShareSubject,
     title: String,
     meta: String,
     mode: ShareMode,
@@ -140,18 +176,43 @@ impl App {
         // send point in share_dialog_ui (the org-online
         // re-check from audit issue 4, plus the identity check
         // that used to sit here).
-        let server_ready = self.org_online() && !self.anon_active();
         let pages = i(item, "page_count").max(0);
         let meta = if pages > 0 {
             format!("{} 页 · 维护人 {}", pages, s(item, "submitted_by"))
         } else {
             format!("维护人 {}", s(item, "submitted_by"))
         };
-        let mut state = ShareDialogState {
-            item_id: s(item, "id"),
-            title: s(item, "title"),
+        self.open_share_dialog_subject(
+            ShareSubject::Item(item.clone()),
+            s(item, "id"),
+            s(item, "title"),
             meta,
-            mode: if server_ready {
+        );
+    }
+
+    /// Open the share dialog on a subject the bottom bar
+    /// resolved (user ruling 2026-11-30). The two share
+    /// forms coexist exactly as they do for a showroom
+    /// item; a non-item subject has no server referent,
+    /// so the dialog starts on the 链接 tab and the
+    /// server forms gate themselves in share_dialog_ui —
+    /// the contacts preload below serves the item
+    /// subject's server forms only.
+    pub(super) fn open_share_dialog_subject(
+        &mut self,
+        subject: ShareSubject,
+        item_id: String,
+        title: String,
+        meta: String,
+    ) {
+        let server_ready = self.org_online() && !self.anon_active();
+        let item_subject = matches!(subject, ShareSubject::Item(_));
+        let mut state = ShareDialogState {
+            item_id,
+            subject,
+            title,
+            meta,
+            mode: if server_ready && item_subject {
                 ShareMode::Person
             } else {
                 ShareMode::Link
@@ -160,11 +221,11 @@ impl App {
             note: String::new(),
             search: String::new(),
             contacts: Vec::new(),
-            reload_contacts: server_ready,
+            reload_contacts: server_ready && item_subject,
             link: String::new(),
             link_error: String::new(),
         };
-        if server_ready {
+        if server_ready && item_subject {
             if let Ok(response) = self.call("GET", "/v1/org/contacts", None) {
                 state.contacts = response["users"].as_array().cloned().unwrap_or_default();
                 state.target = state
@@ -191,7 +252,11 @@ impl App {
             ctx,
             super::modal_kit::ModalSpec::new(
                 egui::Id::unique("share-deck"),
-                tr("分享这套演示稿"),
+                if matches!(state.subject, ShareSubject::Item(_)) {
+                    tr("分享这套演示稿")
+                } else {
+                    tr("分享")
+                },
                 ChromeIcon::Share,
             )
             .subtitle(&subtitle)
@@ -229,6 +294,17 @@ impl App {
                 want_link_gen = state.mode == ShareMode::Link
                     && state.link.is_empty()
                     && state.link_error.is_empty();
+                if !matches!(state.subject, ShareSubject::Item(_))
+                    && state.mode != ShareMode::Link
+                {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "这份内容不在演示厅中，个人 / 部门 / 群组分享暂不支持，请使用链接分享。",
+                        ))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                }
                 ui.add_space(14.0);
                 match state.mode {
                     ShareMode::Person => {
@@ -463,7 +539,12 @@ impl App {
                 let can_send = if state.mode == ShareMode::Link {
                     !state.link.is_empty()
                 } else {
-                    !state.target.is_empty()
+                    // The server forms share a showroom item
+                    // by reference; a locally resolved
+                    // subject has no server referent and can
+                    // only ride the link form (user ruling
+                    // 2026-11-30).
+                    matches!(state.subject, ShareSubject::Item(_)) && !state.target.is_empty()
                 };
                 submit = super::modal_kit::footer(
                     ui,
@@ -528,6 +609,11 @@ impl App {
             // (2026-11-24) the dialog opens without gates so
             // the link form stays login-free, and the server
             // forms enforce both gates here instead.
+            if !matches!(state.subject, ShareSubject::Item(_)) {
+                self.msg = "这份内容只能通过链接分享".into();
+                self.share_dialog = Some(state);
+                return;
+            }
             if !self.require_org_online("分享给…") {
                 self.share_dialog = Some(state);
                 return;
@@ -575,7 +661,17 @@ impl App {
     /// gate — with the deck in the local library the whole
     /// form works offline.
     fn generate_share_link(&mut self, state: &mut ShareDialogState) {
-        match self.share_link_bytes(&state.item_id) {
+        let acquired = match &state.subject {
+            ShareSubject::Item(_) => self.share_link_bytes(&state.item_id),
+            ShareSubject::Pages { pages, .. } => self.share_pages_bytes(pages),
+            ShareSubject::Index {
+                index_id, branch, ..
+            } => self.share_index_bytes(index_id, branch),
+            ShareSubject::Version {
+                version, only_page, ..
+            } => self.share_version_bytes(version, *only_page),
+        };
+        match acquired {
             Ok(bytes) => {
                 let dir = cache_dir().join("share");
                 let path = dir.join(format!("{}.pptx", sanitize_file_stem(&state.title)));
@@ -622,6 +718,104 @@ impl App {
             .and_then(|x| x.as_str())
             .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
         b64d(data)
+    }
+
+    /// The PPTX bytes behind the link form for a temporary
+    /// page sequence (user ruling 2026-11-30): every page
+    /// is split out of its version's deck — acquired
+    /// exactly the way load_unit_version_deck acquires it
+    /// (the local assembly when the version is in this
+    /// library, the REST fragment otherwise) — and the
+    /// singles are assembled in sequence order with their
+    /// speaker notes written back. Nothing is registered
+    /// or persisted: the sequence exists only in this
+    /// dialog's artifact.
+    fn share_pages_bytes(&mut self, pages: &[ShowroomPage]) -> Result<Vec<u8>, String> {
+        if pages.is_empty() {
+            return Err("没有可分享的页面".into());
+        }
+        let mut decks: std::collections::HashMap<String, qimu_core::pptx::Package> =
+            std::collections::HashMap::new();
+        let mut singles = Vec::with_capacity(pages.len());
+        for page in pages {
+            if !decks.contains_key(&page.version_id) {
+                let version = json!({ "id": page.version_id });
+                let (bytes, _) = self.load_unit_version_deck(&version)?;
+                let pkg = qimu_core::pptx::Package::load(&bytes)
+                    .map_err(|e| format!("无法读取内容块版本：{e}"))?;
+                decks.insert(page.version_id.clone(), pkg);
+            }
+            let full = decks.get(&page.version_id).expect("version deck loaded");
+            let single = qimu_core::pptx::split_one(full, page.slot)
+                .map_err(|e| format!("无法提取第 {} 页：{e}", page.slot + 1))?;
+            singles.push(single);
+        }
+        let mut assembled = qimu_core::assemble::assemble(&singles)?;
+        for (slot, page) in pages.iter().enumerate() {
+            if !page.note.is_empty() {
+                qimu_core::pptx::set_notes_text(&mut assembled, slot, &page.note);
+            }
+        }
+        assembled.to_bytes().map_err(|e| format!("{e}"))
+    }
+
+    /// The PPTX bytes behind the link form for a whole
+    /// index subject: present_index_id_views' acquisition
+    /// without opening a view — the local library
+    /// assembles in-process, an organization-side index
+    /// takes the REST export (notes included, kind
+    /// "personal", the export the views open).
+    fn share_index_bytes(&mut self, index_id: &str, branch: &str) -> Result<Vec<u8>, String> {
+        let local_outcome = self
+            .local
+            .as_ref()
+            .and_then(|l| l.assemble_index_deck(index_id, branch));
+        match local_outcome {
+            Some(Ok((bytes, _))) => Ok(bytes),
+            Some(Err(e)) => Err(e),
+            None => {
+                let resp = self
+                    .call_work(
+                        "POST",
+                        &format!("/v1/indexes/{index_id}/export"),
+                        Some(json!({
+                            "branch": branch,
+                            "kind": "personal",
+                            "include_notes": true,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let data = resp
+                    .get("data_base64")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| "导出响应缺少稿件数据".to_string())?;
+                b64d(data).map_err(|_| "导出数据损坏".to_string())
+            }
+        }
+    }
+
+    /// The PPTX bytes behind the link form for a
+    /// content-block version subject: the version's whole
+    /// deck via load_unit_version_deck, or the one
+    /// selected page split out of it —
+    /// present_unit_version_impl's acquisition, minus
+    /// the views.
+    fn share_version_bytes(
+        &mut self,
+        version: &Value,
+        only_page: Option<usize>,
+    ) -> Result<Vec<u8>, String> {
+        let (bytes, _) = self.load_unit_version_deck(version)?;
+        match only_page {
+            None => Ok(bytes),
+            Some(page) => {
+                let pkg = qimu_core::pptx::Package::load(&bytes)
+                    .map_err(|e| format!("无法读取单页：{e}"))?;
+                let single = qimu_core::pptx::split_one(&pkg, page)
+                    .map_err(|e| format!("无法提取第 {} 页：{e}", page + 1))?;
+                single.to_bytes().map_err(|e| format!("{e}"))
+            }
+        }
     }
 
     pub(super) fn open_pull_dialog(&mut self, item: &Value, share_id: Option<String>) {

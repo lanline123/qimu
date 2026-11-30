@@ -251,6 +251,33 @@ pub(super) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, b
     ))
 }
 
+/// The #101 share resolution (user ruling 2026-11-30):
+/// a selected page shares that page of the wall's SHOWN
+/// version — the selected rendition's working head, the
+/// version st.selected_page indexes (unit_101_body's
+/// shown version; a version-card pick clears the page
+/// selection, so the two never disagree) — and with no
+/// page selected the share takes the bar version whole:
+/// resolve_unit_bar_version's pick (a selected history
+/// card when one is picked, else the working head),
+/// with its non-latest flag for the caller's title.
+pub(super) fn resolve_unit_share(st: &UnitState) -> Option<(Value, Option<usize>, bool)> {
+    if let Some(slot) = st.selected_page {
+        let rows = rendition_rows(&st.detail);
+        let row = st
+            .selected_rendition
+            .as_ref()
+            .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
+            .or_else(|| rows.first())?;
+        let shown = row.working.clone().or_else(|| row.latest.clone())?;
+        if slot < i(&shown, "page_count").max(0) as usize {
+            return Some((shown, Some(slot), false));
+        }
+    }
+    let (t, non_latest) = resolve_unit_bar_version(st)?;
+    Some((t.version, None, non_latest))
+}
+
 /// Resolve the selected history version (or live working draft) as a
 /// delete target for the bottom-bar trash button.
 pub(super) fn selected_version_delete_target(st: &UnitState) -> Option<(String, String)> {
@@ -3985,11 +4012,17 @@ impl App {
                 } else {
                     inner
                 };
-                ui.painter().image(
+                // The stage is a radius-6 panel (the rounded
+                // ground above, the Inside stroke below); the
+                // slide texture must wear the panel's inner arc
+                // (5) or its square corners poke past the
+                // panel's rounded corners (user report
+                // 2026-11-30).
+                paint_tex_rounded(
+                    ui.painter(),
                     tex.id(),
                     draw_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
+                    egui::CornerRadius::same(5),
                 );
                 ui.painter().rect_stroke(
                     rect,
@@ -4320,6 +4353,12 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.vertical(|ui| {
                                             ui.set_width((left_width - 28.0).max(120.0));
+                                            ui.label(
+                                                egui::RichText::new("这一页的备注（讲稿）")
+                                                    .size(13.5)
+                                                    .strong(),
+                                            );
+                                            ui.add_space(4.0);
                                             let note = page_note(&light.version, light.slot);
                                             // #406 note inline edit (user
                                             // ruling 2026-11-30): when the

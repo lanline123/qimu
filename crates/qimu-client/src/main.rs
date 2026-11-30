@@ -27,7 +27,7 @@ mod local_store;
 mod modal_kit;
 use prototype_dialogs::{PullDialogState, PushDialogState, ShareDialogState};
 
-use chrome_icons::{ChromeIcon, ChromeIcons};
+use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use content_detail::{
     binding_targets, BindPanelState, DetailAct, LightState, PageBindingPick,
     PageBindingRequest,
@@ -437,6 +437,32 @@ fn card_frame() -> egui::Frame {
 /// named variant for its call site.
 fn card_frame_square() -> egui::Frame {
     card_frame().corner_radius(egui::CornerRadius::same(6))
+}
+
+/// Page title bar (standard part, user ruling 2026-11-30): the
+/// framed header row that tops a page — extracted from #7c's
+/// backbar so every page head shares ONE recipe: PANEL_BG
+/// fill, 1.0 FIELD_BORDER stroke, radius 8, inner margins
+/// 12 sides / 8 top-bottom. The content is forced to the
+/// frame's full inner width, so the bar always spans the
+/// body edge to edge — its left and right edges ride on the
+/// content box's edges even when the caller's row anchors
+/// only the left side; a caller whose row already anchors
+/// the right (the #7c backbar's right-to-left tab cluster)
+/// is unaffected. Callers add their own row inside.
+fn page_title_bar<R>(
+    ui: &mut egui::Ui,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(palette_color(PANEL_BG))
+        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        })
 }
 
 /// Small tinted pill for statuses (version policy, excerpt, version no).
@@ -3925,6 +3951,65 @@ fn showroom_pages(deck: &Value) -> Vec<ShowroomPage> {
         }));
     }
     pages
+}
+
+/// The flattened page sequence of SELECTED resolved
+/// entries of an index detail payload (the #7c share
+/// resolution, user ruling 2026-11-30): showroom_pages'
+/// per-entry flattening — excerpt slots applied — over
+/// only the given entry positions, in the order given
+/// (callers pass entry_targets(), already ascending).
+fn detail_entry_pages(detail: &Value, positions: &[usize]) -> Vec<ShowroomPage> {
+    let mut pages = Vec::new();
+    let Some(entries) = detail["resolved_entries"].as_array() else {
+        return pages;
+    };
+    for &pos in positions {
+        let Some(entry) = entries.get(pos) else {
+            continue;
+        };
+        let version = &entry["resolved"];
+        let version_id = s(version, "id");
+        if version_id.is_empty() {
+            continue;
+        }
+        let total = i(version, "page_count").max(0) as usize;
+        let slots = match entry["entry"]["excerpt_slots"].as_array() {
+            Some(slots) => excerpt_positions_json(version, slots),
+            None => (0..total).collect(),
+        };
+        pages.extend(slots.into_iter().map(|slot| ShowroomPage {
+            version_id: version_id.clone(),
+            slot,
+            note: version["scripts"]
+                .get(slot)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }));
+    }
+    pages
+}
+
+/// One version's full page sequence as ShowroomPages
+/// (the content wall's share resolution, user ruling
+/// 2026-11-30): every slot in order, the version's own
+/// scripts riding as the pages' notes — the same
+/// flattening showroom_pages applies per resolved entry.
+fn version_pages(version: &Value) -> Vec<ShowroomPage> {
+    let version_id = s(version, "id");
+    let total = i(version, "page_count").max(0) as usize;
+    (0..total)
+        .map(|slot| ShowroomPage {
+            version_id: version_id.clone(),
+            slot,
+            note: version["scripts"]
+                .get(slot)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        })
+        .collect()
 }
 
 /// Page titles in the same flattened order showroom_pages
@@ -11285,6 +11370,59 @@ fn std_card_meta(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     add(ui);
 }
 
+/// The one rounded-texture painter (user report 2026-11-30:
+/// on most cards the slide image's square corners sat on top of
+/// the card's rounded corners, eating the top-left / top-right
+/// arcs). `Painter::image` can only paint a square-cornered
+/// quad, so a texture laid flush inside a rounded card always
+/// pokes its corners over the frame drawn beneath it; egui's
+/// own image widget solves this with a textured RectShape
+/// (paint_texture_at), and this helper is that same shape,
+/// shared by every flush cover / tile painter in the client —
+/// no site hand-rolls its own mesh.
+fn paint_tex_rounded(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: egui::Rect,
+    corner_radius: egui::CornerRadius,
+) {
+    painter.add(
+        egui::epaint::RectShape::filled(rect, corner_radius, egui::Color32::WHITE)
+            .with_texture(
+                tex,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            ),
+    );
+}
+
+/// Corner radii of an image laid flush against the top of a
+/// radius-6 card: the card's inner arc is 6 - 1.5 (the constant
+/// stroke width) = 4.5, and CornerRadius stores u8, so the
+/// value is 5 — at the 1.5 inset below its arc stays inside the
+/// stroke's inner edge everywhere (a 4 would poke ~0.15px into
+/// the stroke band at the diagonals). The bottom corners stay
+/// square: the cover's bottom edge is interior, it meets the
+/// card body, not the frame.
+const COVER_TOP_RADIUS: egui::CornerRadius = egui::CornerRadius {
+    nw: 5,
+    ne: 5,
+    sw: 0,
+    se: 0,
+};
+
+/// The rect a flush-top image is painted into: the allocated
+/// cover rect pulled in by the card's 1.5 stroke on the three
+/// sides that touch the frame, so the image never paints over
+/// the border line in any state (normal / selected / rejected —
+/// the stroke only ever changes colour, never width). The
+/// bottom side is not inset: no frame line runs there.
+fn cover_top_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 1.5, rect.min.y + 1.5),
+        egui::pos2(rect.max.x - 1.5, rect.max.y),
+    )
+}
+
 /// SlideCover (A2): a slide's face — the real page thumbnail when
 /// one is available, otherwise the prototype's drawn slide (colour
 /// block + eyebrow + title + foot row), at card scale.
@@ -14540,7 +14678,7 @@ impl App {
         width: f32,
         current: bool,
     ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, None)
+        self.thumb_response_impl(ui, version_id, page, width, current, false, None)
     }
 
     /// thumb_response with the slide-art placeholder (visual
@@ -14551,7 +14689,11 @@ impl App {
     /// for card covers). #101's wall / history / kid-cover
     /// call sites pass the page's kicker and title; every
     /// other caller keeps the plain fill through
-    /// thumb_response.
+    /// thumb_response. Every art call site sits flush at the
+    /// top of a radius-6 / 1.5-stroke frame (the #101 thumb
+    /// frames, the #406 binding-picker cards), so the art
+    /// variant always paints its image and ground on the
+    /// frame's inner arc (flush_top).
     fn thumb_response_art(
         &mut self,
         ui: &mut egui::Ui,
@@ -14568,6 +14710,7 @@ impl App {
             page,
             width,
             current,
+            true,
             Some((eyebrow, title)),
         )
     }
@@ -14579,24 +14722,50 @@ impl App {
         page: usize,
         width: f32,
         current: bool,
+        flush_top: bool,
         art: Option<(&str, &str)>,
     ) -> egui::Response {
         let h = width * 9.0 / 16.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
         if let Some(tex) = self.thumb(version_id, page) {
-            ui.painter().image(
-                tex.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
+            if flush_top {
+                // Flush at the top of a radius-6 / 1.5-stroke
+                // frame: the square Painter::image quad covered
+                // the frame's rounded top corners (user report
+                // 2026-11-30) — paint the texture on the frame's
+                // inner arc instead, clear of its stroke.
+                paint_tex_rounded(
+                    ui.painter(),
+                    tex.id(),
+                    cover_top_rect(rect),
+                    COVER_TOP_RADIUS,
+                );
+            } else {
+                ui.painter().image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
         } else if let Some((eyebrow, title)) = art {
             // Slide-art placeholder, painted in slide_cover's
             // language (same ground, same 8px inset, eyebrow
             // over title) so a wall of not-yet-rendered pages
             // reads as art, not as flat gray blocks.
             let painter = ui.painter();
-            painter.rect_filled(rect, 0.0, palette_color(HOVER_BG));
+            if flush_top {
+                // Same inner-arc ground as the rendered texture,
+                // so the placeholder and the thumbnail that
+                // replaces it wear one corner geometry.
+                painter.rect_filled(
+                    cover_top_rect(rect),
+                    COVER_TOP_RADIUS,
+                    palette_color(HOVER_BG),
+                );
+            } else {
+                painter.rect_filled(rect, 0.0, palette_color(HOVER_BG));
+            }
             let inner = rect.shrink(8.0);
             let text_painter = painter.with_clip_rect(inner);
             let mut title_y = inner.min.y;
@@ -14640,13 +14809,28 @@ impl App {
                     );
                 }
             }
+        } else if flush_top {
+            ui.painter().rect_filled(
+                cover_top_rect(rect),
+                COVER_TOP_RADIUS,
+                palette_color(HOVER_BG),
+            );
         } else {
             ui.painter().rect_filled(rect, 0.0, palette_color(HOVER_BG));
         }
+        // The current / hover outlines hug the painted image:
+        // on a flush tile that is the inset, top-rounded rect,
+        // not the square allocation, or the outline would cross
+        // the rounded corners it is meant to trace.
+        let (outline_rect, outline_radius) = if flush_top {
+            (cover_top_rect(rect), COVER_TOP_RADIUS)
+        } else {
+            (rect, egui::CornerRadius::ZERO)
+        };
         if current {
             ui.painter().rect_stroke(
-                rect,
-                0.0,
+                outline_rect,
+                outline_radius,
                 egui::Stroke::new(1.5, ACCENT),
                 egui::StrokeKind::Middle,
             );
@@ -14655,8 +14839,8 @@ impl App {
             // not the text gray — a #9E9E9E stroke reads as a bright
             // white line against the dark panels.
             ui.painter().rect_stroke(
-                rect,
-                0.0,
+                outline_rect,
+                outline_radius,
                 egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
                 egui::StrokeKind::Middle,
             );
@@ -16627,10 +16811,12 @@ impl App {
 
     /// Toolbar slot: a 28×26 craft-ui IconButton carrying an
     /// IconPark glyph at 15px — the prototype's .tool geometry
-    /// (28×26, 6px radius, muted glyph at rest, --panel3 hover;
-    /// the accent-filled selected state matches .ticon.on /
-    /// .pagetabs.on). The label doubles as tooltip and
-    /// accessibility name.
+    /// (28×26, 6px radius). Its colours are the fixed bars'
+    /// shared three-state set (`bar_button_style`, ruling
+    /// 2026-11-30): grey when it cannot be clicked, an accent
+    /// outline at rest, accent-filled with a white glyph while
+    /// active (.ticon.on / .pagetabs.on). The label doubles as
+    /// tooltip and accessibility name.
     fn tool_slot(
         &mut self,
         ui: &mut egui::Ui,
@@ -16652,28 +16838,11 @@ impl App {
         icon: ChromeIcon,
         height: f32,
     ) -> egui::Response {
-        let visuals = |fill: egui::Color32, icon: egui::Color32| craft_ui::buttons::ButtonVisuals {
-            fill,
-            stroke: egui::Stroke::NONE,
-            icon,
-        };
-        let icon_tint = if enabled {
-            palette_color(ICON_TINT)
-        } else {
-            palette_color(TEXT_WEAK).gamma_multiply(0.5)
-        };
-        let style = craft_ui::buttons::IconButtonStyle {
-            normal: visuals(egui::Color32::TRANSPARENT, icon_tint),
-            hovered: visuals(palette_color(ICON_HOVER), icon_tint),
-            pressed: None,
-            selected: visuals(ACCENT, egui::Color32::WHITE),
-            corner_radius: egui::CornerRadius::same(6),
-            focus_stroke: egui::Stroke::new(1.0, ACCENT),
-        };
+        let style = bar_button_style(enabled, None);
         let resp = ui
             .add_enabled_ui(enabled, |ui| {
                 craft_ui::buttons::IconButton::new(label, egui::vec2(28.0, height), &style)
-                    .selected(active)
+                    .selected(enabled && active)
                     .show(ui, |ui, rect, icon_tint| {
                         ChromeIcons.paint(ui, icon, rect.center(), 15.0, icon_tint);
                     })
@@ -20181,6 +20350,51 @@ impl App {
         }
     }
 
+    /// The unified card's flush cover slot (user report
+    /// 2026-11-30: the cover image's square corners covered the
+    /// card's rounded top corners). The cover tops a radius-6 /
+    /// 1.5-stroke card with no margin, so the image — and the
+    /// placeholder ground shown before it renders — is painted
+    /// through the shared rounded painter, inset clear of the
+    /// stroke on the three frame sides (`cover_top_rect` +
+    /// `COVER_TOP_RADIUS`). A ready thumbnail paints the rounded
+    /// texture; an unrendered cover keeps thumb_ui's centred
+    /// page label on the same rounded ground; an empty cover is
+    /// the plain rounded ground (slide_cover's empty art). This
+    /// slot is the only flush use of the two older painters:
+    /// slide_cover's remaining call sites are the inset 84px
+    /// faces in the trash / review rows, thumb_ui's are
+    /// standalone previews — neither touches a card's corners.
+    fn wall_cover(&mut self, ui: &mut egui::Ui, cover: &str, width: f32) {
+        let h = width * 9.0 / 16.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+        let inner = cover_top_rect(rect);
+        let painter = ui.painter();
+        if !cover.is_empty() {
+            if let Some(tex) = self.thumb(cover, 0) {
+                paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
+                return;
+            }
+        }
+        painter.rect_filled(inner, COVER_TOP_RADIUS, palette_color(HOVER_BG));
+        if !cover.is_empty() {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let g = painter.layout_no_wrap(
+                format!("第 {} 页", 1),
+                font,
+                palette_color(TEXT_WEAK),
+            );
+            painter.galley(
+                egui::pos2(
+                    inner.center().x - g.size().x / 2.0,
+                    inner.center().y - g.size().y / 2.0,
+                ),
+                g,
+                palette_color(TEXT_WEAK),
+            );
+        }
+    }
+
     fn wall_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -20193,11 +20407,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             let cover_rect = ui
                 .allocate_ui(egui::vec2(card.width, card.width * 9.0 / 16.0), |ui| {
-                    if card.cover.is_empty() {
-                        slide_cover(ui, None, "", "", "", card.width);
-                    } else {
-                        self.thumb_ui(ui, card.cover, 0, card.width);
-                    }
+                    self.wall_cover(ui, card.cover, card.width);
                 })
                 .response
                 .rect;
@@ -27059,6 +27269,53 @@ impl App {
 
     /// Index overview: folder-grouped standard cards + inline per-folder
     /// history toggle + separated bottom `我的未公开` sink (spec §§5.5-5.6).
+    /// The overview's standard title bar (user ruling
+    /// 2026-11-30): the same page_title_bar part that tops
+    /// #7c, carrying 「索引总览」, the current folder scope
+    /// and the in-scope count. It sits OUTSIDE the overview's
+    /// scroll area, so its edges ride on the content box's
+    /// edges — the line the card grid below aligns to.
+    fn index_overview_title_bar(
+        &self,
+        ui: &mut egui::Ui,
+        filter: &Option<String>,
+        count: usize,
+    ) {
+        let scope = match filter {
+            None => tr("全部").to_string(),
+            Some(f) if f.is_empty() => tr("未分类").to_string(),
+            Some(f) => self
+                .folders
+                .iter()
+                .find(|x| s(x, "id") == f.as_str())
+                .map(|x| s(x, "name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| tr("未分类").to_string()),
+        };
+        page_title_bar(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr("索引总览"))
+                        .strong()
+                        .size(17.0)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(scope)
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.label(
+                    egui::RichText::new(format!("· {} 份", count))
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            });
+        });
+        ui.add_space(10.0);
+    }
+
     fn index_overview(
         &mut self,
         ui: &mut egui::Ui,
@@ -27093,6 +27350,7 @@ impl App {
                 ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
                 return None;
             }
+            self.index_overview_title_bar(ui, &filter, items.len());
             self.index_overview_relationships(ui, ov, &items, action);
             return None;
         }
@@ -27122,13 +27380,20 @@ impl App {
         }
         let active_only = self.index.overview_controls.is_active_only();
         let mut open = None;
+        self.index_overview_title_bar(ui, &filter, scoped_items.len());
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
             let per_row = ((avail + 12.0) / 248.0).floor().max(1.0);
             let per_row_n = (per_row as usize).max(1);
-            let outer_width = ((avail + 12.0) / per_row - 12.0).floor().max(3.0);
-            let card_w = outer_width - 2.0;
+            // A painted wall card is its content width plus
+            // the flush frame's 2×1.5 stroke ring (egui
+            // Frame::widget_rect), so the content width backs
+            // the ring out in full: per_row painted cards plus
+            // the 12px gaps between them then total avail, and
+            // the grid's right edge lands on the title bar's
+            // right edge (user ruling 2026-11-30).
+            let card_w = ((avail + 12.0) / per_row - 15.0).floor().max(3.0);
             let cover_h = card_w * 9.0 / 16.0;
             let card_h = cover_h + CARD_BODY_H;
             for (idx_sec, sec) in sections.into_iter().enumerate() {
@@ -27217,11 +27482,26 @@ impl App {
                             );
                         });
                         ui.add_space(6.0);
+                        // This frame's content width is narrower
+                        // than the scroll area's by the frame's
+                        // own footprint (12+12 margins + 2×1.0
+                        // stroke ring — ui.available_width()
+                        // here already reflects it): size its
+                        // grid from THIS width, with the same
+                        // ring back-out as the outer grid, so the
+                        // frame's painted right edge lands on
+                        // the title bar's line too.
+                        let inner_avail = ui.available_width();
+                        let inner_card_w =
+                            ((inner_avail + 12.0) / per_row - 15.0)
+                                .floor()
+                                .max(3.0);
+                        let inner_card_h = inner_card_w * 9.0 / 16.0 + CARD_BODY_H;
                         for row in unpub.chunks(per_row_n) {
                             ui.horizontal_top(|ui| {
                                 for x in row {
                                     if let Some(hit) = self.render_index_overview_card(
-                                        ui, ov, x, card_w, card_h, &my_name,
+                                        ui, ov, x, inner_card_w, inner_card_h, &my_name,
                                     ) {
                                         open = Some(hit);
                                     }
@@ -27419,12 +27699,7 @@ impl App {
         // 对应原型 HTML line 1729–1733，backbar 里不放分支/发布控件，这些在全局工具栏
         let mut edit_commit = false;
         let mut edit_cancel = false;
-        egui::Frame::new()
-            .fill(palette_color(PANEL_BG))
-            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-            .corner_radius(8)
-            .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
-            .show(ui, |ui| {
+        page_title_bar(ui, |ui| {
                 ui.horizontal(|ui| {
                     // 索引名称 + 备注（双击就地编辑，用户口径
                     // 2026-11-27，与页面文件夹流的 flow_edit 同
@@ -27596,8 +27871,19 @@ impl App {
         let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut insert_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut content_rects: Vec<egui::Rect> = Vec::new();
+        // The entry cards' right edge rides on the same line
+        // as the title bar's (user ruling 2026-11-30): the bar
+        // is laid out against THIS ui's width, so the card
+        // width derives from that same width — not from the
+        // scroll area's interior — and the formula subtracts
+        // the card frame's whole horizontal footprint (24 of
+        // inner margins + the 2×1.5 stroke ring egui's Frame
+        // paints around the content rect), so the PAINTED
+        // card, not just its content, lands exactly on the
+        // content box's right edge.
+        let body_w = ui.available_width();
         egui::ScrollArea::vertical().id_salt(&st.index_id).show(ui, |ui| {
-            let card_inner_width = (ui.available_width() - 24.0).max(0.0);
+            let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
             let column_gap = 16.0;
             let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);
             // 用户 2026-11-30 真机反馈：卡内内容改占满内宽（原先钉死在

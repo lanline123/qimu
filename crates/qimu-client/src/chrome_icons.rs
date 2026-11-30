@@ -228,6 +228,63 @@ impl ChromeIcon {
     }
 }
 
+/// Three-state colours of the two fixed bars' icon buttons
+/// (user ruling 2026-11-30): a button that cannot be clicked
+/// is grey, a clickable one is an accent outline (accent
+/// glyph, accent 1px border, no fill), and a triggered one is
+/// accent-filled with a white glyph. The deck bar
+/// (`ChromeIcons::tool`) and the tool row
+/// (`App::tool_slot_sized`) both build their IconButtonStyle
+/// here so the two bars can never drift apart again. Hover is
+/// a wash of SEL_BG — the prototype's --accent-soft — under
+/// the resting outline, never a fourth state. `icon_tint`
+/// keeps a caller's named glyph exception (the deck bar's
+/// back arrow, ruling 2026-11-26) for the enabled states;
+/// the disabled form ignores it (grey is grey) and the
+/// selected form's glyph is always white.
+pub(super) fn bar_button_style(
+    enabled: bool,
+    icon_tint: Option<egui::Color32>,
+) -> craft_ui::buttons::IconButtonStyle {
+    use craft_ui::buttons::{ButtonVisuals, IconButtonStyle};
+    // The client's standing disabled grey: the tool-slot /
+    // placeholder glyph colour (TEXT_WEAK at half strength),
+    // with the bars' neutral border grey.
+    let disabled = ButtonVisuals {
+        fill: egui::Color32::TRANSPARENT,
+        stroke: egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
+        icon: palette_color(TEXT_WEAK).gamma_multiply(0.5),
+    };
+    let rest = ButtonVisuals {
+        fill: egui::Color32::TRANSPARENT,
+        stroke: egui::Stroke::new(1.0, ACCENT),
+        icon: icon_tint.unwrap_or(ACCENT),
+    };
+    let (normal, hovered) = if enabled {
+        (
+            rest,
+            ButtonVisuals {
+                fill: palette_color(SEL_BG),
+                ..rest
+            },
+        )
+    } else {
+        (disabled, disabled)
+    };
+    IconButtonStyle {
+        normal,
+        hovered,
+        pressed: None,
+        selected: ButtonVisuals {
+            fill: ACCENT,
+            stroke: egui::Stroke::NONE,
+            icon: egui::Color32::WHITE,
+        },
+        corner_radius: egui::CornerRadius::same(6),
+        focus_stroke: egui::Stroke::new(1.0, ACCENT),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ChromeIcons;
 
@@ -262,9 +319,12 @@ impl ChromeIcons {
     /// the deckbar's sdClose back button (user ruling
     /// 2026-11-26: the back glyph was redrawn and its colour is
     /// the theme colour, a named single-button exception like
-    /// the selected folder's accent dye). Every other tool
-    /// button keeps the standard icon tint; the button's fill,
-    /// stroke and state behaviour are `tool`'s, unchanged.
+    /// the selected folder's accent dye). Since the three-state
+    /// unification (ruling 2026-11-30, `bar_button_style`) the
+    /// standard enabled glyph IS the accent, so the override
+    /// now coincides with the plain `tool` form; the entry
+    /// point stays so the back button keeps its named seat,
+    /// and its disabled form greys like every other slot.
     pub(super) fn tool_accent(
         self,
         ui: &mut egui::Ui,
@@ -287,27 +347,8 @@ impl ChromeIcons {
         editor: bool,
         icon_tint: Option<egui::Color32>,
     ) -> egui::Response {
-        use craft_ui::buttons::{ButtonVisuals, IconButton, IconButtonStyle};
-        let normal = ButtonVisuals {
-            fill: palette_color(FIELD_BG),
-            stroke: egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
-            icon: icon_tint.unwrap_or_else(|| palette_color(ICON_TINT)),
-        };
-        let style = IconButtonStyle {
-            normal,
-            hovered: ButtonVisuals {
-                fill: palette_color(PRESSED_BG),
-                ..normal
-            },
-            pressed: None,
-            selected: ButtonVisuals {
-                fill: ACCENT,
-                stroke: egui::Stroke::NONE,
-                icon: egui::Color32::WHITE,
-            },
-            corner_radius: egui::CornerRadius::same(6),
-            focus_stroke: egui::Stroke::new(1.0, ACCENT),
-        };
+        use craft_ui::buttons::IconButton;
+        let style = bar_button_style(enabled, icon_tint);
         let label = tr(label);
         ui.add_enabled_ui(enabled, |ui| {
             let width = if editor { 30.0 } else { 28.0 };
