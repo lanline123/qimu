@@ -360,6 +360,19 @@ fn apply_modern_style(ctx: &egui::Context) {
         dormant_background_opacity: 0.0,
         dormant_handle_opacity: 0.5,
         active_handle_opacity: 0.8,
+        // No scroll fade (user ruling 2026-11-30): the fork's
+        // default fade veils scrolled content under a 20px band
+        // of the canvas' own color at the viewport edge, which
+        // reads as a same-color cover layer swallowing the
+        // content; the prototype has no such veil — content
+        // clips cleanly at the viewport edge instead. strength
+        // 0 disables it for every ScrollArea (the fork reads
+        // only this global spacing value; there is no
+        // per-area switch).
+        fade: egui::style::ScrollFadeStyle {
+            strength: 0.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
     style.spacing.indent = 10.0;
@@ -551,18 +564,13 @@ fn src_zone_chip(ui: &mut egui::Ui, item: &Value) {
     }
 }
 
-/// Type tag from the unified content model (user ruling
-/// 2026-11-25): a unit holding exactly one page IS a 单页; a
-/// unit holding more is a 内容块 (pages composed in order).
-/// Presentation only — storage and behavior treat both
-/// identically; the tag just makes the atom visible in the UI.
-fn unit_kind_tag(page_count: i64) -> Option<&'static str> {
-    match page_count {
-        1 => Some("单页"),
-        n if n > 1 => Some("内容块"),
-        _ => None,
-    }
-}
+/// Card tag rows (user ruling 2026-11-30, withdrawing the
+/// 2026-11-25 unit_kind_tag presentation rule): #6 cards and
+/// the insert-order overlay show the page count 「{n} 页」 as
+/// the only page-count expression — no 单页/内容块 type tag,
+/// no folder name, no maintainer on the card (the folder name
+/// already heads the wall section; the maintainer field itself
+/// is unchanged and still drives the Mine-card check).
 
 /// Status chips: the prototype's semantic pairs (fg over its *-soft
 /// bg; gray = --muted on --panel2).
@@ -22533,29 +22541,57 @@ impl App {
         {
             self.card_press = None;
         }
-        body_frame().show(ui, |ui| {
+        // This page's mount narrows the shared frame's right
+        // margin to 12 (user ruling 2026-11-30): the other 10 of
+        // the page's 22px right line is the wall scroll area's
+        // right reserve (see the ScrollArea below), which parks
+        // the floating scroll bar inside the gap instead of over
+        // the last column. body_frame() itself — and every other
+        // page's 22 — is untouched.
+        body_frame()
+            .inner_margin(egui::Margin {
+                left: PAGE_PAD_L as i8,
+                right: 12,
+                top: 20,
+                bottom: 14,
+            })
+            .show(ui, |ui| {
             if self.pick.is_some() {
-                self.pick_bar(ui);
+                // The pick bar is frame content, not scroll
+                // content: hand the reserve back so the bar
+                // keeps the page's 22px right line unchanged.
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 10,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| self.pick_bar(ui));
             }
-            if self.pick.is_none() {
+            // The toolbar row renders ONLY when it has content —
+            // the home deep-jump's back link (user ruling
+            // 2026-11-30: an always-rendered but empty row still
+            // eats 19px of solid canvas above the wall and reads
+            // as part of the top cover layer; the showroom wall
+            // and the index overview already guard the row this
+            // way). No search box, no import actions and no
+            // import-group picker on the wall (user ruling
+            // 2026-11-24): the wall is the block grid only.
+            // Imports stay on the home / sidebar entries
+            // (act_import_ppt is wired there).
+            if self.pick.is_none() && self.deep_source == Some(Page::Home) {
                 ui.horizontal(|ui| {
-                    if self.deep_source == Some(Page::Home) {
-                        if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
-                            self.deep_source = None;
-                            self.page = Page::Home;
-                        }
+                    if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
+                        self.deep_source = None;
+                        self.page = Page::Home;
                     }
-                    // No search box, no import actions and no
-                    // import-group picker on the wall (user ruling
-                    // 2026-11-24): the wall is the block grid only.
-                    // Imports stay on the home / sidebar entries
-                    // (act_import_ppt is wired there).
                 });
             } // pick.is_none() toolbar block
-            // No spacer under the (usually empty) toolbar row
-            // (top-height unification, user ruling 2026-11-28):
-            // the first folder head follows the frame's 20pt
-            // top directly, the prototype's mod-band position.
+            // No spacer under the toolbar row (top-height
+            // unification, user ruling 2026-11-28): the first
+            // folder head follows the frame's 20pt top directly,
+            // the prototype's mod-band position.
             if let Some(hits) = w.search_hits.clone() {
                 ui.label(egui::RichText::new("搜索结果").strong());
                 if let Some(arr) = hits.get("hits").and_then(|h| h.as_array()) {
@@ -22583,6 +22619,24 @@ impl App {
             let mut wall_viewport = egui::Rect::NOTHING;
             egui::ScrollArea::vertical()
                 .id_salt("content-wall")
+                // Right reserve (user ruling 2026-11-30): the
+                // floating scroll bar allocates no layout width
+                // (ScrollStyle::floating_allocated_width is 0) and
+                // paints over the content's right edge — 4pt at
+                // rest, up to the 10pt bar_width over the bar
+                // area — so the last column's visible right gap
+                // grew past the page's 22 whenever the bar
+                // showed. This 10pt right content margin parks
+                // the bar in the gap: the grid's right edge now
+                // sits at 12 (frame, at this page's mount) + 10
+                // (this reserve) = 22 from the content column's
+                // right edge, bar or no bar.
+                .content_margin(egui::Margin {
+                    left: 0,
+                    right: 10,
+                    top: 0,
+                    bottom: 0,
+                })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                     // Card grid (prototype .grid): fluid columns, min
@@ -23971,9 +24025,6 @@ impl App {
                             palette_color(ACCENT_DEEP),
                             CHIP_BLUE_BG,
                         );
-                        if let Some(tag) = unit_kind_tag(i(&latest, "page_count")) {
-                            chip(ui, tag, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-                        }
                         ui.label(
                             egui::RichText::new(format!("{} 页", i(&latest, "page_count")))
                                 .small()
@@ -23986,19 +24037,6 @@ impl App {
                                 .color(palette_color(TEXT_WEAK)),
                         );
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {}",
-                                app.folder_name(
-                                    unit.get("folder_id").and_then(|x| x.as_str()).unwrap_or("")
-                                ),
-                                s(&unit, "maintainer")
-                            ))
-                            .small()
-                            .color(palette_color(TEXT_WEAK)),
-                        );
-                    });
                 });
                 if !unsplit && matches!(app.pick, Some(PickState::Insert { .. })) {
                     ui.add_space(8.0);
@@ -26067,9 +26105,6 @@ impl App {
                                         title
                                     };
                                     let maintainer = s(&unit, "maintainer");
-                                    let folder = self.folder_name(
-                                        unit.get("folder_id").and_then(|v| v.as_str()).unwrap_or(""),
-                                    );
                                     let latest = item
                                         .and_then(|item| item.get("renditions"))
                                         .and_then(|r| r.as_array())
@@ -26107,16 +26142,6 @@ impl App {
                                                         palette_color(ACCENT_DEEP),
                                                         CHIP_BLUE_BG,
                                                     );
-                                                    if let Some(tag) =
-                                                        unit_kind_tag(i(&latest, "page_count"))
-                                                    {
-                                                        chip(
-                                                            ui,
-                                                            tag,
-                                                            palette_color(CHIP_GRAY_FG),
-                                                            CHIP_GRAY_BG,
-                                                        );
-                                                    }
                                                     ui.label(
                                                         egui::RichText::new(format!(
                                                             "{} 页",
@@ -26134,13 +26159,6 @@ impl App {
                                                 }
                                             });
                                             ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{folder} · {maintainer}"
-                                                    ))
-                                                    .small()
-                                                    .color(palette_color(TEXT_WEAK)),
-                                                );
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
