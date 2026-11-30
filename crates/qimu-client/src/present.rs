@@ -1387,8 +1387,9 @@ impl App {
     /// The 讲稿视图 (prototype presentDlg): a full-page stream —
     /// one row per page, the rendered slide on the left and
     /// its note box on the right, at the layout the cleanup
-    /// ruling set (title-only header, the slide at 0.40 of
-    /// the row, the note box as tall as the slide). The note
+    /// ruling set (title-only header, the slide at the
+    /// prototype notes-row share 0.55 / 1.55 of the row, the
+    /// note box as tall as the slide). The note
     /// box carries the site-standard note discipline merged
     /// from #406 (notes convergence, user ruling 2026-11-30):
     /// a display state and an edit state, a double-click on
@@ -1428,7 +1429,12 @@ impl App {
             );
             return;
         }
-        ui.add_space(10.0);
+        // B segment (title -> first row) = 20, composed the
+        // #211 way (user ruling 2026-11-30): item_spacing 5 +
+        // this add_space(15), trailing item_spacing zeroed
+        // before the scroll area below.
+        ui.add_space(15.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
         let org_on = self.org_attached();
         // Row outcomes, collected during the render and
         // applied after the scroll area (the frame's standing
@@ -1496,13 +1502,22 @@ impl App {
                         let avail = ui.available_width();
                         let gap = 14.0;
                         let slide_w = if st.script_on {
-                            // Layout cleanup (user ruling
-                            // 2026-11-30): the row slide was
-                            // stage-sized (1.7 / 2.7 of the row);
-                            // as a thumbnail it now takes 0.40
-                            // of the row, and the note box
-                            // beside it matches its height.
-                            ((avail - gap) * 0.40).max(200.0)
+                            // Row thumbnail caliber (user
+                            // feedback 2026-11-30: the 0.40
+                            // share still rendered too tall):
+                            // the prototype's per-page notes
+                            // row (deck-notes-row) grids its
+                            // slide at .55fr against the note
+                            // box's 1fr — a 0.55 / 1.55 share
+                            // of the post-gap row, 16:9 — and
+                            // the note box beside it matches
+                            // its height. (The presentDlg
+                            // stream's 1.7fr big-slide is a
+                            // stage rendering, not a
+                            // thumbnail; its 1.7 / 2.7 share
+                            // was this row's stage-sized
+                            // pre-cleanup caliber.)
+                            ((avail - gap) * (0.55 / 1.55)).max(200.0)
                         } else {
                             avail
                         };

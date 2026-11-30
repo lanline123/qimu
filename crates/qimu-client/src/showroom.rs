@@ -2152,40 +2152,17 @@ impl App {
                 } else if in_library && btn_default(ui, "缓存").clicked() {
                     act = Some("cache");
                 }
-                // View-page switch （逐页缩略图 / 普通视图 /
-                // 讲稿） rides the title row (top-height
-                // unification, user ruling 2026-11-28): as its
-                // own row above the wall it pushed the first
-                // card ~37pt below the prototype's first-card
-                // line, and the prototype carries no such row
-                // in the detail body at all. The three labels
-                // are pages, not modes (user ruling 2026-11-30:
-                // a page number belongs to the view): this page
-                // is the thumbnails page (#211); choosing one
-                // of the others records page_request, and the
-                // dispatcher opens that page over this frame
-                // once the render is done. Same visibility
-                // conditions the old row had — wall states
-                // only, never over the page preview or the
-                // empty deck.
-                if !st.pages.is_empty() {
-                    if let Some(view) = segmented(
-                        ui,
-                        &["逐页缩略图", "普通视图", "讲稿"],
-                        0,
-                        SegStyle::Soft,
-                    ) {
-                        st.page_request = match view {
-                            1 => Some(DeckView::Normal),
-                            2 => Some(DeckView::Notes),
-                            _ => None,
-                        };
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("{} 页", st.pages.len()))
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                }
+                // No view-page switch or page count on this
+                // title row (user order 2026-11-30): the
+                // segmented control （逐页缩略图 / 普通视图 /
+                // 讲稿） and the N 页 label that rode the
+                // right end are removed — view switching is
+                // the bottom bar's five views alone, the same
+                // removal the #216 title row already took.
+                // This page stays the thumbnails page (#211);
+                // the dispatcher still opens #216 / #212 over
+                // this frame from the page_request the bottom
+                // bar records on it.
                 // No view/export icon cluster here (user order
                 // 2026-11-27, #211 prototype parity): the prototype
                 // detail body carries no action buttons — play /
@@ -2225,9 +2202,11 @@ impl App {
         // `st.pages` is never mutated.
         let pages = deck_display_pages(st);
         // No view-switch row above the wall (user ruling
-        // 2026-11-28): the view-page segctl and the page
-        // count ride the title row in showroom_deck — see
-        // there. (The 预览所选页 button and the drag hint
+        // 2026-11-28) and none on the title row either
+        // (user order 2026-11-30): the view-page segctl and
+        // the page count are gone from showroom_deck's
+        // title row too — switching is the bottom bar's
+        // alone. (The 预览所选页 button and the drag hint
         // label were already removed from this row on
         // 2026-11-27: the preview opens by double-clicking a
         // page card, and the prototype wall carries no hint
@@ -2238,14 +2217,17 @@ impl App {
         // (user ruling 2026-11-30): the title row and this
         // wall are both direct allocations of the body ui, so
         // the gap composes as item_spacing 5 + this
-        // add_space(10) + item_spacing 5 = 20. This is a
+        // add_space(15), with the trailing item_spacing
+        // zeroed below — the user restructured the same 20
+        // as 5 + 15 rather than 5 + 10 + 5. This is a
         // deliberate deviation from the prototype's 12 —
         // the user unified both segments around the #211
         // title at 20. (The space was originally added behind
         // a thumbnails-only guard while the notes mode still
         // lived in this body; with the notes list gone to
         // #212 the guard has nothing left to exclude.)
-        ui.add_space(10.0);
+        ui.add_space(15.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
             .id_salt(item["id"].as_str())
             .show(ui, |ui| {
@@ -2477,7 +2459,11 @@ impl App {
                     .color(palette_color(TEXT_MAIN)),
             );
         });
-        ui.add_space(10.0);
+        // B segment (title row -> body row) = 20, composed
+        // the #211 way (user ruling 2026-11-30): item_spacing
+        // 5 + this add_space(15), trailing item_spacing zeroed.
+        ui.add_space(15.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
         let sel = st.selected_page;
         let body_h = ui.available_height();
         let total_w = ui.available_width();
@@ -2681,7 +2667,11 @@ impl App {
                 };
                 let stage_w = ui.available_width();
                 let notes_max = (body_h - 200.0).max(72.0);
-                let notes_h = st.notes_h.clamp(72.0, notes_max);
+                // The floor is 0, not 72 (user ruling
+                // 2026-11-30, pull the line down to hide): a
+                // stored 0 is the hidden state and must stay
+                // hidden, not resurrect at 72.
+                let notes_h = st.notes_h.clamp(0.0, notes_max);
                 let img_h = (body_h - notes_h - 7.0).max(120.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(stage_w, img_h),
@@ -2714,7 +2704,30 @@ impl App {
                     egui::Stroke::new(1.0, palette_color(SEPARATOR)),
                 );
                 if nresp.dragged() {
-                    st.notes_h = (st.notes_h - nresp.drag_delta().y).clamp(72.0, notes_max);
+                    let was_hidden = st.notes_h == 0.0;
+                    st.notes_h =
+                        (st.notes_h - nresp.drag_delta().y).clamp(0.0, notes_max);
+                    if !was_hidden && st.notes_h == 0.0 && st.note_edit.is_some() {
+                        // The drag just hid the box under its
+                        // open editor: resolve the edit first,
+                        // by the focus-loss discipline — commit
+                        // in place; on failure the buffer stays
+                        // in state and reopens with the box.
+                        // Uncommitted text is never swallowed.
+                        self.commit_normal_note(st);
+                    }
+                }
+                if nresp.drag_stopped() && st.notes_h > 0.0 && st.notes_h < 36.0 {
+                    // Snap shut (same ruling): a pull that ends
+                    // under 36 folds the box away instead of
+                    // stranding a sliver of it. From 0 the drag
+                    // above accumulates from the stored value,
+                    // so pulling the strip up reopens the box
+                    // live — never a dead gesture.
+                    if st.note_edit.is_some() {
+                        self.commit_normal_note(st);
+                    }
+                    st.notes_h = 0.0;
                 }
                 if nresp.hovered() || nresp.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
@@ -2734,97 +2747,102 @@ impl App {
                 let mut commit = false;
                 let mut cancel = false;
                 let mut open_editor = false;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(stage_w, notes_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        let frame = egui::Frame::NONE
-                            .fill(palette_color(HOVER_BG))
-                            .corner_radius(12)
-                            .inner_margin(egui::Margin {
-                                left: 14,
-                                right: 14,
-                                top: 12,
-                                bottom: 12,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_min_width((stage_w - 28.0).max(120.0));
-                                ui.set_min_height((notes_h - 24.0).max(0.0));
-                                if editing {
-                                    let resp = ui.add(
-                                        egui::TextEdit::multiline(
-                                            st.note_edit
-                                                .as_mut()
-                                                .expect("note editor open"),
-                                        )
-                                        .desired_width((stage_w - 28.0).max(120.0))
-                                        .desired_rows(
-                                            (((notes_h - 32.0) / 18.0).floor() as usize)
-                                                .clamp(2, 12),
-                                        ),
-                                    );
-                                    if st.note_edit_focus {
-                                        resp.request_focus();
-                                        st.note_edit_focus = false;
+                // Hidden (notes_h == 0): the box is not drawn
+                // at all — only the divider strip above stays,
+                // as the handle that pulls it back open.
+                if notes_h > 0.0 {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(stage_w, notes_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            let frame = egui::Frame::NONE
+                                .fill(palette_color(HOVER_BG))
+                                .corner_radius(12)
+                                .inner_margin(egui::Margin {
+                                    left: 14,
+                                    right: 14,
+                                    top: 12,
+                                    bottom: 12,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width((stage_w - 28.0).max(120.0));
+                                    ui.set_min_height((notes_h - 24.0).max(0.0));
+                                    if editing {
+                                        let resp = ui.add(
+                                            egui::TextEdit::multiline(
+                                                st.note_edit
+                                                    .as_mut()
+                                                    .expect("note editor open"),
+                                            )
+                                            .desired_width((stage_w - 28.0).max(120.0))
+                                            .desired_rows(
+                                                (((notes_h - 32.0) / 18.0).floor() as usize)
+                                                    .clamp(2, 12),
+                                            ),
+                                        );
+                                        if st.note_edit_focus {
+                                            resp.request_focus();
+                                            st.note_edit_focus = false;
+                                        }
+                                        // Esc cancels the edit (the
+                                        // site-wide edit-surface
+                                        // rule, #406 / #212): the
+                                        // buffer drops, the focus
+                                        // surrender below must not
+                                        // turn into a save.
+                                        if resp.has_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                        {
+                                            cancel = true;
+                                            resp.surrender_focus();
+                                        }
+                                        if resp.lost_focus() && !cancel {
+                                            commit = true;
+                                        }
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(if note.is_empty() {
+                                                    "这一页暂无备注。"
+                                                } else {
+                                                    &note
+                                                })
+                                                .size(13.5)
+                                                .color(palette_color(TEXT_WEAK)),
+                                            )
+                                            .wrap(),
+                                        );
                                     }
-                                    // Esc cancels the edit (the
-                                    // site-wide edit-surface
-                                    // rule, #406 / #212): the
-                                    // buffer drops, the focus
-                                    // surrender below must not
-                                    // turn into a save.
-                                    if resp.has_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                    {
-                                        cancel = true;
-                                        resp.surrender_focus();
-                                    }
-                                    if resp.lost_focus() && !cancel {
-                                        commit = true;
-                                    }
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(if note.is_empty() {
-                                                "这一页暂无备注。"
-                                            } else {
-                                                &note
-                                            })
-                                            .size(13.5)
-                                            .color(palette_color(TEXT_WEAK)),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            });
-                        if !editing {
-                            // Whole-box hit layer (the #406
-                            // discipline): padding and blank
-                            // space are live too, not just the
-                            // text's layout rect.
-                            let box_resp = ui.interact(
-                                frame.response.rect,
-                                ui.scope_id().with(("note_box_216", &vid, slot)),
+                                });
+                            if !editing {
+                                // Whole-box hit layer (the #406
+                                // discipline): padding and blank
+                                // space are live too, not just the
+                                // text's layout rect.
+                                let box_resp = ui.interact(
+                                    frame.response.rect,
+                                    ui.scope_id().with(("note_box_216", &vid, slot)),
+                                    if editable {
+                                        egui::Sense::click()
+                                    } else {
+                                        egui::Sense::hover()
+                                    },
+                                );
                                 if editable {
-                                    egui::Sense::click()
+                                    if box_resp.double_clicked() {
+                                        open_editor = true;
+                                    }
+                                    let _ = box_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("双击编辑备注");
                                 } else {
-                                    egui::Sense::hover()
-                                },
-                            );
-                            if editable {
-                                if box_resp.double_clicked() {
-                                    open_editor = true;
+                                    let _ = box_resp
+                                        .on_hover_text("此版本讲稿数据不完整，备注只读。");
                                 }
-                                let _ = box_resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("双击编辑备注");
-                            } else {
-                                let _ = box_resp
-                                    .on_hover_text("此版本讲稿数据不完整，备注只读。");
                             }
-                        }
-                    },
-                );
+                        },
+                    );
+                }
                 if cancel {
                     st.note_edit = None;
                 } else if commit {
