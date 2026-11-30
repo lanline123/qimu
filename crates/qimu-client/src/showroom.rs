@@ -2678,10 +2678,19 @@ impl App {
                                 // The stage is a large view: the
                                 // full-resolution stage render
                                 // (stage_ui), not the thumbnail
-                                // cache.
-                                let width =
-                                    stage_w.min(img_h.max(240.0) * 16.0 / 9.0 * 0.8);
-                                self.stage_ui(ui, &vid, slot, width);
+                                // cache. The size is the shared
+                                // height-driven fit (stage_fit):
+                                // the page fills the stage
+                                // height; only a stage too
+                                // narrow for that falls back to
+                                // width-driven, and the leftover
+                                // height is split evenly above
+                                // and below the page.
+                                let size = stage_fit(stage_w, img_h, STAGE_ASPECT);
+                                if size.y < img_h {
+                                    ui.add_space((img_h - size.y) / 2.0);
+                                }
+                                self.stage_ui(ui, &vid, slot, size);
                             });
                     },
                 );
@@ -2963,7 +2972,12 @@ impl App {
                     ui.cursor().min,
                     egui::vec2(width, width * 9.0 / 16.0),
                 );
-                self.stage_ui(ui, &page.version_id, page.slot, width);
+                self.stage_ui(
+                    ui,
+                    &page.version_id,
+                    page.slot,
+                    egui::vec2(width, width * 9.0 / 16.0),
+                );
                 let stage_resp = ui.interact(
                     stage_rect,
                     egui::Id::new("showroom-preview-stage"),

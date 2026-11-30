@@ -75,6 +75,47 @@ pub(super) fn render_pdf_page(bytes: &std::sync::Arc<Vec<u8>>, page: usize) -> R
     })
 }
 
+/// The slide aspect (width / height) the stage surfaces
+/// fit by: the site-wide 16:9 (the standing caliber —
+/// slides are drawn at their real aspect when known and
+/// 16:9 is the default when not, user ruling 2026-11-24).
+/// Neither stage surface's state carries a per-deck
+/// aspect today, so both pass this; stage_fit itself is
+/// aspect-generic, and stage_ui letterboxes the rendered
+/// page at its true aspect inside the fitted rect, so a
+/// non-16:9 page is never stretched either way.
+pub(super) const STAGE_ASPECT: f32 = 16.0 / 9.0;
+
+/// The stage fit rule, shared by the two large
+/// single-page surfaces (the showroom normal view #216
+/// and the unit view — one implementation, called by
+/// both; the formula used to live as two verbatim
+/// copies). Height-driven (user ruling 2026-12-01, the
+/// height-driven plan): the page fills the stage
+/// height `avail_h`, its width following from the slide
+/// aspect; only when
+/// that width exceeds the available width does the fit
+/// fall back to width-driven, shrinking the height by
+/// the same aspect. The result never exceeds the box
+/// and never deforms the page; in the width-driven case
+/// the leftover height is the caller's to center. (The
+/// old formula's `img_h.max(240.0)` width floor is gone
+/// with the ×0.8 cap it belonged to: under a
+/// height-driven fit it would push the page taller than
+/// the stage. Render resolution is floored separately,
+/// in stage_ui's target_px.)
+pub(super) fn stage_fit(avail_w: f32, avail_h: f32, aspect: f32) -> egui::Vec2 {
+    let aspect = if aspect > 0.0 { aspect } else { STAGE_ASPECT };
+    let avail_w = avail_w.max(0.0);
+    let avail_h = avail_h.max(0.0);
+    let w = avail_h * aspect;
+    if w <= avail_w {
+        egui::vec2(w, avail_h)
+    } else {
+        egui::vec2(avail_w, avail_w / aspect)
+    }
+}
+
 impl App {
     /// Real slide thumbnail, resolved on a background thread: a
     /// version that lives in the local library is rendered
@@ -279,22 +320,22 @@ impl App {
     /// flight — or if it fails — the thumbnail stands in,
     /// so the surface is never blank; the full render
     /// replaces it the frame it lands. Allocates exactly
-    /// vec2(width, width * 9 / 16), the same rect thumb_ui
-    /// fills, so callers overlaying an interact on the
-    /// stage rect are unaffected.
+    /// `size` (the caller's stage_fit result); the page is
+    /// letterboxed into that rect at its own aspect, so
+    /// callers overlaying an interact on the stage rect
+    /// are unaffected and the page is never stretched.
     pub(super) fn stage_ui(
         &mut self,
         ui: &mut egui::Ui,
         version_id: &str,
         page: usize,
-        width: f32,
+        size: egui::Vec2,
     ) {
-        let h = width * 9.0 / 16.0;
-        let target_px = (width * ui.ctx().pixels_per_point()).round().max(1280.0) as u32;
+        let target_px =
+            (size.x * ui.ctx().pixels_per_point()).round().max(1280.0) as u32;
         match self.stage_slide(version_id, page, target_px) {
             ThumbState::Ready(tex) => {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let ts = tex.size_vec2();
                 let draw_rect = if ts.x > 0.0 && ts.y > 0.0 {
                     let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
@@ -309,7 +350,51 @@ impl App {
                     egui::Color32::WHITE,
                 );
             }
-            _ => self.thumb_ui(ui, version_id, page, width),
+            _ => {
+                // The thumbnail stands in, letterboxed into
+                // the same fitted rect: thumb_ui's fixed
+                // 16:9 allocation would hand back a
+                // different rect whenever the fit's aspect
+                // is not 16:9, and its stretch-to-fill
+                // would deform a non-16:9 page.
+                if let Some(tex) = self.thumb(version_id, page) {
+                    let (rect, _) =
+                        ui.allocate_exact_size(size, egui::Sense::hover());
+                    let ts = tex.size_vec2();
+                    let draw_rect = if ts.x > 0.0 && ts.y > 0.0 {
+                        let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
+                        egui::Rect::from_center_size(rect.center(), ts * scale)
+                    } else {
+                        rect
+                    };
+                    ui.painter().image(
+                        tex.id(),
+                        draw_rect,
+                        egui::Rect::from_min_max(
+                            egui::pos2(0.0, 0.0),
+                            egui::pos2(1.0, 1.0),
+                        ),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    ui.allocate_ui(size, |ui| {
+                        egui::Frame::NONE
+                            .fill(palette_color(HOVER_BG))
+                            .show(ui, |ui| {
+                                ui.set_min_size(size);
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "第 {} 页",
+                                            page + 1
+                                        ))
+                                        .color(palette_color(TEXT_WEAK)),
+                                    );
+                                });
+                            });
+                    });
+                }
+            }
         }
     }
 

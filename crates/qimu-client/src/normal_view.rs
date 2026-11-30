@@ -934,8 +934,21 @@ impl App {
                         egui::ScrollArea::vertical()
                             .id_salt("unit-normal-stage")
                             .show(ui, |ui| {
-                                let width =
-                                    stage_w.min(img_h.max(240.0) * 16.0 / 9.0 * 0.8);
+                                // The shared height-driven
+                                // fit (stage_fit — the same
+                                // implementation #216 calls):
+                                // the page fills the stage
+                                // height; only a stage too
+                                // narrow for that falls back
+                                // to width-driven, centered in
+                                // the leftover height. stage_w
+                                // here is already net of the
+                                // docked detail pane and the
+                                // rail + splitter.
+                                let size = stage_fit(stage_w, img_h, STAGE_ASPECT);
+                                if size.y < img_h {
+                                    ui.add_space((img_h - size.y) / 2.0);
+                                }
                                 // The live preview of the
                                 // edited document wins over
                                 // the stored stage render
@@ -947,9 +960,8 @@ impl App {
                                     _ => None,
                                 };
                                 if let Some(tex) = preview_tex {
-                                    let h = width * 9.0 / 16.0;
                                     let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(width, h),
+                                        size,
                                         egui::Sense::hover(),
                                     );
                                     let ts = tex.size_vec2();
@@ -974,7 +986,7 @@ impl App {
                                     );
                                 } else {
                                     let vid = st.version_id.clone();
-                                    self.stage_ui(ui, &vid, session_idx, width);
+                                    self.stage_ui(ui, &vid, session_idx, size);
                                 }
                             });
                     },
