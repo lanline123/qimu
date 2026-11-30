@@ -169,6 +169,11 @@ pub(super) struct DeckState {
     /// deck's opening): the normal page seeds from it and
     /// folds its final width back on close.
     pub(super) normal_rail_w: f32,
+    /// The 普通视图 page's notes-box height as last left on
+    /// this deck: the same memory discipline as normal_rail_w
+    /// (seeded at open, folded back on close, scoped to the
+    /// deck's opening — never persisted to disk).
+    pub(super) normal_notes_h: f32,
     pub(super) preview_request: Option<usize>,
     /// Set by the detail breadcrumb; the dispatcher pops the frame.
     pub(super) closed: bool,
@@ -213,19 +218,52 @@ pub(super) struct DeckState {
 
 /// 普通视图帧（用户裁定 2026-11-30「页码按视图定」：普通视图是
 /// 演示稿自己的一个页 #216，不是 #211 页内的一档）：压在 deck
-/// 详情帧之上——左缩略图栏（宽可拖）+ 单页大图 + 该页讲稿，
-/// 只读（原型 deckNormalHtml 的形态）。关闭即弹栈回 #211，
-/// 读到的页与栏宽回写详情帧（sync_normal_back，与 #212 关闭
-/// 时回写讲稿同理）。
+/// 详情帧之上——左缩略图栏（宽可拖）+ 单页大图 + 该页讲稿
+/// （原型 deckNormalHtml 的形态）。关闭即弹栈回 #211，读到
+/// 的页与栏宽回写详情帧（sync_normal_back，与 #212 关闭时
+/// 回写讲稿同理）。
+///
+/// 可编辑口径（用户真机报告 2026-11-30：本页原为只读，用户
+/// 指出左侧应可编辑）：左栏瓦片走 #211 页墙同一套长按拖序，
+/// 拖出的顺序是本帧的工作序、关页时折回详情帧的
+/// DeckState.reorder；讲稿在台下备注框里双击可改（#406 备注
+/// 框形态），失焦经全量 scripts 数组就地保存不升版。
 pub(super) struct SrNormalState {
     pub(super) item: Value,
     pub(super) pages: Vec<ShowroomPage>,
     pub(super) selected_page: usize,
     pub(super) rail_w: f32,
-    /// Set by the back path / the segctl's 缩略图 segment; the
-    /// dispatcher pops and folds the reading position back.
+    /// The notes box's height on this page (its top edge is a
+    /// drag divider); seeded from / folded back to the deck
+    /// frame's normal_notes_h, the rail width's discipline.
+    pub(super) notes_h: f32,
+    /// The note save base (full per-version scripts arrays),
+    /// built exactly like the 讲稿视图's (open_showroom_present):
+    /// a page is editable only when its version is covered
+    /// here — PUTting a partial array would blank scripts at
+    /// slots this page never loaded.
+    pub(super) scripts: std::collections::HashMap<String, Vec<String>>,
+    /// The open note editor's buffer (the #406 note box's
+    /// shape): Some while the box is in edit mode, committed
+    /// on focus loss / page switch / close, dropped on Esc.
+    pub(super) note_edit: Option<String>,
+    /// The display index `note_edit` belongs to (the buffer is
+    /// positional: a rail reorder commits it before moving).
+    pub(super) note_edit_page: usize,
+    pub(super) note_edit_focus: bool,
+    pub(super) saved_once: bool,
+    /// Rail page drag state: the candidate press (display
+    /// index + long-press gate) and the index being dragged
+    /// once the gate arms — DeckState's wall fields, same
+    /// shapes, same gate (drag.rs).
+    pub(super) page_press: Option<PagePress>,
+    pub(super) page_drag: Option<usize>,
+    /// Dispatcher close-fold flag (the in-page segctl that
+    /// used to set this was removed 2026-11-30 — view switches
+    /// ride the bottom bar; the bottom-bar back path pops this
+    /// frame directly and folds through the same sync).
     pub(super) closed: bool,
-    /// A view-page switch chosen inside this page （讲稿）:
+    /// A view-page switch chosen inside this page:
     /// the dispatcher pops this frame first, then opens the
     /// target page over the deck frame it restores.
     pub(super) switch_to: Option<DeckView>,
@@ -419,6 +457,28 @@ pub(super) fn version_pages(version: &Value) -> Vec<ShowroomPage> {
                 .to_owned(),
         })
         .collect()
+}
+
+/// Move one page of the 普通视图 frame's working order (the
+/// rail drag's drop): deck_move_page's semantics — the seam
+/// is an insertion index in the pre-move sequence, the
+/// dragged page's landing slot becomes the selection. The
+/// frame's `pages` is already a working copy (seeded from
+/// the deck's display pages); whether it still matches the
+/// deck's pinned order is judged at close, in
+/// sync_normal_back.
+pub(super) fn normal_move_page(st: &mut SrNormalState, from: usize, target_insert: usize) {
+    if from >= st.pages.len() {
+        return;
+    }
+    let page = st.pages.remove(from);
+    let mut at = target_insert;
+    if at > from {
+        at -= 1;
+    }
+    at = at.min(st.pages.len());
+    st.pages.insert(at, page);
+    st.selected_page = at;
 }
 
 /// Page titles in the same flattened order showroom_pages
@@ -1481,6 +1541,7 @@ impl App {
                 selected_page: None,
                 page_request: None,
                 normal_rail_w: 150.0,
+                normal_notes_h: 132.0,
                 preview_request: None,
                 closed: false,
                 reorder: None,
@@ -1521,6 +1582,7 @@ impl App {
             selected_page: None,
             page_request: None,
             normal_rail_w: 150.0,
+            normal_notes_h: 132.0,
             preview_request: None,
             closed: false,
             reorder: None,
@@ -1577,12 +1639,13 @@ impl App {
     /// page preview opens from, so the page the user was
     /// looking at on the wall is the page this opens on.
     pub(super) fn open_showroom_normal(&mut self) {
-        let (item, pages, selected, rail_w) = match self.showroom.stack.top() {
+        let (item, pages, selected, rail_w, notes_h) = match self.showroom.stack.top() {
             SrFrame::Deck(d) => (
                 d.item.clone(),
                 deck_display_pages(d),
                 d.selected_page.unwrap_or(0),
                 d.normal_rail_w,
+                d.normal_notes_h,
             ),
             _ => return,
         };
@@ -1590,28 +1653,139 @@ impl App {
             self.msg = "该稿件暂无可查看的页面".into();
             return;
         }
+        // The note save base, built with the 讲稿视图's own
+        // fallback chain (open_showroom_present): the item
+        // itself, the offline cache bundle, then the source
+        // index detail — a version left uncovered stays
+        // read-only in the notes box.
+        let mut scripts = version_scripts_map(&item);
+        let uncovered = |scripts: &std::collections::HashMap<String, Vec<String>>| {
+            pages.iter().any(|p| !scripts.contains_key(&p.version_id))
+        };
+        if uncovered(&scripts) {
+            if let Some(v) = self.cached_index_detail(&s(&item, "id")) {
+                for (k, arr) in version_scripts_map(&v) {
+                    scripts.entry(k).or_insert(arr);
+                }
+            }
+        }
+        if uncovered(&scripts) {
+            let src = s(&item, "source_index_id");
+            if !src.is_empty() {
+                if let Ok(v) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
+                    for (k, arr) in version_scripts_map(&v) {
+                        scripts.entry(k).or_insert(arr);
+                    }
+                }
+            }
+        }
         let selected_page = selected.min(pages.len() - 1);
         self.showroom.stack.push(SrFrame::Normal(SrNormalState {
             item,
             pages,
             selected_page,
             rail_w,
+            notes_h,
+            scripts,
+            note_edit: None,
+            note_edit_page: 0,
+            note_edit_focus: false,
+            saved_once: false,
+            page_press: None,
+            page_drag: None,
             closed: false,
             switch_to: None,
         }));
     }
 
-    /// Fold the 普通视图 page's reading position back into
-    /// the deck frame it covered: the page it stopped on
-    /// becomes the deck's selected page (the #212 close folds
-    /// its saved scripts back the same way), and the rail
-    /// width is remembered on the deck for the next opening.
-    pub(super) fn sync_normal_back(&mut self, selected_page: usize, rail_w: f32) {
+    /// Commit the 普通视图 page's open note editor （就地保存）:
+    /// write the buffer's page slot into its version's full
+    /// scripts array and PUT it through the exact path
+    /// save_present_script uses — saving never bumps a
+    /// version. A failed save restores the buffer, so the
+    /// words stay in the editor (on its own page) instead of
+    /// being eaten; the next commit point retries.
+    pub(super) fn commit_normal_note(&mut self, st: &mut SrNormalState) {
+        let Some(text) = st.note_edit.take() else {
+            return;
+        };
+        let idx = st.note_edit_page;
+        let Some(page) = st.pages.get(idx) else {
+            return;
+        };
+        if text == page.note {
+            return;
+        }
+        let (vid, slot) = (page.version_id.clone(), page.slot);
+        let Some(scripts) = st.scripts.get_mut(&vid) else {
+            st.note_edit = Some(text);
+            return;
+        };
+        if scripts.len() <= slot {
+            scripts.resize(slot + 1, String::new());
+        }
+        scripts[slot] = text.clone();
+        let payload = scripts.clone();
+        match self.call_work(
+            "PUT",
+            &format!("/v1/versions/{vid}/scripts"),
+            Some(json!({ "scripts": payload })),
+        ) {
+            Ok(_) => {
+                st.pages[idx].note = text;
+                if !st.saved_once {
+                    st.saved_once = true;
+                    self.msg = "已就地保存这一页。".into();
+                }
+            }
+            Err(e) => {
+                st.note_edit = Some(text);
+                self.msg = format!("讲稿保存失败：{e}");
+            }
+        }
+    }
+
+    /// Fold the 普通视图 page's state back into the deck
+    /// frame it covered: the page it stopped on becomes the
+    /// deck's selected page (the #212 close folds its saved
+    /// scripts back the same way), the rail width and the
+    /// notes-box height are remembered on the deck for the
+    /// next opening, saved notes fold back by page identity,
+    /// and a rail reorder lands as the deck frame's working
+    /// order (DeckState.reorder — the wall drag's one
+    /// mechanism, compared against the pinned pages exactly
+    /// like sync_present_notes compares).
+    pub(super) fn sync_normal_back(
+        &mut self,
+        selected_page: usize,
+        rail_w: f32,
+        notes_h: f32,
+        pages: &[ShowroomPage],
+    ) {
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
             if selected_page < deck_display_pages(d).len() {
                 d.selected_page = Some(selected_page);
             }
             d.normal_rail_w = rail_w;
+            d.normal_notes_h = notes_h;
+            for page in pages {
+                if let Some(dp) = d
+                    .pages
+                    .iter_mut()
+                    .find(|p| p.version_id == page.version_id && p.slot == page.slot)
+                {
+                    dp.note = page.note.clone();
+                }
+            }
+            let changed = pages.len() != d.pages.len()
+                || pages
+                    .iter()
+                    .zip(d.pages.iter())
+                    .any(|(a, b)| a.version_id != b.version_id || a.slot != b.slot);
+            if changed {
+                d.reorder = Some(pages.to_vec());
+                d.saved_copy = None;
+            }
         }
     }
 
@@ -2189,20 +2363,27 @@ impl App {
     /// The 普通视图 page (#216; prototype deckNormalHtml):
     /// a left rail of page thumbnails (150 wide by default,
     /// its splitter drags between 110 and the stage's
-    /// reserve), one large page, and that page's script —
-    /// read-only. The rail tiles are the wall's own tile
-    /// renderer and the stage is the single-page preview's
-    /// composition (stage render + script block), so the page
-    /// draws exactly like the rest of the deck chain — one
+    /// reserve), one large page, and below it that page's
+    /// script in the standard notes box. The rail tiles are
+    /// the wall's own tile renderer, so the page draws
+    /// exactly like the rest of the deck chain — one
     /// deliberate exception: the stage image is the
     /// full-resolution stage render (stage_ui, the #406
     /// rule), not the rail's thumbnail cache (user report
     /// 2026-11-30: the large image was the thumbnail,
-    /// upscaled). The
-    /// header repeats the deck page's title row with the
-    /// view-page segctl, 普通视图 active: switching segments
-    /// is changing pages （缩略图 closes back to #211, 讲稿
-    /// goes on to #212 through the dispatcher's switch_to).
+    /// upscaled).
+    ///
+    /// Editable (user real-device reports 2026-11-30, the
+    /// page used to be read-only): the rail tiles carry the
+    /// #211 wall's long-press drag, reordering this frame's
+    /// working order (folded into the deck on close); the
+    /// notes box is the #406 form — no title, double-click
+    /// to edit, focus loss saves in place — and its top edge
+    /// is a drag divider setting its height. The header is
+    /// the title alone: the page count and the in-page view
+    /// segctl that used to ride its right end duplicated the
+    /// bottom bar's five views and were removed (user ruling
+    /// 2026-11-30); view switches ride the bottom bar.
     pub(super) fn showroom_normal(&mut self, ui: &mut egui::Ui, st: &mut SrNormalState) {
         let item = st.item.clone();
         if st.pages.is_empty() {
@@ -2212,13 +2393,33 @@ impl App {
             return;
         }
         st.selected_page = st.selected_page.min(st.pages.len() - 1);
-        if ui.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
-            st.selected_page = st.selected_page.saturating_sub(1);
+        // Paging keys are inert while a widget wants the
+        // keyboard (the notes editor below — the single-page
+        // preview's gate), so typing arrows never flips the
+        // page under an edit. A flip that does happen first
+        // commits an open note editor, the same commit its
+        // focus loss performs.
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
+                if st.note_edit.is_some() {
+                    self.commit_normal_note(st);
+                }
+                st.selected_page = st.selected_page.saturating_sub(1);
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
+                if st.note_edit.is_some() {
+                    self.commit_normal_note(st);
+                }
+                st.selected_page = (st.selected_page + 1).min(st.pages.len() - 1);
+            }
         }
-        if ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
-            st.selected_page = (st.selected_page + 1).min(st.pages.len() - 1);
-        }
-        ui.add_space(12.0);
+        // Title row only (user ruling 2026-11-30: the page
+        // count and the three view-switch segments that rode
+        // its right end are removed — view switching is the
+        // bottom bar's five views, this set was a duplicate
+        // entry). No extra top space of this page's own: the
+        // title sits at the shared body top margin like every
+        // other page (user ruling 2026-11-30).
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(s(&item, "title"))
@@ -2226,25 +2427,6 @@ impl App {
                     .size(18.0)
                     .color(palette_color(TEXT_MAIN)),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if let Some(view) = segmented(
-                    ui,
-                    &["逐页缩略图", "普通视图", "讲稿"],
-                    1,
-                    SegStyle::Soft,
-                ) {
-                    match view {
-                        0 => st.closed = true,
-                        2 => st.switch_to = Some(DeckView::Notes),
-                        _ => {}
-                    }
-                }
-                ui.label(
-                    egui::RichText::new(format!("{} 页", st.pages.len()))
-                        .color(palette_color(TEXT_WEAK)),
-                );
-            });
         });
         ui.add_space(10.0);
         let sel = st.selected_page;
@@ -2253,7 +2435,15 @@ impl App {
         let max_rail = (total_w - 360.0).max(140.0);
         let mut goto: Option<usize> = None;
         ui.horizontal_top(|ui| {
-            // Rail: the deck's page tiles in a column.
+            // Rail: the deck's page tiles in a column. The
+            // tiles carry the #211 wall's drag (the block
+            // after the tiles): a long press arms a page drag
+            // through the shared gate, the drop reorders this
+            // frame's working order, and closing the page
+            // folds it into the deck frame's working order —
+            // the wall's semantics in one column (user
+            // report 2026-11-30: the rail could not be
+            // edited at all).
             let rail_w = st.rail_w.clamp(110.0, max_rail);
             ui.allocate_ui_with_layout(
                 egui::vec2(rail_w, body_h),
@@ -2262,14 +2452,17 @@ impl App {
                     egui::ScrollArea::vertical()
                         .id_salt("showroom-normal-rail")
                         .show(ui, |ui| {
+                            let tile_w = rail_w - 14.0;
+                            let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
                             for (index, page) in st.pages.iter().enumerate() {
                                 let response = self.showroom_page_thumbnail(
                                     ui,
                                     page,
-                                    rail_w - 14.0,
+                                    tile_w,
                                     index == sel,
                                 );
-                                if response.clicked() {
+                                rects.push((index, response.rect));
+                                if response.clicked() && st.page_drag.is_none() {
                                     goto = Some(index);
                                 }
                                 ui.label(
@@ -2278,6 +2471,134 @@ impl App {
                                         .color(palette_color(TEXT_FAINT)),
                                 );
                                 ui.add_space(8.0);
+                            }
+                            // The wall's press/drag resolution
+                            // against the collected tile rects,
+                            // from raw pointer input (the
+                            // sidebar folder drag's pattern):
+                            // while a drag is armed, tile clicks
+                            // are suppressed — the release
+                            // belongs to the drop.
+                            let pointer = ui.input(|i| i.pointer.interact_pos());
+                            let primary_down = ui.input(|i| i.pointer.primary_down());
+                            let primary_released =
+                                ui.input(|i| i.pointer.primary_released());
+                            let now = ui.input(|i| i.time);
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                st.page_press = None;
+                                st.page_drag = None;
+                            }
+                            if let Some(pos) = pointer {
+                                if primary_down && st.page_drag.is_none() {
+                                    if st.page_press.is_none()
+                                        && ui.input(|i| i.pointer.primary_pressed())
+                                    {
+                                        if let Some(origin) =
+                                            ui.input(|i| i.pointer.press_origin())
+                                        {
+                                            if let Some((idx, _)) = rects
+                                                .iter()
+                                                .find(|(_, r)| r.contains(origin))
+                                            {
+                                                st.page_press = Some(PagePress {
+                                                    slot: *idx,
+                                                    gate: LongPressGate::start(now, origin),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    let mut cancel = false;
+                                    let mut arm = None;
+                                    if let Some(press) = &mut st.page_press {
+                                        match press.gate.update(ui.ctx()) {
+                                            LongPressStep::Keep => {}
+                                            LongPressStep::Cancel => cancel = true,
+                                            LongPressStep::Arm => arm = Some(press.slot),
+                                        }
+                                    }
+                                    if cancel {
+                                        st.page_press = None;
+                                    }
+                                    if let Some(slot) = arm {
+                                        // An open note editor
+                                        // commits before the
+                                        // order moves under it
+                                        // (its page index is
+                                        // positional).
+                                        if st.note_edit.is_some() {
+                                            self.commit_normal_note(st);
+                                        }
+                                        st.page_drag = Some(slot);
+                                    }
+                                }
+                                if let Some(from) = st.page_drag {
+                                    let target = deck_drag_target(&rects, pos);
+                                    let painter = ui.painter();
+                                    // Insertion seam across the
+                                    // rail at the target tile's
+                                    // top (or the last tile's
+                                    // bottom) — the wall's seam,
+                                    // horizontal for the column.
+                                    if let Some((_, r)) = rects.get(target) {
+                                        painter.hline(
+                                            r.x_range(),
+                                            r.top() - 4.0,
+                                            egui::Stroke::new(2.5, ACCENT),
+                                        );
+                                    } else if let Some((_, r)) = rects.last() {
+                                        painter.hline(
+                                            r.x_range(),
+                                            r.bottom() + 4.0,
+                                            egui::Stroke::new(2.5, ACCENT),
+                                        );
+                                    }
+                                    // The dragged tile floats
+                                    // with the pointer (the
+                                    // wall's ghost).
+                                    if let Some(page) = st.pages.get(from) {
+                                        let ghost = egui::Rect::from_min_size(
+                                            pos - egui::vec2(tile_w / 2.0, 10.0),
+                                            egui::vec2(tile_w, tile_w * 9.0 / 16.0),
+                                        );
+                                        if let Some(tex) =
+                                            self.thumb(&page.version_id, page.slot)
+                                        {
+                                            painter.image(
+                                                tex.id(),
+                                                ghost,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 205,
+                                                ),
+                                            );
+                                        } else {
+                                            painter.rect_filled(
+                                                ghost,
+                                                0.0,
+                                                palette_color(HOVER_BG),
+                                            );
+                                        }
+                                        painter.rect_stroke(
+                                            ghost,
+                                            0.0,
+                                            egui::Stroke::new(1.5, ACCENT),
+                                            egui::StrokeKind::Middle,
+                                        );
+                                    }
+                                }
+                                if primary_released {
+                                    if let Some(from) = st.page_drag.take() {
+                                        let target = deck_drag_target(&rects, pos);
+                                        normal_move_page(st, from, target);
+                                    }
+                                    st.page_press = None;
+                                }
+                            } else if !primary_down {
+                                st.page_press = None;
+                                st.page_drag = None;
                             }
                         });
                 },
@@ -2300,36 +2621,176 @@ impl App {
             if split_resp.hovered() || split_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            // Stage: the current page large, with its script
-            // — the single-page preview's composition.
+            // Stage: the current page large; below it a drag
+            // divider and the page's notes box (the page-count
+            // label that used to sit under the image is
+            // removed — user ruling 2026-11-30).
             ui.vertical(|ui| {
-                let page = &st.pages[sel];
-                let width = ui
-                    .available_width()
-                    .min(ui.available_height().max(240.0) * 16.0 / 9.0 * 0.8);
-                egui::ScrollArea::vertical()
-                    .id_salt("showroom-normal-stage")
-                    .show(ui, |ui| {
-                        // The stage is a large view: the
-                        // full-resolution stage render
-                        // (stage_ui), not the thumbnail cache.
-                        self.stage_ui(ui, &page.version_id, page.slot, width);
-                        ui.add_space(8.0);
-                        ui.label(format!("第 {} / {} 页", sel + 1, st.pages.len()));
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("讲稿").strong());
-                        if page.note.is_empty() {
-                            ui.label(
-                                egui::RichText::new("暂无讲稿")
-                                    .color(palette_color(TEXT_WEAK)),
+                let (vid, slot, note) = {
+                    let page = &st.pages[sel];
+                    (page.version_id.clone(), page.slot, page.note.clone())
+                };
+                let stage_w = ui.available_width();
+                let notes_max = (body_h - 200.0).max(72.0);
+                let notes_h = st.notes_h.clamp(72.0, notes_max);
+                let img_h = (body_h - notes_h - 7.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(stage_w, img_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("showroom-normal-stage")
+                            .show(ui, |ui| {
+                                // The stage is a large view: the
+                                // full-resolution stage render
+                                // (stage_ui), not the thumbnail
+                                // cache.
+                                let width =
+                                    stage_w.min(img_h.max(240.0) * 16.0 / 9.0 * 0.8);
+                                self.stage_ui(ui, &vid, slot, width);
+                            });
+                    },
+                );
+                // Notes divider: drag to resize the notes box
+                // — the rail splitter's gesture turned
+                // horizontal; the height is remembered on the
+                // deck frame like the rail width.
+                let (nrect, nresp) = ui.allocate_exact_size(
+                    egui::vec2(stage_w, 7.0),
+                    egui::Sense::click_and_drag(),
+                );
+                ui.painter().hline(
+                    nrect.x_range(),
+                    nrect.center().y,
+                    egui::Stroke::new(1.0, palette_color(SEPARATOR)),
+                );
+                if nresp.dragged() {
+                    st.notes_h = (st.notes_h - nresp.drag_delta().y).clamp(72.0, notes_max);
+                }
+                if nresp.hovered() || nresp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                // The notes box: the site-standard note box
+                // (the #406 form — HOVER_BG fill, radius 12,
+                // 14/12 margins, NO title; user ruling
+                // 2026-11-30 for this page): the note as weak
+                // text, a double-click anywhere in the box
+                // opens the editor, focus loss commits in
+                // place through the full scripts array (never
+                // a version bump), Esc cancels. A page whose
+                // version the save base does not cover stays
+                // read-only, and the hover says why.
+                let editable = st.scripts.contains_key(&vid);
+                let editing = st.note_edit.is_some() && st.note_edit_page == sel;
+                let mut commit = false;
+                let mut cancel = false;
+                let mut open_editor = false;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(stage_w, notes_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let frame = egui::Frame::NONE
+                            .fill(palette_color(HOVER_BG))
+                            .corner_radius(12)
+                            .inner_margin(egui::Margin {
+                                left: 14,
+                                right: 14,
+                                top: 12,
+                                bottom: 12,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width((stage_w - 28.0).max(120.0));
+                                ui.set_min_height((notes_h - 24.0).max(0.0));
+                                if editing {
+                                    let resp = ui.add(
+                                        egui::TextEdit::multiline(
+                                            st.note_edit
+                                                .as_mut()
+                                                .expect("note editor open"),
+                                        )
+                                        .desired_width((stage_w - 28.0).max(120.0))
+                                        .desired_rows(
+                                            (((notes_h - 32.0) / 18.0).floor() as usize)
+                                                .clamp(2, 12),
+                                        ),
+                                    );
+                                    if st.note_edit_focus {
+                                        resp.request_focus();
+                                        st.note_edit_focus = false;
+                                    }
+                                    // Esc cancels the edit (the
+                                    // site-wide edit-surface
+                                    // rule, #406 / #212): the
+                                    // buffer drops, the focus
+                                    // surrender below must not
+                                    // turn into a save.
+                                    if resp.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                    {
+                                        cancel = true;
+                                        resp.surrender_focus();
+                                    }
+                                    if resp.lost_focus() && !cancel {
+                                        commit = true;
+                                    }
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(if note.is_empty() {
+                                                "这一页暂无备注。"
+                                            } else {
+                                                &note
+                                            })
+                                            .size(13.5)
+                                            .color(palette_color(TEXT_WEAK)),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                        if !editing {
+                            // Whole-box hit layer (the #406
+                            // discipline): padding and blank
+                            // space are live too, not just the
+                            // text's layout rect.
+                            let box_resp = ui.interact(
+                                frame.response.rect,
+                                ui.scope_id().with(("note_box_216", &vid, slot)),
+                                if editable {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
+                                },
                             );
-                        } else {
-                            ui.label(&page.note);
+                            if editable {
+                                if box_resp.double_clicked() {
+                                    open_editor = true;
+                                }
+                                let _ = box_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("双击编辑备注");
+                            } else {
+                                let _ = box_resp
+                                    .on_hover_text("此版本讲稿数据不完整，备注只读。");
+                            }
                         }
-                    });
+                    },
+                );
+                if cancel {
+                    st.note_edit = None;
+                } else if commit {
+                    self.commit_normal_note(st);
+                } else if open_editor {
+                    st.note_edit = Some(note.clone());
+                    st.note_edit_page = sel;
+                    st.note_edit_focus = true;
+                }
             });
         });
         if let Some(index) = goto {
+            if st.note_edit.is_some() && st.note_edit_page != index {
+                self.commit_normal_note(st);
+            }
             st.selected_page = index;
         }
     }
@@ -3685,9 +4146,17 @@ impl App {
                 self.showroom_normal(ui, &mut nv);
                 let switch = nv.switch_to.take();
                 if nv.closed || switch.is_some() {
-                    let (sel, rail_w) = (nv.selected_page, nv.rail_w);
+                    if nv.note_edit.is_some() {
+                        self.commit_normal_note(&mut nv);
+                    }
+                    let (sel, rail_w, notes_h, pages) = (
+                        nv.selected_page,
+                        nv.rail_w,
+                        nv.notes_h,
+                        nv.pages.clone(),
+                    );
                     self.showroom.stack.pop();
-                    self.sync_normal_back(sel, rail_w);
+                    self.sync_normal_back(sel, rail_w, notes_h, &pages);
                     if switch == Some(DeckView::Notes) {
                         self.open_showroom_present();
                     }

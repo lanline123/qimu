@@ -1299,72 +1299,20 @@ impl App {
     /// where the mock carries its foot line.
     pub(super) fn showroom_present(&mut self, ui: &mut egui::Ui, st: &mut SrPresentState) {
         let item = st.item.clone();
-        if crumb_bar(ui, &["稿件详情", "讲稿视图"]) == Some(0) {
-            st.closed = true;
-            return;
-        }
-        ui.add_space(8.0);
-        let mut play_act = false;
-        let mut export_act = false;
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("预览 · 讲稿视图 · {}", s(&item, "title")))
-                        .strong()
-                        .size(18.0)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                let mut segs = vec![format!("{} 页", st.pages.len())];
-                if !s(&item, "source_index_id").is_empty() {
-                    segs.push(self.deck_commit_label(&item));
-                }
-                let by = s(&item, "submitted_by");
-                if !by.is_empty() {
-                    segs.push(format!("维护人 {by}"));
-                }
-                segs.push("预览不触发缓存".to_string());
-                ui.label(
-                    egui::RichText::new(segs.join(" · "))
-                        .size(11.5)
-                        .color(palette_color(TEXT_FAINT)),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                // Right-to-left: added in reverse of the
-                // prototype's reading order （讲稿：开 · 开始演示 ·
-                // 导出 PPTX · 关闭预览）.
-                if btn_default(ui, "关闭预览").clicked() {
-                    st.closed = true;
-                }
-                if btn_default(ui, "导出 PPTX").clicked() {
-                    export_act = true;
-                }
-                if btn_primary(ui, "开始演示").clicked() {
-                    play_act = true;
-                }
-                let script_label = if st.script_on { "讲稿：开" } else { "讲稿：关" };
-                if btn_default(ui, script_label).clicked() {
-                    st.script_on = !st.script_on;
-                }
-            });
-        });
-        if export_act {
-            self.export_showroom_pptx(&item);
-        }
-        if play_act {
-            st.closed = true;
-            if !self.present_via_deckcraft(
-                &s(&item, "id"),
-                &s(&item, "title"),
-                DcMode::Play,
-                0,
-            ) {
-                let pages = st.pages.clone();
-                self.start_presentation(ui, &item, &pages, false);
-            }
-            return;
-        }
+        // Layout cleanup (user ruling 2026-11-30): no
+        // breadcrumb row above the title, no header buttons
+        // (the bottom fixed bar carries them), no meta
+        // small-print line under the title. The header is the
+        // deck name alone, at the #216 title caliber: 18.0
+        // strong straight onto the body frame's top padding,
+        // no self-added space above it. script_on keeps its
+        // open-time value (true) — the notes are the page.
+        ui.label(
+            egui::RichText::new(s(&item, "title"))
+                .strong()
+                .size(18.0)
+                .color(palette_color(TEXT_MAIN)),
+        );
         if st.pages.is_empty() {
             ui.add_space(12.0);
             ui.label(
@@ -1372,7 +1320,7 @@ impl App {
             );
             return;
         }
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         let mut save_idx: Option<usize> = None;
         // S5 (drill-align §5): the page whose script edit Esc
         // cancelled this frame, if any — handled after the
@@ -1399,10 +1347,17 @@ impl App {
                         let avail = ui.available_width();
                         let gap = 14.0;
                         let slide_w = if st.script_on {
-                            ((avail - gap) * 1.7 / 2.7).max(200.0)
+                            // Layout cleanup (user ruling
+                            // 2026-11-30): the row slide was
+                            // stage-sized (1.7 / 2.7 of the row);
+                            // as a thumbnail it now takes 0.40
+                            // of the row, and the note box
+                            // beside it matches its height.
+                            ((avail - gap) * 0.40).max(200.0)
                         } else {
                             avail
                         };
+                        let img_h = slide_w * 9.0 / 16.0;
                         ui.allocate_ui(
                             egui::vec2(slide_w, slide_w * 9.0 / 16.0 + 30.0),
                             |ui| {
@@ -1470,7 +1425,7 @@ impl App {
                         );
                         if st.script_on {
                             let note_w = (avail - gap - slide_w).max(160.0);
-                            ui.allocate_ui(egui::vec2(note_w, 140.0), |ui| {
+                            ui.allocate_ui(egui::vec2(note_w, img_h), |ui| {
                                 egui::Frame::NONE
                                     .fill(palette_color(HOVER_BG))
                                     .corner_radius(egui::CornerRadius::same(6))
@@ -1482,16 +1437,17 @@ impl App {
                                     })
                                     .show(ui, |ui| {
                                         ui.set_min_width(note_w - 28.0);
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "讲稿 · 第 {} 页",
-                                                idx + 1
-                                            ))
-                                            .strong()
-                                            .size(12.0)
-                                            .color(palette_color(TEXT_FAINT)),
+                                        // The note box stands as
+                                        // tall as the thumbnail
+                                        // beside it (frame margins
+                                        // 12 + 12 come off the
+                                        // content height), and
+                                        // carries no per-page
+                                        // header (user ruling
+                                        // 2026-11-30).
+                                        ui.set_min_height(
+                                            (img_h - 24.0).max(0.0),
                                         );
-                                        ui.add_space(4.0);
                                         if editable {
                                             let resp = ui.add(
                                                 egui::TextEdit::multiline(

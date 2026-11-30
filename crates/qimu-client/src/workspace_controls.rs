@@ -551,25 +551,36 @@ impl App {
             self.navigate_to(Page::Messages);
         }
 
-        // Language switch (rebuilt 2026-11-30, user ruling:
-        // a new style, not the old one shrunk). The old
-        // control stood 26px tall in the 32px menu row —
-        // 3px of air top and bottom, the tallest control in
-        // the row, reading as glued to the row's edges. The
-        // rebuild keeps the prototype's .seg-pills skeleton
-        // (bordered tray, two segments, 2px gap) at 20px
-        // total — 62.5% of the row, 6px of air on each
-        // side — and takes the fixed-bar three-state
-        // colours: the current language is an ACCENT fill
-        // with white text; the other segment is weak text
-        // on the bare tray. Click behaviour is unchanged.
+        // Language switch (second correction, user ruling
+        // 2026-11-30). The first rebuild (aae91e4b) shrank
+        // the segments and recoloured the selected one
+        // ACCENT — but the thing the user asked to shrink
+        // is the OUTERMOST bordered tray, and on a real
+        // machine it never got shorter: the tray Frame
+        // measures the content region it is given, and the
+        // content was wrapped in `horizontal_centered`,
+        // which allocates the full height of the strip it
+        // sits in (the same behaviour menu_bar.rs documents
+        // for the panel row) — so the painted tray stayed
+        // as tall as the strip whatever the segment height
+        // inside it; only the lining changed. The row is a
+        // plain horizontal now: its height is the tallest
+        // segment, so the tray's own height is the segments
+        // plus the 2px inner margin — 16 + 2 + 2 = 20px in
+        // the 32px menu row, 6px of air top and bottom,
+        // centred by the row's right-to-left layout. The
+        // selected segment is back to its pre-rebuild
+        // treatment — PRESSED_BG ground with TEXT_MAIN
+        // text, the prototype .seg-pills `.on` reading
+        // (panel ground, ink text): no ACCENT fill, no
+        // white text. Click behaviour is unchanged.
         egui::Frame::NONE
             .fill(palette_color(FIELD_BG))
             .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
             .corner_radius(6)
             .inner_margin(2)
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.spacing_mut().interact_size.y = 16.0;
                     ui.spacing_mut().button_padding = egui::vec2(9.0, 0.0);
@@ -580,18 +591,18 @@ impl App {
                                 .size(12.0)
                                 .strong()
                                 .color(if selected {
-                                    egui::Color32::WHITE
+                                    palette_color(TEXT_MAIN)
                                 } else {
                                     palette_color(TEXT_WEAK)
                                 }),
                         )
                         .fill(if selected {
-                            palette_color(ACCENT)
+                            palette_color(PRESSED_BG)
                         } else {
                             egui::Color32::TRANSPARENT
                         })
                         .stroke(egui::Stroke::NONE)
-                        .corner_radius(4);
+                        .corner_radius(6);
                         if ui.add(button).on_hover_text(label).clicked() && !selected {
                             ENGLISH_UI.set(english);
                             save_client_settings(

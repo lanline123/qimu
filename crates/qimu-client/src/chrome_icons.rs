@@ -301,7 +301,10 @@ pub(super) fn bar_button_style(
             stroke: egui::Stroke::NONE,
             icon: egui::Color32::WHITE,
         },
-        corner_radius: egui::CornerRadius::same(6),
+        // Micro radius 4 on the standing 0/2/4/6 scale (user
+        // ruling 2026-11-30, square-buttons follow-up: the bar
+        // buttons take the "slightly rounded" tier, down from 6).
+        corner_radius: egui::CornerRadius::same(4),
         focus_stroke: egui::Stroke::new(1.0, ACCENT),
     }
 }
@@ -365,22 +368,26 @@ impl ChromeIcons {
         label: &str,
         enabled: bool,
         selected: bool,
-        editor: bool,
+        // Was the width switch (editor form wider); the square
+        // ruling retired the distinction, the parameter stays
+        // so call sites keep their named form.
+        _editor: bool,
         icon_tint: Option<egui::Color32>,
     ) -> egui::Response {
         use craft_ui::buttons::IconButton;
         let style = bar_button_style(enabled, icon_tint);
         let label = tr(label);
         ui.add_enabled_ui(enabled, |ui| {
-            // Shared fixed-bar geometry (user ruling 2026-11-30:
+            // Shared fixed-bar geometry (user rulings 2026-11-30:
             // the bars' icons read as filling the whole row, so
             // both bars step down together — box height 28 -> 24,
             // glyph 16 -> 14; in the 36px bars that leaves 6px
             // of air above and below, the same breathing room
-            // the menu row's language pills got. Widths stay:
-            // the complaint was vertical fullness only.)
-            let width = if editor { 30.0 } else { 28.0 };
-            IconButton::new(label, egui::vec2(width, 24.0), &style)
+            // the menu row's language pills got. Follow-up the
+            // same evening: height alone left the box a
+            // rectangle (28 wide here, 30 in the editor form) —
+            // the box is a 24x24 square in both bars now.)
+            IconButton::new(label, egui::vec2(24.0, 24.0), &style)
                 .selected(enabled && selected)
                 .show(ui, |ui, rect, tint| {
                     self.paint(ui, icon, rect.center(), 14.0, tint)

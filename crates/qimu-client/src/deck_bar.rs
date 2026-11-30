@@ -1634,7 +1634,7 @@ impl App {
     /// (deckbar_publish_block). The helper stays for any
     /// future slot.
     fn deckbar_placeholder(&mut self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 24.0), egui::Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
         let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
         ChromeIcons.paint(ui, icon, rect.center(), 14.0, glyph);
         resp.on_hover_text(tr(label));
@@ -2083,15 +2083,28 @@ impl App {
                     self.sync_present_notes(pages);
                 } else if matches!(self.showroom.stack.top(), SrFrame::Normal(_)) {
                     // Close the 普通视图 page: pop back to the
-                    // deck frame, folding its reading position
-                    // back (the same fold its in-page switches
-                    // use).
-                    let (sel, rail_w) = match self.showroom.stack.top() {
-                        SrFrame::Normal(nv) => (nv.selected_page, nv.rail_w),
-                        _ => (0, 150.0),
-                    };
-                    self.showroom.stack.pop();
-                    self.sync_normal_back(sel, rail_w);
+                    // deck frame, folding its reading position,
+                    // its rail / notes geometry, its saved
+                    // notes and any rail reorder back (the
+                    // same fold its in-page switches use). An
+                    // editor still open on the page commits
+                    // first, so closing never eats an unsaved
+                    // script.
+                    if let SrFrame::Normal(mut nv) =
+                        self.showroom.stack.replace_top(SrFrame::Wall)
+                    {
+                        if nv.note_edit.is_some() {
+                            self.commit_normal_note(&mut nv);
+                        }
+                        let (sel, rail_w, notes_h, pages) = (
+                            nv.selected_page,
+                            nv.rail_w,
+                            nv.notes_h,
+                            nv.pages.clone(),
+                        );
+                        self.showroom.stack.pop();
+                        self.sync_normal_back(sel, rail_w, notes_h, &pages);
+                    }
                 } else if matches!(self.showroom.stack.top(), SrFrame::Preview(_)) {
                     // S1 (drill-align §5): the same fold the
                     // dispatcher's close path performs — the
