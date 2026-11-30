@@ -1404,8 +1404,8 @@ CREATE TABLE IF NOT EXISTS product_materials(id TEXT PRIMARY KEY, product_id TEX
 ";
 
 pub struct Store {
-    conn: Connection,
-    root: PathBuf,
+    pub(crate) conn: Connection,
+    pub(crate) root: PathBuf,
 }
 
 impl Store {

@@ -901,7 +901,7 @@ impl Store {
     /// reads keep working through the legacy fragment fallback).
     /// Page bindings gain their page-id addressing the same way:
     /// (version, slot) resolves to the version's page reference.
-    fn migrate_page_entities(&self) -> SResult<()> {
+    pub(crate) fn migrate_page_entities(&self) -> SResult<()> {
         // Incremental posture (audit N6): the scan below only
         // selects versions that still carry id-less pages, and
         // versions whose migration already failed once are
