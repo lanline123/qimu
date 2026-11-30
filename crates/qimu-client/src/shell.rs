@@ -2698,6 +2698,25 @@ impl App {
                         }]
                     }
                 }
+                SrFrame::Preview(pv) => {
+                    // Same shape as the Present arm above: the
+                    // 大图预览 sheet sits on top of the deck
+                    // frame and carries that deck's item, so the
+                    // target is the deck itself. (Cleanup in
+                    // deckbar_delete_selection collapses the stack
+                    // to the wall, so the buried deck frame never
+                    // resurfaces.)
+                    let id = s(&pv.item, "id");
+                    if id.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![DelTarget {
+                            kind: "showroom",
+                            id,
+                            label: s(&pv.item, "title"),
+                        }]
+                    }
+                }
                 SrFrame::Wall => match &self.showroom.selected_card {
                     Some(id) => {
                         // 「我的」 zone split (user ruling
@@ -2884,20 +2903,22 @@ impl App {
                     }
                 }
                 "showroom" => {
-                    // The 讲稿视图 sheet may top the stack with
-                    // the deck frame buried beneath it: if the
-                    // sheet's deck is the deleted one, collapse
-                    // the stack to the wall — the buried deck
-                    // frame must not resurface rendering a
-                    // trashed entry. (NavStack exposes no
-                    // below-top access; pop_to is the close.
-                    // The match reads the item id out first,
-                    // same borrow dance as deckbar_back.)
-                    let present_is_target = match self.showroom.stack.top() {
+                    // The 讲稿视图 sheet or the 大图预览 sheet
+                    // may top the stack with the deck frame
+                    // buried beneath it: if the sheet's deck is
+                    // the deleted one, collapse the stack to the
+                    // wall — the buried deck frame must not
+                    // resurface rendering a trashed entry.
+                    // (NavStack exposes no below-top access;
+                    // pop_to is the close. The match reads the
+                    // item id out first, same borrow dance as
+                    // deckbar_back.)
+                    let sheet_is_target = match self.showroom.stack.top() {
                         SrFrame::Present(pv) => s(&pv.item, "id") == t.id,
+                        SrFrame::Preview(pv) => s(&pv.item, "id") == t.id,
                         _ => false,
                     };
-                    if present_is_target {
+                    if sheet_is_target {
                         self.showroom.stack.pop_to(0);
                     }
                     if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
