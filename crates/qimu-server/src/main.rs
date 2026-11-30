@@ -7763,13 +7763,9 @@ struct ProductMaterialReq {
     url: String,
 }
 
-async fn add_product_material_h(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<ProductMaterialReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
+/// One material's shape rules, shared by the personal face
+/// and the phase-2 admin face.
+fn validate_product_material(req: &ProductMaterialReq) -> Result<(), (StatusCode, Json<Value>)> {
     match req.kind.as_str() {
         "ppt" => {
             if !matches!(req.ref_kind.as_str(), "deck" | "index") || req.ref_id.trim().is_empty() {
@@ -7788,6 +7784,17 @@ async fn add_product_material_h(
         }
         _ => return Err(bad("材料类型只能是 ppt、pdf 或 link")),
     }
+    Ok(())
+}
+
+async fn add_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductMaterialReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    validate_product_material(&req)?;
     let store = st.store.lock().unwrap();
     own_product(&store, &user, &id)?;
     let m = store
@@ -7891,11 +7898,213 @@ async fn dispatched_products_h(State(st): State<St>, headers: HeaderMap) -> Api<
     }
     let mut out = Vec::new();
     for p in store.list_products().map_err(bad)? {
+        if p.origin == "admin" && p.status != "off" {
+            out.push(product_json(&store, &p, true).map_err(bad)?);
+        }
+    }
+    Ok(Json(json!({ "products": out })))
+}
+
+// ---------------- product dispatch admin (phase 2) ----------------
+//
+// The management face for the dispatched catalog: a server
+// administrator (super) creates and maintains admin-origin
+// products and their materials here. Every handler is
+// super-gated and only ever touches origin='admin' rows — a
+// member's personal product id reads as not found, exactly
+// like the owner posture on the personal face. Shelf state
+// rides the row: withdrawing a product removes it from the
+// dispatch payload (see dispatched_products_h) without
+// deleting anything, so re-shelving restores the same entry.
+// The management UI lives on the client's enterprise
+// settings page, next to the `products` feature switch.
+
+fn require_super(user: &UserRec) -> Result<(), (StatusCode, Json<Value>)> {
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+
+fn admin_product(store: &Store, id: &str) -> Result<ProductRec, (StatusCode, Json<Value>)> {
+    match store.get_product(id) {
+        Ok(p) if p.origin == "admin" => Ok(p),
+        _ => Err(not_found()),
+    }
+}
+
+async fn list_admin_products_h(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    let mut out = Vec::new();
+    for p in store.list_products().map_err(bad)? {
         if p.origin == "admin" {
             out.push(product_json(&store, &p, true).map_err(bad)?);
         }
     }
     Ok(Json(json!({ "products": out })))
+}
+
+async fn create_admin_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ProductReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad("产品名称不能为空"));
+    }
+    let store = st.store.lock().unwrap();
+    let p = store
+        .create_product(
+            name,
+            req.intro.trim(),
+            "admin",
+            "",
+            req.folder_id.as_deref(),
+        )
+        .map_err(bad)?;
+    Ok(Json(product_json(&store, &p, true).map_err(bad)?))
+}
+
+async fn patch_admin_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductPatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let folder = match &req.folder_id {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(v.as_str()),
+    };
+    let p = store
+        .update_product(
+            &id,
+            req.name.as_deref().map(str::trim),
+            req.intro.as_deref(),
+            req.cover_ref.as_deref(),
+            folder,
+        )
+        .map_err(bad)?;
+    Ok(Json(product_json(&store, &p, true).map_err(bad)?))
+}
+
+async fn delete_admin_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    store.delete_product(&id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ProductShelfReq {
+    on: bool,
+}
+
+async fn shelf_admin_product_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductShelfReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let p = store
+        .set_product_status(&id, if req.on { "on" } else { "off" })
+        .map_err(bad)?;
+    Ok(Json(product_json(&store, &p, true).map_err(bad)?))
+}
+
+async fn add_admin_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProductMaterialReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    validate_product_material(&req)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let m = store
+        .add_product_material(
+            &id,
+            &req.kind,
+            req.title.trim(),
+            &req.ref_kind,
+            &req.ref_id,
+            &req.path,
+            &req.url,
+        )
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&m).unwrap_or(Value::Null)))
+}
+
+async fn delete_admin_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    admin_product(&store, &id)?;
+    let m = store.get_product_material(&mid).map_err(|_| not_found())?;
+    if m.product_id != id {
+        return Err(not_found());
+    }
+    store.delete_product_material(&mid).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn create_admin_product_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ProductFolderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad("文件夹名称不能为空"));
+    }
+    let store = st.store.lock().unwrap();
+    let f = store
+        .create_product_folder(name, "", "admin")
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(&f).unwrap_or(Value::Null)))
+}
+
+async fn delete_admin_product_folder_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    require_super(&user)?;
+    let store = st.store.lock().unwrap();
+    let f = store.get_product_folder(&id).map_err(|_| not_found())?;
+    if f.origin != "admin" {
+        return Err(not_found());
+    }
+    store.delete_product_folder(&id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn list_assemblies(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
@@ -8926,7 +9135,36 @@ async fn main() {
             "/v1/product-folders",
             get(list_product_folders_h).post(create_product_folder_h),
         )
-        .route("/v1/product-folders/:id/delete", post(delete_product_folder_h))
+        .route(
+            "/v1/product-folders/:id/delete",
+            post(delete_product_folder_h),
+        )
+        .route(
+            "/v1/admin/products",
+            get(list_admin_products_h).post(create_admin_product_h),
+        )
+        .route("/v1/admin/products/:id", patch(patch_admin_product_h))
+        .route(
+            "/v1/admin/products/:id/delete",
+            post(delete_admin_product_h),
+        )
+        .route("/v1/admin/products/:id/shelf", post(shelf_admin_product_h))
+        .route(
+            "/v1/admin/products/:id/materials",
+            post(add_admin_product_material_h),
+        )
+        .route(
+            "/v1/admin/products/:id/materials/:mid/delete",
+            post(delete_admin_product_material_h),
+        )
+        .route(
+            "/v1/admin/product-folders",
+            post(create_admin_product_folder_h),
+        )
+        .route(
+            "/v1/admin/product-folders/:id/delete",
+            post(delete_admin_product_folder_h),
+        )
         .route("/v1/assemblies", get(list_assemblies).post(create_assembly))
         .route("/v1/assemblies/:id/export", post(export_assembly))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))

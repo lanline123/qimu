@@ -3297,6 +3297,573 @@ impl App {
                 }
             }
         });
+
+        ui.add_space(12.0);
+        self.settings_pd_admin(ui);
+    }
+
+    /// Fetch (or refetch) the dispatched-product admin
+    /// catalog (product module phase 2). The admin face is
+    /// server-only: these paths match no local dispatch arm,
+    /// so `call` falls through to the organization server,
+    /// which super-gates every one of them.
+    fn pd_admin_reload(&mut self) {
+        self.settings.pd_admin_loaded = true;
+        self.settings.pd_admin_note = String::new();
+        match self.call("GET", "/v1/admin/products", None) {
+            Ok(v) => {
+                if let Some(arr) = v.get("products").and_then(|x| x.as_array()) {
+                    self.settings.pd_admin_items = arr.clone();
+                }
+            }
+            Err(e) => self.settings.pd_admin_note = e,
+        }
+        if let Ok(v) = self.call("GET", "/v1/product-folders", None) {
+            if let Some(arr) = v.get("folders").and_then(|x| x.as_array()) {
+                self.settings.pd_admin_folders = arr
+                    .iter()
+                    .filter(|f| s(f, "origin") == "admin")
+                    .cloned()
+                    .collect();
+            }
+        }
+    }
+
+    /// The dispatch catalog's management card (product
+    /// module phase 2): part of the enterprise settings
+    /// page, under the feature switches — the `products`
+    /// switch above decides whether members can pull this
+    /// catalog at all; this card is where an administrator
+    /// maintains what the catalog holds.
+    fn settings_pd_admin(&mut self, ui: &mut egui::Ui) {
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "产品下发管理",
+                "下发产品与成员的本地产品同墙显示、带云标签；下架只停止下发，不删除产品与材料，重新上架即恢复。",
+            );
+            if !self.org_online() {
+                ui.label(
+                    egui::RichText::new(tr("需要先连接组织服务器，并以超级管理员身份登录。"))
+                        .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                return;
+            }
+            if !self.settings.pd_admin_loaded {
+                self.pd_admin_reload();
+            }
+            if !enterprise_feature_on(&self.enterprise_status, "products") {
+                ui.label(note_rt(
+                    tr("提示：「产品下发」尚未生效（需开通企业订阅并打开上方开关），成员端暂时拉不到本目录；目录本身可以先维护。"),
+                    11.5,
+                ));
+                ui.add_space(6.0);
+            }
+            if !self.settings.pd_admin_note.is_empty() {
+                let note = self.settings.pd_admin_note.clone();
+                ui.label(
+                    egui::RichText::new(note)
+                        .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(6.0);
+            }
+            let folders = self.settings.pd_admin_folders.clone();
+            let folder_name = |fid: &str| -> String {
+                folders
+                    .iter()
+                    .find(|f| s(f, "id") == fid)
+                    .map(|f| s(f, "name"))
+                    .unwrap_or_default()
+            };
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "共 {} 个下发产品、{} 个下发文件夹",
+                    self.settings.pd_admin_items.len(),
+                    folders.len()
+                ));
+                if ui.button(tr("刷新")).clicked() {
+                    self.pd_admin_reload();
+                }
+            });
+            ui.add_space(10.0);
+
+            // ---- create a dispatched product ----
+            ui.label(
+                egui::RichText::new(tr("新建下发产品"))
+                    .size(13.0)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr("名称"));
+                ui.add(egui::TextEdit::singleline(
+                    &mut self.settings.pd_admin_new_name,
+                ));
+                ui.label(tr("简介"));
+                ui.add(egui::TextEdit::singleline(
+                    &mut self.settings.pd_admin_new_intro,
+                ));
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr("文件夹"));
+                egui::ComboBox::from_id_salt("pd_admin_new_folder")
+                    .selected_text(if self.settings.pd_admin_new_folder.is_empty() {
+                        "无文件夹".to_string()
+                    } else {
+                        folder_name(&self.settings.pd_admin_new_folder)
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.pd_admin_new_folder,
+                            String::new(),
+                            "无文件夹",
+                        );
+                        for f in &folders {
+                            ui.selectable_value(
+                                &mut self.settings.pd_admin_new_folder,
+                                s(f, "id"),
+                                s(f, "name"),
+                            );
+                        }
+                    });
+                if btn_primary(ui, tr("创建下发产品")).clicked()
+                    && self.require_org_online("创建下发产品")
+                {
+                    if self.settings.pd_admin_new_name.trim().is_empty() {
+                        self.msg = "产品名称不能为空".to_string();
+                    } else {
+                        let folder = self.settings.pd_admin_new_folder.clone();
+                        let folder_val = if folder.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(folder)
+                        };
+                        match self.call(
+                            "POST",
+                            "/v1/admin/products",
+                            Some(json!({
+                                "name": self.settings.pd_admin_new_name.clone(),
+                                "intro": self.settings.pd_admin_new_intro.clone(),
+                                "folder_id": folder_val,
+                            })),
+                        ) {
+                            Ok(_) => {
+                                self.settings.pd_admin_new_name.clear();
+                                self.settings.pd_admin_new_intro.clear();
+                                self.pd_admin_reload();
+                                self.say("下发产品已创建");
+                            }
+                            Err(e) => self.msg = e,
+                        }
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
+            // ---- dispatched folders ----
+            ui.label(
+                egui::RichText::new(tr("下发文件夹"))
+                    .size(13.0)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr("名称"));
+                ui.add(egui::TextEdit::singleline(
+                    &mut self.settings.pd_admin_folder_name,
+                ));
+                if btn_primary(ui, tr("新建下发文件夹")).clicked()
+                    && self.require_org_online("新建下发文件夹")
+                {
+                    if self.settings.pd_admin_folder_name.trim().is_empty() {
+                        self.msg = "文件夹名称不能为空".to_string();
+                    } else {
+                        match self.call(
+                            "POST",
+                            "/v1/admin/product-folders",
+                            Some(json!({
+                                "name": self.settings.pd_admin_folder_name.clone(),
+                            })),
+                        ) {
+                            Ok(_) => {
+                                self.settings.pd_admin_folder_name.clear();
+                                self.pd_admin_reload();
+                                self.say("下发文件夹已创建");
+                            }
+                            Err(e) => self.msg = e,
+                        }
+                    }
+                }
+            });
+            for f in &folders {
+                let fid = s(f, "id");
+                ui.horizontal(|ui| {
+                    ui.label(s(f, "name"));
+                    let key = format!("folder:{fid}");
+                    if self.settings.pd_admin_confirm == key {
+                        if btn_danger(ui, tr("确认删除文件夹")).clicked()
+                            && self.require_org_online("删除下发文件夹")
+                        {
+                            self.settings.pd_admin_confirm.clear();
+                            match self.call(
+                                "POST",
+                                &format!("/v1/admin/product-folders/{fid}/delete"),
+                                None,
+                            ) {
+                                Ok(_) => {
+                                    self.pd_admin_reload();
+                                    self.say("下发文件夹已删除（其中产品已移出分组）");
+                                }
+                                Err(e) => self.msg = e,
+                            }
+                        }
+                    } else if ui.button(tr("删除")).clicked() {
+                        self.settings.pd_admin_confirm = key;
+                    }
+                });
+            }
+            ui.add_space(10.0);
+
+            // ---- the catalog itself ----
+            ui.label(
+                egui::RichText::new(tr("下发产品"))
+                    .size(13.0)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            ui.add_space(4.0);
+            let items = self.settings.pd_admin_items.clone();
+            if items.is_empty() {
+                ui.label(
+                    egui::RichText::new(tr("暂无下发产品。"))
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            }
+            for item in &items {
+                let pid = s(item, "id");
+                let on = s(item, "status") != "off";
+                let materials = item
+                    .get("materials")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(s(item, "name"))
+                            .size(13.0)
+                            .strong()
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    if on {
+                        badge(ui, tr("已下发"), BadgeTone::Ok);
+                    } else {
+                        badge(ui, tr("已下架"), BadgeTone::Warn);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} 个材料", materials.len()))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    let fid = s(item, "folder_id");
+                    if !fid.is_empty() {
+                        ui.label(
+                            egui::RichText::new(folder_name(&fid))
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                });
+                if !s(item, "intro").is_empty() {
+                    ui.label(
+                        egui::RichText::new(s(item, "intro"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if on {
+                        if ui.button(tr("下架")).clicked() && self.require_org_online("下架产品")
+                        {
+                            match self.call(
+                                "POST",
+                                &format!("/v1/admin/products/{pid}/shelf"),
+                                Some(json!({ "on": false })),
+                            ) {
+                                Ok(_) => {
+                                    self.pd_admin_reload();
+                                    self.say("产品已下架，不再下发");
+                                }
+                                Err(e) => self.msg = e,
+                            }
+                        }
+                    } else if btn_primary(ui, tr("重新上架")).clicked()
+                        && self.require_org_online("上架产品")
+                    {
+                        match self.call(
+                            "POST",
+                            &format!("/v1/admin/products/{pid}/shelf"),
+                            Some(json!({ "on": true })),
+                        ) {
+                            Ok(_) => {
+                                self.pd_admin_reload();
+                                self.say("产品已重新上架");
+                            }
+                            Err(e) => self.msg = e,
+                        }
+                    }
+                    if self.settings.pd_admin_edit_id == pid {
+                        if ui.button(tr("收起编辑")).clicked() {
+                            self.settings.pd_admin_edit_id.clear();
+                        }
+                    } else if ui.button(tr("编辑")).clicked() {
+                        self.settings.pd_admin_edit_id = pid.clone();
+                        self.settings.pd_admin_edit_name = s(item, "name");
+                        self.settings.pd_admin_edit_intro = s(item, "intro");
+                        self.settings.pd_admin_edit_folder = s(item, "folder_id");
+                    }
+                    if self.settings.pd_admin_mat_for == pid {
+                        if ui.button(tr("收起材料")).clicked() {
+                            self.settings.pd_admin_mat_for.clear();
+                        }
+                    } else if ui.button(tr("材料")).clicked() {
+                        self.settings.pd_admin_mat_for = pid.clone();
+                        self.settings.pd_admin_mat_kind = "link".to_string();
+                        self.settings.pd_admin_mat_ref_kind = "deck".to_string();
+                        self.settings.pd_admin_mat_title.clear();
+                        self.settings.pd_admin_mat_ref.clear();
+                    }
+                    if self.settings.pd_admin_confirm == pid {
+                        if btn_danger(ui, tr("确认删除")).clicked()
+                            && self.require_org_online("删除下发产品")
+                        {
+                            self.settings.pd_admin_confirm.clear();
+                            match self.call(
+                                "POST",
+                                &format!("/v1/admin/products/{pid}/delete"),
+                                None,
+                            ) {
+                                Ok(_) => {
+                                    self.pd_admin_reload();
+                                    self.say("下发产品已删除");
+                                }
+                                Err(e) => self.msg = e,
+                            }
+                        }
+                    } else if ui.button(tr("删除")).clicked() {
+                        self.settings.pd_admin_confirm = pid.clone();
+                    }
+                });
+
+                // ---- edit panel ----
+                if self.settings.pd_admin_edit_id == pid {
+                    ui.horizontal(|ui| {
+                        ui.label(tr("名称"));
+                        ui.add(egui::TextEdit::singleline(
+                            &mut self.settings.pd_admin_edit_name,
+                        ));
+                        ui.label(tr("简介"));
+                        ui.add(egui::TextEdit::singleline(
+                            &mut self.settings.pd_admin_edit_intro,
+                        ));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("文件夹"));
+                        egui::ComboBox::from_id_salt(format!("pd_admin_edit_folder_{pid}"))
+                            .selected_text(if self.settings.pd_admin_edit_folder.is_empty() {
+                                "无文件夹".to_string()
+                            } else {
+                                folder_name(&self.settings.pd_admin_edit_folder)
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.settings.pd_admin_edit_folder,
+                                    String::new(),
+                                    "无文件夹",
+                                );
+                                for f in &folders {
+                                    ui.selectable_value(
+                                        &mut self.settings.pd_admin_edit_folder,
+                                        s(f, "id"),
+                                        s(f, "name"),
+                                    );
+                                }
+                            });
+                        if btn_primary(ui, tr("保存修改")).clicked()
+                            && self.require_org_online("保存下发产品修改")
+                        {
+                            if self.settings.pd_admin_edit_name.trim().is_empty() {
+                                self.msg = "产品名称不能为空".to_string();
+                            } else {
+                                let folder = self.settings.pd_admin_edit_folder.clone();
+                                let folder_val = if folder.is_empty() {
+                                    Value::Null
+                                } else {
+                                    json!(folder)
+                                };
+                                match self.call(
+                                    "PATCH",
+                                    &format!("/v1/admin/products/{pid}"),
+                                    Some(json!({
+                                        "name": self.settings.pd_admin_edit_name.clone(),
+                                        "intro": self.settings.pd_admin_edit_intro.clone(),
+                                        "folder_id": folder_val,
+                                    })),
+                                ) {
+                                    Ok(_) => {
+                                        self.settings.pd_admin_edit_id.clear();
+                                        self.pd_admin_reload();
+                                        self.say("下发产品已更新");
+                                    }
+                                    Err(e) => self.msg = e,
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // ---- materials panel ----
+                if self.settings.pd_admin_mat_for == pid {
+                    for m in &materials {
+                        let mid = s(m, "id");
+                        let kind_label = match s(m, "kind").as_str() {
+                            "ppt" => "演示",
+                            "pdf" => "文档",
+                            _ => "链接",
+                        };
+                        let title = s(m, "title");
+                        let summary = match s(m, "kind").as_str() {
+                            "ppt" => s(m, "ref_id"),
+                            "pdf" => s(m, "path"),
+                            _ => s(m, "url"),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(kind_label);
+                            ui.label(if title.is_empty() {
+                                "（无标题）".to_string()
+                            } else {
+                                title
+                            });
+                            ui.label(
+                                egui::RichText::new(summary)
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                            if ui.button(tr("删除")).clicked()
+                                && self.require_org_online("删除下发产品材料")
+                            {
+                                match self.call(
+                                    "POST",
+                                    &format!("/v1/admin/products/{pid}/materials/{mid}/delete"),
+                                    None,
+                                ) {
+                                    Ok(_) => {
+                                        self.pd_admin_reload();
+                                        self.say("材料已删除");
+                                    }
+                                    Err(e) => self.msg = e,
+                                }
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(tr("类型"));
+                        ui.selectable_value(
+                            &mut self.settings.pd_admin_mat_kind,
+                            "ppt".to_string(),
+                            "演示",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.pd_admin_mat_kind,
+                            "pdf".to_string(),
+                            "文档",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.pd_admin_mat_kind,
+                            "link".to_string(),
+                            "链接",
+                        );
+                        if self.settings.pd_admin_mat_kind == "ppt" {
+                            ui.label(tr("指向"));
+                            ui.selectable_value(
+                                &mut self.settings.pd_admin_mat_ref_kind,
+                                "deck".to_string(),
+                                "演示",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.pd_admin_mat_ref_kind,
+                                "index".to_string(),
+                                "索引",
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("标题"));
+                        ui.add(egui::TextEdit::singleline(
+                            &mut self.settings.pd_admin_mat_title,
+                        ));
+                        ui.label(match self.settings.pd_admin_mat_kind.as_str() {
+                            "ppt" => tr("演示/索引 ID"),
+                            "pdf" => tr("文件路径"),
+                            _ => tr("URL"),
+                        });
+                        ui.add(egui::TextEdit::singleline(
+                            &mut self.settings.pd_admin_mat_ref,
+                        ));
+                    });
+                    if self.settings.pd_admin_mat_kind == "pdf" {
+                        ui.label(note_rt(
+                            tr("PDF 材料是路径引用：成员打开时按其本机上的该路径读文件。"),
+                            11.5,
+                        ));
+                    }
+                    if btn_primary(ui, tr("添加材料")).clicked()
+                        && self.require_org_online("添加下发产品材料")
+                    {
+                        let kind = self.settings.pd_admin_mat_kind.clone();
+                        let refr = self.settings.pd_admin_mat_ref.clone();
+                        let body = match kind.as_str() {
+                            "ppt" => json!({
+                                "kind": "ppt",
+                                "title": self.settings.pd_admin_mat_title.clone(),
+                                "ref_kind": self.settings.pd_admin_mat_ref_kind.clone(),
+                                "ref_id": refr,
+                            }),
+                            "pdf" => json!({
+                                "kind": "pdf",
+                                "title": self.settings.pd_admin_mat_title.clone(),
+                                "path": refr,
+                            }),
+                            _ => json!({
+                                "kind": "link",
+                                "title": self.settings.pd_admin_mat_title.clone(),
+                                "url": refr,
+                            }),
+                        };
+                        match self.call(
+                            "POST",
+                            &format!("/v1/admin/products/{pid}/materials"),
+                            Some(body),
+                        ) {
+                            Ok(_) => {
+                                self.settings.pd_admin_mat_title.clear();
+                                self.settings.pd_admin_mat_ref.clear();
+                                self.pd_admin_reload();
+                                self.say("材料已添加");
+                            }
+                            Err(e) => self.msg = e,
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+            }
+        });
     }
 
     fn settings_local_migration(&mut self, ui: &mut egui::Ui) {
@@ -3639,6 +4206,25 @@ pub(super) struct SettingsState {
     pub(super) ent_subscribed: bool,
     pub(super) ent_features: BTreeMap<String, bool>,
     pub(super) ent_expires_ms: i64,
+    // 产品下发管理（二期）：企业订阅页内维护服务器下发目录。
+    pub(super) pd_admin_loaded: bool,
+    pub(super) pd_admin_note: String,
+    pub(super) pd_admin_items: Vec<Value>,
+    pub(super) pd_admin_folders: Vec<Value>,
+    pub(super) pd_admin_new_name: String,
+    pub(super) pd_admin_new_intro: String,
+    pub(super) pd_admin_new_folder: String,
+    pub(super) pd_admin_folder_name: String,
+    pub(super) pd_admin_edit_id: String,
+    pub(super) pd_admin_edit_name: String,
+    pub(super) pd_admin_edit_intro: String,
+    pub(super) pd_admin_edit_folder: String,
+    pub(super) pd_admin_mat_for: String,
+    pub(super) pd_admin_mat_kind: String,
+    pub(super) pd_admin_mat_ref_kind: String,
+    pub(super) pd_admin_mat_title: String,
+    pub(super) pd_admin_mat_ref: String,
+    pub(super) pd_admin_confirm: String,
     pub(super) mig_status_loaded: bool,
     // 本地迁移面板运行态（二期）：链接输入/输出、阶段与进度、
     // 待确认的接收清单、终局说明。worker 在 main.rs 的 mig_* 方法。

@@ -1175,6 +1175,10 @@ pub struct NotificationRec {
     pub source: String,
 }
 
+fn default_product_status() -> String {
+    "on".to_string()
+}
+
 /// One row of the products table (product module phase 1,
 /// 2026-11-30): a product is a named bundle of related
 /// materials (decks / indexes / PDF documents / links). The
@@ -1208,6 +1212,13 @@ pub struct ProductRec {
     pub updated_ms: i64,
     #[serde(default)]
     pub sort: i64,
+    /// Shelf state of a dispatched (admin-origin) product
+    /// (product module phase 2): 'on' = in the dispatch
+    /// catalog, 'off' = withdrawn by an administrator. Only
+    /// the dispatch face consults it; personal products
+    /// ignore the field.
+    #[serde(default = "default_product_status")]
+    pub status: String,
 }
 
 /// One row of the product_folders table: a per-owner
@@ -1387,7 +1398,7 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT);
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, name TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', cover_ref TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', owner_id TEXT NOT NULL DEFAULT '', folder_id TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, name TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', cover_ref TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', owner_id TEXT NOT NULL DEFAULT '', folder_id TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'on');
 CREATE TABLE IF NOT EXISTS product_folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS product_materials(id TEXT PRIMARY KEY, product_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
 ";
@@ -1487,6 +1498,7 @@ impl Store {
             ("pages", "desc", "TEXT NOT NULL DEFAULT ''"),
             ("pages", "text_fp", "TEXT NOT NULL DEFAULT ''"),
             ("pages", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
             ("units", "sort", "INTEGER NOT NULL DEFAULT 0"),
             ("versions", "line_pos", "INTEGER"),
             ("versions", "pub_reason", "TEXT NOT NULL DEFAULT ''"),
@@ -10833,6 +10845,7 @@ impl Store {
             created_ms: r.get(7)?,
             updated_ms: r.get(8)?,
             sort: r.get(9)?,
+            status: r.get(10)?,
         })
     }
 
@@ -10864,7 +10877,7 @@ impl Store {
     pub fn get_product(&self, id: &str) -> SResult<ProductRec> {
         self.conn
             .query_row(
-                "SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort FROM products WHERE id=?1",
+                "SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status FROM products WHERE id=?1",
                 params![id],
                 Self::row_to_product,
             )
@@ -10878,7 +10891,7 @@ impl Store {
     pub fn list_products(&self) -> SResult<Vec<ProductRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort FROM products ORDER BY sort, created_ms")
+            .prepare("SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status FROM products ORDER BY sort, created_ms")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], Self::row_to_product)
@@ -10916,6 +10929,21 @@ impl Store {
         self.get_product(id)
     }
 
+    /// Set a product's shelf state ('on' | 'off', product
+    /// module phase 2): withdrawing a dispatched product
+    /// removes it from the dispatch catalog without deleting
+    /// the row or its materials, so re-shelving restores the
+    /// exact same catalog entry.
+    pub fn set_product_status(&self, id: &str, status: &str) -> SResult<ProductRec> {
+        self.conn
+            .execute(
+                "UPDATE products SET status=?2, updated_ms=?3 WHERE id=?1",
+                params![id, status, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product(id)
+    }
+
     /// Land a full product snapshot under its existing id
     /// (the dispatch-pull / cache landing): the row and its
     /// materials are written verbatim — id, origin and owner
@@ -10932,7 +10960,7 @@ impl Store {
     ) -> SResult<ProductRec> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT OR REPLACE INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     product.id,
                     product.name,
@@ -10943,7 +10971,8 @@ impl Store {
                     product.folder_id,
                     product.created_ms,
                     product.updated_ms,
-                    product.sort
+                    product.sort,
+                    product.status
                 ],
             )
             .map_err(db_err)?;
@@ -12051,6 +12080,32 @@ mod product_tests {
         store.delete_product(&p.id).unwrap();
         assert_eq!(store.list_product_materials(&p.id).unwrap().len(), 0);
         assert!(store.get_product(&p.id).is_err());
+
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn product_shelf_state_roundtrip() {
+        let (store, root) = store();
+        // New rows start on-shelf; withdrawing keeps the row
+        // and its materials, and a snapshot carries the state.
+        let p = store
+            .create_product("下发产品", "", "admin", "", None)
+            .unwrap();
+        assert_eq!(p.status, "on");
+        store
+            .add_product_material(&p.id, "link", "官网", "", "", "", "https://example.com")
+            .unwrap();
+        let off = store.set_product_status(&p.id, "off").unwrap();
+        assert_eq!(off.status, "off");
+        assert_eq!(store.list_product_materials(&p.id).unwrap().len(), 1);
+        let landed = store
+            .import_product_snapshot(&off, &store.list_product_materials(&p.id).unwrap())
+            .unwrap();
+        assert_eq!(landed.status, "off");
+        let on = store.set_product_status(&p.id, "on").unwrap();
+        assert_eq!(on.status, "on");
 
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
