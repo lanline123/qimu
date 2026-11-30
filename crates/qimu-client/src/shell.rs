@@ -642,7 +642,8 @@ impl App {
                 from,
             })
         } else if self.page == Page::Showroom {
-            self.showroom
+            let anchor_target = self
+                .showroom
                 .selected_card
                 .as_deref()
                 .and_then(|id| self.find_showroom_item(id))
@@ -650,7 +651,60 @@ impl App {
                     pages: showroom_pages(&item),
                     item,
                     from: 0,
-                })
+                });
+            if !self.showroom.multi.is_empty() {
+                // Multi-select play (user ruling
+                // 2026-11-30): the picked decks play as one
+                // temporary page sequence in click order.
+                // Decks that no longer resolve drop out; if
+                // none do, the target falls back to the
+                // anchor card's deck.
+                let mut pages: Vec<ShowroomPage> = Vec::new();
+                let mut decks = 0usize;
+                let mut only_title = String::new();
+                for id in &self.showroom.multi {
+                    if let Some(item) = self.sr_resolve_item(id) {
+                        let deck_pages = showroom_pages(&item);
+                        if !deck_pages.is_empty() {
+                            decks += 1;
+                            only_title = s(&item, "title");
+                            pages.extend(deck_pages);
+                        }
+                    }
+                }
+                if pages.is_empty() {
+                    anchor_target
+                } else {
+                    Some(BarViewTarget::Pages {
+                        title: if decks == 1 {
+                            only_title
+                        } else {
+                            format!("所选 {decks} 份演示")
+                        },
+                        pages,
+                    })
+                }
+            } else if anchor_target.is_some() {
+                anchor_target
+            } else {
+                // A share-record selection (inbox /
+                // groups): the record is not a deck item
+                // (its id is the share's, not the deck's),
+                // so it plays through the page-sequence
+                // target built from the record's own
+                // resolved pages.
+                self.showroom
+                    .selected_card
+                    .as_deref()
+                    .and_then(|id| self.sr_resolve_item(id))
+                    .and_then(|item| {
+                        let pages = showroom_pages(&item);
+                        (!pages.is_empty()).then(|| BarViewTarget::Pages {
+                            title: s(&item, "title"),
+                            pages,
+                        })
+                    })
+            }
         } else if self.page == Page::Index {
             match self.index.stack.top() {
                 IndexFrame::Overview(ov) => ov.selected.as_deref().and_then(|id| {
@@ -866,6 +920,21 @@ impl App {
         };
         let views_open = view_target.is_some();
         let normal_open = self.embedded_normal.is_some();
+        // A show actually in progress, for sdPresent's
+        // selected (triggered) state: the hosted DeckCraft
+        // show lives in self.hosted (while it runs it owns
+        // the whole window, so the bar is not even drawn then)
+        // and the built-in presenter is an Overlay::Present
+        // on the overlay stack. External jumps (DeckCraft
+        // app, PowerPoint) keep no live in-client state, so
+        // they never light the button. SrFrame::Present is
+        // the #212 script view, not a show — deliberately not
+        // counted here.
+        let presenting = self.hosted.is_some()
+            || self
+                .overlays
+                .iter()
+                .any(|o| matches!(o, Overlay::Present(_)));
         // Editor snapshot for sdBlockSave / sdBlockPublish: the
         // two buttons exist only while the page editor is the
         // topmost overlay (prototype: hidden outside the editing
@@ -917,6 +986,23 @@ impl App {
         // delete, cut and copy slots act on it.
         let entry_targets: Vec<usize> = if self.page == Page::Index {
             self.idx_entry_targets()
+        } else {
+            Vec::new()
+        };
+        // The two walls that gained the shared selection
+        // model (user ruling 2026-11-30): the index
+        // overview's and the showroom wall's multi sets —
+        // the count and 清空选择 slots below read them.
+        let ov_multi: Vec<String> = if self.page == Page::Index {
+            match self.index.stack.top() {
+                IndexFrame::Overview(ov) => ov.multi.clone(),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let sr_multi: Vec<String> = if self.page == Page::Showroom {
+            self.showroom.multi.clone()
         } else {
             Vec::new()
         };
@@ -1251,15 +1337,26 @@ impl App {
             }
         }
         tool_vsep(ui);
-        // sdPresent — the accent main button (the tool button's
-        // selected form is its accent-filled state). The trio
-        // dispatches on the view target: the showroom deck keeps
-        // its exact path (pinned export → the unified opener,
-        // built-in presenter behind it); an index or a content
-        // block resolves through its own resolver into the same
-        // opener (present_index_views / present_unit_version).
+        // sdPresent — dispatches on the view target: the
+        // showroom deck keeps its exact path (pinned export →
+        // the unified opener, built-in presenter behind it); an
+        // index or a content block resolves through its own
+        // resolver into the same opener (present_index_views /
+        // present_unit_version). Its selected (accent-filled)
+        // state follows the three-state rule's triggered
+        // state, so it is lit only while a show is actually in
+        // progress (presenting above) — it used to be
+        // hard-wired true as an "accent main button", which
+        // read as triggered on every page.
         if ChromeIcons
-            .tool(ui, ChromeIcon::Play, "开始演示", views_open, true, true)
+            .tool(
+                ui,
+                ChromeIcon::Play,
+                "开始演示",
+                views_open,
+                presenting,
+                true,
+            )
             .clicked()
         {
             if let Some(target) = &view_target {
@@ -1298,13 +1395,20 @@ impl App {
                 self.open_bar_view(ui, target, DcMode::Notes);
             }
         }
+        // sdThumbs selected: the snapshot's view defaults to
+        // DeckView::Thumbnails on every non-Deck frame (the
+        // Preview arm and the catch-all arm both fill it in),
+        // so the bare comparison lit this button almost
+        // everywhere. It counts as triggered only on an open
+        // deck actually showing thumbnails; the Preview frame
+        // is the single-page large view, not thumbnails.
         if ChromeIcons
             .tool(
                 ui,
                 ChromeIcon::Thumbs,
                 "缩略视图",
                 views_open,
-                view == DeckView::Thumbnails,
+                deck_open && view == DeckView::Thumbnails,
                 true,
             )
             .clicked()
@@ -1462,11 +1566,14 @@ impl App {
         // The selection / PPT-clipboard group (2026-11-25
         // consolidation ruling): the content wall's own
         // selection strip is gone — this group is the only
-        // entry for the selection count, clear-selection,
-        // delete, the two combines, ungroup, cut / copy and
-        // the two pastes, all calling the same clip_* methods
-        // the strip called. Availability follows the
-        // prototype's syncBarState table, adapted to the
+        // entry for clear-selection, delete, the two
+        // combines, ungroup, cut / copy and the two pastes,
+        // all calling the same clip_* methods the strip
+        // called. (The selection count itself moved to the
+        // bar's left end, beside the page-number chip —
+        // user ruling 2026-11-30; see page_footer.)
+        // Availability follows the prototype's syncBarState
+        // table, adapted to the
         // client's clipboard: the pastes light while the
         // clipboard holds pages, copy lights on any copy
         // target (it does not follow a group grey-out), cut
@@ -1476,9 +1583,9 @@ impl App {
         // Cut and the combines clear the multi set afterwards.
         // The bar lays out right-to-left, so the slots are
         // added in reverse of their reading order — read
-        // visually (left to right) the group is: 已选计数 ·
-        // 清空选择 · 删除 · 组合为内容块 · 组合为索引 ·
-        // 解除组合 · 剪切 · 复制 · 整组成块 · 逐页成块.
+        // visually (left to right) the group is: 清空选择 ·
+        // 删除 · 组合为内容块 · 组合为索引 · 解除组合 ·
+        // 剪切 · 复制 · 整组成块 · 逐页成块.
         if ChromeIcons
             .tool(
                 ui,
@@ -1680,13 +1787,20 @@ impl App {
         // 清空选择 — directly in front of 删除 (added after it
         // in this right-to-left layout): drops the wall's
         // multi-selection only; no data is touched. Grey
-        // while nothing is multi-selected.
+        // while nothing is multi-selected. (The overview
+        // and showroom arms drop the anchor with the set —
+        // on those walls the anchor alone drives delete /
+        // views, so leaving it would keep a selection the
+        // user just cleared.)
         if ChromeIcons
             .tool(
                 ui,
                 ChromeIcon::Refresh,
                 "清空选择",
-                !wall_multi.is_empty() || !entry_targets.is_empty(),
+                !wall_multi.is_empty()
+                    || !entry_targets.is_empty()
+                    || !ov_multi.is_empty()
+                    || !sr_multi.is_empty(),
                 false,
                 true,
             )
@@ -1699,24 +1813,20 @@ impl App {
                 d.entry_anchor = None;
                 d.entry_sel.clear();
             }
+            if let IndexFrame::Overview(ov) = self.index.stack.top_mut() {
+                ov.selected = None;
+                ov.multi.clear();
+            }
+            if matches!(self.showroom.stack.top(), SrFrame::Wall) {
+                self.showroom.selected_card = None;
+                self.showroom.multi.clear();
+            }
         }
-        // 已选计数 — a status label, not a button: the one
-        // member of the group allowed to appear and disappear
-        // (full-set ruling covers buttons). It follows the
-        // wall multi-selection exactly as the removed wall
-        // strip's count did; the index entry selection reads
-        // in 条目.
-        if !wall_multi.is_empty() {
-            ui.label(
-                egui::RichText::new(format!("已选 {} 个内容块", wall_multi.len()))
-                    .color(palette_color(TEXT_WEAK)),
-            );
-        } else if !entry_targets.is_empty() {
-            ui.label(
-                egui::RichText::new(format!("已选 {} 个条目", entry_targets.len()))
-                    .color(palette_color(TEXT_WEAK)),
-            );
-        }
+        // 已选计数 — the selection count no longer renders
+        // in this group: it sits at the bar's left end,
+        // immediately right of the page-number chip (user
+        // ruling 2026-11-30; see page_footer, which reads
+        // the same wall_multi / entry_targets sets).
         tool_vsep(ui);
         // sdInfo — the deck's metadata panel (T5 ruling
         // 2026-11-24: defined, not deleted). Its slot sits in
@@ -1962,18 +2072,19 @@ impl App {
                     .unwrap_or_default();
                 vec![(d.index_id.clone(), name)]
             }
-            IndexFrame::Overview(ov) => match &ov.selected {
-                Some(id) => {
+            IndexFrame::Overview(ov) => ov
+                .targets()
+                .into_iter()
+                .map(|id| {
                     let name = self
                         .indexes
                         .iter()
-                        .find(|x| s(x, "id") == *id)
+                        .find(|x| s(x, "id") == id)
                         .map(|x| s(x, "name"))
                         .unwrap_or_default();
-                    vec![(id.clone(), name)]
-                }
-                None => Vec::new(),
-            },
+                    (id, name)
+                })
+                .collect(),
             _ => Vec::new(),
         };
         self.submit_indexes_to_local_showroom(&targets);
@@ -3085,22 +3196,23 @@ impl App {
                         label,
                     }]
                 }
-                IndexFrame::Overview(ov) => match &ov.selected {
-                    Some(id) => {
+                IndexFrame::Overview(ov) => ov
+                    .targets()
+                    .into_iter()
+                    .map(|id| {
                         let label = self
                             .indexes
                             .iter()
-                            .find(|x| s(x, "id") == *id)
+                            .find(|x| s(x, "id") == id)
                             .map(|x| s(x, "name"))
                             .unwrap_or_default();
-                        vec![DelTarget {
+                        DelTarget {
                             kind: "index",
-                            id: id.clone(),
+                            id,
                             label,
-                        }]
-                    }
-                    None => Vec::new(),
-                },
+                        }
+                    })
+                    .collect(),
                 _ => Vec::new(),
             },
             Page::Showroom => match self.showroom.stack.top() {
@@ -3155,62 +3267,126 @@ impl App {
                         }]
                     }
                 }
-                SrFrame::Wall => match &self.showroom.selected_card {
-                    Some(id) => {
-                        // 「我的」 zone split (user ruling
-                        // 2026-11-27): a selected card that is
-                        // one of my library bookmarks is a
-                        // LIBRARY target, not a showroom one —
-                        // the bottom-bar delete un-bookmarks it
-                        // (deckbar_delete_selection POSTs
-                        // /v1/library/{lid}/delete), it does NOT
-                        // trash the deck itself: the deck is a
-                        // showroom entry, my library row is only
-                        // a bookmark of it. The zone check is
-                        // load-bearing — the same item id
-                        // selected on the plaza wall stays a
-                        // showroom target. The target id is the
-                        // item id (the selected_card value); the
-                        // library row id is resolved from
-                        // library_refs at execution time.
-                        if self.showroom.zone == "library" {
-                            if let Some(e) =
-                                self.library_refs.iter().find(|e| s(e, "item_id") == *id)
-                            {
-                                return vec![DelTarget {
-                                    kind: "library",
+                SrFrame::Wall => {
+                    // The effective set (the shared selection
+                    // model): every picked card resolves its
+                    // own target by provenance. The 「我的」
+                    // zone split (user ruling 2026-11-27)
+                    // holds per card — a library bookmark is
+                    // a LIBRARY target, not a showroom one:
+                    // the bottom-bar delete un-bookmarks it
+                    // (deckbar_delete_selection POSTs
+                    // /v1/library/{lid}/delete), it does NOT
+                    // trash the deck itself; the target id is
+                    // the item id (the selection value), the
+                    // library row id is resolved from
+                    // library_refs at execution time. My own
+                    // decks and public decks trash as
+                    // showroom targets. Received / group
+                    // shares carry NO target — the deck is
+                    // someone else's and there is no
+                    // wall-level remove for a share.
+                    let mut out = Vec::new();
+                    let zone = self.showroom.zone.clone();
+                    let all_entries = if zone == "all" {
+                        self.all_zone_entries()
+                    } else {
+                        Vec::new()
+                    };
+                    for id in self.showroom.targets() {
+                        match zone.as_str() {
+                            "inbox" | "groups" => {}
+                            "library" => {
+                                if let Some(e) = self
+                                    .library_refs
+                                    .iter()
+                                    .find(|e| s(e, "item_id") == id)
+                                {
+                                    out.push(DelTarget {
+                                        kind: "library",
+                                        id: id.clone(),
+                                        label: s(e, "title"),
+                                    });
+                                } else if let Some(it) = self
+                                    .local_showroom
+                                    .iter()
+                                    .find(|it| s(it, "id") == id)
+                                {
+                                    out.push(DelTarget {
+                                        kind: "showroom",
+                                        id: id.clone(),
+                                        label: s(it, "title"),
+                                    });
+                                }
+                            }
+                            "all" => {
+                                let src = all_entries
+                                    .iter()
+                                    .find(|e| Self::sr_entry_sel_id(e) == id)
+                                    .map(|e| s(e, "_zone"))
+                                    .unwrap_or_default();
+                                match src.as_str() {
+                                    "library" => {
+                                        if let Some(it) = self
+                                            .local_showroom
+                                            .iter()
+                                            .find(|it| s(it, "id") == id)
+                                        {
+                                            out.push(DelTarget {
+                                                kind: "showroom",
+                                                id: id.clone(),
+                                                label: s(it, "title"),
+                                            });
+                                        }
+                                    }
+                                    "plaza" => {
+                                        let label = self
+                                            .showroom_live
+                                            .iter()
+                                            .find(|it| s(it, "id") == id)
+                                            .map(|it| s(it, "title"))
+                                            .unwrap_or_default();
+                                        out.push(DelTarget {
+                                            kind: "showroom",
+                                            id: id.clone(),
+                                            label,
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {
+                                let label = self
+                                    .showroom_live
+                                    .iter()
+                                    .find(|it| s(it, "id") == id)
+                                    .map(|it| s(it, "title"))
+                                    .unwrap_or_default();
+                                let label = if label.is_empty() {
+                                    // Locally submitted rows
+                                    // never enter showroom_live
+                                    // — the 本地演示 cards feed
+                                    // the selection too, and
+                                    // their titles live in
+                                    // local_showroom.
+                                    self.local_showroom
+                                        .iter()
+                                        .find(|it| s(it, "id") == id)
+                                        .map(|it| s(it, "title"))
+                                        .unwrap_or_default()
+                                } else {
+                                    label
+                                };
+                                out.push(DelTarget {
+                                    kind: "showroom",
                                     id: id.clone(),
-                                    label: s(e, "title"),
-                                }];
+                                    label,
+                                });
                             }
                         }
-                        let label = self
-                            .showroom_live
-                            .iter()
-                            .find(|it| s(it, "id") == *id)
-                            .map(|it| s(it, "title"))
-                            .unwrap_or_default();
-                        let label = if label.is_empty() {
-                            // Locally submitted rows never enter
-                            // showroom_live — the 本地演示 cards
-                            // feed selected_card too, and their
-                            // titles live in local_showroom.
-                            self.local_showroom
-                                .iter()
-                                .find(|it| s(it, "id") == *id)
-                                .map(|it| s(it, "title"))
-                                .unwrap_or_default()
-                        } else {
-                            label
-                        };
-                        vec![DelTarget {
-                            kind: "showroom",
-                            id: id.clone(),
-                            label,
-                        }]
                     }
-                    None => Vec::new(),
-                },
+                    out
+                }
             },
             _ => Vec::new(),
         }
@@ -3267,6 +3443,7 @@ impl App {
                     if self.showroom.selected_card.as_deref() == Some(t.id.as_str()) {
                         self.showroom.selected_card = None;
                     }
+                    self.showroom.multi.retain(|id| id != &t.id);
                     library_succeeded.push(t.clone());
                 }
                 Err(e) => library_failures.push((t.clone(), e)),
@@ -3358,6 +3535,7 @@ impl App {
                         }
                     }
                     if let IndexFrame::Overview(ov) = self.index.stack.root_mut() {
+                        ov.multi.retain(|id| id != &t.id);
                         if ov.selected.as_deref() == Some(t.id.as_str()) {
                             ov.selected = None;
                         }
@@ -3390,6 +3568,7 @@ impl App {
                     if self.showroom.selected_card.as_deref() == Some(t.id.as_str()) {
                         self.showroom.selected_card = None;
                     }
+                    self.showroom.multi.retain(|id| id != &t.id);
                 }
                 _ => {}
             }
@@ -3521,6 +3700,64 @@ impl App {
                         }
                         None => resp.on_hover_text(format!("当前页 · {}", identity.name)),
                     };
+                    // 已选计数 (user ruling 2026-11-30): the
+                    // selection count moved out of the deck-bar
+                    // action group to the bar's left end,
+                    // immediately right of the page-number chip
+                    // (the chip stays the bar's first element;
+                    // the clipboard chip below follows the
+                    // count). Same sets, text and rule as the
+                    // group's label had: the content wall's
+                    // multi set reads 已选 N 个内容块, the index
+                    // detail's effective entry set reads
+                    // 已选 N 个条目, and the label renders only
+                    // while a selection exists — no selection,
+                    // no count (there is no 已选 0 state). The
+                    // overview and showroom multi sets (same-day
+                    // selection-model extension) read
+                    // 已选 N 个索引 / 已选 N 份演示 here too, so
+                    // every wall's count sits at this one spot.
+                    let sel_count = if self.page == Page::Content {
+                        match self.content.stack.top() {
+                            ContentFrame::Wall(w) if !w.multi.is_empty() => {
+                                Some(format!("已选 {} 个内容块", w.multi.len()))
+                            }
+                            _ => None,
+                        }
+                    } else if self.page == Page::Index {
+                        let targets = self.idx_entry_targets();
+                        if !targets.is_empty() {
+                            Some(format!("已选 {} 个条目", targets.len()))
+                        } else if let IndexFrame::Overview(ov) = self.index.stack.top() {
+                            // Overview multi set (selection
+                            // model everywhere, 2026-11-30): the
+                            // same count the deck-bar group label
+                            // carried for this wall.
+                            if ov.multi.is_empty() {
+                                None
+                            } else {
+                                Some(format!("已选 {} 个索引", ov.multi.len()))
+                            }
+                        } else {
+                            None
+                        }
+                    } else if self.page == Page::Showroom {
+                        // Showroom wall multi set (same
+                        // 2026-11-30 model extension).
+                        if matches!(self.showroom.stack.top(), SrFrame::Wall)
+                            && !self.showroom.multi.is_empty()
+                        {
+                            Some(format!("已选 {} 份演示", self.showroom.multi.len()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(text) = sel_count {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(text).color(palette_color(TEXT_WEAK)));
+                    }
                     // PPT clipboard chip (prototype #deckBar's
                     // left-side tray chip): shown only while the
                     // clipboard holds pages; the text is the

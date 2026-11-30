@@ -4413,13 +4413,21 @@ impl App {
                                 // #406 dual-track notes (org mode,
                                 // user ruling 2026-11-30): with an
                                 // organization session attached, a
-                                // slim toggle row rides above the
-                                // note box — official (the version's
+                                // toggle — official (the version's
                                 // script, read-only) vs mine (a
                                 // personal note stored only on this
-                                // machine). The personal note reloads
-                                // whenever the light's version or
-                                // page changes, and an existing one
+                                // machine) — rides at the right
+                                // end of the note box's own top row
+                                // (placement ruling 2026-11-30,
+                                // option B: inside the box, where
+                                // the deleted caption row's right
+                                // corner would have put it; it is
+                                // rendered inside the frame below
+                                // and carved out of the box's
+                                // double-click hit layer). The
+                                // personal note reloads whenever
+                                // the light's version or page
+                                // changes, and an existing one
                                 // makes its track the default.
                                 let org_on = self.org_attached();
                                 let note_vid = s(&light.version, "id");
@@ -4430,42 +4438,75 @@ impl App {
                                     light.note_mine = light.my_note.is_some();
                                     light.my_note_key = Some((note_vid, light.slot));
                                 }
-                                if org_on {
-                                    ui.horizontal(|ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_enabled_ui(
-                                                    light.note_edit.is_none(),
-                                                    |ui| {
-                                                        if ui
-                                                            .selectable_label(
-                                                                light.note_mine,
-                                                                tr("我的备注"),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            light.note_mine = true;
-                                                        }
-                                                        if ui
-                                                            .selectable_label(
-                                                                !light.note_mine,
-                                                                tr("官方备注"),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            light.note_mine = false;
-                                                        }
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(6.0);
-                                }
                                 let mut commit_note = false;
+                                let note = page_note(&light.version, light.slot);
+                                // #406 note inline edit (user
+                                // ruling 2026-11-30): when the
+                                // version carries its FULL
+                                // scripts array the note is
+                                // editable in place — a multiline
+                                // editor opens, focus loss commits
+                                // through save_light_note (full-array
+                                // PUT, never a bump), Esc cancels
+                                // (the overlay Esc routing cancels
+                                // an active edit before closing). A
+                                // version without the full array
+                                // stays read-only: PUTting a partial
+                                // array would blank scripts at
+                                // slots this view never loaded (the
+                                // SrPresentState warning in main.rs).
+                                // Entry gesture (user ruling
+                                // 2026-11-30, option B, superseding
+                                // the same day's click-to-edit for
+                                // this box only): a DOUBLE-click
+                                // anywhere in the box — padding,
+                                // blank space and the hint line
+                                // included — opens the editor; a
+                                // single click does nothing. The
+                                // hit layer is the interact laid
+                                // over the frame rect right after
+                                // the frame below.
+                                let has_scripts = light
+                                    .version
+                                    .get("scripts")
+                                    .is_some_and(Value::is_array);
+                                // Dual-track derivation (org
+                                // mode): the official track
+                                // is read-only; the mine
+                                // track shows the personal
+                                // note — or the official
+                                // text as its not-yet-saved
+                                // base — and is always
+                                // editable (it writes only
+                                // the local KV, never the
+                                // version's scripts, so the
+                                // full-array guard does not
+                                // apply to it). Outside org
+                                // mode the box is the one
+                                // official note, editable
+                                // exactly as before.
+                                let mine_track = org_on && light.note_mine;
+                                let shown: String = if mine_track {
+                                    light
+                                        .my_note
+                                        .clone()
+                                        .unwrap_or_else(|| note.clone())
+                                } else {
+                                    note.clone()
+                                };
+                                let editable =
+                                    if org_on { mine_track } else { has_scripts };
+                                // Union rect of the in-box track
+                                // toggle's labels, captured while
+                                // the frame renders; the whole-box
+                                // hit layer below carves it out so
+                                // the toggle stays clickable and a
+                                // double-click on it never opens
+                                // the editor. None when org mode
+                                // is off (no toggle in the box).
+                                let mut toggle_rect: Option<egui::Rect> = None;
                                 // Prototype .note-box: --panel2 fill, 12px radius, 12/14 padding.
-                                egui::Frame::NONE
+                                let note_frame = egui::Frame::NONE
                                     .fill(palette_color(HOVER_BG))
                                     .corner_radius(12)
                                     .inner_margin(egui::Margin {
@@ -4477,56 +4518,56 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.vertical(|ui| {
                                             ui.set_width((left_width - 28.0).max(120.0));
-                                            let note = page_note(&light.version, light.slot);
-                                            // #406 note inline edit (user
-                                            // ruling 2026-11-30): when the
-                                            // version carries its FULL
-                                            // scripts array the note is
-                                            // click-to-edit — a multiline
-                                            // editor opens in place, focus
-                                            // loss commits through
-                                            // save_light_note (full-array
-                                            // PUT, never a bump), Esc
-                                            // cancels (the overlay Esc
-                                            // routing cancels an active
-                                            // edit before closing). A
-                                            // version without the full
-                                            // array stays read-only:
-                                            // PUTting a partial array
-                                            // would blank scripts at
-                                            // slots this view never
-                                            // loaded (the SrPresentState
-                                            // warning in main.rs).
-                                            let has_scripts = light
-                                                .version
-                                                .get("scripts")
-                                                .is_some_and(Value::is_array);
-                                            // Dual-track derivation (org
-                                            // mode): the official track
-                                            // is read-only; the mine
-                                            // track shows the personal
-                                            // note — or the official
-                                            // text as its not-yet-saved
-                                            // base — and is always
-                                            // editable (it writes only
-                                            // the local KV, never the
-                                            // version's scripts, so the
-                                            // full-array guard does not
-                                            // apply to it). Outside org
-                                            // mode the box is the one
-                                            // official note, editable
-                                            // exactly as before.
-                                            let mine_track = org_on && light.note_mine;
-                                            let shown: String = if mine_track {
-                                                light
-                                                    .my_note
-                                                    .clone()
-                                                    .unwrap_or_else(|| note.clone())
-                                            } else {
-                                                note.clone()
-                                            };
-                                            let editable =
-                                                if org_on { mine_track } else { has_scripts };
+                                            if org_on {
+                                                // Track toggle at the
+                                                // right end of the
+                                                // box's own top row
+                                                // (placement ruling
+                                                // 2026-11-30, option
+                                                // B); disabled while
+                                                // the editor is open,
+                                                // as before. Its
+                                                // labels' union rect
+                                                // is captured so the
+                                                // hit layer below
+                                                // can carve it out.
+                                                ui.horizontal(|ui| {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add_enabled_ui(
+                                                                light.note_edit.is_none(),
+                                                                |ui| {
+                                                                    let mine_resp = ui
+                                                                        .selectable_label(
+                                                                            light.note_mine,
+                                                                            tr("我的备注"),
+                                                                        );
+                                                                    if mine_resp.clicked() {
+                                                                        light.note_mine = true;
+                                                                    }
+                                                                    let official_resp = ui
+                                                                        .selectable_label(
+                                                                            !light.note_mine,
+                                                                            tr("官方备注"),
+                                                                        );
+                                                                    if official_resp.clicked() {
+                                                                        light.note_mine = false;
+                                                                    }
+                                                                    toggle_rect = Some(
+                                                                        mine_resp
+                                                                            .rect
+                                                                            .union(official_resp.rect),
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(6.0);
+                                            }
                                             if light.note_edit.is_some() {
                                                 let resp = ui.add(
                                                     egui::TextEdit::multiline(
@@ -4547,27 +4588,6 @@ impl App {
                                                 if resp.lost_focus() {
                                                     commit_note = true;
                                                 }
-                                            } else if editable {
-                                                let resp = ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(if shown.is_empty() {
-                                                            "这一页暂无备注。"
-                                                        } else {
-                                                            &shown
-                                                        })
-                                                        .size(13.5)
-                                                        .color(palette_color(TEXT_WEAK)),
-                                                    )
-                                                    .sense(egui::Sense::click())
-                                                    .wrap(),
-                                                );
-                                                if resp.clicked() {
-                                                    light.note_edit = Some(shown.clone());
-                                                    light.note_edit_focus = true;
-                                                }
-                                                let _ = resp.on_hover_cursor(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
                                             } else {
                                                 ui.add(
                                                     egui::Label::new(
@@ -4586,7 +4606,7 @@ impl App {
                                                 ui.add_space(4.0);
                                                 ui.label(
                                                     egui::RichText::new(
-                                                        "尚无我的备注：当前显示官方备注，点击正文即可在此基础上新建（只存本机）。",
+                                                        "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
                                                     )
                                                     .size(11.5)
                                                     .color(palette_color(TEXT_FAINT)),
@@ -4594,6 +4614,97 @@ impl App {
                                             }
                                         });
                                     });
+                                // Whole-box hit layer for the note
+                                // box (user ruling 2026-11-30,
+                                // option B): laid over the frame's
+                                // rect, so the padding ring,
+                                // blank space beside/below the text
+                                // and the mine-track hint line are
+                                // live too — not just the text's
+                                // layout rect. Editable: a
+                                // double-click anywhere in the box
+                                // opens the editor (a single click
+                                // deliberately does nothing);
+                                // read-only: hover explains why.
+                                // Click/hover senses only — drags
+                                // fall through to the page
+                                // ScrollArea, so scrolling from
+                                // inside the box still works. The
+                                // in-box toggle's rect is carved
+                                // out (placement ruling
+                                // 2026-11-30): a single rect
+                                // cannot have a hole, so the
+                                // remaining surface is laid as up
+                                // to four strips — above the
+                                // toggle's band, the band's left
+                                // and right remainders, and below
+                                // the band — each its own
+                                // interact under an indexed salt.
+                                if light.note_edit.is_none() {
+                                    let full_rect = note_frame.response.rect;
+                                    let mut hit_rects: Vec<egui::Rect> = Vec::new();
+                                    match toggle_rect {
+                                        Some(t) => {
+                                            let strips = [
+                                                egui::Rect::from_min_max(
+                                                    full_rect.min,
+                                                    egui::pos2(full_rect.max.x, t.min.y),
+                                                ),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(full_rect.min.x, t.min.y),
+                                                    egui::pos2(t.min.x, t.max.y),
+                                                ),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(t.max.x, t.min.y),
+                                                    egui::pos2(full_rect.max.x, t.max.y),
+                                                ),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(full_rect.min.x, t.max.y),
+                                                    full_rect.max,
+                                                ),
+                                            ];
+                                            for r in strips {
+                                                if r.width() > 0.0 && r.height() > 0.0 {
+                                                    hit_rects.push(r);
+                                                }
+                                            }
+                                        }
+                                        None => hit_rects.push(full_rect),
+                                    }
+                                    for (part, hit_rect) in hit_rects.iter().enumerate() {
+                                        let box_resp = ui.interact(
+                                            *hit_rect,
+                                            ui.scope_id().with((
+                                                "note_box_406",
+                                                s(&light.version, "id"),
+                                                light.slot,
+                                                part,
+                                            )),
+                                            if editable {
+                                                egui::Sense::click()
+                                            } else {
+                                                egui::Sense::hover()
+                                            },
+                                        );
+                                        if editable {
+                                            if box_resp.double_clicked() {
+                                                light.note_edit = Some(shown.clone());
+                                                light.note_edit_focus = true;
+                                            }
+                                            let _ = box_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("双击编辑备注");
+                                        } else if org_on {
+                                            let _ = box_resp.on_hover_text(
+                                                "官方备注只读；要记录个人备注，请切换到「我的备注」。",
+                                            );
+                                        } else {
+                                            let _ = box_resp.on_hover_text(
+                                                "此版本讲稿数据不完整，备注只读。",
+                                            );
+                                        }
+                                    }
+                                }
                                 if commit_note {
                                     if org_on && light.note_mine {
                                         self.save_my_note(&mut light);

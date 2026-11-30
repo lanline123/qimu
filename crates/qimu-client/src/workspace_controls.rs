@@ -14,8 +14,15 @@ pub(super) fn palette_color(dark: egui::Color32) -> egui::Color32 {
     if !LIGHT_THEME.get() {
         return dark;
     }
+    // Contrast step (user report 2026-11-30): the light ladder's
+    // canvas sank one step (#F5F6F8 -> #E9ECF1, doubling the
+    // canvas-to-card lightness gap) and both border tiers darkened
+    // one step (CARD_BORDER / SEPARATOR #E3E5EA -> #D4D8E0,
+    // FIELD_BORDER #D2D5DE -> #BEC4D0). Matching is by VALUE:
+    // CHROME / HEADER_BG share APP_BG's value and ride its arm;
+    // LINE_34 shares SEPARATOR's value and rides its arm.
     let rgb = if dark == APP_BG {
-        0xf5f6f8
+        0xe9ecf1
     } else if dark == CARD_BG {
         0xffffff
     } else if dark == PANEL_BG {
@@ -25,13 +32,13 @@ pub(super) fn palette_color(dark: egui::Color32) -> egui::Color32 {
     } else if dark == FIELD_BG {
         0xf1f2f5
     } else if dark == CARD_BORDER {
-        0xe3e5ea
+        0xd4d8e0
     } else if dark == PRESSED_BG {
         0xe4e6ec
     } else if dark == SEPARATOR {
-        0xe3e5ea
+        0xd4d8e0
     } else if dark == FIELD_BORDER {
-        0xd2d5de
+        0xbec4d0
     } else if dark == TEXT_MAIN {
         0x000000
     } else if dark == TEXT_WEAK {

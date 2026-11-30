@@ -114,15 +114,23 @@ fn system_ui_font() -> Option<(String, egui::FontData)> {
 
 /// The shared palette uses the prototype's surfaces and accent. Text and
 /// icon colors provide higher contrast in both themes.
+///
+/// Contrast step (user report 2026-11-30: card / background / border
+/// layers read as one wash): the neutral ladder was widened one step
+/// in BOTH themes — the canvas family (CHROME / APP_BG / HEADER_BG,
+/// one value, matched as one by palette_color) and PANEL_BG sank,
+/// CARD_BG rose, and the light theme's border tiers darkened (see
+/// palette_color). Accent, selection washes and status colors were
+/// deliberately left alone; card stroke width stays 1.5px.
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2F, 0x6B, 0xF5);
 /// Secondary blue — the prototype's --blue (info text, version meta).
 pub const ACCENT_DEEP: egui::Color32 = egui::Color32::from_rgb(0x5B, 0x8C, 0xFF);
 /// Canvas / panel fill — the prototype's --bg: side panels and page
 /// canvases sit directly on it (the prototype's bars and aside are
 /// transparent over --bg).
-pub const CHROME: egui::Color32 = egui::Color32::from_rgb(0x0B, 0x0B, 0x0D);
-pub const APP_BG: egui::Color32 = egui::Color32::from_rgb(0x0B, 0x0B, 0x0D);
-pub const CARD_BG: egui::Color32 = egui::Color32::from_rgb(0x1B, 0x1B, 0x21);
+pub const CHROME: egui::Color32 = egui::Color32::from_rgb(0x07, 0x07, 0x09);
+pub const APP_BG: egui::Color32 = egui::Color32::from_rgb(0x07, 0x07, 0x09);
+pub const CARD_BG: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x1E, 0x25);
 pub const CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(0x38, 0x38, 0x42);
 /// 「我维护」 card fill (prototype --mine-bg): the panel bg mixed
 /// 10% toward the accent — #181E2F on the dark theme, mapped to
@@ -139,10 +147,10 @@ pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1D, 0x23);
 /// (.btn:hover; segmented .on).
 pub const PRESSED_BG: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x2E);
 /// Menu/tool row fill — the prototype's bars sit on --bg.
-pub const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x0B, 0x0B, 0x0D);
+pub const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x07, 0x07, 0x09);
 /// Dock panel fill — the prototype's --panel: tab strips and panel
 /// bodies share it.
-pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0x15, 0x15, 0x19);
+pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0x11, 0x11, 0x16);
 /// Dock tab text: inactive --muted / active --ink (color-only
 /// difference — no fill, no underline on panel tabs).
 pub const TAB_TEXT: egui::Color32 = TEXT_WEAK;
@@ -438,6 +446,28 @@ fn card_frame() -> egui::Frame {
 fn card_frame_square() -> egui::Frame {
     card_frame().corner_radius(egui::CornerRadius::same(6))
 }
+
+/// Ink compensation for the hand-painted #7c title-bar name
+/// (diagnosis 2026-11-30): the name's layout box already sits
+/// exactly on the bar's centre line, but the glyph ink rides
+/// high inside the box — the baseline is placed by the font's
+/// ascent while the box also carries descent and line gap —
+/// so the ink centre sits an estimated 1–3px above the box
+/// centre at 17px. The name is painted by hand (chip()'s
+/// construction), centred in the 28px row and shifted down
+/// by this amount, so the INK centre meets the bar centre.
+/// One named constant for the whole client, tuned on the
+/// user's machine: fonts are system fonts and differ per
+/// machine, so re-tune HERE if a machine disagrees. The
+/// value is the diagnosis estimate's midpoint (1–2px).
+const TITLE_NAME_INK_DY: f32 = 1.5;
+
+/// Width reserve for the #7c backbar's right tab cluster
+/// (five tabs + the repick button, ≈430–470px per the
+/// diagnosis): the name/note editor's adaptive width
+/// (idx_edit_field) caps at the available width minus this
+/// reserve, so a long edit never grows under the cluster.
+const IDX_BAR_CLUSTER_RESERVE: f32 = 470.0;
 
 /// Page title bar (standard part, user ruling 2026-11-30): the
 /// framed header row that tops a page — extracted from #7c's
@@ -1905,6 +1935,97 @@ struct FlowEdit {
     text: String,
 }
 
+/// The shared card-wall selection model (user rulings
+/// 2026-11-26 / 2026-11-30): one click semantics for every
+/// card wall in the client. The content wall and the index
+/// entry wall carry it natively; the id-keyed walls (index
+/// overview, the showroom zones) apply it through this
+/// helper so the model cannot fork.
+/// - plain click: a fresh single selection — the multi
+///   set clears and the anchor moves to the clicked card;
+/// - Ctrl/⌘+click: toggle the card in the multi set
+///   (click order); the anchor moves to it;
+/// - Shift+click: the display-order range from the anchor
+///   to the clicked card replaces the multi set
+///   (Ctrl+Shift appends it); the anchor stays. With no
+///   usable anchor — unset, or either end outside the
+///   current display order — it falls back to a plain
+///   click.
+fn apply_wall_select(
+    anchor: &mut Option<String>,
+    multi: &mut Vec<String>,
+    order: &[String],
+    id: &str,
+    mods: egui::Modifiers,
+) {
+    let multi_key = mods.command || mods.ctrl;
+    if mods.shift {
+        let range = anchor.as_ref().and_then(|a| {
+            let (Some(lo), Some(hi)) = (
+                order.iter().position(|x| x == a),
+                order.iter().position(|x| x == id),
+            ) else {
+                return None;
+            };
+            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            Some(order[lo..=hi].to_vec())
+        });
+        match range {
+            Some(range) => {
+                if multi_key {
+                    for x in range {
+                        if !multi.contains(&x) {
+                            multi.push(x);
+                        }
+                    }
+                } else {
+                    *multi = range;
+                }
+            }
+            None => {
+                multi.clear();
+                *anchor = Some(id.to_string());
+            }
+        }
+        return;
+    }
+    if multi_key {
+        if let Some(pos) = multi.iter().position(|x| x == id) {
+            multi.remove(pos);
+        } else {
+            multi.push(id.to_string());
+        }
+    } else {
+        multi.clear();
+    }
+    *anchor = Some(id.to_string());
+}
+
+/// Blank-background click test for the id-keyed walls
+/// (the #7c entry wall's shape): on a primary release,
+/// the press origin and the release point both inside
+/// the viewport, neither on any content rect, and no
+/// more than BLANK_CLICK_TRAVEL of travel between them.
+/// A press that started on content, or a release that
+/// ends on content, belongs to that content; a press
+/// that travelled is a scroll, never a click.
+fn blank_click_clear(ui: &egui::Ui, content: &[egui::Rect]) -> bool {
+    if !ui.input(|i| i.pointer.primary_released()) {
+        return false;
+    }
+    let origin = ui.input(|i| i.pointer.press_origin());
+    let release = ui.input(|i| i.pointer.interact_pos());
+    let (Some(o), Some(r)) = (origin, release) else {
+        return false;
+    };
+    let viewport = ui.clip_rect();
+    viewport.contains(o)
+        && viewport.contains(r)
+        && o.distance(r) <= BLANK_CLICK_TRAVEL
+        && !content.iter().any(|rect| rect.contains(o))
+        && !content.iter().any(|rect| rect.contains(r))
+}
+
 #[derive(Default)]
 struct WallState {
     search_text: String,
@@ -2266,12 +2387,45 @@ enum IndexDetailAction {
     SwitchVersion(usize, String, String, bool),
 }
 
-/// 概览帧状态：卡片墙的选中索引（单选高亮）与每组展开的历史开关。
+/// 概览帧状态：卡片墙的选择（与页面墙同一套共用选择模型，
+/// 用户 2026-11-30 裁定全站卡片墙统一）与每组展开的历史开关。
 #[derive(Default)]
 struct OverviewState {
+    /// The range anchor / single selection, as before.
     selected: Option<String>,
+    /// Ctrl/⌘-click multi-selection, in click order. The
+    /// effective set is `multi` when non-empty, else the
+    /// anchor as a one-index set (see `targets`).
+    multi: Vec<String>,
+    /// Full card rects and section header rows of the
+    /// current frame's grid render, rebuilt by every
+    /// index_overview render: the blank-click hit test
+    /// reads them — a press on any of these is content,
+    /// never background (the content wall's wall_blank_hit
+    /// shape).
+    card_rects: Vec<egui::Rect>,
     graphs: Option<Result<IndexGraphs, String>>,
     hist_open: std::collections::HashSet<String>,
+}
+
+impl OverviewState {
+    /// The effective selection the deck bar acts on: the
+    /// multi set when non-empty, else the anchor as a
+    /// one-element set.
+    fn targets(&self) -> Vec<String> {
+        if !self.multi.is_empty() {
+            self.multi.clone()
+        } else if let Some(id) = &self.selected {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// One card click under the shared selection model.
+    fn select_click(&mut self, order: &[String], id: &str, mods: egui::Modifiers) {
+        apply_wall_select(&mut self.selected, &mut self.multi, order, id, mods);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3849,6 +4003,17 @@ struct ShowroomState {
     all_search: String,
     group_id: Option<String>,
     selected_card: Option<String>,
+    /// Ctrl/⌘-click multi-selection, in click order, over
+    /// the same id space as `selected_card` (the shared
+    /// selection model, user ruling 2026-11-30). The
+    /// effective set is `multi` when non-empty, else the
+    /// anchor as a one-card set (see `targets`).
+    multi: Vec<String>,
+    /// Full card rects of the current frame's wall render
+    /// (every card the wall built, selectable or not),
+    /// rebuilt by every showroom_wall render: the
+    /// blank-click hit test reads them.
+    frame_rects: Vec<egui::Rect>,
     stack: NavStack<SrFrame>,
 }
 
@@ -3863,8 +4028,30 @@ impl Default for ShowroomState {
             all_search: String::new(),
             group_id: None,
             selected_card: None,
+            multi: Vec::new(),
+            frame_rects: Vec::new(),
             stack: NavStack::new(SrFrame::Wall),
         }
+    }
+}
+
+impl ShowroomState {
+    /// The effective selection the deck bar acts on: the
+    /// multi set when non-empty, else the anchor as a
+    /// one-element set.
+    fn targets(&self) -> Vec<String> {
+        if !self.multi.is_empty() {
+            self.multi.clone()
+        } else if let Some(id) = &self.selected_card {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// One card click under the shared selection model.
+    fn select_click(&mut self, order: &[String], id: &str, mods: egui::Modifiers) {
+        apply_wall_select(&mut self.selected_card, &mut self.multi, order, id, mods);
     }
 }
 
@@ -5269,14 +5456,14 @@ type FolderDeleteEvent = (u64, String, String, Result<Value, String>);
 /// THE long-press duration of the whole client (user ruling
 /// 2026-11-30: one site-wide value — it began as the folder
 /// tree's 0.4s, which felt too long on #7c, so every gate now
-/// shares 0.3s): folder rows, content-wall cards, #7c entries
+/// shares 0.25s): folder rows, content-wall cards, #7c entries
 /// and insert-order cards all arm their drags through
 /// LongPressGate, whose only duration read is this constant.
 /// The 2026-11-24 ruling stands: a plain press must never
 /// start a drag — the rest is what separates a click (or a
 /// scroll start) from a drag. (#101's version wall is
 /// movement-armed by prototype design and uses no gate.)
-const LONG_PRESS_SECS: f64 = 0.3;
+const LONG_PRESS_SECS: f64 = 0.25;
 
 /// How far the pointer may wander from the press point while the
 /// long-press is still pending. Beyond this the gesture is a
@@ -7677,6 +7864,7 @@ impl App {
         // selection of the previous account's items.
         self.showroom.stack.pop_to(0);
         self.showroom.selected_card = None;
+        self.showroom.multi.clear();
         self.showroom.group_id = None;
         self.showroom.folder = None;
         // Derived caches (refetched / rebuilt on next refresh).
@@ -9353,169 +9541,6 @@ impl App {
                 }
             }
         });
-    }
-
-    fn pdf_goto(&mut self, page: usize) {
-        let Some(v) = &self.pdf_view else { return };
-        let Some(bytes) = v.bytes.clone() else { return };
-        let att_id = v.att_id.clone();
-        // Every flip bumps the request generation (audit M3):
-        // renders complete out of order, and only the latest
-        // request's result may land on the preview.
-        self.pdf_seq += 1;
-        let seq = self.pdf_seq;
-        if let Some(vv) = &mut self.pdf_view {
-            vv.note = "正在加载…".into();
-            vv.seq = seq;
-        }
-        let tx = self.pdf_tx.clone();
-        std::thread::spawn(move || {
-            let res = render_pdf_page(&bytes, page);
-            let _ = tx.send((att_id, seq, page, None, res));
-        });
-    }
-
-    fn pdf_preview_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(v) = &self.pdf_view else { return };
-        let (note, tex, page, pages) = (v.note.clone(), v.tex.clone(), v.page, v.pages);
-        if !note.is_empty() {
-            ui.label(egui::RichText::new(&note).color(palette_color(TEXT_WEAK)));
-        }
-        if let Some(tex) = &tex {
-            let size = tex.size_vec2();
-            let w = 620.0f32.min(size.x);
-            let h = if size.x > 0.0 {
-                size.y * (w / size.x)
-            } else {
-                0.0
-            };
-            ui.image((tex.id(), egui::vec2(w, h)));
-        }
-        let mut delta: Option<isize> = None;
-        let mut close = false;
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(page > 0, egui::Button::new("‹ 上一页").small())
-                .clicked()
-            {
-                delta = Some(-1);
-            }
-            ui.label(
-                egui::RichText::new(format!("第 {} / {} 页", page + 1, pages.max(1)))
-                    .color(palette_color(TEXT_WEAK)),
-            );
-            if ui
-                .add_enabled(page + 1 < pages, egui::Button::new("下一页 ›").small())
-                .clicked()
-            {
-                delta = Some(1);
-            }
-            if ui.small_button("关闭预览").clicked() {
-                close = true;
-            }
-        });
-        if close {
-            self.pdf_view = None;
-            return;
-        }
-        if let Some(d) = delta {
-            let target = (page as isize + d).max(0) as usize;
-            self.pdf_goto(target);
-        }
-    }
-
-    /// Attachment section shared by the index detail and the unit detail:
-    /// list + add + download for any file; PDF files additionally get the
-    /// in-client PdfCraft preview.
-    fn attachments_ui(&mut self, ui: &mut egui::Ui, parent_type: &str, parent_id: &str) {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("附件")
-                    .strong()
-                    .color(palette_color(TEXT_MAIN)),
-            );
-            if ui.small_button("＋ 添加附件").clicked() {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    let filename = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            let body = json!({
-                                "parent_type": parent_type,
-                                "parent_id": parent_id,
-                                "filename": filename,
-                                "data_base64": b64e(&bytes),
-                            });
-                            match self.call_work("POST", "/v1/attachments", Some(body)) {
-                                Ok(_) => {
-                                    self.msg = "附件已添加".into();
-                                    self.load_attachments(parent_id);
-                                }
-                                Err(e) => self.msg = format!("添加附件失败：{e}"),
-                            }
-                        }
-                        Err(e) => self.msg = format!("读取文件失败：{e}"),
-                    }
-                }
-            }
-        });
-        let atts = self.att_cache.get(parent_id).cloned().unwrap_or_default();
-        for att in &atts {
-            let filename = s(att, "filename");
-            let is_pdf = filename.to_lowercase().ends_with(".pdf");
-            let size = att.get("size").and_then(|x| x.as_i64()).unwrap_or(0);
-            let size_txt = if size >= 1024 * 1024 {
-                format!("{:.1} MB", size as f64 / 1048576.0)
-            } else {
-                format!("{:.0} KB", size as f64 / 1024.0)
-            };
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&filename).color(palette_color(TEXT_MAIN)));
-                ui.label(
-                    egui::RichText::new(format!("{size_txt} · {}", s(att, "uploader")))
-                        .color(palette_color(TEXT_FAINT)),
-                );
-                if is_pdf && ui.small_button("预览").clicked() {
-                    self.pdf_open(att);
-                }
-                if ui.small_button("下载").clicked() {
-                    let att_id = s(att, "id");
-                    match self.call_work(
-                        "GET",
-                        &format!("/v1/attachments/{att_id}/download"),
-                        None,
-                    ) {
-                        Ok(v) => {
-                            let b64 = v
-                                .get("data_base64")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            match b64d(&b64) {
-                                Ok(bytes) => {
-                                    if let Some(path) =
-                                        rfd::FileDialog::new().set_file_name(&filename).save_file()
-                                    {
-                                        match craft_atomic::atomic_write(&path, &bytes) {
-                                            Ok(()) => self.msg = "附件已保存".into(),
-                                            Err(e) => self.msg = format!("保存失败：{e}"),
-                                        }
-                                    }
-                                }
-                                Err(e) => self.msg = format!("下载失败：{e}"),
-                            }
-                        }
-                        Err(e) => self.msg = format!("下载失败：{e}"),
-                    }
-                }
-            });
-            if self.pdf_view.as_ref().map(|v| v.att_id.as_str()) == Some(s(att, "id").as_str()) {
-                self.pdf_preview_ui(ui);
-            }
-        }
     }
 
     fn open_index_detail(&mut self, index_id: &str) {
@@ -12005,6 +12030,7 @@ impl App {
             if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
                 self.showroom.zone = zones[next].to_string();
                 self.showroom.selected_card = None;
+                self.showroom.multi.clear();
                 self.showroom.stack.pop_to(0);
                 // Entering a zone lands on its 全部 selection
                 // (user ruling 2026-11-24); the groups zone has
@@ -12244,6 +12270,7 @@ impl App {
                 if selected != self.showroom.folder {
                     self.showroom.stack.pop_to(0);
                     self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
                     self.showroom.folder = selected;
                 }
             }
@@ -18525,8 +18552,9 @@ impl App {
                         |app, ui, e, width| {
                             let item_id = s(e, "item_id");
                             let cover = app.library_cover(&item_id);
-                            let selected =
-                                app.showroom.selected_card.as_deref() == Some(item_id.as_str());
+                            let selected = app.showroom.selected_card.as_deref()
+                                == Some(item_id.as_str())
+                                || app.showroom.multi.contains(&item_id);
                             let cover_rect = app.showroom_card(
                                 ui,
                                 width,
@@ -18587,9 +18615,6 @@ impl App {
                                     egui::Sense::click(),
                                 )
                                 .on_hover_text(hover);
-                            if response.clicked() {
-                                app.showroom.selected_card = Some(item_id.clone());
-                            }
                             if response.double_clicked()
                                 && s(&e, "item_kind") == "showroom"
                                 && (app.org_online() || app.sr_bundle_cached(&item_id))
@@ -18599,6 +18624,17 @@ impl App {
                                     &item_id,
                                     &s(&e, "title"),
                                 );
+                            } else if response.clicked() {
+                                // The shared selection
+                                // model over this group's
+                                // own order (the refs list).
+                                let mods = ui.input(|i| i.modifiers);
+                                let order: Vec<String> = app
+                                    .library_refs
+                                    .iter()
+                                    .map(|x| s(x, "item_id"))
+                                    .collect();
+                                app.showroom.select_click(&order, &item_id, mods);
                             }
                         },
                     );
@@ -18758,6 +18794,12 @@ impl App {
                         Self::showroom_local_card,
                     );
                 }
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
             });
     }
 
@@ -18784,8 +18826,8 @@ impl App {
                     .unwrap_or_default()
             });
         let lid = s(e, "id");
-        let selected =
-            self.showroom.selected_card.as_deref() == Some(lid.as_str());
+        let selected = self.showroom.selected_card.as_deref() == Some(lid.as_str())
+            || self.showroom.multi.contains(&lid);
         let cover_rect = self.showroom_card(
             ui,
             width,
@@ -18864,21 +18906,24 @@ impl App {
                 self.trash_add("showroom", &s(e, "id"));
             }
         });
-        if response.clicked() {
-            self.showroom.selected_card = Some(lid.clone());
-        }
         if response.double_clicked() {
             self.open_showroom_deck(e);
+        } else if response.clicked() {
+            // The shared selection model: in the 全部
+            // zone the range reads the merged wall order;
+            // in the library zone this group's own order.
+            let mods = ui.input(|i| i.modifiers);
+            let order = if self.showroom.zone == "all" {
+                self.sr_wall_order()
+            } else {
+                self.local_showroom.iter().map(|x| s(x, "id")).collect()
+            };
+            self.showroom.select_click(&order, &lid, mods);
         }
     }
 
     fn inbox_view(&mut self, ui: &mut egui::Ui) {
-        let items = self
-            .inbox
-            .iter()
-            .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
-            .cloned()
-            .collect::<Vec<_>>();
+        let items = self.inbox_wall_items();
         egui::ScrollArea::vertical()
             .id_salt("showroom-inbox")
             .show(ui, |ui| {
@@ -18887,6 +18932,12 @@ impl App {
                     &items,
                     Self::showroom_shared_card,
                 );
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
             });
     }
 
@@ -18904,7 +18955,8 @@ impl App {
             width,
             &title,
             &cover,
-            false,
+            self.showroom.selected_card.as_deref() == Some(id.as_str())
+                || self.showroom.multi.contains(&id),
             CardVariant::Normal,
             |app, ui| {
                 ui.label(
@@ -18979,6 +19031,14 @@ impl App {
             && (self.org_online() || self.sr_bundle_cached(&id))
         {
             self.open_deck_for_ref("showroom", &id, &title);
+        } else if response.clicked() {
+            // The shared selection model: this card had no
+            // click selection at all — a plain click now
+            // selects like every other wall (the deck bar's
+            // count and views read the same fields).
+            let mods = ui.input(|i| i.modifiers);
+            let order = self.sr_wall_order();
+            self.showroom.select_click(&order, &id, mods);
         }
     }
 
@@ -18995,6 +19055,7 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("showroom-groups")
             .show(ui, |ui| {
+                let head_top = ui.cursor().min.y;
                 let g = space.get("group").cloned().unwrap_or(json!({}));
                 let gid = s(&g, "id");
                 ui.label(
@@ -19063,6 +19124,15 @@ impl App {
                         }
                     });
                 }
+                // The group header above the cards is
+                // content for the blank-click test, never
+                // background (its member picker must not
+                // read as a wall click).
+                let clip = ui.clip_rect();
+                self.showroom.frame_rects.push(egui::Rect::from_min_max(
+                    egui::pos2(clip.min.x, head_top),
+                    egui::pos2(clip.max.x, ui.cursor().min.y),
+                ));
                 ui.add_space(12.0);
                 let items = space["items"]
                     .as_array()
@@ -19073,6 +19143,12 @@ impl App {
                     items,
                     Self::showroom_shared_card,
                 );
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
             });
     }
 
@@ -19210,6 +19286,119 @@ impl App {
             .chain(self.local_showroom.iter())
             .find(|x| s(x, "id") == id)
             .cloned()
+    }
+
+    /// The selection id a merged （全部-zone) entry answers
+    /// to: share-shaped entries key on the shared item,
+    /// everything else on its own row id — the id space
+    /// `selected_card` / `multi` live in.
+    fn sr_entry_sel_id(item: &Value) -> String {
+        match s(item, "_zone").as_str() {
+            "inbox" | "groups" => s(item, "item_id"),
+            _ => s(item, "id"),
+        }
+    }
+
+    /// The plaza wall's items (showroom_wall's own folder
+    /// filter), shared by the wall render and the
+    /// selection display order.
+    fn plaza_wall_items(&self) -> Vec<Value> {
+        self.showroom_live
+            .iter()
+            .filter(|item| {
+                self.folder_filter_ok(
+                    &self.showroom.folder,
+                    &self.plaza_folder_of(&s(item, "id")),
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The inbox wall's items (inbox_view's own source
+    /// filter), shared by the wall render and the
+    /// selection display order.
+    fn inbox_wall_items(&self) -> Vec<Value> {
+        self.inbox
+            .iter()
+            .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
+            .cloned()
+            .collect()
+    }
+
+    /// The 全部 wall's items under the sidebar zone filter
+    /// and search (all_wall's own filter), shared by the
+    /// wall render and the selection display order.
+    fn all_wall_items(&self) -> Vec<Value> {
+        let filter = self.showroom.all_filter;
+        let query = self.showroom.all_search.trim().to_lowercase();
+        self.all_zone_entries()
+            .into_iter()
+            .filter(|e| match filter {
+                1 => s(e, "_zone") == "plaza",
+                2 => s(e, "_zone") == "library",
+                3 => s(e, "_zone") == "inbox",
+                4 => s(e, "_zone") == "groups",
+                _ => true,
+            })
+            .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
+            .collect()
+    }
+
+    /// Display-order selection ids of the merged showroom
+    /// walls (plaza / 全部 / inbox / groups, by zone): the
+    /// Shift+click range reads it. The library zone's
+    /// groups keep their own orders (the refs list, the
+    /// local rows) at their click sites.
+    fn sr_wall_order(&self) -> Vec<String> {
+        match self.showroom.zone.as_str() {
+            "all" => self
+                .all_wall_items()
+                .iter()
+                .map(Self::sr_entry_sel_id)
+                .collect(),
+            "inbox" => self
+                .inbox_wall_items()
+                .iter()
+                .map(|x| s(x, "item_id"))
+                .collect(),
+            "groups" => self
+                .active_showroom_group()
+                .and_then(|space| space["items"].as_array())
+                .map(|items| items.iter().map(|x| s(x, "item_id")).collect())
+                .unwrap_or_default(),
+            _ => self
+                .plaza_wall_items()
+                .iter()
+                .map(|x| s(x, "id"))
+                .collect(),
+        }
+    }
+
+    /// Resolve a wall selection id to the deck the deck
+    /// bar's views play: the live / local / pending item
+    /// of that id, else the inbox or group share record
+    /// carrying it as its item_id (a share record carries
+    /// its own resolved page list — showroom_pages reads
+    /// it, the same call the shared card's page count
+    /// uses).
+    fn sr_resolve_item(&self, id: &str) -> Option<Value> {
+        if let Some(item) = self.find_showroom_item(id) {
+            return Some(item);
+        }
+        self.inbox
+            .iter()
+            .find(|x| s(x, "item_id") == id)
+            .cloned()
+            .or_else(|| {
+                self.group_spaces.iter().find_map(|space| {
+                    space["items"]
+                        .as_array()?
+                        .iter()
+                        .find(|x| s(x, "item_id") == id)
+                        .cloned()
+                })
+            })
     }
 
     /// One review decision against the server's manual approval
@@ -20464,24 +20653,17 @@ impl App {
     /// 2026-11-24); each card's source chip carries its
     /// zone instead.
     fn all_wall(&mut self, ui: &mut egui::Ui) {
-        let filter = self.showroom.all_filter;
-        let query = self.showroom.all_search.trim().to_lowercase();
-        let items = self
-            .all_zone_entries()
-            .into_iter()
-            .filter(|e| match filter {
-                1 => s(e, "_zone") == "plaza",
-                2 => s(e, "_zone") == "library",
-                3 => s(e, "_zone") == "inbox",
-                4 => s(e, "_zone") == "groups",
-                _ => true,
-            })
-            .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
-            .collect::<Vec<_>>();
+        let items = self.all_wall_items();
         egui::ScrollArea::vertical()
             .id_salt("showroom-all")
             .show(ui, |ui| {
                 self.showroom_cards(ui, &items, Self::showroom_all_card);
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
             });
     }
 
@@ -20500,6 +20682,9 @@ impl App {
     /// the 全部 merged wall, or the library / inbox / groups
     /// sub-view for the zone.
     fn showroom_wall(&mut self, ui: &mut egui::Ui) {
+        // Per-frame content rects for the blank-click hit
+        // test: showroom_card pushes every card it builds.
+        self.showroom.frame_rects.clear();
         // No zone-name heading here: content areas never display
         // board/zone names (user ruling 2026-11-24); the sidebar
         // segmented control already says which zone this is.
@@ -20543,17 +20728,7 @@ impl App {
         // id space since sidebar isolation — could only ever
         // empty the wall. 全部 (None) passes everything;
         // unassigned items pass only there.
-        let items = self
-            .showroom_live
-            .iter()
-            .filter(|item| {
-                self.folder_filter_ok(
-                    &self.showroom.folder,
-                    &self.plaza_folder_of(&s(item, "id")),
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let items = self.plaza_wall_items();
         egui::ScrollArea::vertical()
             .id_salt("showroom-plaza")
             .show(ui, |ui| {
@@ -20562,6 +20737,12 @@ impl App {
                     &items,
                     Self::showroom_plaza_card,
                 );
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
             });
     }
 
@@ -20569,7 +20750,8 @@ impl App {
         let id = s(item, "id");
         let title = s(item, "title");
         let cover = self.showroom_cover(&id);
-        let selected = self.showroom.selected_card.as_deref() == Some(id.as_str());
+        let selected = self.showroom.selected_card.as_deref() == Some(id.as_str())
+            || self.showroom.multi.contains(&id);
         let cover_rect = self.showroom_card(
             ui,
             width,
@@ -20704,13 +20886,17 @@ impl App {
         if let Some(target) = move_pick {
             self.set_plaza_item_folder(&id, &target);
         }
-        if response.clicked() {
-            self.showroom.selected_card = Some(id.clone());
-        }
         if response.double_clicked()
             && (self.org_online() || self.sr_bundle_cached(&id))
         {
             self.open_showroom_deck(item);
+        } else if response.clicked() {
+            // The shared selection model (the content
+            // wall's semantics): plain = fresh single,
+            // Ctrl/⌘ toggles, Shift ranges.
+            let mods = ui.input(|i| i.modifiers);
+            let order = self.sr_wall_order();
+            self.showroom.select_click(&order, &id, mods);
         }
     }
 
@@ -20846,7 +21032,7 @@ impl App {
         variant: CardVariant,
         body: impl FnOnce(&mut Self, &mut egui::Ui),
     ) -> egui::Rect {
-        self.wall_card(
+        let resp = self.wall_card(
             ui,
             WallCard {
                 width,
@@ -20864,8 +21050,12 @@ impl App {
                 variant,
             },
             body,
-        )
-        .inner
+        );
+        // The blank-click hit test's content set: every
+        // card the wall built this frame, selectable or
+        // not (showroom_wall clears the list per frame).
+        self.showroom.frame_rects.push(resp.response.rect);
+        resp.inner
     }
 
     /// The unified card's Mine test, the same one the content
@@ -22634,7 +22824,7 @@ impl App {
                 ui.add_space(depth as f32 * 16.0);
             }
             if editing_name {
-                self.flow_edit_field(ui, w, 240.0);
+                self.flow_edit_field(ui, w, name_size);
             } else {
                 let resp = ui.add(
                     egui::Label::new(
@@ -22656,7 +22846,7 @@ impl App {
             }
             ui.add_space(4.0);
             if editing_note {
-                self.flow_edit_field(ui, w, 300.0);
+                self.flow_edit_field(ui, w, 12.0);
             } else if note.is_empty() {
                 // An empty note still needs its double-click
                 // target: a faint hint inside the control (a
@@ -22710,13 +22900,25 @@ impl App {
     /// The in-place text field of a folder-flow header edit.
     /// Losing focus commits (Enter surrenders focus, so it
     /// commits too — the unit-detail header editor's contract);
-    /// Esc cancels.
+    /// Esc cancels. Sizing follows the display state, like
+    /// idx_edit_field's (2026-11-30 fix): the caller passes
+    /// the display font size (folder name by depth / note 12),
+    /// the width is measured from the current text, and the
+    /// height is the 28px row height — the old caller-fixed
+    /// 240/300×26 box in the default Body font shrank depth-0
+    /// names from 15px to 13.5 and clipped long names.
     /// The index backbar's in-place editor (name / note),
     /// mirroring flow_edit_field's contract exactly: LEFT_CENTER
-    /// galley alignment in a 26pt box, focus requested once,
-    /// Esc cancels, focus loss (incl. Enter) commits. Returns
-    /// (commit, cancel); the caller commits after the frame
-    /// closes so the state borrow is free.
+    /// galley alignment, focus requested once, Esc cancels,
+    /// focus loss (incl. Enter) commits. Returns (commit,
+    /// cancel); the caller commits after the frame closes so
+    /// the state borrow is free. Sizing follows the display
+    /// state (2026-11-30 fix): per-kind font (name 17 / note
+    /// 12.5 — TextEdit has no weight channel, so the name's
+    /// strong face is a declared approximation while editing),
+    /// content-measured width, and the bar's 28px row height;
+    /// the old fixed 240×26 Body-font box shrank the text it
+    /// was editing and clipped anything wider than 240.
     fn idx_edit_field(
         &mut self,
         ui: &mut egui::Ui,
@@ -22724,10 +22926,32 @@ impl App {
     ) -> (bool, bool) {
         let mut commit = false;
         let mut cancel = false;
-        if let Some((_, text)) = &mut st.idx_edit {
+        if let Some((kind, text)) = &mut st.idx_edit {
+            let font = egui::FontId::new(
+                match *kind {
+                    IdxEditKind::Name => 17.0,
+                    IdxEditKind::Note => 12.5,
+                },
+                egui::FontFamily::Proportional,
+            );
+            // Content-measured width (chip()'s layout_no_wrap
+            // measure) + the TextEdit's chrome and cursor
+            // allowance, clamped to [160, available minus the
+            // right tab cluster's reserve], re-measured every
+            // frame so the field grows with the text but never
+            // eats the tabs / repick button.
+            let measured = ui
+                .painter()
+                .layout_no_wrap(text.clone(), font.clone(), palette_color(TEXT_MAIN))
+                .size()
+                .x;
+            let cap = (ui.available_width() - IDX_BAR_CLUSTER_RESERVE).max(160.0);
+            let width = (measured + 28.0).clamp(160.0, cap);
             let resp = ui.add_sized(
-                [240.0, 26.0],
-                egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER),
+                [width, 28.0],
+                egui::TextEdit::singleline(text)
+                    .font(font)
+                    .align(egui::Align2::LEFT_CENTER),
             );
             if st.idx_edit_focus {
                 resp.request_focus();
@@ -22796,17 +23020,25 @@ impl App {
         }
     }
 
-    fn flow_edit_field(&mut self, ui: &mut egui::Ui, w: &mut WallState, width: f32) {
+    fn flow_edit_field(&mut self, ui: &mut egui::Ui, w: &mut WallState, font_size: f32) {
         let mut commit = false;
         let mut cancel = false;
         if let Some(edit) = &mut w.flow_edit {
             // LEFT_CENTER align (the folder_edit_row fix's rule:
             // the builder align outranks every other placement
             // input) — without it the single-line galley anchors
-            // to the top of the 26pt box and the text rides high.
+            // to the top of the box and the text rides high.
+            let font = egui::FontId::new(font_size, egui::FontFamily::Proportional);
+            let measured = ui
+                .painter()
+                .layout_no_wrap(edit.text.clone(), font.clone(), palette_color(TEXT_MAIN))
+                .size()
+                .x;
+            let width = (measured + 28.0).clamp(160.0, ui.available_width().max(160.0));
             let resp = ui.add_sized(
-                [width, 26.0],
+                [width, 28.0],
                 egui::TextEdit::singleline(&mut edit.text)
+                    .font(font)
                     .align(egui::Align2::LEFT_CENTER),
             );
             if w.flow_edit_focus {
@@ -23483,7 +23715,23 @@ impl App {
                     MetaField::Name => (chars * 12.4 + 32.0).clamp(160.0, 560.0),
                     MetaField::Description => (chars * 8.0 + 32.0).clamp(120.0, 560.0),
                 };
-                let resp = ui.add(egui::TextEdit::singleline(text).desired_width(width));
+                // Font follows the display state (2026-11-30
+                // fix): the field used to fall back to the
+                // 13.5px Body font, so the 17px header name
+                // visibly shrank on double-click. Declared
+                // approximation, same as idx_edit_field: no
+                // weight channel, so the name edits in regular
+                // weight at the display size.
+                let font = egui::FontId::new(
+                    match field {
+                        MetaField::Name => 17.0,
+                        MetaField::Description => 13.0,
+                    },
+                    egui::FontFamily::Proportional,
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(text).desired_width(width).font(font),
+                );
                 if st.meta_edit_focus {
                     resp.request_focus();
                     st.meta_edit_focus = false;
@@ -27841,11 +28089,13 @@ impl App {
         x: &Value,
         card_w: f32,
         card_h: f32,
+        order: &[String],
         my_name: &str,
     ) -> Option<String> {
         let mut open = None;
         let xid = s(x, "id");
-        let selected = ov.selected.as_deref() == Some(xid.as_str());
+        let selected = ov.selected.as_deref() == Some(xid.as_str())
+            || ov.multi.contains(&xid);
         let scope = IndexScope::of(x);
         let scope_color = scope.color();
         let title = s(x, "name");
@@ -27918,6 +28168,7 @@ impl App {
             },
         );
         let rect = resp.response.rect;
+        ov.card_rects.push(rect);
         if is_history {
             ui.painter().rect_filled(
                 rect,
@@ -27950,11 +28201,15 @@ impl App {
                 egui::StrokeKind::Inside,
             );
         }
-        if click.clicked() {
-            ov.selected = Some(xid.clone());
-        }
         if click.double_clicked() {
             open = Some(xid);
+        } else if click.clicked() {
+            // The shared selection model (the content
+            // wall's semantics): plain = fresh single,
+            // Ctrl/⌘ toggles, Shift ranges over the grid's
+            // display order.
+            let mods = ui.input(|i| i.modifiers);
+            ov.select_click(order, &xid, mods);
         }
         open
     }
@@ -28014,6 +28269,10 @@ impl App {
         ov: &mut OverviewState,
         action: &mut Option<IndexDetailAction>,
     ) -> Option<String> {
+        // Per-frame content rects for the blank-click hit
+        // test: the card renderer and the section headers
+        // push theirs below.
+        ov.card_rects.clear();
         let filter = self.index.overview_folder.clone();
         // No leading spacers (top-height unification, user
         // ruling 2026-11-28): the overview's first section head
@@ -28039,6 +28298,7 @@ impl App {
                 .collect();
             if items.is_empty() {
                 ov.selected = None;
+                ov.multi.clear();
                 ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
                 return None;
             }
@@ -28067,10 +28327,19 @@ impl App {
         );
         if sections.is_empty() && unpub.is_empty() {
             ov.selected = None;
+            ov.multi.clear();
             ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
             return None;
         }
         let active_only = self.index.overview_controls.is_active_only();
+        // Display order for Shift+click ranges: the
+        // sections' cards in render order, then the
+        // unpublished sink's.
+        let order: Vec<String> = sections
+            .iter()
+            .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
+            .chain(unpub.iter().map(|x| s(x, "id")))
+            .collect();
         let mut open = None;
         self.index_overview_title_bar(ui, &filter, scoped_items.len());
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -28092,7 +28361,7 @@ impl App {
                 if idx_sec > 0 {
                     ui.add_space(6.0);
                 }
-                ui.horizontal(|ui| {
+                let sec_hdr = ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(&sec.label)
                             .strong()
@@ -28139,12 +28408,19 @@ impl App {
                         }
                     }
                 });
+                ov.card_rects.push(sec_hdr.response.rect);
                 for row in sec.cards.chunks(per_row_n) {
                     ui.horizontal_top(|ui| {
                         for x in row {
-                            if let Some(hit) = self
-                                .render_index_overview_card(ui, ov, x, card_w, card_h, &my_name)
-                            {
+                            if let Some(hit) = self.render_index_overview_card(
+                                ui,
+                                ov,
+                                x,
+                                card_w,
+                                card_h,
+                                &order,
+                                &my_name,
+                            ) {
                                 open = Some(hit);
                             }
                         }
@@ -28160,7 +28436,7 @@ impl App {
                     .corner_radius(8)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        let unpub_hdr = ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new("我的未公开")
                                     .strong()
@@ -28173,6 +28449,7 @@ impl App {
                                     .color(palette_color(TEXT_WEAK)),
                             );
                         });
+                        ov.card_rects.push(unpub_hdr.response.rect);
                         ui.add_space(6.0);
                         // This frame's content width is narrower
                         // than the scroll area's by the frame's
@@ -28193,7 +28470,13 @@ impl App {
                             ui.horizontal_top(|ui| {
                                 for x in row {
                                     if let Some(hit) = self.render_index_overview_card(
-                                        ui, ov, x, inner_card_w, inner_card_h, &my_name,
+                                        ui,
+                                        ov,
+                                        x,
+                                        inner_card_w,
+                                        inner_card_h,
+                                        &order,
+                                        &my_name,
                                     ) {
                                         open = Some(hit);
                                     }
@@ -28201,6 +28484,12 @@ impl App {
                             });
                         }
                     });
+            }
+            // Blank click clears the selection (the
+            // shared wall model).
+            if blank_click_clear(ui, &ov.card_rects) {
+                ov.selected = None;
+                ov.multi.clear();
             }
         });
         open
@@ -28403,18 +28692,52 @@ impl App {
                         edit_commit = c;
                         edit_cancel = x;
                     } else {
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(s(&index, "name"))
+                        // Hand-painted name (2026-11-30 fix ①): a
+                        // Label's box is already centred in the
+                        // bar, but the glyph ink rides high inside
+                        // it (baseline placed by ascent), so the
+                        // name read as shifted up. The galley is
+                        // laid out through the Label's own job
+                        // path — the strong face survives
+                        // verbatim — allocated the full 28px row
+                        // height, and painted centred in it,
+                        // shifted down by TITLE_NAME_INK_DY so
+                        // the ink centre meets the bar centre.
+                        // Declared difference from the Label: the
+                        // text no longer wraps (chip()'s
+                        // no-wrap measure); an over-long name
+                        // overflows instead of growing the bar.
+                        let name = s(&index, "name");
+                        let mut job = std::sync::Arc::unwrap_or_clone(
+                            egui::WidgetText::from(
+                                egui::RichText::new(&name)
                                     .strong()
                                     .size(17.0)
                                     .color(palette_color(TEXT_MAIN)),
                             )
-                            .sense(egui::Sense::click()),
+                            .into_layout_job(
+                                ui.style(),
+                                egui::FontSelection::Default,
+                                ui.text_valign(),
+                            ),
+                        );
+                        job.wrap.max_width = f32::INFINITY;
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(galley.size().x, 28.0),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                rect.min.x,
+                                rect.center().y - galley.size().y / 2.0
+                                    + TITLE_NAME_INK_DY,
+                            ),
+                            galley,
+                            palette_color(TEXT_MAIN),
                         );
                         if resp.double_clicked() {
-                            st.idx_edit =
-                                Some((IdxEditKind::Name, s(&index, "name")));
+                            st.idx_edit = Some((IdxEditKind::Name, name));
                             st.idx_edit_focus = true;
                         }
                     }
@@ -28430,15 +28753,44 @@ impl App {
                         } else {
                             (note.as_str(), TEXT_WEAK)
                         };
-                        let resp = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(txt)
-                                    .size(12.5)
-                                    .color(palette_color(col)),
+                        // Bottom-aligned slot (2026-11-30 fix ③,
+                        // option A): the name stays centred; the
+                        // note alone is pinned to the bar's inner
+                        // bottom — a 28px slot laid out
+                        // Align::BOTTOM (the #101 unit head's
+                        // construction), so the note's bottom
+                        // edge rides on the title bar's bottom
+                        // edge. The slot is exactly the label's
+                        // measured width, so the row's horizontal
+                        // spacing is unchanged. (The note's edit
+                        // state needs no slot: its field is 28px
+                        // tall after fix ② and fills the row.)
+                        let note_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                txt.to_string(),
+                                egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                                palette_color(col),
                             )
-                            .sense(egui::Sense::click()),
+                            .size()
+                            .x;
+                        let mut note_dbl = false;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(note_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::BOTTOM),
+                            |ui| {
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(txt)
+                                            .size(12.5)
+                                            .color(palette_color(col)),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                note_dbl = resp.double_clicked();
+                            },
                         );
-                        if resp.double_clicked() {
+                        if note_dbl {
                             st.idx_edit =
                                 Some((IdxEditKind::Note, s(&index, "note")));
                             st.idx_edit_focus = true;
@@ -28684,16 +29036,10 @@ impl App {
                             // 用户 2026-11-30：右列吃满剩余宽度，右缘贴卡
                             // 右内缘，与左侧同为 12px，左右对称。
                             ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
-                            let latest_semver = versions
-                                .first()
-                                .map(|v| s(v, "semver"))
-                                .filter(|v| !v.is_empty())
-                                .unwrap_or_else(|| s(&ver, "semver"));
-                            let follow_label = if latest_semver.is_empty() {
-                                "保持最新".to_string()
-                            } else {
-                                format!("保持最新 v{latest_semver}")
-                            };
+                            // 用户裁定 2026-11-30：保持最新按钮只写
+                            // 「保持最新」四字，不再拼接最新版本号
+                            // （版本号只出现在左侧版本锁定标签上）。
+                            let follow_label = "保持最新".to_string();
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 chip(
@@ -28718,9 +29064,26 @@ impl App {
                                     .truncate(),
                                 );
                                 if locked {
+                                    // 用户裁定 2026-11-30：版本锁定标签
+                                    // 带上锁定的版本号。版本号口径同
+                                    // entry_policy_view：条目存的
+                                    // locked_semver 优先，解析到的版本
+                                    // （锁定条目即锁定版）兜底；两者皆空
+                                    // 时只写「版本锁定」，不留空尾巴。
+                                    let lock_semver = entry
+                                        .get("locked_semver")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|v| !v.is_empty())
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| s(&ver, "semver"));
+                                    let lock_label = if lock_semver.is_empty() {
+                                        "版本锁定".to_string()
+                                    } else {
+                                        format!("版本锁定 v{lock_semver}")
+                                    };
                                     chip(
                                         ui,
-                                        "版本锁定",
+                                        &lock_label,
                                         palette_color(CHIP_ORANGE_FG),
                                         CHIP_ORANGE_BG,
                                     );
@@ -29214,10 +29577,6 @@ impl App {
             }
             if !primary_down && st.entry_drag.is_none() {
                 st.entry_suppress_click = false;
-            }
-            let index_id = s(&index, "id");
-            if !index_id.is_empty() {
-                self.attachments_ui(ui, "index", &index_id);
             }
         });
     }

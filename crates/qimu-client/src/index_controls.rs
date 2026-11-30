@@ -275,8 +275,30 @@ impl App {
                     // library's own showroom list. The
                     // organization chain that used to hang off
                     // this button moved to the menu bar's
-                    // 申请公开 (the push dialog).
-                    self.submit_indexes_to_local_showroom(&[(id, title)]);
+                    // 申请公开 (the push dialog). A
+                    // multi-selection on the overview submits
+                    // every picked index at once (user ruling
+                    // 2026-11-27: 多选则一次发布多个 — the
+                    // overview now carries the shared
+                    // selection model).
+                    let targets: Vec<(String, String)> =
+                        match self.index.stack.top() {
+                            IndexFrame::Overview(ov) if !ov.multi.is_empty() => ov
+                                .targets()
+                                .into_iter()
+                                .map(|tid| {
+                                    let name = self
+                                        .indexes
+                                        .iter()
+                                        .find(|x| s(x, "id") == tid)
+                                        .map(|x| s(x, "name"))
+                                        .unwrap_or_default();
+                                    (tid, name)
+                                })
+                                .collect(),
+                            _ => vec![(id, title)],
+                        };
+                    self.submit_indexes_to_local_showroom(&targets);
                 }
             }
             tool_vsep(ui);
