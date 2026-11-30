@@ -22639,11 +22639,23 @@ impl App {
                 })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                    // Card grid (prototype .grid): fluid columns, min
-                    // 220px wide, 12px gaps.
-                    let avail = ui.available_width();
-                    let per_row = ((avail + 12.0) / 232.0).floor().max(1.0);
-                    let card_w = (avail + 12.0) / per_row - 12.0;
+                    // Card grid (prototype .grid): fluid columns,
+                    // 12px gaps. Column rule = the #211 standard
+                    // (user ruling 2026-11-30: the #6 and #7 card
+                    // widths take #211 as the standard):
+                    // showroom_columns with a 280 minimum decides
+                    // the count and the floored equal-stretch
+                    // width. That width is a painted footprint --
+                    // a #211 tile allocates it exactly, stroke
+                    // inside the allocation -- while a wall card's
+                    // frame claims its content width plus the
+                    // 2x1.5 stroke ring (the index overview's
+                    // back-out), so the content width backs the
+                    // ring out and the painted card lands on the
+                    // #211 width.
+                    let (columns, grid_w) = showroom_columns(ui, 280.0);
+                    let per_row = columns as f32;
+                    let card_w = (grid_w - 3.0).max(3.0);
                     let cover_h = card_w * 9.0 / 16.0;
                     let card_h = cover_h + CARD_BODY_H;
                     // Folder flow (user ruling 2026-11-24): the wall
@@ -29154,7 +29166,14 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
-            let per_row = ((avail + 12.0) / 248.0).floor().max(1.0);
+            // Column count follows the #211 standard (user
+            // ruling 2026-11-30: the #6 and #7 card widths take
+            // #211 as the standard): the divisor is
+            // showroom_columns' 280 minimum plus the 12 gap, so
+            // the count is the #211 count, and with the ring
+            // back-out below the PAINTED minimum is 280 -- the
+            // width a #211 tile allocates outright.
+            let per_row = ((avail + 12.0) / 292.0).floor().max(1.0);
             let per_row_n = (per_row as usize).max(1);
             // A painted wall card is its content width plus
             // the flush frame's 2×1.5 stroke ring (egui
