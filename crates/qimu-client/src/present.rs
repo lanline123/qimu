@@ -1746,11 +1746,13 @@ impl App {
     /// its notes column on the right, at the layout the cleanup
     /// ruling set (title-only header, the slide at the
     /// prototype notes-row share 0.55 / 1.55 of the row). The
-    /// right column (row layout ruling 2026-11-30) stacks the
-    /// row's meta — page number, page title, the 前移/后移
-    /// icon buttons — above the note box; the column stands
-    /// as tall as the slide and the box fills what the stack
-    /// leaves. The note
+    /// right column is the note box alone (row layout
+    /// ruling 2026-12-01): the box is the column's only frame
+    /// and stands as tall as the slide; inside it the row's
+    /// meta — page number, page title, the 前移/后移 icon
+    /// buttons — rides as the box's first row, on one line,
+    /// and the note body fills what the box's header rows
+    /// leave. The note
     /// box carries the site-standard note discipline merged
     /// from #406 (notes convergence, user ruling 2026-11-30):
     /// a display state and an edit state, a double-click on
@@ -1923,89 +1925,30 @@ impl App {
                             // below can carve it out (the #406
                             // placement discipline).
                             let mut toggle_rect: Option<egui::Rect> = None;
+                            // The in-box meta row's rect,
+                            // captured the same way: the hit
+                            // layer's header band ends below
+                            // it (and below the toggle), so
+                            // the row's buttons stay
+                            // clickable.
+                            let mut meta_rect: Option<egui::Rect> = None;
                             let note_col = ui.allocate_ui(egui::vec2(note_w, img_h), |ui| {
                                 ui.with_layout(
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
-                                    // The row's meta stack
-                                    // (row layout ruling
-                                    // 2026-11-30), moved out
-                                    // of the slide's caption
-                                    // row into this column,
-                                    // above the note box, in
-                                    // the user's order: page
-                                    // number first, then the
-                                    // page title, then the
-                                    // move buttons. The box
-                                    // below fills what the
-                                    // stack leaves of the
-                                    // column; the column as a
-                                    // whole still stands as
-                                    // tall as the slide.
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "第 {} 页",
-                                            idx + 1
-                                        ))
-                                        .size(12.0)
-                                        .color(palette_color(TEXT_FAINT)),
-                                    );
-                                    if !title.is_empty() {
-                                        ui.add_space(2.0);
-                                        ui.label(
-                                            egui::RichText::new(&title)
-                                                .size(12.0)
-                                                .color(palette_color(TEXT_WEAK)),
-                                        );
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        // 前移 / 后移 as icon
-                                        // buttons (same
-                                        // ruling): the icon
-                                        // system's one plain
-                                        // arrow —
-                                        // ChromeIcon::Back —
-                                        // turned a quarter
-                                        // turn up / down, in
-                                        // the bar buttons'
-                                        // box and three-state
-                                        // style (see
-                                        // row_move_button).
-                                        // The position
-                                        // disables and the
-                                        // live-drag guard
-                                        // are the retired
-                                        // text buttons' own:
-                                        // a click collected
-                                        // while a row drag
-                                        // is live belongs to
-                                        // the drag, never to
-                                        // a button (the #216
-                                        // rail's guard).
-                                        if row_move_button(
-                                            ui,
-                                            idx > 0,
-                                            "前移",
-                                            std::f32::consts::FRAC_PI_2,
-                                        ) && st.page_drag.is_none()
-                                        {
-                                            page_move = Some((idx, idx - 1));
-                                        }
-                                        if row_move_button(
-                                            ui,
-                                            idx + 1 < total,
-                                            "后移",
-                                            -std::f32::consts::FRAC_PI_2,
-                                        ) && st.page_drag.is_none()
-                                        {
-                                            page_move = Some((idx, idx + 2));
-                                        }
-                                    });
-                                    ui.add_space(8.0);
-                                    // The note box takes
-                                    // what the stack leaves
-                                    // of the column.
+                                    // The note box is the
+                                    // column's only frame (row
+                                    // layout ruling 2026-12-01):
+                                    // it fills the column's whole
+                                    // height — the slide's
+                                    // height — and the row's meta
+                                    // rides inside it as its
+                                    // first row, in the user's
+                                    // order on one line: page
+                                    // number, page title, the
+                                    // move buttons. The note
+                                    // body below takes what the
+                                    // box's header rows leave.
                                     let box_h = ui.available_height();
                                     let frame = egui::Frame::NONE
                                         .fill(palette_color(HOVER_BG))
@@ -2021,19 +1964,84 @@ impl App {
                                         })
                                         .show(ui, |ui| {
                                             ui.set_min_width(note_w - 28.0);
-                                            // The note box fills
-                                            // what the meta stack
-                                            // above it leaves of
-                                            // the column (frame
-                                            // margins 12 + 12 come
-                                            // off the content
-                                            // height), and carries
-                                            // no per-page header
-                                            // (user ruling
-                                            // 2026-11-30).
+                                            // The box fills the
+                                            // column's height
+                                            // (frame margins 12 + 12
+                                            // come off the content
+                                            // height).
                                             ui.set_min_height(
                                                 (box_h - 24.0).max(0.0),
                                             );
+                                            // The meta row — the
+                                            // box's first row, on
+                                            // one line: the page
+                                            // number, then the
+                                            // page title (12px,
+                                            // faint / weak, the
+                                            // stack's own forms;
+                                            // an empty title
+                                            // takes no space),
+                                            // then the 前移 / 后移
+                                            // icon buttons — the
+                                            // icon system's one
+                                            // plain arrow —
+                                            // ChromeIcon::Back —
+                                            // turned a quarter
+                                            // turn up / down, in
+                                            // the bar buttons'
+                                            // box and three-state
+                                            // style (see
+                                            // row_move_button).
+                                            // The position
+                                            // disables and the
+                                            // live-drag guard are
+                                            // the retired text
+                                            // buttons' own: a
+                                            // click collected
+                                            // while a row drag is
+                                            // live belongs to the
+                                            // drag, never to a
+                                            // button (the #216
+                                            // rail's guard).
+                                            let meta_row = ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "第 {} 页",
+                                                        idx + 1
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(palette_color(TEXT_FAINT)),
+                                                );
+                                                if !title.is_empty() {
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        egui::RichText::new(&title)
+                                                            .size(12.0)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                    );
+                                                }
+                                                ui.add_space(8.0);
+                                                if row_move_button(
+                                                    ui,
+                                                    idx > 0,
+                                                    "前移",
+                                                    std::f32::consts::FRAC_PI_2,
+                                                ) && st.page_drag.is_none()
+                                                {
+                                                    page_move = Some((idx, idx - 1));
+                                                }
+                                                if row_move_button(
+                                                    ui,
+                                                    idx + 1 < total,
+                                                    "后移",
+                                                    -std::f32::consts::FRAC_PI_2,
+                                                ) && st.page_drag.is_none()
+                                                {
+                                                    page_move = Some((idx, idx + 2));
+                                                }
+                                            });
+                                            meta_rect = Some(meta_row.response.rect);
+                                            ui.add_space(6.0);
                                             if org_on {
                                                 // Dual-track toggle at
                                                 // the right end of the
@@ -2166,53 +2174,48 @@ impl App {
                             });
                             note_rects.push((idx, note_col.response.rect));
                             if !is_editing {
-                                // Whole-box hit layer (the
+                                // Note-body hit layer (the
                                 // #406 discipline, merged
                                 // 2026-11-30): laid over the
-                                // frame's rect, so the padding
+                                // frame's rect below its
+                                // header band, so the padding
                                 // ring and blank space are live
-                                // too — a double-click anywhere
-                                // in the box opens the editor,
-                                // a single click deliberately
-                                // does nothing. The in-box
-                                // toggle's rect is carved out
-                                // as up to four strips, exactly
-                                // #406's construction, so the
-                                // toggle stays clickable and a
-                                // double-click on it never
+                                // too — a double-click on the
+                                // body opens the editor, a
+                                // single click deliberately
+                                // does nothing. The header
+                                // band — the meta row with its
+                                // buttons and, in org mode,
+                                // the track toggle under it —
+                                // is carved out whole, so its
+                                // controls stay clickable and
+                                // a double-click on them never
                                 // opens the editor. Click/hover
                                 // senses only — drags fall
                                 // through to the page
                                 // ScrollArea.
                                 if let Some(full_rect) = box_rect {
                                     let mut hit_rects: Vec<egui::Rect> = Vec::new();
-                                    match toggle_rect {
-                                        Some(t) => {
-                                            let strips = [
-                                                egui::Rect::from_min_max(
-                                                    full_rect.min,
-                                                    egui::pos2(full_rect.max.x, t.min.y),
-                                                ),
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(full_rect.min.x, t.min.y),
-                                                    egui::pos2(t.min.x, t.max.y),
-                                                ),
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(t.max.x, t.min.y),
-                                                    egui::pos2(full_rect.max.x, t.max.y),
-                                                ),
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(full_rect.min.x, t.max.y),
-                                                    full_rect.max,
-                                                ),
-                                            ];
-                                            for r in strips {
-                                                if r.width() > 0.0 && r.height() > 0.0 {
-                                                    hit_rects.push(r);
-                                                }
-                                            }
-                                        }
-                                        None => hit_rects.push(full_rect),
+                                    // The header band — the
+                                    // meta row and, under it,
+                                    // the track toggle — is
+                                    // carved out as one band
+                                    // across the box's top; the
+                                    // hit layer is the note
+                                    // body below it.
+                                    let header_bottom = [
+                                        meta_rect.map(|r| r.max.y),
+                                        toggle_rect.map(|r| r.max.y),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .fold(full_rect.min.y, |a: f32, b: f32| a.max(b));
+                                    let body_rect = egui::Rect::from_min_max(
+                                        egui::pos2(full_rect.min.x, header_bottom),
+                                        full_rect.max,
+                                    );
+                                    if body_rect.height() > 0.0 {
+                                        hit_rects.push(body_rect);
                                     }
                                     for (part, hit_rect) in hit_rects.iter().enumerate() {
                                         let box_resp = ui.interact(
