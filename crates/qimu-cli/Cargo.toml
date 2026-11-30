@@ -11,6 +11,13 @@ path = "src/main.rs"
 [dependencies]
 qimu-core = { path = "../qimu-core" }
 qimu-bridge = { path = "../qimu-bridge" }
+# Shared in-process DeckCraft rendering (thumbnails / PDF export),
+# the same chain the GUI client calls — see crates/qimu-render.
+qimu-render = { path = "../qimu-render" }
+# Same spec as qimu-core's rusqlite: used once by the migration
+# package builder to strip the scaffold session rows out of the
+# library snapshot copy (the one write a backup file ever gets).
+rusqlite = { version = "0.32", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

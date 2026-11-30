@@ -17,6 +17,7 @@ members = [
     "crates/qimu-cli",
     "crates/qimu-client",
     "crates/qimu-bridge",
+    "crates/qimu-render",
 ]
 
 [workspace.package]

@@ -11,6 +11,10 @@ path = "src/main.rs"
 [dependencies]
 qimu-core = { path = "../qimu-core" }
 qimu-bridge = { path = "../qimu-bridge" }
+# Shared in-process DeckCraft rendering (thumbnails / stage images /
+# PDF export): the pure half of this client's former local_render
+# module, extracted so qimu-cli links the identical chain headlessly.
+qimu-render = { path = "../qimu-render" }
 # eframe with the glow renderer only (as in the 0.29 era): the 0.37
 # default set pulls in wgpu, whose dx12 backend does not compile for
 # x86_64-pc-windows-gnu (windows-crate version skew inside wgpu-hal),

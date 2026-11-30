@@ -10,6 +10,7 @@
 //! 但 CLI 不做客户端启动时的旧库发现/搬迁/救援：只定位、只打开现状。
 //! 命令图与口径见 qimu-cli-full/DESIGN.md。
 
+use base64::Engine as _;
 use clap::Subcommand;
 use qimu_core::import::{ImportBlockSpec, ImportOpened};
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
@@ -363,6 +364,11 @@ pub enum LibCommand {
         #[command(subcommand)]
         cmd: ExportCmd,
     },
+    /// 渲染：缩略图 / PDF（进程内 DeckCraft 链，qimu-render）。
+    Render {
+        #[command(subcommand)]
+        cmd: RenderCmd,
+    },
     /// 产品。
     Products {
         #[command(subcommand)]
@@ -473,6 +479,77 @@ pub enum UnitsCmd {
     Trash {
         id: String,
     },
+    /// 列出一个内容块的语言挂载（各形态版本 × 语言的同步态）。
+    LangMounts {
+        #[arg(long)]
+        unit: String,
+    },
+    /// 写一条语言挂载：--state synced|stale|missing。
+    SetLangMount {
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        lang: String,
+        #[arg(long)]
+        state: String,
+    },
+    /// 查一个内容块某形态当前选用的版本（use-sel 标记）。
+    UseSel {
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        rendition: String,
+    },
+    /// 写选用版本：--version 缺省即清除标记。
+    SetUseSel {
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        rendition: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// 列出一个内容块的页面绑定。
+    Bindings {
+        #[arg(long)]
+        unit: String,
+    },
+    /// 加一条页面绑定（--kind 缺省 link；missing + --to-slot -1
+    /// 为「标缺译」行，见 core add_page_binding）。
+    Bind {
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        from_version: String,
+        #[arg(long)]
+        from_slot: i64,
+        #[arg(long)]
+        to_version: String,
+        #[arg(long)]
+        to_slot: i64,
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// 删一条页面绑定（按绑定行 id）。
+    Unbind {
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        binding: String,
+    },
+    /// 单页并入：把单页源内容块并入目标内容块的草稿（源块
+    /// 随即溶解、不进回收站；被演示钉住的源块会被 core 拒绝）。
+    /// 破坏性，需 --yes。
+    MergePageInto {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -544,6 +621,32 @@ pub enum VersionsCmd {
         id: String,
         #[arg(long)]
         yes: bool,
+    },
+    /// 列出一个形态的版本行显示顺序（line_pos 序，草稿除外）。
+    LineOrder {
+        #[arg(long)]
+        rendition: String,
+    },
+    /// 写整条版本线顺序：--order 为逗号分隔的版本 id 全集，
+    /// 必须与当前行集合完全一致（core 拒绝半吊子顺序）。
+    /// --renumber 同时按显示序重排 semver 号池（#101 已发布
+    /// 版本拖拽口径）；缺省只写 line_pos，不改号。
+    SetLineOrder {
+        #[arg(long)]
+        rendition: String,
+        #[arg(long)]
+        order: String,
+        #[arg(long)]
+        renumber: bool,
+    },
+    /// 调整一版的页序：--order 为逗号分隔的页 id 全集。
+    /// 定版（normal）自动先开 working 草稿再调序；只有草稿
+    /// 与 working 可直接调序。
+    ReorderPages {
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        order: String,
     },
 }
 
@@ -805,6 +908,18 @@ pub enum ExportCmd {
         notes: bool,
         #[arg(short, long)]
         out: String,
+        /// pptx（缺省）| pdf（进程内 DeckCraft 导出，不记台账）。
+        #[arg(long)]
+        format: Option<String>,
+        /// pdf 的版式：slides（缺省）| notes | handout。
+        #[arg(long)]
+        form: Option<String>,
+        /// 只导出第 N 页（0 起，pdf 时有效）。
+        #[arg(long)]
+        page: Option<usize>,
+        /// pdf 不写文字层（光栅逃生口：TextLoss 时的补救）。
+        #[arg(long)]
+        no_text_layer: bool,
     },
     /// 本地演示组装导出：按条目钉版口径组装。
     Showroom {
@@ -813,6 +928,47 @@ pub enum ExportCmd {
         kind: Option<String>,
         #[arg(long)]
         notes: bool,
+        #[arg(short, long)]
+        out: String,
+        /// pptx（缺省）| pdf（进程内 DeckCraft 导出，不记台账）。
+        #[arg(long)]
+        format: Option<String>,
+        /// pdf 的版式：slides（缺省）| notes | handout。
+        #[arg(long)]
+        form: Option<String>,
+        /// 只导出第 N 页（0 起，pdf 时有效）。
+        #[arg(long)]
+        page: Option<usize>,
+        /// pdf 不写文字层（光栅逃生口：TextLoss 时的补救）。
+        #[arg(long)]
+        no_text_layer: bool,
+    },
+}
+
+/// 渲染（进程内 DeckCraft 链，与客户端同一批入口，见 qimu-render）：
+/// 缩略图写进库内与客户端同一布局的缓存（<root>/thumbs/deckcraft-v2/<key>/r1/），
+/// PDF 由组装出的 PPTX 在进程内转出。
+#[derive(Subcommand)]
+pub enum RenderCmd {
+    /// 给一个版本全部页渲染缩略图（页实体键优先，legacy 版
+    /// 本退回整片段渲染；已缓存的页跳过）。
+    ThumbsVersion {
+        #[arg(long)]
+        version: String,
+    },
+    /// 给一个页实体渲染缩略图（0.png，单页包或懒导入底稿）。
+    ThumbsPage {
+        #[arg(long)]
+        page: String,
+        /// 只有懒导入底稿时才用：把单页 PNG 写到这里（不进
+        /// 实体缓存——与客户端「仅会话内返回」的口径一致）。
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// 直接渲染一个 PPTX 文件全部页到 --out 目录（0.png…，
+    /// 同一 epoch 子目录布局；不碰库）。
+    ThumbsFile {
+        path: String,
         #[arg(short, long)]
         out: String,
     },
@@ -851,6 +1007,16 @@ pub enum ProductsCmd {
         id: String,
         #[arg(long)]
         yes: bool,
+    },
+    /// 取消缓存：删掉服务器下发产品的本地副本。
+    Uncache {
+        id: String,
+    },
+    /// 缓存服务器下发的产品（R+L 桥接：main.rs 先从服务器
+    /// GET /v1/products/{id} 拉快照，再调 land_product_snapshot
+    /// 落库；直接经 local::run 走到此处说明桥接被绕过）。
+    Cache {
+        id: String,
     },
     Folders {
         #[command(subcommand)]
@@ -980,6 +1146,14 @@ pub enum PendingCmd {
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("读取 {path} 失败：{e}"))
+}
+
+/// 逗号分隔的 id 列表（重排类命令的 --order 口径）。
+fn split_ids(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 /// 导入用的文件名部分（core 的导入以文件名为题名来源）。
@@ -1335,6 +1509,7 @@ fn dispatch(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
         LibCommand::Trash { cmd } => trash_cmd(ctx, out, cmd),
         LibCommand::Showroom { cmd } => showroom_cmd(ctx, out, cmd),
         LibCommand::Export { cmd } => export_cmd(ctx, out, cmd),
+        LibCommand::Render { cmd } => render_cmd(ctx, out, cmd),
         LibCommand::Products { cmd } => products_cmd(ctx, out, cmd),
         LibCommand::Attachments { cmd } => attachments_cmd(ctx, out, cmd),
         LibCommand::Messages { cmd } => messages_cmd(ctx, out, cmd),
@@ -1421,6 +1596,97 @@ fn units_cmd(ctx: &LibCtx, out: &Out, cmd: UnitsCmd) -> Result<i32, String> {
         UnitsCmd::Trash { id } => {
             let v = trash_add_local(store, ctx.author(), "unit", &id)?;
             out.data(&v, "已移入回收站".to_string());
+        }
+        UnitsCmd::LangMounts { unit } => {
+            let rows = store.list_lang_mounts(&unit)?;
+            let v = json!({ "mounts": val(&rows) });
+            let mut human = String::new();
+            for m in &rows {
+                human.push_str(&format!("{} · {} · {}\n", m.version_id, m.lang, m.state));
+            }
+            out.data(&v, human.trim_end().to_string());
+        }
+        UnitsCmd::SetLangMount {
+            unit,
+            version,
+            lang,
+            state,
+        } => {
+            store.set_lang_mount(&unit, &version, &lang, &state)?;
+            out.ok("语言挂载已写");
+        }
+        UnitsCmd::UseSel { unit, rendition } => {
+            let sel = store.get_use_sel(&unit, &rendition)?;
+            out.data(
+                &json!({ "unit_id": unit, "rendition_id": rendition, "version_id": sel }),
+                match &sel {
+                    Some(v) => format!("选用版本：{v}"),
+                    None => "未选用版本（跟随最新）".to_string(),
+                },
+            );
+        }
+        UnitsCmd::SetUseSel {
+            unit,
+            rendition,
+            version,
+        } => {
+            store.set_use_sel(&unit, &rendition, version.as_deref())?;
+            out.ok(match &version {
+                Some(v) => format!("已选用版本 {v}"),
+                None => "已清除选用标记".to_string(),
+            });
+        }
+        UnitsCmd::Bindings { unit } => {
+            let rows = store.list_page_bindings(&unit)?;
+            let v = json!({ "bindings": val(&rows) });
+            let mut human = String::new();
+            for b in &rows {
+                human.push_str(&format!(
+                    "{} · {}#{} → {}#{} · {}\n",
+                    b.id, b.from_version_id, b.from_slot, b.to_version_id, b.to_slot, b.kind
+                ));
+            }
+            out.data(&v, human.trim_end().to_string());
+        }
+        UnitsCmd::Bind {
+            unit,
+            from_version,
+            from_slot,
+            to_version,
+            to_slot,
+            kind,
+        } => {
+            let b = store.add_page_binding(
+                &unit,
+                &from_version,
+                from_slot,
+                &to_version,
+                to_slot,
+                kind.as_deref().unwrap_or("link"),
+                ctx.author(),
+            )?;
+            out.data(&val(&b), format!("已绑定 {} · {}", b.id, b.kind));
+        }
+        UnitsCmd::Unbind { unit, binding } => {
+            store.delete_page_binding(&unit, &binding)?;
+            out.ok("绑定已删除");
+        }
+        UnitsCmd::MergePageInto {
+            target,
+            source,
+            yes,
+        } => {
+            require_yes(yes, "单页并入（源内容块随即溶解）")?;
+            let v = store.merge_unit_page_into(&target, &source, ctx.author())?;
+            out.data(
+                &val(&v),
+                format!(
+                    "已并入：源块 {} 已溶解，目标草稿 {} 现 {} 页",
+                    source,
+                    v.id,
+                    v.pages.len()
+                ),
+            );
         }
     }
     Ok(0)
@@ -1527,6 +1793,48 @@ fn versions_cmd(ctx: &LibCtx, out: &Out, cmd: VersionsCmd) -> Result<i32, String
             require_yes(yes, "硬删版本")?;
             store.delete_version(&id)?;
             out.ok("版本已硬删");
+        }
+        VersionsCmd::LineOrder { rendition } => {
+            let rows = store.version_line_order(&rendition)?;
+            let v = json!({ "versions": val(&rows) });
+            let mut human = String::new();
+            for ver in &rows {
+                human.push_str(&format!("{} · v{} · {}\n", ver.id, ver.semver, ver.status));
+            }
+            out.data(&v, human.trim_end().to_string());
+        }
+        VersionsCmd::SetLineOrder {
+            rendition,
+            order,
+            renumber,
+        } => {
+            let ids = split_ids(&order);
+            if renumber {
+                let plan = store.reorder_versions_recorded(&rendition, &ids, ctx.author())?;
+                let mut human = String::new();
+                for (id, from, to) in &plan {
+                    human.push_str(&format!("{id} · v{from} → v{to}\n"));
+                }
+                out.data(
+                    &json!({ "renumbered": plan.iter().map(|(id, f, t)| json!({ "id": id, "from": f.to_string(), "to": t.to_string() })).collect::<Vec<_>>() }),
+                    if plan.is_empty() {
+                        "顺序未变，无重编号".to_string()
+                    } else {
+                        format!("已重排并重编号 {} 条：\n{}", plan.len(), human.trim_end())
+                    },
+                );
+            } else {
+                store.set_version_line_order(&rendition, &ids)?;
+                out.ok("版本线顺序已写");
+            }
+        }
+        VersionsCmd::ReorderPages { version, order } => {
+            let ids = split_ids(&order);
+            let v = store.reorder_version_pages(&version, &ids, ctx.author())?;
+            out.data(
+                &val(&v),
+                format!("已调序：版本 {} 现 {} 页", v.id, v.pages.len()),
+            );
         }
     }
     Ok(0)
@@ -1976,6 +2284,10 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
             kind,
             notes,
             out: dest,
+            format,
+            form,
+            page,
+            no_text_layer,
         } => {
             let branch = branch.as_deref().unwrap_or("main");
             let (commit, source) = if let Some(tag_name) = &tag {
@@ -2018,8 +2330,20 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
                 kind,
                 notes,
             )?;
-            finish_export(
-                ctx, out, &id, &commit, kind, deck, manifest, page_count, &dest,
+            finish_export_maybe_pdf(
+                ctx,
+                out,
+                &id,
+                &commit,
+                kind,
+                deck,
+                manifest,
+                page_count,
+                &dest,
+                format.as_deref(),
+                form.as_deref(),
+                page,
+                no_text_layer,
             )
         }
         ExportCmd::Showroom {
@@ -2027,6 +2351,10 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
             kind,
             notes,
             out: dest,
+            format,
+            form,
+            page,
+            no_text_layer,
         } => {
             let item = store
                 .get_showroom(&id)?
@@ -2054,10 +2382,72 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
             let kind = kind.as_deref().unwrap_or("personal");
             let (deck, manifest, page_count) =
                 build_deck(store, &ctx.owner, &entries, Some(source), kind, notes)?;
-            finish_export(
-                ctx, out, &idx_id, &commit, kind, deck, manifest, page_count, &dest,
+            finish_export_maybe_pdf(
+                ctx,
+                out,
+                &idx_id,
+                &commit,
+                kind,
+                deck,
+                manifest,
+                page_count,
+                &dest,
+                format.as_deref(),
+                form.as_deref(),
+                page,
+                no_text_layer,
             )
         }
+    }
+}
+
+/// 导出收尾：--format pdf 时把组装出的 PPTX 在进程内转 PDF
+/// 写出（与客户端导出 PDF 同口径：不记导出台账，文件本身
+/// 就是产物）；缺省仍走 PPTX 的 finish_export。
+#[allow(clippy::too_many_arguments)]
+fn finish_export_maybe_pdf(
+    ctx: &LibCtx,
+    out: &Out,
+    index_id: &str,
+    commit: &qimu_core::store::CommitRec,
+    kind: &str,
+    deck: Vec<u8>,
+    manifest: Manifest,
+    page_count: i64,
+    dest: &str,
+    format: Option<&str>,
+    form: Option<&str>,
+    page: Option<usize>,
+    no_text_layer: bool,
+) -> Result<i32, String> {
+    match format.unwrap_or("pptx") {
+        "pdf" => {
+            let form = form.unwrap_or("slides");
+            if !matches!(form, "slides" | "notes" | "handout") {
+                return Err("版式无效：slides | notes | handout".into());
+            }
+            let pdf = qimu_render::export_pdf(&deck, form, page, !no_text_layer).map_err(
+                |e| match e {
+                    qimu_render::PdfFail::TextLoss { count, sample } => format!(
+                        "PDF 导出因缺字中止：{count} 处文字会丢失（如「{sample}」）；加 --no-text-layer 改走光栅导出"
+                    ),
+                    qimu_render::PdfFail::Other(e) => e,
+                },
+            )?;
+            std::fs::write(dest, &pdf).map_err(|e| e.to_string())?;
+            out.emit(
+                &json!({
+                    "ok": true, "file": dest, "bytes": pdf.len(),
+                    "page_count": page_count, "format": "pdf", "form": form,
+                }),
+                format!("已导出 PDF {page_count} 页（{} 字节）到 {dest}", pdf.len()),
+            );
+            Ok(0)
+        }
+        "pptx" => finish_export(
+            ctx, out, index_id, commit, kind, deck, manifest, page_count, dest,
+        ),
+        other => Err(format!("格式无效：{other}（pptx | pdf）")),
     }
 }
 
@@ -2168,6 +2558,23 @@ fn products_cmd(ctx: &LibCtx, out: &Out, cmd: ProductsCmd) -> Result<i32, String
             store.delete_product(&id)?;
             out.ok("产品已删除");
         }
+        /// 取消缓存：删掉服务器下发产品的本地副本（仅 admin
+        /// 来源有副本；个人产品无副本可删）。与客户端本地
+        /// uncache 路由同一口径。
+        ProductsCmd::Uncache { id } => {
+            let p = store
+                .get_product(&id)
+                .map_err(|_| "本地没有这份缓存".to_string())?;
+            if p.origin != "admin" {
+                return Err("个人产品没有缓存副本".into());
+            }
+            store.delete_product(&id)?;
+            out.ok("已取消缓存（本地副本已删除）");
+        }
+        ProductsCmd::Cache { .. } => Err(
+            "产品缓存需先从服务器拉取快照（qimu lib products cache 由主程序桥接 REST 拉取后落库）"
+                .into(),
+        ),
         ProductsCmd::Folders { cmd } => match cmd {
             ProductFoldersCmd::List => {
                 let rows = store.list_product_folders()?;
@@ -2592,4 +2999,641 @@ pub fn import_package(
         ),
     );
     Ok(0)
+}
+
+// ---------------- 二期：渲染 ----------------
+
+/// 与客户端 local_store::thumb_cache_dir 同一布局。
+fn thumb_cache_dir(root: &Path, key: &str) -> PathBuf {
+    root.join("thumbs").join("deckcraft-v2").join(key)
+}
+
+/// 一个页实体的缩略图落缓存（0.png）：单页包存在时渲染整包
+/// （包只有一页）；只有懒导入底稿时按 --out 写单页 PNG（不进
+/// 缓存——与客户端「仅会话内返回」同一口径），无 --out 则报错。
+fn render_page_thumb(ctx: &LibCtx, page_id: &str, out: Option<&str>) -> Result<PathBuf, String> {
+    let store = &ctx.store;
+    let cache_dir = thumb_cache_dir(&ctx.root, page_id);
+    let cached = qimu_render::epoch_dir(&cache_dir).join("0.png");
+    if qimu_render::read_cached_png(&cached).is_some() {
+        return Ok(cached);
+    }
+    let pkg = match store.get_page(page_id)? {
+        Some(rec) => store.file_get(&rec.hash).ok(),
+        None => None,
+    };
+    match pkg {
+        Some(bytes) => {
+            qimu_render::render_frag_thumbs(&bytes, &cache_dir)?;
+            qimu_render::read_cached_png(&cached).ok_or_else(|| "渲染未产出缩略图".to_string())
+        }
+        None => {
+            let (deck_hash, index) = store
+                .lazy_backing_for_page(page_id)?
+                .ok_or_else(|| "页无实体包也无懒导入底稿".to_string())?;
+            let deck = store.file_get(&deck_hash)?;
+            let png = qimu_render::render_deck_page(&deck, index)
+                .ok_or_else(|| "懒导入底稿渲染失败".to_string())?;
+            let dest = out.ok_or_else(|| {
+                "该页尚未分割完成（只有懒导入底稿）：加 --out 把单页 PNG 写到指定文件，或先完成分割再渲染".to_string()
+            })?;
+            std::fs::write(dest, &png).map_err(|e| e.to_string())?;
+            Ok(PathBuf::from(dest))
+        }
+    }
+}
+
+fn render_cmd(ctx: &LibCtx, out: &Out, cmd: RenderCmd) -> Result<i32, String> {
+    let store = &ctx.store;
+    match cmd {
+        RenderCmd::ThumbsVersion { version } => {
+            let ver = store.get_version(&version)?;
+            let mut rendered: Vec<String> = Vec::new();
+            let mut skipped_lazy = 0usize;
+            for (idx, info) in ver.pages.iter().enumerate() {
+                if info.id.is_empty() {
+                    // legacy：整片段渲染，缓存键为版本 id。
+                    let cache_dir = thumb_cache_dir(&ctx.root, &version);
+                    let frag = store.version_fragment_bytes(&ver)?;
+                    match qimu_render::cached_thumb(&frag, &cache_dir, idx) {
+                        Some(_) => rendered.push(
+                            qimu_render::epoch_dir(&cache_dir)
+                                .join(format!("{idx}.png"))
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        None => skipped_lazy += 1,
+                    }
+                } else {
+                    match render_page_thumb(ctx, &info.id, None) {
+                        Ok(p) => rendered.push(p.to_string_lossy().into_owned()),
+                        Err(e) if e.contains("只有懒导入底稿") => skipped_lazy += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            out.data(
+                &json!({ "version": version, "pages": ver.pages.len(), "rendered": rendered, "skipped_lazy": skipped_lazy }),
+                format!(
+                    "版本 {}：{} 页，已渲染/已缓存 {}，跳过未分割 {}",
+                    version,
+                    ver.pages.len(),
+                    rendered.len(),
+                    skipped_lazy
+                ),
+            );
+        }
+        RenderCmd::ThumbsPage { page, out: dest } => {
+            let p = render_page_thumb(ctx, &page, dest.as_deref())?;
+            out.data(
+                &json!({ "page": page, "file": p.to_string_lossy() }),
+                format!("缩略图：{}", p.display()),
+            );
+        }
+        RenderCmd::ThumbsFile { path, out: dest } => {
+            let bytes = read_file(&path)?;
+            let dir = PathBuf::from(&dest);
+            qimu_render::render_frag_thumbs(&bytes, &dir)?;
+            let epoch = qimu_render::epoch_dir(&dir);
+            let mut files: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&epoch) {
+                for e in rd.flatten() {
+                    if e.path().extension().map(|x| x == "png").unwrap_or(false) {
+                        files.push(e.path().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            files.sort();
+            out.data(
+                &json!({ "file": path, "dir": epoch.to_string_lossy(), "pages": files.len(), "files": files }),
+                format!("已渲染 {} 页到 {}", files.len(), epoch.display()),
+            );
+        }
+    }
+    Ok(0)
+}
+
+// ---------------- 二期：产品缓存桥接 ----------------
+
+/// `lib products cache <id>` 的本地落点（main.rs 的 REST 拉取后
+/// 调用）：把服务器下发的产品快照（detail["product"] +
+/// detail["materials"]）按客户端 pd_cache_product 同一口径落库——
+/// id 必须与请求一致且 origin 必须为 admin，否则拒绝。
+pub fn land_product_snapshot(
+    library: &Option<String>,
+    json_out: bool,
+    id: &str,
+    product: &Value,
+    materials: &Value,
+) -> Result<i32, String> {
+    let out = Out { json: json_out };
+    let ctx = LibCtx::open(library)?;
+    let p: qimu_core::store::ProductRec =
+        serde_json::from_value(product.clone()).map_err(|e| format!("产品快照解析失败：{e}"))?;
+    let ms: Vec<qimu_core::store::ProductMaterialRec> =
+        serde_json::from_value(materials.clone()).map_err(|e| format!("产品材料解析失败：{e}"))?;
+    if p.id != id {
+        return Err("服务器返回的产品 id 与请求不一致".into());
+    }
+    if p.origin != "admin" {
+        return Err("只有服务器下发的产品可以缓存到本地".into());
+    }
+    let landed = ctx.store.import_product_snapshot(&p, &ms)?;
+    out.data(
+        &val(&landed),
+        format!(
+            "已缓存产品 {} · {}（{} 个材料）",
+            landed.id,
+            landed.name,
+            ms.len()
+        ),
+    );
+    Ok(0)
+}
+
+// ---------------- 二期：投稿包构建 ----------------
+
+/// 投稿包构建（`qimu submissions create` 调用）：与客户端
+/// local_store::build_submission_package 同一 core 序列——
+/// main 分支的发布标签（--tag 给标签名；缺省取最高语义版本
+/// 的 main 标签）→ 提交 → 每条目按当前解析钉版（钉版在构建
+/// 时点解析，一次构建一次提交，无预览漂移窗口；版本须与
+/// 条目形态一致且 status 为 normal）。返回 (manifest, files)。
+pub fn build_submission_package(
+    library: &Option<String>,
+    index_id: &str,
+    tag_name: Option<&str>,
+) -> Result<(Value, Value), String> {
+    let ctx = LibCtx::open(library)?;
+    let store = &ctx.store;
+    let index = store.get_index(index_id)?;
+    let mut tags: Vec<_> = store
+        .list_tags(index_id)?
+        .into_iter()
+        .filter(|t| t.branch == "main")
+        .collect();
+    let tag = match tag_name {
+        Some(name) => tags
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+            .ok_or_else(|| format!("标签不存在：{name}"))?,
+        None => {
+            tags.sort_by(|a, b| {
+                qimu_core::semver::SemVer::parse(&b.name)
+                    .ok()
+                    .cmp(&qimu_core::semver::SemVer::parse(&a.name).ok())
+            });
+            tags.into_iter()
+                .next()
+                .ok_or_else(|| "主分支尚无发布标签".to_string())?
+        }
+    };
+    let commit = store.get_commit(&tag.commit_id)?;
+    let mut units: Vec<qimu_core::store::SubmissionUnit> = Vec::new();
+    let mut renditions: Vec<qimu_core::store::SubmissionRendition> = Vec::new();
+    let mut versions: Vec<qimu_core::store::SubmissionVersion> = Vec::new();
+    let mut entries: Vec<qimu_core::store::SubmissionEntry> = Vec::new();
+    let mut files = serde_json::Map::new();
+    for e in &commit.entries {
+        let version = store
+            .resolve_entry_version(e)?
+            .ok_or_else(|| "有条目暂无可用版本，无法投稿".to_string())?;
+        if version.rendition_id != e.rendition_id.0 {
+            return Err("条目解析与发布版本不匹配".into());
+        }
+        if version.status != "normal" {
+            return Err("投稿摘要中的内容块版本已失效，请重新发布后再提交".into());
+        }
+        if !units.iter().any(|u| u.id == e.unit_id.0) {
+            let u = store.get_unit(&e.unit_id.0)?;
+            units.push(qimu_core::store::SubmissionUnit {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                lead_lang: u.lead_lang.clone(),
+                description: u.description.clone(),
+                current_revision: u.current_revision,
+                maintainer: u.maintainer.clone(),
+            });
+        }
+        if !renditions.iter().any(|r| r.id == e.rendition_id.0) {
+            let r = store.get_rendition(&e.rendition_id.0)?;
+            renditions.push(qimu_core::store::SubmissionRendition {
+                id: r.id.clone(),
+                unit_id: r.unit_id.clone(),
+                form: r.form.clone(),
+                lang: r.lang.clone(),
+            });
+        }
+        if !versions.iter().any(|v| v.id == version.id) {
+            let bytes = store.version_fragment_bytes(&version)?;
+            files.insert(
+                version.fragment_hash.clone(),
+                Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+            );
+            versions.push(qimu_core::store::SubmissionVersion {
+                id: version.id.clone(),
+                rendition_id: version.rendition_id.clone(),
+                semver: version.semver.clone(),
+                basis_revision: version.basis_revision,
+                author: version.author.clone(),
+                note: version.note.clone(),
+                status: version.status.clone(),
+                created_ms: version.created_ms,
+                fragment_hash: version.fragment_hash.clone(),
+                page_count: version.page_count,
+                scripts: version.scripts.clone(),
+            });
+        }
+        entries.push(qimu_core::store::SubmissionEntry {
+            entry: e.clone(),
+            version_id: version.id.clone(),
+        });
+    }
+    let manifest = qimu_core::store::SubmissionManifest {
+        format: 1,
+        index_name: index.name.clone(),
+        index_scope: index.scope.clone(),
+        commit: qimu_core::store::SubmissionCommit {
+            branch: "main".to_string(),
+            message: commit.message.clone(),
+            entries,
+        },
+        units,
+        renditions,
+        versions,
+    };
+    Ok((
+        serde_json::to_value(&manifest).unwrap_or_default(),
+        Value::Object(files),
+    ))
+}
+
+// ---------------- 二期：本地迁移 ----------------
+
+/// 迁移分片大小（设计 §4.5：4 MiB 原始字节）。
+pub const MIG_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// 一个计划分片：(manifest, want) 双方从同一输入导出同一计划——
+/// want 顺序的 blob、blob 内 4 MiB 切片、一个全局序号。
+#[derive(Debug, Clone)]
+pub struct MigChunkPlan {
+    pub seq: u64,
+    pub hash: String,
+    pub offset: u64,
+    pub len: usize,
+    pub db: bool,
+}
+
+pub fn mig_chunks_of(size: u64) -> u64 {
+    size.div_ceil(MIG_CHUNK_BYTES as u64)
+}
+
+/// 读包内一段字节（源端按计划切片用）。
+pub fn mig_read_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+pub fn mig_stream_plan(manifest: &Value, want: &[String]) -> Vec<MigChunkPlan> {
+    let blobs = manifest
+        .get("blobs")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut plan = Vec::new();
+    let mut seq = 0u64;
+    for hash in want {
+        let Some(b) = blobs
+            .iter()
+            .find(|b| b.get("hash").and_then(|v| v.as_str()).unwrap_or("") == hash)
+        else {
+            continue;
+        };
+        let size = b.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let db = b.get("db").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut offset = 0u64;
+        while offset < size {
+            let len = (size - offset).min(MIG_CHUNK_BYTES as u64) as usize;
+            plan.push(MigChunkPlan {
+                seq,
+                hash: hash.clone(),
+                offset,
+                len,
+                db,
+            });
+            seq += 1;
+            offset += len as u64;
+        }
+    }
+    plan
+}
+
+pub fn mig_blob_size(manifest: &Value, hash: &str) -> u64 {
+    manifest
+        .get("blobs")
+        .and_then(|b| b.as_array())
+        .and_then(|blobs| {
+            blobs
+                .iter()
+                .find(|b| b.get("hash").and_then(|v| v.as_str()).unwrap_or("") == hash)
+                .and_then(|b| b.get("size").and_then(|v| v.as_u64()))
+        })
+        .unwrap_or(0)
+}
+
+fn mig_normalize_server(server: &str) -> String {
+    server.trim_end_matches('/').to_string()
+}
+
+/// 迁移链接（设计 §4.2）：host 是源机所连服务器的地址——接收
+/// 方必须连同一台服务器（接收侧使用前校验）。
+pub fn mig_link(server: &str, session_id: &str, secret: &str) -> String {
+    let host = mig_normalize_server(server);
+    let host = host
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    format!("qimu-migration://{host}/m/{session_id}#{secret}")
+}
+
+pub fn mig_parse_link(text: &str) -> Option<(String, String, String)> {
+    let rest = text.trim().strip_prefix("qimu-migration://")?;
+    let (host_path, secret) = rest.split_once('#')?;
+    let (host, path) = host_path.split_once('/')?;
+    let session_id = path.strip_prefix("m/")?;
+    if host.is_empty() || session_id.is_empty() || secret.len() < 32 {
+        return None;
+    }
+    Some((host.to_string(), session_id.to_string(), secret.to_string()))
+}
+
+fn mig_collect_bins(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                mig_collect_bins(&p, out);
+            } else if p.extension().map(|e| e == "bin").unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// 迁移包构建（与客户端 mig_build_package 同一序列）：库快照
+/// via core backup_to → 快照里源机的 sessions 行清掉 → 清单
+/// （blob #0 为数据库快照，其余为内容寻址文件 blob；设置
+/// 负载 inline，active_server 去掉、连接簿去口令）。返回
+/// (manifest, package dir)；调用方在传输结束时删掉包目录。
+pub fn build_migration_package(library: &Option<String>) -> Result<(Value, PathBuf), String> {
+    let ctx = LibCtx::open(library)?;
+    let pkg = qimu_home().join(format!("migration-pkg-{}", std::process::id()));
+    if pkg.exists() {
+        let _ = std::fs::remove_dir_all(&pkg);
+    }
+    std::fs::create_dir_all(&pkg).map_err(|e| e.to_string())?;
+    ctx.store.backup_to(&pkg)?;
+    {
+        let conn = rusqlite::Connection::open(pkg.join("qimu.db")).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM sessions", [])
+            .map_err(|e| e.to_string())?;
+    }
+    let mut blobs = Vec::new();
+    let mut total: u64 = 0;
+    let db_path = pkg.join("qimu.db");
+    let db_size = std::fs::metadata(&db_path)
+        .map_err(|e| e.to_string())?
+        .len();
+    let db_hash = qimu_core::store::sha256_file_hex(&db_path)?;
+    blobs.push(json!({
+        "hash": db_hash,
+        "size": db_size,
+        "chunks": mig_chunks_of(db_size),
+        "db": true,
+    }));
+    total += db_size;
+    let mut hashes: Vec<String> = Vec::new();
+    let mut bin_paths = Vec::new();
+    mig_collect_bins(&pkg.join("files"), &mut bin_paths);
+    for p in bin_paths {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if stem.len() == 64 && stem.chars().all(|c| c.is_ascii_hexdigit()) {
+                hashes.push(stem.to_string());
+            }
+        }
+    }
+    hashes.sort();
+    hashes.dedup();
+    for hash in &hashes {
+        let sub = if hash.len() >= 2 { &hash[..2] } else { "00" };
+        let size = std::fs::metadata(pkg.join("files").join(sub).join(format!("{hash}.bin")))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        blobs.push(json!({
+            "hash": hash,
+            "size": size,
+            "chunks": mig_chunks_of(size),
+        }));
+        total += size;
+    }
+    let mut settings = read_json_file(&qimu_home().join("client-settings.json"));
+    if let Some(obj) = settings.as_object_mut() {
+        obj.remove("active_server");
+    }
+    let servers: Vec<Value> = read_json_file(&qimu_home().join("servers.json"))
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.get("name").cloned().unwrap_or(json!("")),
+                "url": c.get("url").cloned().unwrap_or(json!("")),
+                "username": c.get("username").cloned().unwrap_or(json!("")),
+                "anon": c.get("anon").cloned().unwrap_or(json!(false)),
+            })
+        })
+        .collect();
+    let manifest = json!({
+        "format": 1,
+        "client_version": env!("CARGO_PKG_VERSION"),
+        "created_ms": qimu_core::auth::now_ms(),
+        "settings": {
+            "client_settings": settings,
+            "servers": servers,
+        },
+        "blobs": blobs,
+        "total_bytes": total,
+    });
+    Ok((manifest, pkg))
+}
+
+/// 接收侧 want-diff（设计 §4.6）：数据库快照必走；本机已持有
+/// 的同内容地址文件 blob 精确跳过。返回 (want, skipped)。
+pub fn mig_want(ctx: &LibCtx, manifest: &Value) -> (Vec<String>, usize) {
+    let blobs = manifest
+        .get("blobs")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut want: Vec<String> = Vec::new();
+    for b in &blobs {
+        let hash = b
+            .get("hash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let is_db = b.get("db").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_db || !ctx.store.file_path(&hash).exists() {
+            want.push(hash);
+        }
+    }
+    let skipped = blobs.len() - want.len();
+    (want, skipped)
+}
+
+/// 接收侧暂存根：<library>/migration-incoming/（与客户端同一位置，
+/// 下次客户端启动时由 mig_apply_staged_swap 执行交换）。
+pub fn mig_stage_root(ctx: &LibCtx) -> PathBuf {
+    ctx.root.join("migration-incoming")
+}
+
+/// 接收前备份本机现有库（设计 §6/D7：先备份再覆盖的唯一路径；
+/// 备份失败即中止，现行库 untouched）。返回备份目录。
+pub fn mig_backup_current(ctx: &LibCtx) -> Result<PathBuf, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_dir = ctx
+        .root
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| ctx.root.clone())
+        .join("backups")
+        .join(format!("migration-{ts}"));
+    ctx.store.backup_to(&backup_dir)?;
+    Ok(backup_dir)
+}
+
+/// 把一个收完的 blob 落位并做整 blob 摘要校验：数据库快照
+/// → 暂存根的 qimu.db；文件 blob → 直接进 live 内容寻址库
+/// （未引用即惰性，半途中止无害）。
+pub fn mig_finish_blob(
+    ctx: &LibCtx,
+    stage_root: &Path,
+    hash: &str,
+    is_db: bool,
+) -> Result<(), String> {
+    let part = stage_root.join("blobs").join(format!("{hash}.part"));
+    match qimu_core::store::sha256_file_hex(&part) {
+        Ok(h) if h == hash => {}
+        Ok(_) => {
+            return Err(format!(
+                "内容 {} 校验失败，迁移中止（现行库未受影响）",
+                &hash[..8.min(hash.len())]
+            ))
+        }
+        Err(e) => return Err(e),
+    }
+    if is_db {
+        std::fs::rename(&part, stage_root.join("qimu.db"))
+            .map_err(|e| format!("数据库快照就位失败：{e}"))?;
+    } else {
+        let fin = ctx.store.file_path(hash);
+        if fin.exists() {
+            let _ = std::fs::remove_file(&part);
+        } else {
+            if let Some(parent) = fin.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::rename(&part, &fin).map_err(|e| format!("内容落库失败：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 把清单里的设置负载暂存到暂存根旁（设计 §5/#3/#4）：客户
+/// 端设置去掉本机不存在的 cache_dir；连接簿按 load_conns 的
+/// 形状写、口令置空。READY 最后写——启动交换只信任件件
+/// 齐全的暂存目录。
+pub fn mig_stage_settings(ctx: &LibCtx, manifest: &Value) -> Result<(), String> {
+    let stage_root = mig_stage_root(ctx);
+    let settings = manifest.get("settings").cloned().unwrap_or(json!({}));
+    let mut cs = settings
+        .get("client_settings")
+        .cloned()
+        .unwrap_or(json!({}));
+    if let Some(obj) = cs.as_object_mut() {
+        let cache_dir_gone = obj
+            .get("cache_dir")
+            .and_then(|v| v.as_str())
+            .map(|p| !Path::new(p).exists())
+            .unwrap_or(false);
+        if cache_dir_gone {
+            obj.remove("cache_dir");
+        }
+    }
+    let servers_out: Vec<Value> = settings
+        .get("servers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    json!({
+                        "name": c.get("name").cloned().unwrap_or(json!("")),
+                        "url": c.get("url").cloned().unwrap_or(json!("")),
+                        "username": c.get("username").cloned().unwrap_or(json!("")),
+                        "token": Value::Null,
+                        "anon": c.get("anon").cloned().unwrap_or(json!(false)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    std::fs::write(
+        stage_root.join("client-settings.json"),
+        serde_json::to_string_pretty(&cs).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        stage_root.join("servers.json"),
+        serde_json::to_string_pretty(&Value::Array(servers_out)).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(stage_root.join("READY"), b"ok").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 本机待落地状态：暂存根是否含齐全的包（qimu.db + READY）。
+/// CLI 只报告、不执行交换——交换在下次客户端启动时发生。
+pub fn mig_local_status(library: &Option<String>) -> Result<Value, String> {
+    let ctx = LibCtx::open(library)?;
+    let stage = mig_stage_root(&ctx);
+    let has_db = stage.join("qimu.db").exists();
+    let ready = stage.join("READY").exists();
+    let db_bytes = std::fs::metadata(stage.join("qimu.db"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let blobs = std::fs::read_dir(stage.join("blobs"))
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    Ok(json!({
+        "library_dir": ctx.root.to_string_lossy(),
+        "staged": has_db,
+        "ready": ready,
+        "db_bytes": db_bytes,
+        "blobs": blobs,
+        "note": if ready {
+            "待落地包已就绪：下次启动启幕客户端时执行交换（现行库先改名 qimu.db.pre-migration 保留）"
+        } else if has_db {
+            "暂存不完整（缺 READY），下次启动不会交换"
+        } else {
+            "无待落地包"
+        },
+    }))
 }

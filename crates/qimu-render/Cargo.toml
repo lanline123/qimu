@@ -1,0 +1,23 @@
+[package]
+name = "qimu-render"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# In-process DeckCraft rendering, extracted from qimu-client's
+# local_render module (CLI phase 2): the pure render entry points
+# (thumbnails / stage images / PDF export) take only bytes + paths,
+# so the GUI client and the headless CLI share this one crate and
+# the very same library functions the deckcraft-cli wrapped —
+# `deckcraft_engine::cmd::file::open_presentation` /
+# `render_png_with` / `pdf_options` + `deckcraft_pdf::export`.
+# The LocalStore-coupled resolvers (which version/page a thumbnail
+# belongs to) stay in qimu-client::local_render; the CLI resolves
+# the same records against qimu-core directly.
+[dependencies]
+serde_json = "1"
+deckcraft-model  = { path = "../../vendor/deckcraft/crates/model" }
+deckcraft-render = { path = "../../vendor/deckcraft/crates/render" }
+deckcraft-engine = { path = "../../vendor/deckcraft/crates/engine" }
+deckcraft-fonts  = { path = "../../vendor/deckcraft/crates/fonts" }
+deckcraft-pdf    = { path = "../../vendor/deckcraft/crates/pdf" }
