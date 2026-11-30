@@ -27,6 +27,24 @@ jobs:
         with:
           submodules: true
 
+      # Cache experiment (user order 2026-11-30, try it): with
+      # cache-all-crates the build still recompiled 37 crates.
+      # Fresh-checkout file times postdate the cached fingerprints,
+      # so cargo treats vendored path deps as dirty. Pin every
+      # vendor submodule's files to its HEAD commit time: unchanged
+      # vendors keep a stable, older-than-fingerprint mtime and
+      # should stay cached; a moved pin changes the commit time
+      # and rebuilds as it should.
+      - name: Pin vendor mtimes to HEAD commit times
+        run: |
+          for d in $(find vendor -name .git -printf '%h\n' 2>/dev/null | sort -r); do
+            t=$(git -C "$d" log -1 --format=%ct)
+            echo "pin $d -> $t"
+            git -C "$d" ls-files -z | while IFS= read -r -d '' f; do
+              touch -d "@$t" "$d/$f"
+            done
+          done
+
       # 字体口径 (用户 2026-11-25 改定, 覆盖 2026-11-23 内嵌口径与
       # transplant T0 字体门): 全走系统字体, 不再内嵌 craft-fonts。
       # deckcraft-fonts 的 build.rs 在 CRAFT_FONTS_DIR 缺省时不嵌入
