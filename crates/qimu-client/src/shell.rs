@@ -1242,6 +1242,14 @@ impl App {
                     }
                 }
             } else if self.clip_copy_units(&wall_targets, true) {
+                // Same #406 class as the delete arms: cutting
+                // the open block out from under its light flags
+                // the frame closed — take the light down first
+                // so the flag is consumed next frame.
+                if matches!(self.content.stack.top(), ContentFrame::Unit(_)) {
+                    self.overlays
+                        .retain(|o| !matches!(o, Overlay::Light(_)));
+                }
                 match self.content.stack.top_mut() {
                     ContentFrame::Wall(w) => {
                         w.multi.clear();
@@ -2127,6 +2135,18 @@ impl App {
             },
             Page::Index => match self.index.stack.top() {
                 IndexFrame::Overview(_) => Some("回主页"),
+                // While a #406 light tops the detail, sdClose
+                // closes the light, not the frame (deckbar_back
+                // is Light-first here too) — the label says so,
+                // exactly as the Content arm words it.
+                IndexFrame::Detail(_)
+                    if self
+                        .overlays
+                        .iter()
+                        .any(|o| matches!(o, Overlay::Light(_))) =>
+                {
+                    Some("关闭当前整页视图")
+                }
                 _ => Some("返回上一层"),
             },
             Page::Trash => match self.trash.stack.top() {
@@ -2204,25 +2224,43 @@ impl App {
                 }
             }
             Page::Index => {
-                // Tag first: acting on the frame must not happen
-                // while a stack borrow is alive.
-                let top = match self.index.stack.top() {
-                    IndexFrame::Detail(_) => 1,
-                    IndexFrame::Create(_) => 2,
-                    IndexFrame::Overview(_) => 0,
-                };
-                match top {
-                    1 => {
-                        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                            st.closed = true;
+                // #406 first (user report 2026-11-30): a Light
+                // pushed by a #7c thumbnail renders INSTEAD of
+                // the detail body (ix_main_body returns early
+                // while one is up), so a closed flag set on the
+                // frame here would never be consumed — the back
+                // key read as dead, and the stale flag fired
+                // late once the light closed, dropping the
+                // detail too. Same Light-first order as the
+                // Content arm above: close the light, touch
+                // nothing under it.
+                if let Some(pos) = self
+                    .overlays
+                    .iter()
+                    .rposition(|o| matches!(o, Overlay::Light(_)))
+                {
+                    self.overlays.remove(pos);
+                } else {
+                    // Tag first: acting on the frame must not
+                    // happen while a stack borrow is alive.
+                    let top = match self.index.stack.top() {
+                        IndexFrame::Detail(_) => 1,
+                        IndexFrame::Create(_) => 2,
+                        IndexFrame::Overview(_) => 0,
+                    };
+                    match top {
+                        1 => {
+                            if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                                st.closed = true;
+                            }
                         }
-                    }
-                    2 => {
-                        if let IndexFrame::Create(st) = self.index.stack.top_mut() {
-                            st.closed = true;
+                        2 => {
+                            if let IndexFrame::Create(st) = self.index.stack.top_mut() {
+                                st.closed = true;
+                            }
                         }
+                        _ => self.navigate_to(Page::Home),
                     }
-                    _ => self.navigate_to(Page::Home),
                 }
             }
             Page::Trash => {
@@ -2888,6 +2926,16 @@ impl App {
                     }
                 }
                 "unit" => {
+                    // Same #406 class as the "index" arm below:
+                    // deleting the open block while its light is
+                    // up — take the light down with the frame so
+                    // the closed flag is consumed next frame, not
+                    // after the light eventually closes.
+                    if matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == t.id)
+                    {
+                        self.overlays
+                            .retain(|o| !matches!(o, Overlay::Light(_)));
+                    }
                     if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                         if st.unit_id == t.id {
                             st.closed = true;
@@ -2901,6 +2949,19 @@ impl App {
                     }
                 }
                 "index" => {
+                    // Deleting the open detail's own index while
+                    // its #406 light is up: the light renders
+                    // INSTEAD of the detail body, so a closed
+                    // flag set under it would stall unfired and
+                    // land late (the deckbar_back defect class).
+                    // The index is going away — take its light
+                    // down with it so closed is consumed on the
+                    // next frame.
+                    if matches!(self.index.stack.top(), IndexFrame::Detail(st) if st.index_id == t.id)
+                    {
+                        self.overlays
+                            .retain(|o| !matches!(o, Overlay::Light(_)));
+                    }
                     if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                         if st.index_id == t.id {
                             st.closed = true;
