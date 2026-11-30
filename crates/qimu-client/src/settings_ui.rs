@@ -201,6 +201,45 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
     sections
 }
 
+/// The full canonical settings-section list: the union of
+/// every context list `sections_for_context` can return, in
+/// its own build order (the super role sees exactly this
+/// order). The settings sub-numbers #8.1–#8.16 (user ruling
+/// 2026-11-30: sections take sub-numbers by identity, the
+/// prototype keeps all of settings under the single #8) are
+/// assigned down this list. The number follows the section's
+/// identity, never its position in a context-visible list:
+/// a section a context hides keeps its number, and the
+/// sections after it never shift up.
+pub(super) const SETTINGS_SECTIONS_ALL: &[&str] = &[
+    "个人偏好",
+    "演示偏好",
+    "离线缓存",
+    "服务器",
+    "个人资料",
+    "我的提交",
+    "本地迁移",
+    "组织管理",
+    "内容组与授权",
+    "审批队列",
+    "高级功能与备份",
+    "企业订阅",
+    "公司公共资料",
+    "内容语言",
+    "AI 翻译",
+    "离线缓存策略",
+];
+
+/// A settings section's page sub-number, "8.1"–"8.16" by
+/// its place in SETTINGS_SECTIONS_ALL; None for a name the
+/// canonical list does not hold.
+pub(super) fn settings_section_no(name: &str) -> Option<String> {
+    SETTINGS_SECTIONS_ALL
+        .iter()
+        .position(|x| *x == name)
+        .map(|pos| format!("8.{}", pos + 1))
+}
+
 impl App {
     /// 按登录身份与权限裁剪的 `#8` 设置分区列表（§2.6）。
     pub(super) fn settings_sections(&self) -> Vec<&'static str> {
@@ -3217,6 +3256,38 @@ mod tests {
         assert!(sup.contains(&"本地迁移"));
         assert!(sup.contains(&"离线缓存策略"));
         assert!(sup.contains(&"AI 翻译"));
+    }
+
+    #[test]
+    fn settings_section_numbers_follow_identity_not_position() {
+        // The super role sees the canonical list itself, in
+        // canonical order — #8.1..#8.16 run down it.
+        assert_eq!(
+            sections_for_context(true, "super"),
+            SETTINGS_SECTIONS_ALL.to_vec()
+        );
+        // Every other context's list is a subsequence of the
+        // canonical list: sections a context hides keep their
+        // numbers, and the visible ones never renumber.
+        for (signed_in, role) in [(false, "member"), (true, "member"), (true, "dept_admin")] {
+            let positions: Vec<usize> = sections_for_context(signed_in, role)
+                .iter()
+                .map(|name| {
+                    SETTINGS_SECTIONS_ALL
+                        .iter()
+                        .position(|x| x == name)
+                        .expect("every section is in the canonical list")
+                })
+                .collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]));
+        }
+        assert_eq!(settings_section_no("个人偏好"), Some("8.1".to_string()));
+        assert_eq!(settings_section_no("审批队列"), Some("8.10".to_string()));
+        assert_eq!(
+            settings_section_no("离线缓存策略"),
+            Some("8.16".to_string())
+        );
+        assert_eq!(settings_section_no("不存在的分区"), None);
     }
 
     #[test]

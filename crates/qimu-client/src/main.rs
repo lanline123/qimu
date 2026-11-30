@@ -961,6 +961,38 @@ fn cache_dir() -> std::path::PathBuf {
         .unwrap_or_else(default_cache_dir)
 }
 
+/// Smallest plausible size for a real assembled deck, in
+/// bytes: the assembler's output always carries the source
+/// package's theme and master parts (many KB), so anything
+/// under this floor is an empty shell, not a deck.
+const EXT_OPEN_MIN_BYTES: u64 = 1024;
+
+/// Read-back validation for the external-open cache file
+/// (user ruling 2026-11-30): the file must sit at a
+/// plausible size, parse as a PPTX package and contain at
+/// least one slide. Returns the slide count on success.
+fn ext_open_validate(path: &std::path::Path) -> Result<usize, String> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("回读校验失败：读取文件信息失败：{e}"))?
+        .len();
+    if len < EXT_OPEN_MIN_BYTES {
+        return Err(format!(
+            "回读校验失败：文件只有 {len} 字节，不是完整的演示文件"
+        ));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("回读校验失败：回读文件失败：{e}"))?;
+    let pkg = qimu_core::pptx::Package::load(&bytes)
+        .map_err(|e| format!("回读校验失败：文件结构不可读：{e}"))?;
+    let count = qimu_core::pptx::slides(&pkg)
+        .map(|v| v.len())
+        .map_err(|e| format!("回读校验失败：读取页数失败：{e}"))?;
+    if count == 0 {
+        return Err("回读校验失败：文件中没有幻灯片".to_string());
+    }
+    Ok(count)
+}
+
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -3977,6 +4009,12 @@ enum ConfirmAction {
     PurgeTrashMany(Vec<String>),
     EmptyTrash,
     DiscardPageEdit,
+    /// Drill-align S6 (user ruling 2026-11-30): the deck
+    /// frame's unsaved page reorder is about to be dropped by
+    /// leaving the frame — the affirmative answer pops the
+    /// deck frame, discarding the working order (the pinned
+    /// order and the item itself are never touched).
+    DiscardDeckReorder,
     MovePageBinding(PageBindingRequest),
     /// Transplant T1: the in-process PDF export hit TextLoss and
     /// the user accepted the raster-only retry (no text layer).
@@ -3998,6 +4036,11 @@ enum ConfirmAction {
     /// 2026-11-25): carries the saved-connection index whose
     /// server receives POST /v1/admin/shutdown.
     ShutdownServer(usize),
+    /// External-open failure notice (user ruling
+    /// 2026-11-30): a pure acknowledgement — the modal is
+    /// the message (its body carries the cache file's
+    /// path), and confirming it changes nothing.
+    Acknowledge,
 }
 
 /// Showroom page state (drill retrofit): zone + folder filter
@@ -4075,12 +4118,17 @@ enum SrFrame {
     Deck(DeckState),
     Preview(SrPreviewState),
     Present(SrPresentState),
+    Normal(SrNormalState),
 }
 
 /// 讲稿视图帧（原型 presentDlg，整页 sheetpage）：压在 deck 详情帧
 /// 之上的一整页页面流——每页一行，左稿面（真实渲染图）、右讲稿
 /// 栏。关闭即弹栈回详情帧，详情帧状态原样恢复；本帧保存过的
 /// 讲稿在弹栈时回写详情帧的页列表（见 sync_present_notes）。
+/// 每行带前移/后移调序钮（退役的帧内讲稿列表原有、视图拆页时
+/// 随模式摘除，用户 2026-11-30 令补回）：调序在本帧内交换相邻
+/// 行，弹栈时经同一回写落为详情帧的工作序（DeckState.reorder，
+/// 与墙面拖拽同一机制），不即时改钉版页序。
 struct SrPresentState {
     item: Value,
     pages: Vec<ShowroomPage>,
@@ -4116,7 +4164,20 @@ struct DeckState {
     item: Value,
     pages: Vec<ShowroomPage>,
     selected_page: Option<usize>,
-    view: DeckView,
+    /// A view-page switch chosen in the title-row segctl
+    /// （普通视图 / 讲稿）: the dispatcher opens that page over
+    /// this frame once the render is done (the preview_request
+    /// pattern — the frame is taken out of the stack while it
+    /// renders, so the push must wait). Since the 2026-11-30
+    /// ruling (a page number belongs to the view) the switches
+    /// are page changes; the deck frame itself is only the
+    /// thumbnails page (#211) and stores no view mode.
+    page_request: Option<DeckView>,
+    /// The 普通视图 page's rail width as last left on this
+    /// deck (the prototype's dnRailW memory, scoped to the
+    /// deck's opening): the normal page seeds from it and
+    /// folds its final width back on close.
+    normal_rail_w: f32,
     preview_request: Option<usize>,
     /// Set by the detail breadcrumb; the dispatcher pops the frame.
     closed: bool,
@@ -4155,6 +4216,26 @@ struct DeckState {
     /// is taken out of the stack while it renders, so opening
     /// the copy's deck must wait until it is put back / popped).
     jump_to: Option<Value>,
+}
+
+/// 普通视图帧（用户裁定 2026-11-30「页码按视图定」：普通视图是
+/// 演示稿自己的一个页 #216，不是 #211 页内的一档）：压在 deck
+/// 详情帧之上——左缩略图栏（宽可拖）+ 单页大图 + 该页讲稿，
+/// 只读（原型 deckNormalHtml 的形态）。关闭即弹栈回 #211，
+/// 读到的页与栏宽回写详情帧（sync_normal_back，与 #212 关闭
+/// 时回写讲稿同理）。
+struct SrNormalState {
+    item: Value,
+    pages: Vec<ShowroomPage>,
+    selected_page: usize,
+    rail_w: f32,
+    /// Set by the back path / the segctl's 缩略图 segment; the
+    /// dispatcher pops and folds the reading position back.
+    closed: bool,
+    /// A view-page switch chosen inside this page （讲稿）:
+    /// the dispatcher pops this frame first, then opens the
+    /// target page over the deck frame it restores.
+    switch_to: Option<DeckView>,
 }
 
 struct SrPreviewState {
@@ -4231,9 +4312,19 @@ fn deck_drag_target(rects: &[(usize, egui::Rect)], pos: egui::Pos2) -> usize {
     rects.len()
 }
 
+/// The deck's view pages (user ruling 2026-11-30: a page
+/// number belongs to the view, not to the object — every
+/// place that opens the same view lands on the same page
+/// number). Thumbnails is the deck frame itself (#211),
+/// Normal its own page (#216, SrFrame::Normal), Notes the
+/// 讲稿视图 page (#212, SrFrame::Present). The enum names
+/// the pages for switch requests and the deck bar's
+/// snapshot; it is no longer a mode stored on the deck
+/// frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeckView {
     Thumbnails,
+    Normal,
     Notes,
 }
 
@@ -4827,6 +4918,14 @@ struct App {
     /// approval queue: (submission id, reason text).
     sub_reject: Option<(String, String)>,
     showroom: ShowroomState,
+    /// A deck view-page switch the deck bar requested while a
+    /// view frame (#212 / #216) was still closing: the bar sets
+    /// that frame's closed flag and parks the target page
+    /// here; showroom_body opens it once the deck frame is
+    /// back on top (the closing frame folds its state back
+    /// first). Carries the deck's item id so a stale request
+    /// dies with its deck.
+    deck_page_pending: Option<(String, DeckView)>,
     my_assemblies: Vec<Value>,
     inbox: Vec<Value>,
     group_spaces: Vec<Value>,
@@ -6522,6 +6621,7 @@ impl App {
             my_submissions: vec![],
             sub_reject: None,
             showroom: ShowroomState::default(),
+            deck_page_pending: None,
             my_assemblies: vec![],
             inbox: vec![],
             group_spaces: vec![],
@@ -15247,6 +15347,28 @@ impl App {
     ) -> egui::Response {
         let h = width * 9.0 / 16.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
+        // Bare tiles (outline && !flush_top): the painted image
+        // leaves the outer 1.5px band of the allocation empty in
+        // EVERY state, and the current outline below is drawn
+        // inside that band — the wall cards' frame geometry at
+        // tile scale (cover_top_rect insets a card's cover clear
+        // of its frame stroke the same way). The overlay this
+        // replaces centred the 1.5 stroke on the full-bleed
+        // image's own edge: the inner half of the line lay on
+        // arbitrary slide art and washed out against photos and
+        // mid-tone edges, which is why a selected #211 tile read
+        // faint in the dark theme while a selected #6 card —
+        // same ACCENT, same 1.5 — read clearly (user report
+        // 2026-11-30). The allocation, the response and every
+        // drag rect stay exactly as they were; selection still
+        // changes the stroke colour only. outline=false callers
+        // (the #101 version-card strips) keep the full-bleed
+        // paint they were ruled to have.
+        let tile_rect = if outline && !flush_top {
+            rect.shrink(1.5)
+        } else {
+            rect
+        };
         if let Some(tex) = self.thumb(version_id, page) {
             if flush_top {
                 // Flush at the top of a radius-6 / 1.5-stroke
@@ -15263,7 +15385,7 @@ impl App {
             } else {
                 ui.painter().image(
                     tex.id(),
-                    rect,
+                    tile_rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
@@ -15336,7 +15458,7 @@ impl App {
                 palette_color(HOVER_BG),
             );
         } else {
-            ui.painter().rect_filled(rect, 0.0, palette_color(HOVER_BG));
+            ui.painter().rect_filled(tile_rect, 0.0, palette_color(HOVER_BG));
         }
         // The current / hover outlines hug the painted image:
         // on a flush tile that is the inset, top-rounded rect,
@@ -15344,7 +15466,14 @@ impl App {
         // the rounded corners it is meant to trace. Callers
         // whose thumbnails wear no line in any state (the #101
         // version-card strips, user rulings 2026-11-30) pass
-        // outline=false and skip both strokes entirely.
+        // outline=false and skip both strokes entirely. On a
+        // bare tile the current stroke sits INSIDE the
+        // allocation, in the band the inset image vacates, so
+        // the whole 1.5px rests on the uniform surface behind
+        // the tile (the page canvas on the #211 wall, the card
+        // fill in the notes rows) — never on the slide art.
+        // The hover stroke keeps its centred form: with the
+        // image inset it no longer touches the art either.
         if outline {
             let (outline_rect, outline_radius) = if flush_top {
                 (cover_top_rect(rect), COVER_TOP_RADIUS)
@@ -15352,11 +15481,16 @@ impl App {
                 (rect, egui::CornerRadius::ZERO)
             };
             if current {
+                let stroke_kind = if flush_top {
+                    egui::StrokeKind::Middle
+                } else {
+                    egui::StrokeKind::Inside
+                };
                 ui.painter().rect_stroke(
                     outline_rect,
                     outline_radius,
                     egui::Stroke::new(1.5, ACCENT),
-                    egui::StrokeKind::Middle,
+                    stroke_kind,
                 );
             } else if resp.hovered() {
                 // hover outline sits in the selected-fill tier (#2E2F36),
@@ -16192,6 +16326,27 @@ impl App {
         self.open_deck_views_path(title, &path, page_count, mode, from)
     }
 
+    /// Persistent external-open failure notice (user
+    /// ruling 2026-11-30): an open failure — a failed
+    /// read-back validation, a failed launch — must not
+    /// live only in the status line, which the user
+    /// misses while looking at the application that was
+    /// supposed to open. The notice rides the modal
+    /// confirm shell with an acknowledgement action; its
+    /// body carries the cache file's full path so the
+    /// user can open the file by hand to verify it. The
+    /// status line keeps the same text for the record.
+    fn ext_open_fail(&mut self, body: String) {
+        self.msg = body.clone();
+        self.overlays.push(Overlay::Confirm(ConfirmState {
+            title: "外部打开失败".to_string(),
+            body,
+            confirm_label: "知道了".to_string(),
+            danger: false,
+            action: ConfirmAction::Acknowledge,
+        }));
+    }
+
     /// External-open group （底栏「外部打开」, user ruling
     /// 2026-11-30): resolve the subject's assembled PPTX and
     /// write it into the cache for the application the user
@@ -16201,7 +16356,11 @@ impl App {
     /// opener's content-stamp naming (extopen-…, beside the
     /// present-… copies), so a re-open never reads back a
     /// stale deck and all three doors share one artifact
-    /// per subject content.
+    /// per subject content. Before the path is handed
+    /// back, the written file is read back and validated
+    /// (ext_open_validate): a file that does not parse or
+    /// holds no slide opens nothing and is reported as a
+    /// persistent notice naming the file.
     fn ext_open_cache_path(
         &mut self,
         subject: &prototype_dialogs::ShareSubject,
@@ -16221,34 +16380,46 @@ impl App {
             self.msg = format!("外部打开失败：写出演示文件失败：{e}");
             return None;
         }
+        if let Err(e) = ext_open_validate(&path) {
+            self.ext_open_fail(format!(
+                "外部打开失败：{e}\n演示文件路径：{}\n可双击该文件直接打开验证。",
+                path.display()
+            ));
+            return None;
+        }
         Some((title, path))
     }
 
     /// 用 PowerPoint 打开 (external-open group): a PLAIN
-    /// open in PowerPoint's editing view — the bridge's
-    /// Reading mode opens the file and starts no slide
-    /// show. Deliberately NOT the 放映打开方式 PowerPoint
-    /// engine (open_via_powerpoint): that seat presents,
-    /// this one hands the deck over for editing, and
-    /// neither reads the other's setting.
+    /// file open in PowerPoint's editing view — the
+    /// detected POWERPNT.EXE is launched with the cached
+    /// file as its argument, the WPS door's shape; no
+    /// slide show starts. The bridge's COM open
+    /// (open_and_present) no longer serves this door
+    /// (user ruling 2026-11-30, on the qimu-101ppt
+    /// diagnosis: the COM hand-off reported success
+    /// without ever verifying a document had opened, and
+    /// users saw a blank PowerPoint); COM stays with the
+    /// 放映打开方式 PowerPoint engine (open_via_powerpoint),
+    /// that seat presents, this one hands the deck over
+    /// for editing, and neither reads the other's setting.
     fn ext_open_in_powerpoint(
         &mut self,
         subject: &prototype_dialogs::ShareSubject,
     ) {
-        if self.ext_apps.powerpoint.is_none() {
+        let Some(powerpnt) = self.ext_apps.powerpoint.clone() else {
             self.msg = "未检测到 PowerPoint：请先安装 PowerPoint 后再试".into();
             return;
-        }
+        };
         let Some((title, path)) = self.ext_open_cache_path(subject) else {
             return;
         };
-        match qimu_bridge::platform_bridge().open_and_present(
-            &path,
-            qimu_bridge::PresentMode::Reading,
-            0,
-        ) {
-            Ok(()) => self.msg = format!("已在 PowerPoint 打开：{title}"),
-            Err(e) => self.msg = format!("PowerPoint 打开失败：{e}"),
+        match std::process::Command::new(&powerpnt).arg(&path).spawn() {
+            Ok(_) => self.msg = format!("已在 PowerPoint 打开：{title}"),
+            Err(e) => self.ext_open_fail(format!(
+                "PowerPoint 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
+                path.display()
+            )),
         }
     }
 
@@ -16265,7 +16436,10 @@ impl App {
         };
         match std::process::Command::new(&wpp).arg(&path).spawn() {
             Ok(_) => self.msg = format!("已在 WPS 打开：{title}"),
-            Err(e) => self.msg = format!("WPS 打开失败：{e}"),
+            Err(e) => self.ext_open_fail(format!(
+                "WPS 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
+                path.display()
+            )),
         }
     }
 
@@ -16778,19 +16952,32 @@ impl App {
                 if !self.present_via_deckcraft(&id, &title, mode, from) {
                     match mode {
                         DcMode::Thumbnails | DcMode::Notes => {
+                            // The views are pages now (user
+                            // ruling 2026-11-30): thumbnails is
+                            // the deck page itself (#211), notes
+                            // opens the #212 page over it.
                             self.open_showroom_deck(&item);
                             if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
-                                st.view = if matches!(mode, DcMode::Thumbnails) {
-                                    DeckView::Thumbnails
-                                } else {
-                                    DeckView::Notes
-                                };
                                 st.selected_page = Some(from);
+                            }
+                            if matches!(mode, DcMode::Notes) {
+                                self.open_showroom_present();
                             }
                         }
                         DcMode::Normal => self.present_showroom(&id, &title),
                         DcMode::Play | DcMode::Presenter => {
-                            self.start_presentation(ui, &item, &pages)
+                            // The built-in fallback honours the
+                            // mode (2026-11-30): Presenter starts
+                            // with the speaker view on — it used
+                            // to land on the plain show, identical
+                            // to Play, and the speaker view had
+                            // to be switched on by hand inside.
+                            self.start_presentation(
+                                ui,
+                                &item,
+                                &pages,
+                                matches!(mode, DcMode::Presenter),
+                            )
                         }
                     }
                 }
@@ -17188,7 +17375,8 @@ impl App {
                 }),
                 pages,
                 selected_page: None,
-                view: DeckView::Thumbnails,
+                page_request: None,
+                normal_rail_w: 150.0,
                 preview_request: None,
                 closed: false,
                 reorder: None,
@@ -17214,7 +17402,8 @@ impl App {
             item: item.clone(),
             pages: Vec::new(),
             selected_page: None,
-            view: DeckView::Thumbnails,
+            page_request: None,
+            normal_rail_w: 150.0,
             preview_request: None,
             closed: false,
             reorder: None,
@@ -17258,6 +17447,54 @@ impl App {
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                 d.pages = pages;
             }
+        }
+    }
+
+    /// Open the 普通视图 page (#216) over the open deck
+    /// frame: the prototype's normal view (left thumbnail
+    /// rail + one large page + its script), read-only. The
+    /// deck frame stays beneath untouched — closing this
+    /// page restores it exactly, with the reading position
+    /// folded back (sync_normal_back). The pages are the
+    /// deck's display pages, the same snapshot the single-
+    /// page preview opens from, so the page the user was
+    /// looking at on the wall is the page this opens on.
+    fn open_showroom_normal(&mut self) {
+        let (item, pages, selected, rail_w) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (
+                d.item.clone(),
+                deck_display_pages(d),
+                d.selected_page.unwrap_or(0),
+                d.normal_rail_w,
+            ),
+            _ => return,
+        };
+        if pages.is_empty() {
+            self.msg = "该稿件暂无可查看的页面".into();
+            return;
+        }
+        let selected_page = selected.min(pages.len() - 1);
+        self.showroom.stack.push(SrFrame::Normal(SrNormalState {
+            item,
+            pages,
+            selected_page,
+            rail_w,
+            closed: false,
+            switch_to: None,
+        }));
+    }
+
+    /// Fold the 普通视图 page's reading position back into
+    /// the deck frame it covered: the page it stopped on
+    /// becomes the deck's selected page (the #212 close folds
+    /// its saved scripts back the same way), and the rail
+    /// width is remembered on the deck for the next opening.
+    fn sync_normal_back(&mut self, selected_page: usize, rail_w: f32) {
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            if selected_page < deck_display_pages(d).len() {
+                d.selected_page = Some(selected_page);
+            }
+            d.normal_rail_w = rail_w;
         }
     }
 
@@ -17364,15 +17601,40 @@ impl App {
         }
     }
 
-    /// Fold a popped 讲稿视图's page scripts back into the deck
-    /// frame beneath it (same flattened order — the present
-    /// frame's pages were cloned from that deck), so the detail
-    /// the user returns to shows the edited scripts without a
-    /// reload.
-    fn sync_present_notes(&mut self, notes: Vec<String>) {
+    /// Fold a popped 讲稿视图's state back into the deck frame
+    /// beneath it, so the detail the user returns to is current
+    /// without a reload. The scripts fold back by page identity
+    /// (version + slot), not by position: the rows can be
+    /// reordered with the restored 前移/后移 buttons, so position
+    /// no longer identifies a page (with an untouched order the
+    /// identity fold is the old positional fold, page for page).
+    /// When the popped order differs from the deck's pinned
+    /// order, it also lands as the deck frame's WORKING order —
+    /// the one reorder mechanism the wall drag uses
+    /// (DeckState.reorder): the wall renders it, the detail
+    /// toolbar offers the save-as / discard bar, and leaving
+    /// the deck with it unsaved is guarded exactly like a
+    /// wall-drag reorder. A net-zero rearrangement folds no
+    /// order and leaves any earlier working order untouched.
+    fn sync_present_notes(&mut self, pages: Vec<ShowroomPage>) {
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-            for (page, note) in d.pages.iter_mut().zip(notes) {
-                page.note = note;
+            for page in &pages {
+                if let Some(dp) = d
+                    .pages
+                    .iter_mut()
+                    .find(|p| p.version_id == page.version_id && p.slot == page.slot)
+                {
+                    dp.note = page.note.clone();
+                }
+            }
+            let changed = pages.len() != d.pages.len()
+                || pages
+                    .iter()
+                    .zip(d.pages.iter())
+                    .any(|(a, b)| a.version_id != b.version_id || a.slot != b.slot);
+            if changed {
+                d.reorder = Some(pages);
+                d.saved_copy = None;
             }
         }
     }
@@ -17546,7 +17808,11 @@ impl App {
     /// export-style share path — the exported file is the share
     /// artifact (standalone ruling: sharing is export-only for
     /// now) — so the deck header's 导出 and the bottom bar's 分享
-    /// call this same handler.
+    /// call this same handler. Local assembly includes
+    /// the speaker notes (include_notes = true): the
+    /// exported file is the notes-carrying artifact, the
+    /// same discipline as the external-open group (user
+    /// ruling 2026-11-30).
     fn export_showroom_pptx(&mut self, item: &Value) {
         // Local-first P4: a deck that lives in the local library
         // is assembled in-process (the same LocalStore assembly
@@ -17555,7 +17821,7 @@ impl App {
         // assembly failure falls back to the server path below,
         // unchanged (T1 discipline).
         if let Some(local) = &self.local {
-            match local.assemble_showroom_deck(&s(&item, "id"), false) {
+            match local.assemble_showroom_deck(&s(&item, "id"), true) {
                 Some(Ok((bytes, _page_count))) => {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_file_name(format!("{}.pptx", s(&item, "title")))
@@ -17746,7 +18012,7 @@ impl App {
     fn showroom_detail_toolbar(&mut self, ui: &mut egui::Ui) {
         let (item, reorder_changed, saved_copy) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => (st.item.clone(), deck_reorder_changed(st), st.saved_copy.clone()),
-            SrFrame::Wall | SrFrame::Preview(_) | SrFrame::Present(_) => return,
+            SrFrame::Wall | SrFrame::Preview(_) | SrFrame::Present(_) | SrFrame::Normal(_) => return,
         };
         let item_id = s(&item, "id");
         let in_library = self
@@ -17828,7 +18094,11 @@ impl App {
             .library_refs
             .iter()
             .any(|e| s(e, "item_kind") == "showroom" && s(e, "item_id") == s(&item, "id"));
-        ui.add_space(12.0);
+        // No extra space above the title row (user ruling
+        // 2026-11-30): the A segment is the body frame's top
+        // margin alone — 20, the prototype's value. The former
+        // unconditional add_space(12) here composed to 37 with
+        // its dragged-along item_spacing.
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(s(&item, "title"))
@@ -17845,26 +18115,33 @@ impl App {
                 } else if in_library && btn_default(ui, "缓存").clicked() {
                     act = Some("cache");
                 }
-                // View switch （逐页缩略图 / 讲稿） rides the
-                // title row (top-height unification, user
-                // ruling 2026-11-28): as its own row above the
-                // wall it pushed the first card ~37pt below the
-                // prototype's first-card line, and the
-                // prototype carries no such row in the detail
-                // body at all. Same visibility conditions the
-                // old row had — wall states only, never over
-                // the page preview or the empty deck.
+                // View-page switch （逐页缩略图 / 普通视图 /
+                // 讲稿） rides the title row (top-height
+                // unification, user ruling 2026-11-28): as its
+                // own row above the wall it pushed the first
+                // card ~37pt below the prototype's first-card
+                // line, and the prototype carries no such row
+                // in the detail body at all. The three labels
+                // are pages, not modes (user ruling 2026-11-30:
+                // a page number belongs to the view): this page
+                // is the thumbnails page (#211); choosing one
+                // of the others records page_request, and the
+                // dispatcher opens that page over this frame
+                // once the render is done. Same visibility
+                // conditions the old row had — wall states
+                // only, never over the page preview or the
+                // empty deck.
                 if !st.pages.is_empty() {
                     if let Some(view) = segmented(
                         ui,
-                        &["逐页缩略图", "讲稿"],
-                        usize::from(st.view == DeckView::Notes),
+                        &["逐页缩略图", "普通视图", "讲稿"],
+                        0,
                         SegStyle::Soft,
                     ) {
-                        st.view = if view == 1 {
-                            DeckView::Notes
-                        } else {
-                            DeckView::Thumbnails
+                        st.page_request = match view {
+                            1 => Some(DeckView::Normal),
+                            2 => Some(DeckView::Notes),
+                            _ => None,
                         };
                     }
                     ui.label(
@@ -17978,7 +18255,7 @@ impl App {
                 0,
             ) {
                 let pages = st.pages.clone();
-                self.start_presentation(ui, &item, &pages);
+                self.start_presentation(ui, &item, &pages, false);
             }
             return;
         }
@@ -17991,6 +18268,16 @@ impl App {
         }
         ui.add_space(12.0);
         let mut save_idx: Option<usize> = None;
+        // S5 (drill-align §5): the page whose script edit Esc
+        // cancelled this frame, if any — handled after the
+        // scroll area, next to the focus-loss save it pre-empts.
+        let mut cancel_idx: Option<usize> = None;
+        // A row's 前移/后移 click is collected here and applied
+        // after the list renders (the retired in-frame notes
+        // list's note_move pattern): (from, insertion seam) in
+        // the pre-move sequence — the move buttons pass the
+        // adjacent seam, exactly as the old list did.
+        let mut page_move: Option<(usize, usize)> = None;
         egui::ScrollArea::vertical()
             .id_salt(("showroom-present", item["id"].as_str()))
             .show(ui, |ui| {
@@ -18011,7 +18298,7 @@ impl App {
                             avail
                         };
                         ui.allocate_ui(
-                            egui::vec2(slide_w, slide_w * 9.0 / 16.0 + 24.0),
+                            egui::vec2(slide_w, slide_w * 9.0 / 16.0 + 30.0),
                             |ui| {
                                 ui.vertical(|ui| {
                                     self.thumb_ui(ui, &vid, slot, slide_w);
@@ -18026,6 +18313,41 @@ impl App {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                // The N4 per-row
+                                                // reorder buttons,
+                                                // restored from the
+                                                // retired in-frame
+                                                // notes list (user
+                                                // ruling 2026-11-30):
+                                                // plain text buttons
+                                                // beside the page
+                                                // number, disabled by
+                                                // position (the first
+                                                // row cannot move up,
+                                                // the last cannot
+                                                // move down), never
+                                                // hidden — the old
+                                                // list's exact form.
+                                                // Added right-to-left,
+                                                // so 后移 lands
+                                                // rightmost and the
+                                                // reading order is
+                                                // 第 N 页 · 前移 · 后移.
+                                                if ui
+                                                    .add_enabled(
+                                                        idx + 1 < total,
+                                                        egui::Button::new("后移"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    page_move = Some((idx, idx + 2));
+                                                }
+                                                if ui
+                                                    .add_enabled(idx > 0, egui::Button::new("前移"))
+                                                    .clicked()
+                                                {
+                                                    page_move = Some((idx, idx - 1));
+                                                }
                                                 ui.label(
                                                     egui::RichText::new(format!(
                                                         "第 {} 页",
@@ -18074,6 +18396,29 @@ impl App {
                                                 .frame(egui::Frame::NONE)
                                                 .hint_text("暂无讲稿"),
                                             );
+                                            // S5: Esc while this editor
+                                            // holds focus cancels the
+                                            // edit — the site-wide
+                                            // edit-surface rule (#406's
+                                            // note edit, the unit
+                                            // detail's meta edits). The
+                                            // global back key is
+                                            // focus-gated and never sees
+                                            // this Esc, so the frame
+                                            // takes it itself: surrender
+                                            // focus and let the cancel
+                                            // handling below restore
+                                            // the buffer; the focus-loss
+                                            // save the surrender sets up
+                                            // is suppressed there.
+                                            if resp.has_focus()
+                                                && ui.input(|i| {
+                                                    i.key_pressed(egui::Key::Escape)
+                                                })
+                                            {
+                                                cancel_idx = Some(idx);
+                                                resp.surrender_focus();
+                                            }
                                             if resp.lost_focus() {
                                                 save_idx = Some(idx);
                                             }
@@ -18092,8 +18437,45 @@ impl App {
                     ui.add_space(16.0);
                 }
             });
+        // S5: an Esc-cancelled edit restores its buffer from
+        // the page's saved script and never reaches the save
+        // path — Esc means the edit did not happen.
+        if let Some(idx) = cancel_idx {
+            if save_idx == Some(idx) {
+                save_idx = None;
+            }
+            if let (Some(edit), Some(page)) =
+                (st.edits.get_mut(idx), st.pages.get(idx))
+            {
+                *edit = page.note.clone();
+            }
+        }
         if let Some(idx) = save_idx {
             self.save_present_script(st, idx);
+        }
+        // Apply a collected reorder click AFTER any note save
+        // (the save's index addresses the pre-move order). The
+        // three parallel arrays permute together, so each page
+        // keeps its title and its edit buffer; the new order
+        // itself folds into the deck frame's working order when
+        // this page closes (see sync_present_notes) — never an
+        // immediate write to the pinned order.
+        if let Some((from, seam)) = page_move {
+            fn move_one<T>(v: &mut Vec<T>, from: usize, seam: usize) {
+                if from >= v.len() {
+                    return;
+                }
+                let x = v.remove(from);
+                let mut at = seam;
+                if at > from {
+                    at -= 1;
+                }
+                at = at.min(v.len());
+                v.insert(at, x);
+            }
+            move_one(&mut st.pages, from, seam);
+            move_one(&mut st.edits, from, seam);
+            move_one(&mut st.titles, from, seam);
         }
     }
 
@@ -18107,236 +18489,328 @@ impl App {
         // `st.pages` is never mutated.
         let pages = deck_display_pages(st);
         // No view-switch row above the wall (user ruling
-        // 2026-11-28): the 逐页缩略图 / 讲稿 switch and the
-        // page count ride the title row in showroom_deck —
-        // see there. (The 预览所选页 button and the drag hint
+        // 2026-11-28): the view-page segctl and the page
+        // count ride the title row in showroom_deck — see
+        // there. (The 预览所选页 button and the drag hint
         // label were already removed from this row on
         // 2026-11-27: the preview opens by double-clicking a
         // page card, and the prototype wall carries no hint
-        // row.)
+        // row.) This body is the thumbnails page alone now
+        // (user ruling 2026-11-30): the notes list that used
+        // to render here as a second mode is the #212 page.
+        // B segment (title row -> first thumbnail row) = 20
+        // (user ruling 2026-11-30): the title row and this
+        // wall are both direct allocations of the body ui, so
+        // the gap composes as item_spacing 5 + this
+        // add_space(10) + item_spacing 5 = 20. This is a
+        // deliberate deviation from the prototype's 12 —
+        // the user unified both segments around the #211
+        // title at 20. (The space was originally added behind
+        // a thumbnails-only guard while the notes mode still
+        // lived in this body; with the notes list gone to
+        // #212 the guard has nothing left to exclude.)
+        ui.add_space(10.0);
         egui::ScrollArea::vertical()
-            .id_salt((item["id"].as_str(), st.view == DeckView::Notes))
+            .id_salt(item["id"].as_str())
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                 let mut open = false;
-                let mut note_move: Option<(usize, usize)> = None;
-                if st.view == DeckView::Notes {
-                    let total = pages.len();
-                    for (index, page) in pages.iter().enumerate() {
-                        let width = ui.available_width();
-                        card_frame().show(ui, |ui| {
-                            ui.set_min_width((width - 26.0).max(0.0));
-                            ui.horizontal_top(|ui| {
+                // Thumbnails wall + the N4 page drag: card
+                // rects are collected while rendering, then
+                // the press/drag resolves against them from
+                // raw pointer input (the sidebar folder
+                // drag's pattern, long-press gate included
+                // since the 2026-11-30 convergence ruling).
+                // While a drag is armed, card clicks are
+                // suppressed: the release belongs to the drop.
+                // Thumbnail size (user real-device feedback
+                // 2026-11-30: the pages read too small) — the
+                // minimum column width goes 212 -> 280, so the
+                // wall fits fewer, larger thumbnails per row.
+                // The drag ghost uses the wall's computed width
+                // and follows automatically.
+                let (columns, width) = showroom_columns(ui, 280.0);
+                let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
+                for (row_index, row) in pages.chunks(columns).enumerate() {
+                    ui.horizontal_top(|ui| {
+                        for (column, page) in row.iter().enumerate() {
+                            let index = row_index * columns + column;
+                            ui.vertical(|ui| {
                                 let response = self.showroom_page_thumbnail(
                                     ui,
                                     page,
-                                    180.0,
+                                    width,
                                     st.selected_page == Some(index),
                                 );
-                                if response.clicked() {
+                                rects.push((index, response.rect));
+                                if response.clicked() && st.page_drag.is_none() {
                                     st.selected_page = Some(index);
                                     open = response.double_clicked();
                                 }
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("第 {} 页", index + 1))
-                                                .strong(),
-                                        );
-                                        // N4: the notes rows carry
-                                        // the reorder as direct
-                                        // per-card moves (the drag
-                                        // lives on the thumbnails
-                                        // wall).
-                                        if ui
-                                            .add_enabled(
-                                                index > 0,
-                                                egui::Button::new("前移"),
-                                            )
-                                            .clicked()
-                                        {
-                                            note_move = Some((index, index - 1));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                index + 1 < total,
-                                                egui::Button::new("后移"),
-                                            )
-                                            .clicked()
-                                        {
-                                            note_move = Some((index, index + 2));
-                                        }
-                                    });
-                                    ui.label(if page.note.is_empty() {
-                                        "暂无讲稿"
-                                    } else {
-                                        &page.note
-                                    });
-                                });
+                                ui.label(
+                                    egui::RichText::new(format!("第 {} 页", index + 1))
+                                        .size(11.0)
+                                        .color(palette_color(TEXT_FAINT)),
+                                );
                             });
-                        });
-                    }
-                } else {
-                    // Thumbnails wall + the N4 page drag: card
-                    // rects are collected while rendering, then
-                    // the press/drag resolves against them from
-                    // raw pointer input (the sidebar folder
-                    // drag's pattern, long-press gate included
-                    // since the 2026-11-30 convergence ruling).
-                    // While a drag is armed, card clicks are
-                    // suppressed: the release belongs to the drop.
-                    // Thumbnail size (user real-device feedback
-                    // 2026-11-30: the pages read too small) — the
-                    // minimum column width goes 212 -> 280, so the
-                    // wall fits fewer, larger thumbnails per row.
-                    // The drag ghost uses the wall's computed width
-                    // and follows automatically.
-                    let (columns, width) = showroom_columns(ui, 280.0);
-                    let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
-                    for (row_index, row) in pages.chunks(columns).enumerate() {
-                        ui.horizontal_top(|ui| {
-                            for (column, page) in row.iter().enumerate() {
-                                let index = row_index * columns + column;
-                                ui.vertical(|ui| {
-                                    let response = self.showroom_page_thumbnail(
-                                        ui,
-                                        page,
-                                        width,
-                                        st.selected_page == Some(index),
-                                    );
-                                    rects.push((index, response.rect));
-                                    if response.clicked() && st.page_drag.is_none() {
-                                        st.selected_page = Some(index);
-                                        open = response.double_clicked();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!("第 {} 页", index + 1))
-                                            .size(11.0)
-                                            .color(palette_color(TEXT_FAINT)),
-                                    );
-                                });
-                            }
-                        });
-                    }
-                    let pointer = ui.input(|i| i.pointer.interact_pos());
-                    let primary_down = ui.input(|i| i.pointer.primary_down());
-                    let primary_released = ui.input(|i| i.pointer.primary_released());
-                    let now = ui.input(|i| i.time);
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        st.page_press = None;
-                        st.page_drag = None;
-                    }
-                    if let Some(pos) = pointer {
-                        if primary_down && st.page_drag.is_none() {
-                            if st.page_press.is_none()
-                                && ui.input(|i| i.pointer.primary_pressed())
+                        }
+                    });
+                }
+                let pointer = ui.input(|i| i.pointer.interact_pos());
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                let primary_released = ui.input(|i| i.pointer.primary_released());
+                let now = ui.input(|i| i.time);
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    st.page_press = None;
+                    st.page_drag = None;
+                }
+                if let Some(pos) = pointer {
+                    if primary_down && st.page_drag.is_none() {
+                        if st.page_press.is_none()
+                            && ui.input(|i| i.pointer.primary_pressed())
+                        {
+                            if let Some(origin) =
+                                ui.input(|i| i.pointer.press_origin())
                             {
-                                if let Some(origin) =
-                                    ui.input(|i| i.pointer.press_origin())
+                                if let Some((idx, _)) =
+                                    rects.iter().find(|(_, r)| r.contains(origin))
                                 {
-                                    if let Some((idx, _)) =
-                                        rects.iter().find(|(_, r)| r.contains(origin))
-                                    {
-                                        st.page_press = Some(PagePress {
-                                            slot: *idx,
-                                            gate: LongPressGate::start(now, origin),
-                                        });
-                                    }
+                                    st.page_press = Some(PagePress {
+                                        slot: *idx,
+                                        gate: LongPressGate::start(now, origin),
+                                    });
                                 }
-                            }
-                            let mut cancel = false;
-                            let mut arm = None;
-                            if let Some(press) = &mut st.page_press {
-                                match press.gate.update(ui.ctx()) {
-                                    LongPressStep::Keep => {}
-                                    LongPressStep::Cancel => cancel = true,
-                                    LongPressStep::Arm => arm = Some(press.slot),
-                                }
-                            }
-                            if cancel {
-                                st.page_press = None;
-                            }
-                            if let Some(slot) = arm {
-                                st.page_drag = Some(slot);
                             }
                         }
-                        if let Some(from) = st.page_drag {
-                            let target = deck_drag_target(&rects, pos);
-                            let painter = ui.painter();
-                            // Insertion seam at the target card's
-                            // left edge (or the last card's right).
-                            if let Some((_, r)) = rects.get(target) {
-                                let x = r.left() - 6.0;
-                                painter.line_segment(
-                                    [
-                                        egui::pos2(x, r.top()),
-                                        egui::pos2(x, r.bottom()),
-                                    ],
-                                    egui::Stroke::new(2.5, ACCENT),
-                                );
-                            } else if let Some((_, r)) = rects.last() {
-                                let x = r.right() + 6.0;
-                                painter.line_segment(
-                                    [
-                                        egui::pos2(x, r.top()),
-                                        egui::pos2(x, r.bottom()),
-                                    ],
-                                    egui::Stroke::new(2.5, ACCENT),
-                                );
-                            }
-                            // The dragged card floats with the
-                            // pointer.
-                            if let Some(page) = pages.get(from) {
-                                let ghost = egui::Rect::from_min_size(
-                                    pos - egui::vec2(width / 2.0, 10.0),
-                                    egui::vec2(width, width * 9.0 / 16.0),
-                                );
-                                if let Some(tex) = self.thumb(&page.version_id, page.slot) {
-                                    painter.image(
-                                        tex.id(),
-                                        ghost,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        egui::Color32::from_rgba_unmultiplied(
-                                            255, 255, 255, 205,
-                                        ),
-                                    );
-                                } else {
-                                    painter.rect_filled(
-                                        ghost,
-                                        0.0,
-                                        palette_color(HOVER_BG),
-                                    );
-                                }
-                                painter.rect_stroke(
-                                    ghost,
-                                    0.0,
-                                    egui::Stroke::new(1.5, ACCENT),
-                                    egui::StrokeKind::Middle,
-                                );
+                        let mut cancel = false;
+                        let mut arm = None;
+                        if let Some(press) = &mut st.page_press {
+                            match press.gate.update(ui.ctx()) {
+                                LongPressStep::Keep => {}
+                                LongPressStep::Cancel => cancel = true,
+                                LongPressStep::Arm => arm = Some(press.slot),
                             }
                         }
-                        if primary_released {
-                            if let Some(from) = st.page_drag.take() {
-                                let target = deck_drag_target(&rects, pos);
-                                deck_move_page(st, from, target);
-                            }
+                        if cancel {
                             st.page_press = None;
                         }
-                    } else if !primary_down {
-                        st.page_press = None;
-                        st.page_drag = None;
+                        if let Some(slot) = arm {
+                            st.page_drag = Some(slot);
+                        }
                     }
-                }
-                if let Some((from, seam)) = note_move {
-                    deck_move_page(st, from, seam);
+                    if let Some(from) = st.page_drag {
+                        let target = deck_drag_target(&rects, pos);
+                        let painter = ui.painter();
+                        // Insertion seam at the target card's
+                        // left edge (or the last card's right).
+                        if let Some((_, r)) = rects.get(target) {
+                            let x = r.left() - 6.0;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, r.top()),
+                                    egui::pos2(x, r.bottom()),
+                                ],
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        } else if let Some((_, r)) = rects.last() {
+                            let x = r.right() + 6.0;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, r.top()),
+                                    egui::pos2(x, r.bottom()),
+                                ],
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        }
+                        // The dragged card floats with the
+                        // pointer.
+                        if let Some(page) = pages.get(from) {
+                            let ghost = egui::Rect::from_min_size(
+                                pos - egui::vec2(width / 2.0, 10.0),
+                                egui::vec2(width, width * 9.0 / 16.0),
+                            );
+                            if let Some(tex) = self.thumb(&page.version_id, page.slot) {
+                                painter.image(
+                                    tex.id(),
+                                    ghost,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        255, 255, 255, 205,
+                                    ),
+                                );
+                            } else {
+                                painter.rect_filled(
+                                    ghost,
+                                    0.0,
+                                    palette_color(HOVER_BG),
+                                );
+                            }
+                            painter.rect_stroke(
+                                ghost,
+                                0.0,
+                                egui::Stroke::new(1.5, ACCENT),
+                                egui::StrokeKind::Middle,
+                            );
+                        }
+                    }
+                    if primary_released {
+                        if let Some(from) = st.page_drag.take() {
+                            let target = deck_drag_target(&rects, pos);
+                            deck_move_page(st, from, target);
+                        }
+                        st.page_press = None;
+                    }
+                } else if !primary_down {
+                    st.page_press = None;
+                    st.page_drag = None;
                 }
                 if open {
                     st.preview_request = Some(st.selected_page.unwrap_or(0));
                 }
             });
+    }
+
+    /// The 普通视图 page (#216; prototype deckNormalHtml):
+    /// a left rail of page thumbnails (150 wide by default,
+    /// its splitter drags between 110 and the stage's
+    /// reserve), one large page, and that page's script —
+    /// read-only. The rail tiles are the wall's own tile
+    /// renderer and the stage is the single-page preview's
+    /// composition (thumb_ui + script block), so the page
+    /// draws exactly like the rest of the deck chain. The
+    /// header repeats the deck page's title row with the
+    /// view-page segctl, 普通视图 active: switching segments
+    /// is changing pages （缩略图 closes back to #211, 讲稿
+    /// goes on to #212 through the dispatcher's switch_to).
+    fn showroom_normal(&mut self, ui: &mut egui::Ui, st: &mut SrNormalState) {
+        let item = st.item.clone();
+        if st.pages.is_empty() {
+            ui.label(
+                egui::RichText::new("该稿件暂无可查看的页面").color(palette_color(TEXT_WEAK)),
+            );
+            return;
+        }
+        st.selected_page = st.selected_page.min(st.pages.len() - 1);
+        if ui.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
+            st.selected_page = st.selected_page.saturating_sub(1);
+        }
+        if ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
+            st.selected_page = (st.selected_page + 1).min(st.pages.len() - 1);
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(s(&item, "title"))
+                    .strong()
+                    .size(18.0)
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some(view) = segmented(
+                    ui,
+                    &["逐页缩略图", "普通视图", "讲稿"],
+                    1,
+                    SegStyle::Soft,
+                ) {
+                    match view {
+                        0 => st.closed = true,
+                        2 => st.switch_to = Some(DeckView::Notes),
+                        _ => {}
+                    }
+                }
+                ui.label(
+                    egui::RichText::new(format!("{} 页", st.pages.len()))
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            });
+        });
+        ui.add_space(10.0);
+        let sel = st.selected_page;
+        let body_h = ui.available_height();
+        let total_w = ui.available_width();
+        let max_rail = (total_w - 360.0).max(140.0);
+        let mut goto: Option<usize> = None;
+        ui.horizontal_top(|ui| {
+            // Rail: the deck's page tiles in a column.
+            let rail_w = st.rail_w.clamp(110.0, max_rail);
+            ui.allocate_ui_with_layout(
+                egui::vec2(rail_w, body_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("showroom-normal-rail")
+                        .show(ui, |ui| {
+                            for (index, page) in st.pages.iter().enumerate() {
+                                let response = self.showroom_page_thumbnail(
+                                    ui,
+                                    page,
+                                    rail_w - 14.0,
+                                    index == sel,
+                                );
+                                if response.clicked() {
+                                    goto = Some(index);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("第 {} 页", index + 1))
+                                        .size(11.0)
+                                        .color(palette_color(TEXT_FAINT)),
+                                );
+                                ui.add_space(8.0);
+                            }
+                        });
+                },
+            );
+            // Splitter: drag to resize the rail (the
+            // prototype's dn-split; the width folds back to
+            // the deck on close).
+            let (split_rect, split_resp) = ui.allocate_exact_size(
+                egui::vec2(7.0, body_h),
+                egui::Sense::click_and_drag(),
+            );
+            ui.painter().vline(
+                split_rect.center().x,
+                split_rect.y_range(),
+                egui::Stroke::new(1.0, palette_color(SEPARATOR)),
+            );
+            if split_resp.dragged() {
+                st.rail_w = (st.rail_w + split_resp.drag_delta().x).clamp(110.0, max_rail);
+            }
+            if split_resp.hovered() || split_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            // Stage: the current page large, with its script
+            // — the single-page preview's composition.
+            ui.vertical(|ui| {
+                let page = &st.pages[sel];
+                let width = ui
+                    .available_width()
+                    .min(ui.available_height().max(240.0) * 16.0 / 9.0 * 0.8);
+                egui::ScrollArea::vertical()
+                    .id_salt("showroom-normal-stage")
+                    .show(ui, |ui| {
+                        self.thumb_ui(ui, &page.version_id, page.slot, width);
+                        ui.add_space(8.0);
+                        ui.label(format!("第 {} / {} 页", sel + 1, st.pages.len()));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("讲稿").strong());
+                        if page.note.is_empty() {
+                            ui.label(
+                                egui::RichText::new("暂无讲稿")
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        } else {
+                            ui.label(&page.note);
+                        }
+                    });
+            });
+        });
+        if let Some(index) = goto {
+            st.selected_page = index;
+        }
     }
 
     fn showroom_page_thumbnail(
@@ -18358,24 +18832,59 @@ impl App {
         let last = st.pages.len() - 1;
         st.selected_page = st.selected_page.min(last);
         let mut index = st.selected_page;
-        if ui.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
-            index = index.saturating_sub(1);
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
-            index = (index + 1).min(last);
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(index > 0, egui::Button::new("上一页"))
-                .clicked()
-            {
-                index -= 1;
+        // S2 (drill-align §5): paging keys and boundaries match
+        // #406 — ←/→ plus PgUp/PgDn, wrapping at both ends (the
+        // preview used to know only ←/→ and clamp at the ends).
+        // Inert while a widget wants the keyboard, the same
+        // gate light_ui uses.
+        if !ui.ctx().egui_wants_keyboard_input() && st.pages.len() > 1 {
+            let prev = ui.input(|inp| {
+                inp.key_pressed(egui::Key::ArrowLeft) || inp.key_pressed(egui::Key::PageUp)
+            });
+            let next = ui.input(|inp| {
+                inp.key_pressed(egui::Key::ArrowRight) || inp.key_pressed(egui::Key::PageDown)
+            });
+            if prev {
+                index = if index == 0 { last } else { index - 1 };
+            } else if next {
+                index = (index + 1) % st.pages.len();
             }
-            if ui
-                .add_enabled(index < last, egui::Button::new("下一页"))
-                .clicked()
-            {
-                index += 1;
+        }
+        // S3 (drill-align §5): a title row — the deck's name
+        // plus the current page's position, the #406 eyebrow's
+        // simplified form (this frame used to open straight
+        // into the paging buttons, the deck's name nowhere).
+        ui.horizontal(|ui| {
+            let title = s(&st.item, "title");
+            ui.label(
+                egui::RichText::new(if title.is_empty() {
+                    "演示稿".to_string()
+                } else {
+                    title
+                })
+                .strong()
+                .size(18.0)
+                .color(palette_color(TEXT_MAIN)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "第 {} 页 / 共 {} 页",
+                        index + 1,
+                        st.pages.len()
+                    ))
+                    .size(12.0)
+                    .color(palette_color(TEXT_FAINT)),
+                );
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("上一页").clicked() {
+                index = if index == 0 { last } else { index - 1 };
+            }
+            if ui.button("下一页").clicked() {
+                index = (index + 1) % st.pages.len();
             }
             ui.label(format!("{} / {}", index + 1, st.pages.len()));
             if ui.small_button("导出本页 PDF").clicked() {
@@ -18391,16 +18900,87 @@ impl App {
         let width = ui
             .available_width()
             .min(ui.available_height().max(240.0) * 16.0 / 9.0 * 0.8);
+        let mut present_act = false;
         egui::ScrollArea::vertical()
             .id_salt("showroom-page-preview")
             .show(ui, |ui| {
+                // S4 (drill-align §5): double-clicking the stage
+                // presents from this page — the #406 rule. The
+                // click sense rides an interact over the exact
+                // rect thumb_ui is about to fill (thumb_ui hands
+                // back no response of its own).
+                let stage_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(width, width * 9.0 / 16.0),
+                );
                 self.thumb_ui(ui, &page.version_id, page.slot, width);
+                let stage_resp = ui.interact(
+                    stage_rect,
+                    egui::Id::new("showroom-preview-stage"),
+                    egui::Sense::click(),
+                );
+                if stage_resp
+                    .on_hover_text("真实页面预览 · ←/→ 翻页 · 双击进入放映")
+                    .double_clicked()
+                {
+                    present_act = true;
+                }
                 if !page.note.is_empty() {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("讲稿").strong());
                     ui.label(&page.note);
                 }
             });
+        if present_act {
+            // The deck bar's Showroom Play door, verbatim:
+            // the managed DeckCraft jump from this page first,
+            // the in-process presentation as its fallback.
+            let id = s(&st.item, "id");
+            let title = s(&st.item, "title");
+            if !self.present_via_deckcraft(&id, &title, DcMode::Play, index) {
+                self.start_presentation(ui, &st.item, &st.pages, false);
+            }
+        }
+    }
+
+    /// Drill-align S1 (user ruling 2026-11-30): fold the
+    /// single-page preview's current page into the deck frame
+    /// it returns to — the #406 rule, where paging the light
+    /// writes the parent frame's selected_page as it goes.
+    /// Preview keeps its own copy while it is open, so the
+    /// fold happens here, once, at pop time; both pop paths
+    /// (the preview's own 返回稿件详情 via the dispatcher, and
+    /// the deck bar's back in shell.rs) call this right after
+    /// popping, when the deck frame is the new top.
+    fn fold_preview_page_into_deck(&mut self, page: usize) {
+        if let SrFrame::Deck(deck) = self.showroom.stack.top_mut() {
+            let n = deck_display_pages(deck).len();
+            if n > 0 {
+                deck.selected_page = Some(page.min(n - 1));
+            }
+        }
+    }
+
+    /// Drill-align S6 (user ruling 2026-11-30): leaving the
+    /// deck frame with an unsaved working reorder asks first —
+    /// the PageEdit dirty-guard's shape (Overlay::Confirm,
+    /// DiscardDeckReorder pops the frame). Never stacks a
+    /// second prompt over one already open.
+    fn confirm_discard_deck_reorder(&mut self) {
+        if self
+            .overlays
+            .iter()
+            .any(|o| matches!(o, Overlay::Confirm(_)))
+        {
+            return;
+        }
+        self.overlays.push(Overlay::Confirm(ConfirmState {
+            title: "放弃未保存的调序？".into(),
+            body: "页面顺序已调整，但尚未另存为我的演示，离开将丢弃这次调序（稿件本身不受影响）。".into(),
+            confirm_label: "放弃调序".into(),
+            danger: true,
+            action: ConfirmAction::DiscardDeckReorder,
+        }));
     }
 
     fn back_from_showroom_detail(&mut self) {
@@ -20596,8 +21176,54 @@ impl App {
         // Frame-state take-out, same pattern as content/index.
         // The deck view carries its own header (title + icon
         // actions); no "演示厅" heading above it (James 2026-11-15).
+        // A view-page switch the deck bar parked while a view
+        // frame was closing (deck_page_pending): it lands once
+        // the deck frame is back on top — the closing frame's
+        // own arm below folds its state back first, so this
+        // runs at most a frame after the click. A request
+        // whose deck is gone (or no longer on top) dies here.
+        if let Some((item_id, page)) = &self.deck_page_pending {
+            match self.showroom.stack.top() {
+                SrFrame::Deck(d) if s(&d.item, "id") == *item_id => {
+                    let page = *page;
+                    self.deck_page_pending = None;
+                    match page {
+                        DeckView::Normal => self.open_showroom_normal(),
+                        DeckView::Notes => self.open_showroom_present(),
+                        DeckView::Thumbnails => {}
+                    }
+                }
+                SrFrame::Deck(_) | SrFrame::Wall => {
+                    self.deck_page_pending = None;
+                }
+                _ => {}
+            }
+        }
         if matches!(self.showroom.stack.top(), SrFrame::Wall) {
             self.showroom_wall(ui);
+            return;
+        }
+        // The 普通视图 page sits on top of the deck frame the
+        // same way: on close its reading position folds back
+        // into the deck frame it restores, and a switch chosen
+        // inside it （讲稿） opens over that frame right away.
+        if matches!(self.showroom.stack.top(), SrFrame::Normal(_)) {
+            if let SrFrame::Normal(mut nv) =
+                self.showroom.stack.replace_top(SrFrame::Wall)
+            {
+                self.showroom_normal(ui, &mut nv);
+                let switch = nv.switch_to.take();
+                if nv.closed || switch.is_some() {
+                    let (sel, rail_w) = (nv.selected_page, nv.rail_w);
+                    self.showroom.stack.pop();
+                    self.sync_normal_back(sel, rail_w);
+                    if switch == Some(DeckView::Notes) {
+                        self.open_showroom_present();
+                    }
+                } else {
+                    self.showroom.stack.replace_top(SrFrame::Normal(nv));
+                }
+            }
             return;
         }
         // The 讲稿视图 frame sits on top of the deck frame: the
@@ -20609,10 +21235,9 @@ impl App {
             {
                 self.showroom_present(ui, &mut pv);
                 if pv.closed {
-                    let notes =
-                        pv.pages.iter().map(|p| p.note.clone()).collect::<Vec<_>>();
+                    let pages = std::mem::take(&mut pv.pages);
                     self.showroom.stack.pop();
-                    self.sync_present_notes(notes);
+                    self.sync_present_notes(pages);
                 } else {
                     self.showroom.stack.replace_top(SrFrame::Present(pv));
                 }
@@ -20626,6 +21251,9 @@ impl App {
                 self.showroom_preview(ui, &mut preview);
                 if preview.closed {
                     self.showroom.stack.pop();
+                    // S1: the deck frame is the new top — fold
+                    // the page the preview ended on into it.
+                    self.fold_preview_page_into_deck(preview.selected_page);
                 } else {
                     self.showroom.stack.replace_top(SrFrame::Preview(preview));
                 }
@@ -20644,12 +21272,31 @@ impl App {
                     selected_page: index,
                     closed: false,
                 }));
+            } else if let Some(page) = deck.page_request.take() {
+                // A view-page switch from the title-row segctl:
+                // the deck frame goes back first, then the
+                // chosen page opens over it.
+                self.showroom.stack.replace_top(SrFrame::Deck(deck));
+                match page {
+                    DeckView::Normal => self.open_showroom_normal(),
+                    DeckView::Notes => self.open_showroom_present(),
+                    DeckView::Thumbnails => {}
+                }
             } else if let Some(copy) = deck.jump_to.take() {
                 // N4 「查看我的副本」: the saved reorder copy's
                 // deck replaces this frame — open_showroom_deck
                 // resets the stack to the wall and pushes the
                 // copy's deck in this frame's place.
                 self.open_showroom_deck(&copy);
+            } else if deck.closed && deck_reorder_changed(&deck) {
+                // S6: this pop asks first too — no page sets the
+                // closed flag today (drill-align D7), but the
+                // guard belongs on every pop of a deck carrying
+                // an unsaved reorder, not only the live one in
+                // deckbar_back.
+                deck.closed = false;
+                self.showroom.stack.replace_top(SrFrame::Deck(deck));
+                self.confirm_discard_deck_reorder();
             } else if deck.closed {
                 self.showroom.stack.pop();
             } else {
@@ -25735,6 +26382,7 @@ impl App {
         }
         if confirmed {
             match c.action {
+                ConfirmAction::Acknowledge => {}
                 ConfirmAction::PurgeTrash(id) => self.trash_purge(&id),
                 ConfirmAction::PurgeTrashMany(ids) => {
                     let mut ok = 0usize;
@@ -25854,6 +26502,13 @@ impl App {
                     {
                         self.overlays.remove(pos);
                     }
+                }
+                ConfirmAction::DiscardDeckReorder => {
+                    // The deck frame is still on top (the guard
+                    // never pops it while the prompt is up);
+                    // back_from_showroom_detail re-checks that
+                    // before popping.
+                    self.back_from_showroom_detail();
                 }
                 ConfirmAction::MovePageBinding(req) => self.apply_page_binding(req),
                 ConfirmAction::PdfRasterFallback { deck, form, page, stem } => {
@@ -26173,10 +26828,16 @@ impl App {
         };
         let item = deck.item.clone();
         let pages = deck.pages.clone();
-        self.start_presentation(ui, &item, &pages);
+        self.start_presentation(ui, &item, &pages, false);
     }
 
-    fn start_presentation(&mut self, ui: &egui::Ui, detail: &Value, deck: &[ShowroomPage]) {
+    fn start_presentation(
+        &mut self,
+        ui: &egui::Ui,
+        detail: &Value,
+        deck: &[ShowroomPage],
+        speaker: bool,
+    ) {
         if deck.is_empty() {
             self.msg = "没有可放映的页面".into();
             return;
@@ -26192,7 +26853,7 @@ impl App {
             pages,
             scripts,
             cur: 0,
-            speaker: false,
+            speaker,
             blackout: false,
             started: std::time::Instant::now(),
         }));

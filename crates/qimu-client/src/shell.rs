@@ -41,10 +41,11 @@ impl Page {
 
 /// One resolved page identity (see App::page_identity): the
 /// number the chip shows, the page name its hover reads, and
-/// the path chain the menu row prints. `no` is None for the
-/// client-only pages the user has not numbered — those show
-/// their name alone until he rules otherwise (provisional
-/// default, phase 1).
+/// the path chain the menu row prints. Every full page now
+/// carries a number (the last five name-only pages were
+/// numbered by the user ruling of 2026-11-30); dialogs and
+/// standalone windows take the chip over with their own
+/// number (see dialog).
 pub(super) struct PageIdentity {
     pub(super) no: Option<String>,
     pub(super) name: String,
@@ -60,11 +61,14 @@ impl PageIdentity {
         }
     }
 
-    /// A dialog or client-only window takes the chip over by
-    /// name alone: the number falls away, the path stays the
-    /// underlying page's.
-    fn name_only(&mut self, name: &str) {
-        self.no = None;
+    /// A dialog or standalone window takes the chip over with
+    /// its own number and name; the path stays the underlying
+    /// page's. (Dialog numbering, user ruling 2026-11-30:
+    /// dialogs with a prototype counterpart take its 401-421
+    /// number, client-only dialogs and windows take fresh 4xx
+    /// slots from 423 up.)
+    fn dialog(&mut self, no: &str, name: &str) {
+        self.no = Some(no.to_string());
         self.name = name.to_string();
     }
 }
@@ -591,10 +595,85 @@ impl App {
     /// the footer's right-to-left
     /// layout, so buttons are added right-to-left: sdClose first,
     /// sdShare last.
+    /// Switch the open deck chain to one of its view pages
+    /// (user ruling 2026-11-30: the views are pages — #211
+    /// thumbnails / #216 normal / #212 notes — and switching
+    /// views is changing pages). Returns true when a deck
+    /// view page was on top and the switch is underway; false
+    /// when no deck chain is open (a single-page Preview or
+    /// the wall), leaving the caller to the unified view
+    /// opener. A switch that must first close the current
+    /// view frame parks its target in deck_page_pending: the
+    /// frame's close folds its state back into the deck
+    /// frame in showroom_body, which then opens the parked
+    /// page — so the fold-back always lands before the new
+    /// page reads the deck.
+    fn deck_chain_switch(&mut self, page: DeckView) -> bool {
+        match self.showroom.stack.top() {
+            SrFrame::Deck(_) => {
+                match page {
+                    DeckView::Thumbnails => {}
+                    DeckView::Normal => self.open_showroom_normal(),
+                    DeckView::Notes => self.open_showroom_present(),
+                }
+                true
+            }
+            SrFrame::Normal(_) => {
+                match page {
+                    DeckView::Normal => {}
+                    DeckView::Thumbnails => {
+                        if let SrFrame::Normal(st) = self.showroom.stack.top_mut() {
+                            st.closed = true;
+                        }
+                    }
+                    DeckView::Notes => {
+                        let id = match self.showroom.stack.top() {
+                            SrFrame::Normal(st) => s(&st.item, "id"),
+                            _ => String::new(),
+                        };
+                        if let SrFrame::Normal(st) = self.showroom.stack.top_mut() {
+                            st.closed = true;
+                        }
+                        self.deck_page_pending = Some((id, DeckView::Notes));
+                    }
+                }
+                true
+            }
+            SrFrame::Present(_) => {
+                match page {
+                    DeckView::Notes => {}
+                    DeckView::Thumbnails => {
+                        if let SrFrame::Present(st) = self.showroom.stack.top_mut() {
+                            st.closed = true;
+                        }
+                    }
+                    DeckView::Normal => {
+                        let id = match self.showroom.stack.top() {
+                            SrFrame::Present(st) => s(&st.item, "id"),
+                            _ => String::new(),
+                        };
+                        if let SrFrame::Present(st) = self.showroom.stack.top_mut() {
+                            st.closed = true;
+                        }
+                        self.deck_page_pending = Some((id, DeckView::Normal));
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 6.0;
         // Snapshot of the open deck, cloned out of the frame: the
-        // handlers below need &mut self.
+        // handlers below need &mut self. `view` names the view
+        // page on top of the deck chain (user ruling 2026-11-30:
+        // the views are pages) — the deck frame is the
+        // thumbnails page, the Normal / Present frames on top
+        // of it are the 普通视图 (#216) / 讲稿 (#212) pages, and
+        // the single-page Preview reads as the thumbnails page
+        // it drills from.
         let (item, pages, from, view, cached) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => {
                 let cache_key = format!("sr_{}", s(&st.item, "id"));
@@ -606,7 +685,35 @@ impl App {
                     Some(st.item.clone()),
                     Some(st.pages.clone()),
                     st.selected_page.unwrap_or(0),
-                    st.view,
+                    DeckView::Thumbnails,
+                    cached,
+                )
+            }
+            SrFrame::Normal(st) => {
+                let cache_key = format!("sr_{}", s(&st.item, "id"));
+                let cached = self
+                    .cache_entries
+                    .iter()
+                    .any(|e| s(e, "key") == cache_key);
+                (
+                    Some(st.item.clone()),
+                    Some(st.pages.clone()),
+                    st.selected_page,
+                    DeckView::Normal,
+                    cached,
+                )
+            }
+            SrFrame::Present(st) => {
+                let cache_key = format!("sr_{}", s(&st.item, "id"));
+                let cached = self
+                    .cache_entries
+                    .iter()
+                    .any(|e| s(e, "key") == cache_key);
+                (
+                    Some(st.item.clone()),
+                    Some(st.pages.clone()),
+                    0,
+                    DeckView::Notes,
                     cached,
                 )
             }
@@ -1085,6 +1192,14 @@ impl App {
                     }),
                     None => Some(super::prototype_dialogs::ShareSubject::Item(it)),
                 },
+                SrFrame::Normal(st) => match st.pages.get(st.selected_page) {
+                    Some(pg) => Some(super::prototype_dialogs::ShareSubject::Pages {
+                        title: format!("{} · 第 {} 页", s(&it, "title"), st.selected_page + 1),
+                        meta: "演示稿所选页面 · 1 页".to_string(),
+                        pages: vec![pg.clone()],
+                    }),
+                    None => Some(super::prototype_dialogs::ShareSubject::Item(it)),
+                },
                 _ => Some(super::prototype_dialogs::ShareSubject::Item(it)),
             }
         } else if self.page == Page::Showroom {
@@ -1389,10 +1504,10 @@ impl App {
             )
             .clicked()
         {
-            if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
-                st.view = DeckView::Notes;
-            } else if let Some(target) = &view_target {
-                self.open_bar_view(ui, target, DcMode::Notes);
+            if !self.deck_chain_switch(DeckView::Notes) {
+                if let Some(target) = &view_target {
+                    self.open_bar_view(ui, target, DcMode::Notes);
+                }
             }
         }
         // sdThumbs selected: the snapshot's view defaults to
@@ -1413,10 +1528,10 @@ impl App {
             )
             .clicked()
         {
-            if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
-                st.view = DeckView::Thumbnails;
-            } else if let Some(target) = &view_target {
-                self.open_bar_view(ui, target, DcMode::Thumbnails);
+            if !self.deck_chain_switch(DeckView::Thumbnails) {
+                if let Some(target) = &view_target {
+                    self.open_bar_view(ui, target, DcMode::Thumbnails);
+                }
             }
         }
         if ChromeIcons
@@ -1425,13 +1540,16 @@ impl App {
                 ChromeIcon::Reading,
                 "普通视图",
                 views_open || normal_open,
-                normal_open,
+                normal_open || view == DeckView::Normal,
                 true,
             )
             .clicked()
         {
             if normal_open {
                 self.close_embedded_normal();
+            } else if self.deck_chain_switch(DeckView::Normal) {
+                // A deck view page was on top and the switch is
+                // underway (see deck_chain_switch).
             } else if let Some(target) = &view_target {
                 match target {
                     BarViewTarget::Unit {
@@ -1476,12 +1594,14 @@ impl App {
             self.export_showroom_pptx(&item);
         }
         // sdPreview — the #212 script screen (prototype
-        // presentDlg): a full-page 讲稿视图 pushed over the deck
-        // frame, NOT the deck's in-detail 讲稿 tier — that tier
-        // is the 备注视图 button's target (prototype sdDeckNotes)
-        // and the detail's own segmented control. The present
-        // frame carries its own header actions, so this button
-        // has no mode-selected state of its own.
+        // presentDlg): the full-page 讲稿视图 page (#212)
+        // pushed over the deck frame. Since the view-pages
+        // convergence (user ruling 2026-11-30) this is the
+        // same page the 备注视图 button and the detail's
+        // segmented control switch to — the deck no longer
+        // carries an in-detail 讲稿 tier of its own. The
+        // present frame carries its own header actions, so
+        // this button has no mode-selected state of its own.
         if ChromeIcons
             .tool(
                 ui,
@@ -1493,7 +1613,9 @@ impl App {
             )
             .clicked()
         {
-            self.open_showroom_present();
+            if !self.deck_chain_switch(DeckView::Notes) {
+                self.open_showroom_present();
+            }
         }
         tool_vsep(ui);
         if editing {
@@ -2333,23 +2455,40 @@ impl App {
     /// page number or name of its own.
     ///
     /// Numbering follows the prototype's map (orient audit
-    /// §三): top pages 1–9, content blocks 101+ by wall order,
-    /// showroom decks unified per page kind (detail #211, notes
-    /// #212 — same page, same number, whatever deck is open),
-    /// full-page overlays 401+. Two user rulings override the
+    /// §三): top pages 1–9, content blocks at a unified #101,
+    /// showroom decks unified per page kind (thumbnails #211,
+    /// notes #212, normal #216 — same page, same number,
+    /// whatever deck is open; the views are pages in their
+    /// own right since the user ruling 2026-11-30; #216 for
+    /// the normal view — which the prototype keeps as a mode
+    /// of #211 — was confirmed by the user ruling 2026-11-30,
+    /// completing the deck view family: 211 thumbnails /
+    /// 212 notes / 213 presenter / 214 play / 215 edit-page /
+    /// 216 normal),
+    /// full-page overlays 401+. Three user rulings override the
     /// prototype: the index detail is split off the overview as
     /// #7c–#7g by its five views (2026-11-27; the prototype
-    /// keeps both at #7 and leans on the path text), and the
+    /// keeps both at #7 and leans on the path text), every
+    /// content block's detail is the single page #101 rather
+    /// than the prototype's per-block 101+order (2026-11-30;
+    /// the number belongs to the view, not the object), and the
     /// chip sits at the bottom bar's left end (2026-11-27,
     /// final seat — a content-column header strip tried
     /// earlier the same day was superseded and removed).
+    /// A later ruling (2026-11-30) numbers the five pages
+    /// that used to show their name alone: message center
+    /// #412 and review detail #420 (the prototype's own
+    /// dialog numbers), create-index #7h, trash preview #9b,
+    /// and submission view #422 — #421 is the prototype's
+    /// pushChkDlg, so that one defers a seat.
     pub(super) fn page_identity(&self) -> PageIdentity {
         let mut id = self.page_frame_identity();
         // Full-page overlays and dialogs resolve first
         // (prototype currentPageNo order: dialog stack → drill
-        // stack → top page). The small modal dialogs carry no
-        // number of their own in the prototype map — they take
-        // the chip over by name only (provisional).
+        // stack → top page). Dialogs and standalone windows
+        // carry their own numbers (user ruling 2026-11-30):
+        // the prototype's dialog number where a counterpart
+        // exists, a fresh 4xx slot for client-only ones.
         if let Some(top) = self.overlays.last() {
             match top {
                 Overlay::Light(_) => {
@@ -2358,7 +2497,7 @@ impl App {
                     id.path.push("大图预览".to_string());
                 }
                 Overlay::PageEdit(_) => {
-                    id.no = Some("407".to_string());
+                    id.no = Some("215".to_string());
                     id.name = "编辑这一页".to_string();
                     id.path.push("编辑这一页".to_string());
                 }
@@ -2372,18 +2511,43 @@ impl App {
                     id.name = format!("演示厅 · {} · {view}", st.title);
                     id.path.push(view.to_string());
                 }
-                Overlay::AllVersions { .. } => id.name_only("全部历史版本"),
-                Overlay::PickTemplate(_) => id.name_only("从模板新建"),
-                Overlay::DeckInfo(_) => id.name_only("演示稿信息"),
-                Overlay::InsertOrder(_) => id.name_only("调整插入顺序"),
-                Overlay::DraftPublish(_) => id.name_only("发布草稿"),
-                Overlay::Confirm(st) => id.name_only(&st.title),
+                Overlay::AllVersions { .. } => id.dialog("423", "全部历史版本"),
+                Overlay::PickTemplate(_) => id.dialog("424", "从模板新建"),
+                Overlay::DeckInfo(_) => id.dialog("425", "演示稿信息"),
+                Overlay::InsertOrder(_) => id.dialog("426", "调整插入顺序"),
+                Overlay::DraftPublish(_) => id.dialog("401", "发布草稿"),
+                Overlay::Confirm(st) => id.dialog("427", &st.title),
             }
+        } else if self.push_dialog.is_some() {
+            // 申请公开 — the prototype's applyDlg (#411); its
+            // self-recommend variant (#410 submitDlg) has no
+            // separate client dialog and rides this number.
+            id.dialog("411", "申请公开");
+        } else if self.pull_dialog.is_some() {
+            // 收进我的 — the prototype's pullDlg (#408).
+            id.dialog("408", "收进我的");
+        } else if self.share_dialog.is_some() {
+            // 分享 — the prototype's shareDlg (#409); sharing
+            // into a group (#415 shareIntoDlg) is this dialog's
+            // group mode and rides this number.
+            id.dialog("409", "分享");
+        } else if self.login_open {
+            id.dialog("428", "登录");
+        } else if self.about_open {
+            id.dialog("429", "关于启幕");
         } else if self.workspace_controls.search_open {
             // The search-results window floats above the page;
-            // a client-only window, so it takes the chip by
-            // name only and the path stays the page's own.
-            id.name_only("搜索结果");
+            // a client-only window with its own number, and
+            // the path stays the page's own.
+            id.dialog("430", "搜索结果");
+        } else if self.msg_clear_open {
+            id.dialog("431", "清除消息");
+        } else if self.folder_sync_open {
+            id.dialog("432", "同步服务器目录");
+        } else if self.import_dup_prompt.is_some() {
+            id.dialog("433", "重复导入提示");
+        } else if self.folder_delete_confirm.is_some() {
+            id.dialog("434", "删除文件夹");
         }
         id
     }
@@ -2416,6 +2580,14 @@ impl App {
                         Some("211"),
                         format!("演示厅 · {title} · 详情页"),
                         vec!["演示厅".to_string(), title, "稿件详情".to_string()],
+                    )
+                }
+                SrFrame::Normal(st) => {
+                    let title = s(&st.item, "title");
+                    PageIdentity::new(
+                        Some("216"),
+                        format!("演示厅 · {title} · 普通视图"),
+                        vec!["演示厅".into(), title, "普通视图".into()],
                     )
                 }
                 SrFrame::Wall => {
@@ -2497,8 +2669,11 @@ impl App {
                         vec!["索引总览".into(), iname, view.into()],
                     )
                 }
+                // #7h (user ruling 2026-11-30): the create flow
+                // takes the index family's next letter suffix,
+                // after 7b and the detail views' 7c–7g.
                 IndexFrame::Create(_) => PageIdentity::new(
-                    None,
+                    Some("7h"),
                     "新建索引".into(),
                     vec!["索引总览".into(), "新建索引".into()],
                 ),
@@ -2515,8 +2690,10 @@ impl App {
                 }
             },
             Page::Trash => match self.trash.stack.top() {
+                // #9b (user ruling 2026-11-30): the preview
+                // frame takes the trash page's letter suffix.
                 TrashFrame::Preview(st) => PageIdentity::new(
-                    None,
+                    Some("9b"),
                     "回收站预览".into(),
                     vec!["回收站".into(), st.title.clone()],
                 ),
@@ -2530,6 +2707,14 @@ impl App {
                     .get(self.settings.section)
                     .copied()
                     .unwrap_or_default();
+                // Settings sections carry sub-numbers by
+                // identity — #8.1–#8.16 over settings_ui's
+                // canonical list (user ruling 2026-11-30;
+                // the prototype keeps all of settings under
+                // the single #8). A name the canonical list
+                // does not hold keeps the bare #8.
+                let no = super::settings_ui::settings_section_no(section)
+                    .unwrap_or_else(|| "8".to_string());
                 if section == "审批队列" {
                     match self.review.stack.top() {
                         ReviewFrame::Detail(d) => {
@@ -2538,8 +2723,11 @@ impl App {
                                 .map(|it| s(&it, "title"))
                                 .filter(|t| !t.is_empty())
                                 .unwrap_or_else(|| d.item_id.clone());
+                            // #420 (user ruling 2026-11-30): the
+                            // prototype's rejDlg number, whose
+                            // seat sat empty until now.
                             PageIdentity::new(
-                                None,
+                                Some("420"),
                                 "审批详情".into(),
                                 vec!["设置".into(), "审批队列".into(), title],
                             )
@@ -2554,28 +2742,37 @@ impl App {
                             if title.is_empty() {
                                 title = st.sub_id.clone();
                             }
+                            // #422 (user ruling 2026-11-30): the
+                            // review family's next seat after
+                            // #420 — #421 is the prototype's
+                            // pushChkDlg, so this one defers a
+                            // seat rather than collide.
                             PageIdentity::new(
-                                None,
+                                Some("422"),
                                 "投稿查看".into(),
                                 vec!["设置".into(), "审批队列".into(), title],
                             )
                         }
                         ReviewFrame::Queue(_) => PageIdentity::new(
-                            Some("8"),
+                            Some(no.as_str()),
                             "设置".into(),
                             vec!["设置".into(), "审批队列".into()],
                         ),
                     }
                 } else {
                     PageIdentity::new(
-                        Some("8"),
+                        Some(no.as_str()),
                         "设置".into(),
                         vec!["设置".into(), section.into()],
                     )
                 }
             }
             Page::Messages => {
-                PageIdentity::new(None, "消息中心".into(), vec!["消息中心".into()])
+                // #412 (user ruling 2026-11-30): the message
+                // center takes the prototype msgDlg number,
+                // even though the client renders it as a full
+                // page rather than a dialog.
+                PageIdentity::new(Some("412"), "消息中心".into(), vec!["消息中心".into()])
             }
         }
     }
@@ -2591,19 +2788,19 @@ impl App {
         self.unit_name(&st.unit_id)
     }
 
-    /// A drilled block's page number: 101 + its position in
-    /// the wall's unit list — the prototype numbers blocks by
-    /// their flattened wall order the same way. A block the
-    /// list does not hold (deep jump before the wall loaded)
-    /// takes the prototype's own unnumbered-drill fallback,
-    /// #199.
-    fn unit_page_no(&self, unit_id: &str) -> String {
-        for (pos, item) in self.units.iter().enumerate() {
-            if s(&item["unit"], "id") == unit_id {
-                return (101 + pos).to_string();
-            }
-        }
-        "199".to_string()
+    /// A drilled block's page number: always #101 (user
+    /// ruling 2026-11-30, option 乙). The prototype numbers
+    /// blocks by their flattened wall order (101 + position,
+    /// with #199 for a block the list does not hold) — that
+    /// made the number follow the object and drift as blocks
+    /// are added or removed. The standing rule is that the
+    /// number belongs to the view, not the object: the block
+    /// detail is one view, so every block shows #101, top
+    /// level and drilled sub-block alike. The unit id is no
+    /// longer consulted; the parameter stays so the single
+    /// call site in page_frame_identity keeps its shape.
+    fn unit_page_no(&self, _unit_id: &str) -> String {
+        "101".to_string()
     }
 
     /// sdClose's label for the current state (prototype
@@ -2614,6 +2811,7 @@ impl App {
             Page::Home => None,
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Present(_) => Some("关闭当前整页视图"),
+                SrFrame::Normal(_) => Some("返回稿件详情"),
                 SrFrame::Preview(_) => Some("返回稿件详情"),
                 SrFrame::Deck(_) => Some("关闭条目详情"),
                 SrFrame::Wall => Some("回主页"),
@@ -2682,19 +2880,50 @@ impl App {
                 if matches!(self.showroom.stack.top(), SrFrame::Present(_)) {
                     // Close the 讲稿视图 frame: pop back to the
                     // deck frame it covered, folding in any
-                    // scripts saved while it was open.
-                    let notes = match self.showroom.stack.top() {
-                        SrFrame::Present(pv) => {
-                            pv.pages.iter().map(|p| p.note.clone()).collect::<Vec<_>>()
-                        }
+                    // scripts saved while it was open and any
+                    // row reorder as the deck's working order.
+                    let pages = match self.showroom.stack.top() {
+                        SrFrame::Present(pv) => pv.pages.clone(),
                         _ => Vec::new(),
                     };
                     self.showroom.stack.pop();
-                    self.sync_present_notes(notes);
-                } else if matches!(self.showroom.stack.top(), SrFrame::Preview(_)) {
+                    self.sync_present_notes(pages);
+                } else if matches!(self.showroom.stack.top(), SrFrame::Normal(_)) {
+                    // Close the 普通视图 page: pop back to the
+                    // deck frame, folding its reading position
+                    // back (the same fold its in-page switches
+                    // use).
+                    let (sel, rail_w) = match self.showroom.stack.top() {
+                        SrFrame::Normal(nv) => (nv.selected_page, nv.rail_w),
+                        _ => (0, 150.0),
+                    };
                     self.showroom.stack.pop();
+                    self.sync_normal_back(sel, rail_w);
+                } else if matches!(self.showroom.stack.top(), SrFrame::Preview(_)) {
+                    // S1 (drill-align §5): the same fold the
+                    // dispatcher's close path performs — the
+                    // page the preview was showing becomes the
+                    // deck frame's selected page.
+                    let page = match self.showroom.stack.top() {
+                        SrFrame::Preview(pv) => pv.selected_page,
+                        _ => 0,
+                    };
+                    self.showroom.stack.pop();
+                    self.fold_preview_page_into_deck(page);
                 } else if matches!(self.showroom.stack.top(), SrFrame::Deck(_)) {
-                    self.back_from_showroom_detail();
+                    // S6 (drill-align §5): an unsaved working
+                    // reorder asks before the frame drops —
+                    // the PageEdit dirty-guard's shape; the
+                    // prompt's affirmative answer pops it.
+                    let dirty_reorder = match self.showroom.stack.top() {
+                        SrFrame::Deck(st) => deck_reorder_changed(st),
+                        _ => false,
+                    };
+                    if dirty_reorder {
+                        self.confirm_discard_deck_reorder();
+                    } else {
+                        self.back_from_showroom_detail();
+                    }
                 } else {
                     self.navigate_to(Page::Home);
                 }
@@ -3267,6 +3496,22 @@ impl App {
                         }]
                     }
                 }
+                SrFrame::Normal(pv) => {
+                    // Same shape as the Present arm above: the
+                    // 普通视图 page sits on top of the deck
+                    // frame and carries that deck's item, so the
+                    // target is the deck itself.
+                    let id = s(&pv.item, "id");
+                    if id.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![DelTarget {
+                            kind: "showroom",
+                            id,
+                            label: s(&pv.item, "title"),
+                        }]
+                    }
+                }
                 SrFrame::Wall => {
                     // The effective set (the shared selection
                     // model): every picked card resolves its
@@ -3327,7 +3572,26 @@ impl App {
                                     .unwrap_or_default();
                                 match src.as_str() {
                                     "library" => {
-                                        if let Some(it) = self
+                                        // The same split as the
+                                        // 「我的」 zone arm above
+                                        // (user ruling 2026-11-30):
+                                        // a library bookmark
+                                        // un-bookmarks — it never
+                                        // trashes the deck itself;
+                                        // only a local deck that is
+                                        // not bookmarked trashes as
+                                        // a showroom target.
+                                        if let Some(e) = self
+                                            .library_refs
+                                            .iter()
+                                            .find(|e| s(e, "item_id") == id)
+                                        {
+                                            out.push(DelTarget {
+                                                kind: "library",
+                                                id: id.clone(),
+                                                label: s(e, "title"),
+                                            });
+                                        } else if let Some(it) = self
                                             .local_showroom
                                             .iter()
                                             .find(|it| s(it, "id") == id)
@@ -3555,6 +3819,7 @@ impl App {
                     let sheet_is_target = match self.showroom.stack.top() {
                         SrFrame::Present(pv) => s(&pv.item, "id") == t.id,
                         SrFrame::Preview(pv) => s(&pv.item, "id") == t.id,
+                        SrFrame::Normal(pv) => s(&pv.item, "id") == t.id,
                         _ => false,
                     };
                     if sheet_is_target {

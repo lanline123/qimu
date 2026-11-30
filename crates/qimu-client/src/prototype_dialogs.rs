@@ -741,10 +741,14 @@ impl App {
     /// assembly first (a deck in the local library), the
     /// server's export as the fallback — the acquisition
     /// half of export_showroom_pptx without its save-dialog
-    /// landing.
+    /// landing. Local assembly passes include_notes = true:
+    /// the artifact is the unified notes-carrying PPTX the
+    /// external-open doors hand out (user ruling
+    /// 2026-11-30; the false this used to pass silently
+    /// dropped the notes on the local path only).
     fn share_link_bytes(&mut self, item_id: &str) -> Result<Vec<u8>, String> {
         if let Some(local) = &self.local {
-            match local.assemble_showroom_deck(item_id, false) {
+            match local.assemble_showroom_deck(item_id, true) {
                 Some(Ok((bytes, _page_count))) => return Ok(bytes),
                 Some(Err(e)) => {
                     eprintln!("[qimu] 本地组装分享稿件失败，回退服务端导出：{e}");

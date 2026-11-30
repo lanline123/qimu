@@ -1122,7 +1122,7 @@ pub(super) const UNIT_HEADER_SIDE_INSET: f32 = 22.0;
 
 impl App {
     // ------------------------------------------------------------
-    // Header (SPEC §2): one row that wraps — h2 title (double-
+    // Header (SPEC §2): one row — h2 title (double-
     // click inline edit), the intro + version + policy hint,
     // then the status badges from the payload (governance data,
     // SPEC §15.1). The prototype's header carries NO kind tag
@@ -1186,9 +1186,213 @@ impl App {
                     .corner_radius(8)
                     .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
                     .show(ui, |ui| {
+                        // One line, always (user ruling 2026-11-30):
+                        // name, hint run and status badges share the
+                        // row and never wrap. The cluster used to
+                        // claim the full remaining width, which
+                        // pushed it onto a second line (and stretched
+                        // the box past its 44px spec height) whenever
+                        // the title took any room at all. The cluster
+                        // is now allocated at its measured natural
+                        // width in a no-wrap row; tight space is
+                        // absorbed by ellipsizing in a fixed order —
+                        // the intro first, the name only when even a
+                        // dropped intro leaves the row over budget.
+                        // The inline editors ride the same row: the
+                        // name field's computed width stands in for
+                        // the name, the description field's for the
+                        // intro, so an edit never breaks the line
+                        // either.
+                        let (
+                            name_show,
+                            intro_render,
+                            ver_render,
+                            policy_render,
+                            badge_texts,
+                            cluster_w,
+                        ) = {
+                            let font17 = egui::FontId::new(17.0, egui::FontFamily::Proportional);
+                            let font13 = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+                            let font11 = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+                            let text_w = |t: &str, font: &egui::FontId| -> f32 {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        t.to_string(),
+                                        font.clone(),
+                                        egui::Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x
+                            };
+                            let ellipsize =
+                                |text: &str, font: &egui::FontId, budget: f32| -> String {
+                                    if text_w(text, font) <= budget {
+                                        return text.to_string();
+                                    }
+                                    if text_w("…", font) > budget {
+                                        return String::new();
+                                    }
+                                    let chars: Vec<char> = text.chars().collect();
+                                    let (mut lo, mut hi) = (0usize, chars.len());
+                                    while lo < hi {
+                                        let mid = (lo + hi + 1) / 2;
+                                        let cand: String =
+                                            chars[..mid].iter().collect::<String>() + "…";
+                                        if text_w(&cand, font) <= budget {
+                                            lo = mid;
+                                        } else {
+                                            hi = mid - 1;
+                                        }
+                                    }
+                                    if lo == 0 {
+                                        return String::new();
+                                    }
+                                    let mut out: String = chars[..lo].iter().collect();
+                                    out.push('…');
+                                    out
+                                };
+                            let row_w = ui.available_width();
+                            let name_full = s(unit, "name");
+                            let intro_full = s(unit, "description");
+                            let editing_name = matches!(&st.meta_edit, Some((MetaField::Name, _)));
+                            let editing_desc =
+                                matches!(&st.meta_edit, Some((MetaField::Description, _)));
+                            // The hint's version and policy segments,
+                            // computed once here (they used to be
+                            // derived inside the hint row): the
+                            // textual " · " joins ride as prefixes,
+                            // keyed on what precedes them.
+                            let head_semver = s(&head_ver, "semver");
+                            let head_ver_label = if !head_semver.is_empty() {
+                                Some(format!("当前 v{head_semver}"))
+                            } else if s(&head_ver, "status") == "working" {
+                                Some("当前 草稿".to_string())
+                            } else {
+                                None
+                            };
+                            let policy_text = match &st.entry_policy {
+                                Some(EntryPolicyView::Locked { semver }) if !semver.is_empty() => {
+                                    format!("锁定版本 v{semver}")
+                                }
+                                Some(EntryPolicyView::Locked { .. }) => "锁定版本".to_string(),
+                                _ => "跟随最新".to_string(),
+                            };
+                            let badge_texts: Vec<(String, bool)> = st
+                                .detail
+                                .get("status_badges")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|b| {
+                                            let t = s(b, "text");
+                                            if t.is_empty() {
+                                                None
+                                            } else {
+                                                Some((t, s(b, "kind") == "warn"))
+                                            }
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            // Each badge: its chip width (text at
+                            // 11px + 14, the chip() construction)
+                            // plus the cluster's 12px item spacing.
+                            let badges_w: f32 = badge_texts
+                                .iter()
+                                .map(|(t, _)| text_w(t, &font11) + 14.0 + 12.0)
+                                .sum();
+                            // The name slot's width: the inline
+                            // editor's own computed width while
+                            // renaming (meta_edit_ui's formula), the
+                            // name's measured width otherwise — plus
+                            // 2px of slack, as the strong face lays
+                            // out a touch wider than the regular face
+                            // measured here.
+                            let name_w = if editing_name {
+                                let chars = st
+                                    .meta_edit
+                                    .as_ref()
+                                    .map(|(_, t)| t.chars().count() as f32)
+                                    .unwrap_or(0.0);
+                                (chars * 12.4 + 32.0).clamp(160.0, 560.0)
+                            } else {
+                                text_w(&name_full, &font17) + 2.0
+                            };
+                            let intro_slot_w = if editing_desc {
+                                let chars = st
+                                    .meta_edit
+                                    .as_ref()
+                                    .map(|(_, t)| t.chars().count() as f32)
+                                    .unwrap_or(0.0);
+                                (chars * 8.0 + 32.0).clamp(120.0, 560.0)
+                            } else {
+                                text_w(&intro_full, &font13)
+                            };
+                            let joined = |intro_present: bool| -> (Option<String>, String, f32) {
+                                let ver = head_ver_label.as_ref().map(|v| {
+                                    format!("{}{v}", if intro_present { " · " } else { "" })
+                                });
+                                let policy = format!(
+                                    "{}{policy_text}",
+                                    if intro_present || ver.is_some() {
+                                        " · "
+                                    } else {
+                                        ""
+                                    }
+                                );
+                                let w = ver.as_ref().map_or(0.0, |v| text_w(v, &font13))
+                                    + text_w(&policy, &font13);
+                                (ver, policy, w)
+                            };
+                            let (mut ver_render, mut policy_render, mut fixed_w) =
+                                joined(editing_desc || !intro_full.is_empty());
+                            let mut intro_render: Option<String> =
+                                if editing_desc || intro_full.is_empty() {
+                                    None
+                                } else {
+                                    Some(intro_full.clone())
+                                };
+                            let mut intro_w = intro_slot_w;
+                            let mut cluster_w = intro_w + fixed_w + badges_w;
+                            if name_w + 12.0 + cluster_w > row_w
+                                && !editing_desc
+                                && !intro_full.is_empty()
+                            {
+                                let budget = row_w - name_w - 12.0 - fixed_w - badges_w;
+                                let cut = ellipsize(&intro_full, &font13, budget);
+                                if cut.is_empty() {
+                                    // No room even for an ellipsis:
+                                    // the intro drops out and the
+                                    // joins re-key on its absence.
+                                    intro_render = None;
+                                    intro_w = 0.0;
+                                    let (v, p, w) = joined(false);
+                                    ver_render = v;
+                                    policy_render = p;
+                                    fixed_w = w;
+                                } else {
+                                    intro_w = text_w(&cut, &font13);
+                                    intro_render = Some(cut);
+                                }
+                                cluster_w = intro_w + fixed_w + badges_w;
+                            }
+                            let mut name_show = name_full.clone();
+                            if name_w + 12.0 + cluster_w > row_w && !editing_name {
+                                let budget = row_w - 12.0 - cluster_w;
+                                name_show = ellipsize(&name_full, &font17, budget);
+                            }
+                            (
+                                name_show,
+                                intro_render,
+                                ver_render,
+                                policy_render,
+                                badge_texts,
+                                cluster_w,
+                            )
+                        };
                         ui.allocate_ui_with_layout(
                             egui::vec2(ui.available_width(), 28.0),
-                            egui::Layout::left_to_right(egui::Align::BOTTOM).with_main_wrap(true),
+                            egui::Layout::left_to_right(egui::Align::BOTTOM).with_main_wrap(false),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
                                 if matches!(&st.meta_edit, Some((MetaField::Name, _))) {
@@ -1196,7 +1400,7 @@ impl App {
                                 } else {
                                     let title = ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(s(unit, "name"))
+                                            egui::RichText::new(name_show)
                                                 .strong()
                                                 .size(17.0)
                                                 .color(palette_color(TEXT_MAIN)),
@@ -1217,70 +1421,46 @@ impl App {
                                 // centered vertically in the 28px row. Only
                                 // the title keeps the bottom alignment.
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width(), 28.0),
+                                    egui::vec2(cluster_w, 28.0),
                                     egui::Layout::left_to_right(egui::Align::Center)
-                                        .with_main_wrap(true),
+                                        .with_main_wrap(false),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 12.0;
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
-                                            let mut hint_has_intro = false;
-                                            if matches!(&st.meta_edit, Some((MetaField::Description, _))) {
-                                                hint_has_intro = true;
+                                            if matches!(
+                                                &st.meta_edit,
+                                                Some((MetaField::Description, _))
+                                            ) {
                                                 self.meta_edit_ui(ui, st, MetaField::Description);
-                                            } else if !s(unit, "description").is_empty() {
-                                                hint_has_intro = true;
+                                            } else if let Some(intro_show) = &intro_render {
                                                 let intro = ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(s(unit, "description"))
+                                                        egui::RichText::new(intro_show.as_str())
                                                             .size(13.0)
                                                             .color(palette_color(TEXT_FAINT)),
                                                     )
                                                     .sense(egui::Sense::click()),
                                                 );
                                                 if intro.double_clicked() {
-                                                    st.meta_edit =
-                                                        Some((MetaField::Description, s(unit, "description")));
+                                                    st.meta_edit = Some((
+                                                        MetaField::Description,
+                                                        s(unit, "description"),
+                                                    ));
                                                     st.meta_edit_focus = true;
                                                 }
                                             }
-                                            let head_semver = s(&head_ver, "semver");
-                                            let head_ver_label = if !head_semver.is_empty() {
-                                                Some(format!("当前 v{head_semver}"))
-                                            } else if s(&head_ver, "status") == "working" {
-                                                Some("当前 草稿".to_string())
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(ver_txt) = &head_ver_label {
+                                            if let Some(ver_txt) = &ver_render {
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{}{}",
-                                                        if hint_has_intro { " · " } else { "" },
-                                                        ver_txt
-                                                    ))
-                                                    .size(13.0)
-                                                    .color(palette_color(TEXT_FAINT)),
+                                                    egui::RichText::new(ver_txt.as_str())
+                                                        .size(13.0)
+                                                        .color(palette_color(TEXT_FAINT)),
                                                 );
                                             }
-                                            let policy_text = match &st.entry_policy {
-                                                Some(EntryPolicyView::Locked { semver }) if !semver.is_empty() => {
-                                                    format!("锁定版本 v{semver}")
-                                                }
-                                                Some(EntryPolicyView::Locked { .. }) => "锁定版本".to_string(),
-                                                _ => "跟随最新".to_string(),
-                                            };
                                             ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{}{policy_text}",
-                                                    if hint_has_intro || head_ver_label.is_some() {
-                                                        " · "
-                                                    } else {
-                                                        ""
-                                                    }
-                                                ))
-                                                .size(13.0)
-                                                .color(palette_color(TEXT_FAINT)),
+                                                egui::RichText::new(policy_render.as_str())
+                                                    .size(13.0)
+                                                    .color(palette_color(TEXT_FAINT)),
                                             );
                                         });
                                         // Status badges (prototype .h-badges, right after the
@@ -1289,21 +1469,21 @@ impl App {
                                         // badges take the info form, warn badges the warn
                                         // form. The 编辑中 badge has no state source in the
                                         // client and is not fabricated (REPORT).
-                                        if let Some(badges) = st
-                                            .detail
-                                            .get("status_badges")
-                                            .and_then(Value::as_array)
-                                        {
-                                            for badge in badges {
-                                                let text = s(badge, "text");
-                                                if text.is_empty() {
-                                                    continue;
-                                                }
-                                                if s(badge, "kind") == "warn" {
-                                                    chip(ui, &text, palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
-                                                } else {
-                                                    chip(ui, &text, palette_color(ACCENT_DEEP), CHIP_BLUE_BG);
-                                                }
+                                        for (text, warn) in &badge_texts {
+                                            if *warn {
+                                                chip(
+                                                    ui,
+                                                    text,
+                                                    palette_color(CHIP_ORANGE_FG),
+                                                    CHIP_ORANGE_BG,
+                                                );
+                                            } else {
+                                                chip(
+                                                    ui,
+                                                    text,
+                                                    palette_color(ACCENT_DEEP),
+                                                    CHIP_BLUE_BG,
+                                                );
                                             }
                                         }
                                     },
@@ -3684,15 +3864,23 @@ impl App {
                     }
                 }
                 // The frame goes over the body's edge: a solid
-                // accent stroke, or the dashed form in accent
-                // for a numbered draft / rejected card (the
-                // colour a selected dashed card's dashes turn).
-                let dashed = drag_key != "working"
-                    && version
-                        .as_ref()
-                        .is_some_and(|v| matches!(s(v, "status").as_str(), "draft" | "rejected"));
-                if dashed {
-                    dashed_card_border(&painter, ghost, 6.0, ACCENT, 1.5);
+                // accent stroke, or the dashed form for a
+                // numbered draft / rejected card in the card
+                // border's own status colour — amber for a
+                // draft, rose for a rejected card (user ruling
+                // 2026-11-30: the ghost's dashes take the
+                // card's own colour, not the accent).
+                let dash_color = if drag_key == "working" {
+                    None
+                } else {
+                    version.as_ref().and_then(|v| match s(v, "status").as_str() {
+                        "draft" => Some(palette_color(CHIP_ORANGE_FG)),
+                        "rejected" => Some(palette_color(ROSE)),
+                        _ => None,
+                    })
+                };
+                if let Some(color) = dash_color {
+                    dashed_card_border(&painter, ghost, 6.0, color, 1.5);
                 } else {
                     painter.rect_stroke(
                         ghost,
