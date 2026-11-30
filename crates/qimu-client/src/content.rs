@@ -3172,6 +3172,7 @@ impl App {
                     }) if *unit_id == s(&unit, "id") => Some(version_id.clone()),
                     _ => None,
                 };
+                let pick_none = pick_vid.is_none();
                 if let Some(vid) = pick_vid {
                     let total = detail
                         .get("renditions")
@@ -3224,7 +3225,7 @@ impl App {
                     ui.separator();
                     ui.add_space(6.0);
                 }
-                if pick_vid.is_none() && st.deck_view != UnitDeckView::Detail {
+                if pick_none && st.deck_view != UnitDeckView::Detail {
                     // A native deck view (缩略 #211 / 备注
                     // #212) replaces the detail face inside
                     // this same scroll area, under the unit
