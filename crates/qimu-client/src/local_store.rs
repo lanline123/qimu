@@ -3302,6 +3302,27 @@ impl LocalStore {
                         "version": serde_json::to_value(&new_ver).unwrap_or(Value::Null)
                     }))
                 }
+                ("POST", ["v1", "versions", id, "replace-content"]) => {
+                    // The normal view's overwrite save (publish
+                    // governance, server replace_version_content):
+                    // whole-fragment content replacement of a
+                    // draft / working version in place — the row
+                    // keeps its identity, number and status. The
+                    // store refuses closed versions; a version
+                    // this library does not hold falls through to
+                    // REST.
+                    let store = self.store.lock().unwrap();
+                    if store.get_version(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let frag = b64_field(&body, "data_base64")?;
+                    // sanity: it must be a valid PPTX fragment
+                    qimu_core::pptx::Package::load(&frag)?;
+                    let ver = store.replace_draft_content(id, &frag)?;
+                    Ok(json!({
+                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null)
+                    }))
+                }
                 // ---- folders ----
                 ("GET", ["v1", "folders"]) => {
                     let store = self.store.lock().unwrap();

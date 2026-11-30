@@ -342,11 +342,6 @@ pub(super) enum DeckView {
     Notes,
 }
 
-pub(super) struct EmbeddedNormalState {
-    pub(super) unit_id: String,
-    pub(super) editor: hosted_show::EmbeddedEditor,
-}
-
 pub(super) struct IndexMaintenanceReturn {
     pub(super) index_id: String,
     pub(super) branch: String,

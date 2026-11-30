@@ -29,6 +29,7 @@ mod local_env;
 mod menu_bar;
 mod messages;
 mod migration;
+mod normal_view;
 mod page_editor;
 mod palette;
 mod present;
@@ -62,6 +63,7 @@ use index::*;
 use local_env::*;
 use messages::*;
 use migration::*;
+use normal_view::*;
 use page_editor::*;
 #[allow(dead_code)] // T2 spike: hosted-show shell, no call sites yet
 mod hosted_show;
@@ -794,7 +796,7 @@ struct App {
     /// in effect, restored when the hosted show ends (or when a
     /// Presenter start fails after moving).
     presenter_moved_from: Option<(i32, i32)>,
-    embedded_normal: Option<EmbeddedNormalState>,
+    embedded_normal: Option<UnitNormalState>,
     /// The native sequence thumbnails view (#211
     /// convergence, user ruling 2026-11-30): an index's /
     /// multi-select sequence's / wall block's flattened
@@ -1616,7 +1618,7 @@ impl eframe::App for App {
             h.logic(ctx);
         }
         if let Some(editor) = &mut self.embedded_normal {
-            editor.editor.logic(ctx);
+            editor.core.logic(ctx);
         }
     }
 
@@ -1627,7 +1629,7 @@ impl eframe::App for App {
             h.raw_input_hook(ctx, raw);
         }
         if let Some(editor) = &mut self.embedded_normal {
-            editor.editor.raw_input_hook(ctx, raw);
+            editor.core.raw_input_hook(ctx, raw);
         }
     }
 

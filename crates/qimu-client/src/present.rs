@@ -722,6 +722,11 @@ impl App {
         from: usize,
         single_page: bool,
     ) {
+        // Replacing an open view that holds unsaved edits is
+        // a silent drop — refuse and let its guard speak.
+        if self.embedded_normal.is_some() && self.normal_view_blocks_navigation() {
+            return;
+        }
         let (mut bytes, mut page_count) = match self.load_unit_version_deck(version) {
             Ok(v) => v,
             Err(e) => {
@@ -731,6 +736,10 @@ impl App {
         };
         let mut title = title.to_string();
         let mut from = from;
+        // The picked page's slot in the version (single-page
+        // openings zero `from` for the one-slide session below;
+        // the slot survives here for the view's titles/scripts).
+        let single_slot = from;
         if single_page {
             let pkg = match qimu_core::pptx::Package::load(&bytes) {
                 Ok(pkg) => pkg,
@@ -762,14 +771,80 @@ impl App {
         } else {
             0
         };
-        match hosted_show::EmbeddedEditor::start(&title, &bytes, from) {
-            Ok(editor) => {
-                let damage = editor.damage;
-                self.embedded_normal = Some(EmbeddedNormalState {
+        match hosted_show::NormalEditCore::start(&title, &bytes, from) {
+            Ok(core) => {
+                let damage = core.damage;
+                let count = core.slide_count();
+                // Per-session-slide titles and scripts from
+                // the version payload (the deck bytes carry
+                // the same scripts as notes — the load paths
+                // write them in — so the two agree at open).
+                let mut titles: Vec<String> = Vec::new();
+                let mut scripts: Vec<String> = Vec::new();
+                if single_page {
+                    titles.push(
+                        version["pages"]
+                            .get(single_slot)
+                            .map(|p| s(p, "title"))
+                            .unwrap_or_default(),
+                    );
+                    scripts.push(
+                        version["scripts"]
+                            .get(single_slot)
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                } else {
+                    if let Some(pages) = version.get("pages").and_then(|p| p.as_array()) {
+                        titles = pages.iter().map(|p| s(p, "title")).collect();
+                    }
+                    if let Some(arr) = version.get("scripts").and_then(|x| x.as_array()) {
+                        scripts = arr
+                            .iter()
+                            .map(|x| x.as_str().unwrap_or("").to_string())
+                            .collect();
+                    }
+                }
+                titles.resize(count, String::new());
+                scripts.resize(count, String::new());
+                let status = s(version, "status");
+                self.embedded_normal = Some(UnitNormalState {
                     unit_id: unit_id.to_string(),
-                    editor,
+                    title: title.clone(),
+                    version_id: s(version, "id"),
+                    semver: s(version, "semver"),
+                    status: if status.is_empty() {
+                        "normal".to_string()
+                    } else {
+                        status
+                    },
+                    rendition_id: s(version, "rendition_id"),
+                    single_page,
+                    core,
+                    order: (0..count).collect(),
+                    selected: from,
+                    rail_w: 150.0,
+                    notes_h: 132.0,
+                    titles,
+                    scripts_base: scripts.clone(),
+                    scripts,
+                    note_edit: None,
+                    note_edit_page: 0,
+                    note_edit_focus: false,
+                    page_press: None,
+                    page_drag: None,
+                    preview: None,
+                    preview_rx: None,
+                    dirty_since: None,
+                    save_as_open: false,
+                    bump: 1,
+                    save_note: String::new(),
+                    close_confirm: false,
+                    close_after_save: false,
+                    close_request: false,
                 });
-                self.msg = format!("已打开内嵌普通视图：{title}");
+                self.msg = format!("已打开普通视图：{title}");
                 if damage.lost_slides > 0 || damage.import_warnings > 0 {
                     self.msg.push_str(&format!(
                         "（{} 页读取失败，{} 条导入警告）",
@@ -789,11 +864,59 @@ impl App {
         }
     }
 
+    /// Close the unit normal view (Esc / the bottom bar's
+    /// back / the 普通视图 toggle all land here). The order is
+    /// the site-wide fold-back discipline: an open notes
+    /// editor takes the key first (cancel the edit, keep the
+    /// view — the #406/#216 rule); then, with unsaved edits,
+    /// the view does NOT close — it raises its confirm strip
+    /// instead of silently discarding the session, which is
+    /// what the embedded editor did until this convergence.
+    /// A clean view closes exactly as before.
     pub(super) fn close_embedded_normal(&mut self) {
-        if self.embedded_normal.is_some() {
-            self.discard_embedded_normal();
-            self.msg = "已返回内容页".into();
+        let guard = match &mut self.embedded_normal {
+            None => return,
+            Some(st) => {
+                if st.note_edit.is_some() {
+                    st.note_edit = None;
+                    return;
+                }
+                if st.view_dirty() {
+                    // Idempotent: repeated close attempts
+                    // while the strip is up just re-raise it —
+                    // the only ways out are the strip's own
+                    // buttons (or a save, which clears the
+                    // dirty state this reads).
+                    st.close_confirm = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if guard {
+            self.msg = "普通视图有未保存的编辑".into();
+            return;
         }
+        self.discard_embedded_normal();
+        self.msg = "已返回内容页".into();
+    }
+
+    /// Navigation guard for the normal view's unsaved work:
+    /// true when the open view holds edits (or an uncommitted
+    /// notes buffer) — the caller (page navigation, opening
+    /// another block, closing the drill-down) must not tear
+    /// the view down, so it aborts and lets the view's close
+    /// guard speak. A clean view never blocks.
+    pub(super) fn normal_view_blocks_navigation(&mut self) -> bool {
+        let busy = self
+            .embedded_normal
+            .as_ref()
+            .is_some_and(|st| st.view_dirty() || st.note_edit.is_some());
+        if busy {
+            self.close_embedded_normal();
+        }
+        busy
     }
 
     /// Resolve one index to deck bytes and open it in the views.

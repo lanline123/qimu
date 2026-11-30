@@ -283,6 +283,11 @@ impl App {
                 w.selected = Some(unit_id.to_string());
             }
         }
+        // Opening another block tears the normal view down —
+        // not with unsaved edits in it (its guard speaks).
+        if self.normal_view_blocks_navigation() {
+            return;
+        }
         self.discard_embedded_normal();
         match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
             Ok(v) => {
@@ -372,6 +377,11 @@ impl App {
     /// pop the content stack back to the wall and clear the wall
     /// selection, exactly what the old field pair did.
     pub(super) fn close_unit_detail(&mut self) {
+        // Closing the drill-down closes the normal view with
+        // it — not with unsaved edits in it (its guard speaks).
+        if self.normal_view_blocks_navigation() {
+            return;
+        }
         self.index_maintenance_return = None;
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         self.discard_embedded_normal();
@@ -382,6 +392,9 @@ impl App {
     }
 
     pub(super) fn return_from_index_maintenance(&mut self) -> bool {
+        if self.normal_view_blocks_navigation() {
+            return false;
+        }
         let Some(ret) = self.index_maintenance_return.take() else {
             return false;
         };
@@ -3154,9 +3167,22 @@ impl App {
                             egui::Sense::hover(),
                         );
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                        state.editor.ui(&mut child);
+                        self.unit_normal_ui(&mut child, &mut state);
                     });
                 self.embedded_normal = Some(state);
+                // The view asked to close from inside its own
+                // render (the unsaved-edits strip's 放弃 /
+                // save-and-close): it cannot drop itself while
+                // the host holds it outside `self`, so the drop
+                // lands here, right after the put-back.
+                if self
+                    .embedded_normal
+                    .as_ref()
+                    .is_some_and(|st| st.close_request)
+                {
+                    self.discard_embedded_normal();
+                    self.msg = "已返回内容页".into();
+                }
                 return;
             }
 

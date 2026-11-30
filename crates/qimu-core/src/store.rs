@@ -4759,6 +4759,140 @@ impl Store {
         self.get_version(version_id)
     }
 
+    /// Replace a draft / working version's WHOLE content in
+    /// place with a new fragment (the normal view's overwrite
+    /// save, publish governance): the row keeps its identity,
+    /// semver and status; its page sequence, scripts, search
+    /// text and fragment are rebuilt from the fragment exactly
+    /// as an insert builds them (split + page-entity
+    /// registration, unchanged pages re-registering to their
+    /// existing entities). Numbered drafts and the unnumbered
+    /// working draft are both editable working copies;
+    /// published / recalled / rejected versions are closed
+    /// history and refuse — the same posture
+    /// reorder_draft_pages takes. Everything is built BEFORE
+    /// the row is touched, so any failure leaves the draft
+    /// exactly as it was.
+    pub fn replace_draft_content(
+        &self,
+        version_id: &str,
+        fragment: &[u8],
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        if ver.status != "draft" && ver.status != "working" {
+            return Err("只有草稿版本可以覆盖内容".into());
+        }
+        let pkg = Package::load(fragment)?;
+        let slide_refs = crate::pptx::slides(&pkg)?;
+        let mut pages = Vec::new();
+        let mut texts = Vec::new();
+        let mut scripts = Vec::new();
+        for s in &slide_refs {
+            let xml = pkg.get_text(&s.part)?;
+            pages.push(PageInfo {
+                id: String::new(),
+                fp: s.fingerprint.clone(),
+                title: slide_title(&xml),
+                desc: slide_desc(&xml),
+            });
+            texts.push(slide_full_text(&xml));
+            scripts.push(crate::text::notes_text(&pkg, &s.part));
+        }
+        // Page entity-ization, the insert path's discipline:
+        // a partial registration failure keeps the draft (its
+        // id-less pages read through the fragment fallback) but
+        // is reported; total failure on a content overwrite
+        // would leave the row pointing at pages nothing can
+        // address, so it refuses before the row moves.
+        let mut entity_failures = 0usize;
+        match crate::pptx::split(&pkg) {
+            Ok(singles) if singles.len() == pages.len() => {
+                for (i, page) in pages.iter_mut().enumerate() {
+                    match singles[i]
+                        .to_bytes()
+                        .and_then(|b| self.register_page(&page.fp, &page.title, &page.desc, &b))
+                    {
+                        Ok(rec) => page.id = rec.id,
+                        Err(_) => entity_failures += 1,
+                    }
+                }
+            }
+            _ => entity_failures = pages.len(),
+        }
+        if entity_failures > 0 {
+            eprintln!(
+                "replace_draft_content: {entity_failures}/{} pages failed entity registration (version {version_id})",
+                pages.len()
+            );
+            if entity_failures == pages.len() && !pages.is_empty() {
+                return Err("页面实体登记全部失败，草稿内容未改动".into());
+            }
+        }
+        let hash = self.file_put(fragment)?;
+        let pages_json = serde_json::to_string(&pages).unwrap_or_default();
+        let scripts_json = serde_json::to_string(&scripts).unwrap_or_default();
+        let text_all = texts.join("\n");
+        self.conn
+            .execute(
+                "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4, text_all=?5, page_count=?6 WHERE id=?1",
+                params![
+                    version_id,
+                    pages_json,
+                    scripts_json,
+                    hash,
+                    text_all,
+                    pages.len() as i64
+                ],
+            )
+            .map_err(db_err)?;
+        // Binding slots that address this draft's pages follow
+        // pages that kept their entity id (occurrence-stable,
+        // the reorder remap's matching); a slot whose page
+        // vanished keeps its number, as a stale slot does
+        // there.
+        let rend = self.get_rendition(&ver.rendition_id)?;
+        let mut used = vec![false; pages.len()];
+        let mut new_pos_of: Vec<Option<usize>> = Vec::with_capacity(ver.pages.len());
+        for old in &ver.pages {
+            let hit = if old.id.is_empty() {
+                None
+            } else {
+                pages
+                    .iter()
+                    .enumerate()
+                    .find(|(i, p)| !used[*i] && p.id == old.id)
+                    .map(|(i, _)| {
+                        used[i] = true;
+                        i
+                    })
+            };
+            new_pos_of.push(hit);
+        }
+        for b in self.list_page_bindings(&rend.unit_id)? {
+            let remap = |slot: i64, hit: bool| -> i64 {
+                if hit && slot >= 0 && (slot as usize) < new_pos_of.len() {
+                    match new_pos_of[slot as usize] {
+                        Some(n) => n as i64,
+                        None => slot,
+                    }
+                } else {
+                    slot
+                }
+            };
+            let from_slot = remap(b.from_slot, b.from_version_id == version_id);
+            let to_slot = remap(b.to_slot, b.to_version_id == version_id);
+            if from_slot != b.from_slot || to_slot != b.to_slot {
+                self.conn
+                    .execute(
+                        "UPDATE page_bindings SET from_slot=?2, to_slot=?3 WHERE id=?1",
+                        params![b.id, from_slot, to_slot],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        self.get_version(version_id)
+    }
+
     pub fn get_version(&self, id: &str) -> SResult<VersionRec> {
         self.conn
             .query_row(

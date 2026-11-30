@@ -6538,6 +6538,40 @@ async fn edit_version_pages(
     Ok(Json(json!({ "version": new_ver })))
 }
 
+#[derive(Deserialize)]
+struct ReplaceContentReq {
+    data_base64: String,
+}
+
+/// The normal view's overwrite save (publish governance): replace
+/// a draft / working version's whole content with the edited
+/// fragment, in place — the row keeps its identity, number and
+/// status. The store refuses closed versions (published /
+/// recalled / rejected), so a published version can never be
+/// rewritten through here; the client lands those edits on the
+/// working draft instead (seed-working, then this route).
+async fn replace_version_content(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReplaceContentReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        let ver = store.get_version(&id).map_err(|_| not_found())?;
+        let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
+        store.get_unit(&rend.unit_id).map_err(bad)?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let frag = b64d(&req.data_base64)?;
+    // sanity: it must be a valid PPTX fragment
+    Package::load(&frag).map_err(bad)?;
+    let store = st.store.lock().unwrap();
+    let ver = store.replace_draft_content(&id, &frag).map_err(bad)?;
+    Ok(Json(json!({ "version": ver })))
+}
+
 fn render_page_edit_preview(pkg: &Package, page: usize) -> Result<Vec<u8>, String> {
     let work = tempfile::tempdir().map_err(|error| error.to_string())?;
     let input = work.path().join("edit.pptx");
@@ -8834,6 +8868,7 @@ async fn main() {
         .route("/v1/trash/:id/purge", post(purge_trash))
         .route("/v1/versions/:id/page-text", get(version_page_text))
         .route("/v1/versions/:id/edit-pages", post(edit_version_pages))
+        .route("/v1/versions/:id/replace-content", post(replace_version_content))
         .route("/v1/showroom/:id/export", post(export_showroom))
         .route("/v1/showroom/:id/export-pdf", post(export_showroom_pdf))
         .route(

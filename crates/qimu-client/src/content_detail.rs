@@ -858,16 +858,31 @@ impl App {
 
     /// Open one of the detail's native deck views (缩略 /
     /// 备注) for the bar version, from the bottom bar's view
-    /// buttons. Leaving the embedded normal view folds the
-    /// editor away first (it is rebuilt from the deck bytes
-    /// on reopen, so nothing is lost); leaving the notes
-    /// view folds its buffers back through the scripts PUT
-    /// before the switch, so a view switch never drops an
-    /// edit. The switch is view state only — the detail's
+    /// buttons. Leaving the normal view folds it away first
+    /// when it is clean; when it holds unsaved edits the
+    /// switch defers to its close guard (below). Leaving the
+    /// notes view folds its buffers back through the scripts
+    /// PUT before the switch, so a view switch never drops
+    /// an edit. The switch is view state only — the detail's
     /// governance state is not touched.
     pub(super) fn open_unit_deck_view(&mut self, view: UnitDeckView) {
         self.commit_top_unit_notes();
         if self.embedded_normal.is_some() {
+            // The converged normal view's edits are real
+            // (user ruling 2026-11-30): a view switch must
+            // not silently drop them the way it folded the
+            // old discard-on-close editor. A dirty view
+            // raises its close guard and the switch waits
+            // for the strip; a clean one folds away as
+            // before.
+            let dirty = self
+                .embedded_normal
+                .as_ref()
+                .is_some_and(|st| st.view_dirty());
+            if dirty {
+                self.close_embedded_normal();
+                return;
+            }
             self.discard_embedded_normal();
         }
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {

@@ -119,6 +119,11 @@ impl App {
         } else {
             page
         };
+        // The normal view's unsaved edits block the tear-down
+        // this navigation performs (its confirm strip speaks).
+        if self.normal_view_blocks_navigation() {
+            return;
+        }
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         self.discard_embedded_normal();
         self.seq_thumbs = None;
