@@ -589,6 +589,7 @@ impl App {
             .local
             .as_ref()
             .and_then(|l| l.showroom_deck_spec(item_id, true));
+        let spec_missing = spec.is_none();
         if let Some(Ok(spec)) = spec {
             if self.try_direct_show(title, &spec, mode, from) {
                 return true;
@@ -608,6 +609,25 @@ impl App {
                 return true;
             }
         };
+        // The temporary-cache road (temp_cache.rs, user ruling
+        // 2026-12-01): a deck with NO local resolution at all —
+        // the server-issued case — has just been materialized
+        // as whole bytes by the export above. Split those bytes
+        // into the local temporary page cache and direct-
+        // construct from it, instead of running the byte road
+        // on every open; a second open hits the cache. The
+        // export's own refusal discipline is untouched (this
+        // runs only after a successful export), and a split
+        // failure leaves the byte road below exactly as it was.
+        if spec_missing && self.temp_gates_open(mode) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(spec) = self.temp_deck_spec(title, &bytes, mode) {
+                    if self.try_direct_show(title, &spec, mode, from) {
+                        return true;
+                    }
+                }
+            }
+        }
         self.open_deck_views_path(title, &path, page_count, mode, from)
     }
 
@@ -852,6 +872,7 @@ impl App {
             .local
             .as_ref()
             .and_then(|l| l.version_deck_spec(&version_id));
+        let spec_missing = spec.is_none();
         match spec {
             Some(Ok(spec)) => {
                 let attempt = match only_page {
@@ -879,6 +900,31 @@ impl App {
                 return true;
             }
         };
+        // The temporary-cache road (temp_cache.rs, user ruling
+        // 2026-12-01): a version this library does not hold
+        // arrived as whole bytes (the REST fragment above, its
+        // scripts already written into the bytes by the load).
+        // Split the bytes into the temporary page cache and
+        // direct-construct — the whole version, or the single
+        // page reduced from the cached spec, in the same shape
+        // as the local direct attempt above. A split failure
+        // (or an out-of-range page) falls through to the byte
+        // road below, unchanged.
+        if spec_missing {
+            if let Some(spec) = self.temp_deck_spec(title, &bytes, mode) {
+                let attempt = match only_page {
+                    Some(page) => spec.single_page(page).map(|single| {
+                        (single, format!("{title} · 第 {} 页", from + 1), 0)
+                    }),
+                    None => Some((spec, title.to_string(), from)),
+                };
+                if let Some((spec, title_d, from_d)) = attempt {
+                    if self.try_direct_show(&title_d, &spec, mode, from_d) {
+                        return true;
+                    }
+                }
+            }
+        }
         if let Some(page) = only_page {
             let pkg = match qimu_core::pptx::Package::load(&bytes) {
                 Ok(pkg) => pkg,
@@ -1140,6 +1186,7 @@ impl App {
             .local
             .as_ref()
             .and_then(|l| l.index_deck_spec(index_id, branch));
+        let spec_missing = spec.is_none();
         match spec {
             Some(Ok(spec)) => {
                 if self.try_direct_show(&title, &spec, mode, from) {
@@ -1189,6 +1236,19 @@ impl App {
                 (bytes, i(&resp, "page_count"))
             }
         };
+        // The temporary-cache road (temp_cache.rs, user ruling
+        // 2026-12-01): an index with no local resolution was
+        // served as whole bytes (the server export above).
+        // Split them into the temporary page cache and direct-
+        // construct; a split failure leaves the byte road
+        // below exactly as it was.
+        if spec_missing {
+            if let Some(spec) = self.temp_deck_spec(&title, &bytes, mode) {
+                if self.try_direct_show(&title, &spec, mode, from) {
+                    return true;
+                }
+            }
+        }
         self.open_deck_views(&title, &bytes, page_count, mode, from)
     }
 

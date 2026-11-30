@@ -46,6 +46,7 @@ mod settings_ui;
 mod shell;
 mod showroom;
 mod sidebar;
+mod temp_cache;
 mod thumbs;
 mod toolbar;
 mod trash;
