@@ -16092,7 +16092,7 @@ impl App {
     /// per subject content.
     fn ext_open_cache_path(
         &mut self,
-        subject: &super::prototype_dialogs::ShareSubject,
+        subject: &prototype_dialogs::ShareSubject,
     ) -> Option<(String, std::path::PathBuf)> {
         let (title, bytes) = match self.ext_open_subject_bytes(subject) {
             Ok(pair) => pair,
@@ -16121,7 +16121,7 @@ impl App {
     /// neither reads the other's setting.
     fn ext_open_in_powerpoint(
         &mut self,
-        subject: &super::prototype_dialogs::ShareSubject,
+        subject: &prototype_dialogs::ShareSubject,
     ) {
         if self.ext_apps.powerpoint.is_none() {
             self.msg = "未检测到 PowerPoint：请先安装 PowerPoint 后再试".into();
@@ -16143,7 +16143,7 @@ impl App {
     /// 用 WPS 打开 (external-open group): WPS 演示 has no
     /// bridge — the cached file is handed to wpp.exe as a
     /// plain document open (its editing view, no show).
-    fn ext_open_in_wps(&mut self, subject: &super::prototype_dialogs::ShareSubject) {
+    fn ext_open_in_wps(&mut self, subject: &prototype_dialogs::ShareSubject) {
         let Some(wpp) = self.ext_apps.wps.clone() else {
             self.msg = "未检测到 WPS 演示：请先安装 WPS Office 后再试".into();
             return;
@@ -16164,7 +16164,7 @@ impl App {
     /// modes and messages; dc_jump reports its failures).
     fn ext_open_in_deckcraft(
         &mut self,
-        subject: &super::prototype_dialogs::ShareSubject,
+        subject: &prototype_dialogs::ShareSubject,
     ) {
         if self.ext_apps.deckcraft.is_none() {
             self.msg = "未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试".into();
