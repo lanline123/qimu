@@ -3518,7 +3518,7 @@ impl App {
             &cover,
             selected,
             self.card_mine(&s(e, "submitted_by")),
-            |_app, ui| {
+            |app, ui| {
                 let pages = showroom_pages(e).len() as i64;
                 card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
                     src_zone_chip(ui, e);
@@ -3542,14 +3542,22 @@ impl App {
                             CHIP_GREEN_BG,
                         ),
                     }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "演示厅 · {}",
-                            s(e, "submitted_by")
-                        ))
-                        .size(10.5)
-                        .color(palette_color(TEXT_WEAK)),
-                    );
+                    // The 全部 wall (#10) drops this line
+                    // (user ruling 2026-12-01): the card
+                    // there already carries its source
+                    // chip, so the 「演示厅 ·」 prefix is
+                    // noise. The library wall (zone
+                    // "library") keeps the line as-is.
+                    // Skipping the label leaves no gap:
+                    // the tag row's remaining items flow
+                    // together in the same horizontal.
+                    if app.showroom.zone != "all" {
+                        ui.label(
+                            egui::RichText::new(format!("演示厅 · {}", s(e, "submitted_by")))
+                                .size(10.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
                 });
             },
         );
