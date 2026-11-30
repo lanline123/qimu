@@ -1519,7 +1519,8 @@ fn versions_cmd(ctx: &LibCtx, out: &Out, cmd: VersionsCmd) -> Result<i32, String
         }
         VersionsCmd::Renumber { id, semver } => {
             let sv = qimu_core::semver::SemVer::parse(&semver)?;
-            let v = store.renumber_version(&id, sv)?;
+            store.renumber_version(&id, sv)?;
+            let v = store.get_version(&id)?;
             out.data(&val(&v), format!("已改号为 v{}", v.semver));
         }
         VersionsCmd::Delete { id, yes } => {
@@ -1614,19 +1615,39 @@ fn folders_cmd(ctx: &LibCtx, out: &Out, cmd: FoldersCmd) -> Result<i32, String> 
             out.data(&val(&rec), format!("已建文件夹 {} · {}", rec.id, rec.name));
         }
         FoldersCmd::Rename { id, name } => {
-            let rec = store.rename_folder(&id, &name)?;
+            store.rename_folder(&id, &name)?;
+            let rec = store
+                .list_folders()?
+                .into_iter()
+                .find(|f| f.id == id)
+                .ok_or("文件夹不存在".to_string())?;
             out.data(&val(&rec), format!("已改名 {}", rec.id));
         }
         FoldersCmd::Note { id, note } => {
-            let rec = store.set_folder_note(&id, &note)?;
+            store.set_folder_note(&id, &note)?;
+            let rec = store
+                .list_folders()?
+                .into_iter()
+                .find(|f| f.id == id)
+                .ok_or("文件夹不存在".to_string())?;
             out.data(&val(&rec), format!("已更新备注 {}", rec.id));
         }
         FoldersCmd::Move { id, parent, before } => {
-            let rec = store.move_folder(&id, parent.as_deref(), before.as_deref())?;
+            store.move_folder(&id, parent.as_deref(), before.as_deref())?;
+            let rec = store
+                .list_folders()?
+                .into_iter()
+                .find(|f| f.id == id)
+                .ok_or("文件夹不存在".to_string())?;
             out.data(&val(&rec), format!("已移动 {}", rec.id));
         }
         FoldersCmd::Color { id, color } => {
-            let rec = store.set_folder_color(&id, color.as_deref())?;
+            store.set_folder_color(&id, color.as_deref())?;
+            let rec = store
+                .list_folders()?
+                .into_iter()
+                .find(|f| f.id == id)
+                .ok_or("文件夹不存在".to_string())?;
             out.data(&val(&rec), format!("已设颜色 {}", rec.id));
         }
         FoldersCmd::SetMain { id, index } => {
@@ -1694,8 +1715,8 @@ fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> 
                 &gid,
                 ctx.author(),
                 scope.as_deref().unwrap_or("company"),
-                &parsed,
                 "",
+                parsed,
             )?;
             out.data(&val(&idx), format!("已建索引 {} · {}", idx.id, idx.name));
         }
@@ -1712,7 +1733,7 @@ fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> 
                 branch.as_deref().unwrap_or("main"),
                 ctx.author(),
                 &message,
-                &parsed,
+                parsed,
             )?;
             out.data(&val(&c), format!("已提交 {}", c.id));
         }
@@ -1726,27 +1747,30 @@ fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> 
             out.data(&v, human.trim_end().to_string());
         }
         IndexesCmd::Branch { id, name, from } => {
-            let b = store.create_branch(&id, &name, from.as_deref().unwrap_or("main"))?;
-            out.data(&val(&b), format!("已建分支 {}", b.name));
+            store.create_branch(&id, &name, from.as_deref().unwrap_or("main"))?;
+            out.data(
+                &json!({ "index_id": &id, "branch": &name }),
+                format!("已建分支 {}", name),
+            );
         }
         IndexesCmd::Tag { id, name, branch } => {
             let t = store.create_tag(&id, branch.as_deref().unwrap_or("main"), &name)?;
             out.data(&val(&t), format!("已建标签 {}", t.name));
         }
         IndexesCmd::Graph { id } => {
-            let (branches, commits, tags) = store.index_graph(&id)?;
+            let g = store.index_graph(&id)?;
             let v = json!({
-                "branches": val(&branches),
-                "commits": val(&commits),
-                "tags": val(&tags),
+                "branches": val(&g.branches),
+                "commits": val(&g.commits),
+                "tags": val(&g.tags),
             });
             out.data(
                 &v,
                 format!(
                     "分支 {} · 提交 {} · 标签 {}",
-                    branches.len(),
-                    commits.len(),
-                    tags.len()
+                    g.branches.len(),
+                    g.commits.len(),
+                    g.tags.len()
                 ),
             );
         }
@@ -1763,12 +1787,8 @@ fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> 
             folder,
             to_root,
         } => {
-            let arg: Option<Option<&str>> = if to_root {
-                Some(None)
-            } else {
-                folder.as_deref().map(Some)
-            };
-            store.set_index_folder(&id, arg)?;
+            let folder_id: Option<&str> = if to_root { None } else { folder.as_deref() };
+            store.move_index_to_folder(&id, folder_id)?;
             out.ok("文件夹已更新");
         }
         IndexesCmd::Lifecycle { id, state } => {
@@ -2100,8 +2120,8 @@ fn products_cmd(ctx: &LibCtx, out: &Out, cmd: ProductsCmd) -> Result<i32, String
         }
         ProductsCmd::Get { id } => {
             let p = store
-                .get_product(&id)?
-                .ok_or_else(|| "产品不存在".to_string())?;
+                .get_product(&id)
+                .map_err(|_| "产品不存在".to_string())?;
             out.data(&val(&p), format!("{} · {}", p.id, p.name));
         }
         ProductsCmd::Create {
@@ -2142,7 +2162,9 @@ fn products_cmd(ctx: &LibCtx, out: &Out, cmd: ProductsCmd) -> Result<i32, String
         }
         ProductsCmd::Delete { id, yes } => {
             require_yes(yes, "删除产品")?;
-            store.get_product(&id)?.ok_or("产品不存在")?;
+            store
+                .get_product(&id)
+                .map_err(|_| "产品不存在".to_string())?;
             store.delete_product(&id)?;
             out.ok("产品已删除");
         }
@@ -2196,10 +2218,10 @@ fn products_cmd(ctx: &LibCtx, out: &Out, cmd: ProductsCmd) -> Result<i32, String
                     &product,
                     &kind,
                     &title,
-                    ref_kind.as_deref(),
-                    ref_id.as_deref(),
-                    path.as_deref(),
-                    url.as_deref(),
+                    ref_kind.as_deref().unwrap_or(""),
+                    ref_id.as_deref().unwrap_or(""),
+                    path.as_deref().unwrap_or(""),
+                    url.as_deref().unwrap_or(""),
                 )?;
                 out.data(&val(&m), format!("已加材料 {} · {}", m.id, m.title));
             }
@@ -2244,8 +2266,8 @@ fn attachments_cmd(ctx: &LibCtx, out: &Out, cmd: AttachmentsCmd) -> Result<i32, 
         }
         AttachmentsCmd::Get { id, out: dest } => {
             let rec = store
-                .get_attachment(&id)?
-                .ok_or_else(|| "附件不存在".to_string())?;
+                .get_attachment(&id)
+                .map_err(|_| "附件不存在".to_string())?;
             let bytes = store.file_get(&rec.hash)?;
             std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
             out.emit(
@@ -2499,7 +2521,7 @@ fn import_lazy(
         None => {
             out.emit(
                 &json!({ "state": "done", "pending_id": pid }),
-                &format!("懒导入完成：{filename}"),
+                format!("懒导入完成：{filename}"),
             );
         }
     }

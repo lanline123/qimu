@@ -1562,7 +1562,7 @@ fn run() -> Result<i32, String> {
                         "/v1/link-shares",
                         Some(json!({
                             "kind": kind,
-                            "data_base64": b64(&bytes),
+                            "data_base64": b64e(&bytes),
                             "title": title,
                             "note": note,
                             "file_name": file_name,
@@ -1590,7 +1590,7 @@ fn run() -> Result<i32, String> {
                     let data = r["data_base64"]
                         .as_str()
                         .ok_or("服务器响应缺少 data_base64")?;
-                    let bytes = unb64(data)?;
+                    let bytes = b64d(data)?;
                     if import {
                         let file_name =
                             r["file_name"].as_str().unwrap_or("shared.pptx").to_string();
