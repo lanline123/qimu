@@ -383,7 +383,7 @@ impl App {
                                         .ctx
                                         .get(&page.version_id)
                                         .map(|(_, v)| {
-                                            page_title(v, page.slot)
+                                            super::content_detail::page_title(v, page.slot)
                                         })
                                         .unwrap_or_else(|| {
                                             format!(
