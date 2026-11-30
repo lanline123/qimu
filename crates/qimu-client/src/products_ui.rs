@@ -179,7 +179,7 @@ impl App {
             self.products.stack.pop_to(0);
         }
         for f in self.products.folders.clone() {
-            let fid = s(f, "id");
+            let fid = s(&f, "id");
             let count = self
                 .products
                 .items
@@ -191,7 +191,7 @@ impl App {
                 self.products.folder_sel.as_deref() == Some(fid.as_str()),
                 0.0,
                 Some(ChromeIcon::Folder),
-                &format!("{} · {}", s(f, "name"), count),
+                &format!("{} · {}", s(&f, "name"), count),
                 12.5,
             )
             .clicked()
@@ -682,8 +682,8 @@ impl App {
                         self.pd_reload_detail(st);
                     }
                     for f in self.products.folders.clone() {
-                        let fid = s(f, "id");
-                        if ui.selectable_label(cur == fid, s(f, "name")).clicked() {
+                        let fid = s(&f, "id");
+                        if ui.selectable_label(cur == fid, s(&f, "name")).clicked() {
                             let _ = self.call_work(
                                 "PATCH",
                                 &format!("/v1/products/{pid}"),

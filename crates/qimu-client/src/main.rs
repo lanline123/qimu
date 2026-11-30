@@ -26,7 +26,9 @@ mod hosted_audio;
 mod local_render;
 mod local_store;
 mod modal_kit;
-use prototype_dialogs::{PullDialogState, PushDialogState, ShareDialogState};
+use prototype_dialogs::{
+    PullDialogState, PushDialogState, ShareCodeState, ShareDialogState, ShareSentState,
+};
 
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use content_detail::{
@@ -26216,10 +26218,11 @@ impl App {
             };
             if effective.len() == 2 && effective.iter().any(|id| id == &uid) {
                 let page_of = |unit_id: &str| -> Option<String> {
-                    let it = self
-                        .units
-                        .iter()
-                        .find(|it| s(it.get("unit")?, "id") == unit_id)?;
+                    let it = self.units.iter().find(|it| {
+                        it.get("unit")
+                            .map(|u| s(u, "id") == unit_id)
+                            .unwrap_or(false)
+                    })?;
                     let latest = it
                         .get("renditions")
                         .and_then(|r| r.get(0))
@@ -30297,7 +30300,7 @@ impl App {
                             ui.label(
                                 egui::RichText::new(format!("来源：{src}"))
                                     .size(13.0)
-                                    .color(palette_color(TEXT_SUB)),
+                                    .color(palette_color(TEXT_WEAK)),
                             );
                             let reg = if side.created_ms > 0 {
                                 fmt_time(side.created_ms)
@@ -30310,7 +30313,7 @@ impl App {
                                     side.ref_count
                                 ))
                                 .size(13.0)
-                                .color(palette_color(TEXT_SUB)),
+                                .color(palette_color(TEXT_WEAK)),
                             );
                             ui.add_space(6.0);
                             if d.winner == side.page_id {
@@ -30342,7 +30345,7 @@ impl App {
                             "该页正被演示《{t}》钉为正式版引用，请先更新该演示或将其下架，再进行合并。"
                         ))
                         .size(13.5)
-                        .color(palette_color(DANGER)),
+                        .color(palette_color(ROSE)),
                     );
                 }
                 ui.add_space(14.0);

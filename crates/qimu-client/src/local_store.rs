@@ -3580,7 +3580,7 @@ impl LocalStore {
                     let m = store
                         .get_product_material(mid)
                         .map_err(|_| NOT_FOUND.to_string())?;
-                    if m.product_id != id {
+                    if m.product_id != *id {
                         return Err(NOT_FOUND.to_string());
                     }
                     store.delete_product_material(mid)?;

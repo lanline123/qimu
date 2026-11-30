@@ -3255,7 +3255,7 @@ impl App {
                         "链接 30 分钟内有效、只能使用一次；接收端必须登录与源机相同的账号。",
                     ))
                     .size(12.5)
-                    .color(palette_color(TEXT_MUTED)),
+                    .color(palette_color(TEXT_WEAK)),
                 );
                 ui.add_space(6.0);
             }
@@ -3270,7 +3270,7 @@ impl App {
                             mig_fmt_bytes(total)
                         ))
                         .size(12.5)
-                        .color(palette_color(TEXT_MUTED)),
+                        .color(palette_color(TEXT_WEAK)),
                     );
                     ui.add_space(6.0);
                 }
