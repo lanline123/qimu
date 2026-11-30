@@ -565,10 +565,14 @@ impl App {
         // as tall as the strip whatever the segment height
         // inside it; only the lining changed. The row is a
         // plain horizontal now: its height is the tallest
-        // segment, so the tray's own height is the segments
-        // plus the 2px inner margin — 16 + 2 + 2 = 20px in
-        // the 32px menu row, 6px of air top and bottom,
-        // centred by the row's right-to-left layout. The
+        // segment. The tray's painted height is the segment
+        // (16) plus the inner margin on both sides (2×1)
+        // plus the frame stroke on both sides (2×1) = 20px
+        // in the 32px menu row, 6px of air top and bottom,
+        // centred by the row's right-to-left layout. (An
+        // earlier reading of this sum forgot the stroke:
+        // egui's Frame widget rect adds it on every side,
+        // so a 2px inner margin painted 22, not 20.) The
         // selected segment is back to its pre-rebuild
         // treatment — PRESSED_BG ground with TEXT_MAIN
         // text, the prototype .seg-pills `.on` reading
@@ -578,7 +582,7 @@ impl App {
             .fill(palette_color(FIELD_BG))
             .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
             .corner_radius(6)
-            .inner_margin(2)
+            .inner_margin(1)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
