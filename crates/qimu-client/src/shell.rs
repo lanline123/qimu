@@ -112,6 +112,8 @@ impl App {
                 self.showroom.folder = None;
                 self.showroom.library_view = 0;
                 self.showroom.share_source = 0;
+                self.showroom.all_filter = 0;
+                self.showroom.all_search.clear();
             }
             Page::Index => {
                 self.index.overview_folder = None;
@@ -888,7 +890,9 @@ impl App {
             None
         };
         let plaza_item: Option<Value> =
-            if self.page == Page::Showroom && self.showroom.zone == "plaza" {
+            if self.page == Page::Showroom
+                && (self.showroom.zone == "plaza" || self.showroom.zone == "all")
+            {
                 self.showroom.selected_card.as_ref().and_then(|id| {
                     self.showroom_live
                         .iter()
@@ -1907,6 +1911,12 @@ impl App {
                 }
                 SrFrame::Wall => {
                     let (no, zone) = match self.showroom.zone.as_str() {
+                        // 全部 (user ruling 2026-11-30): the
+                        // 1-10 top segment's only free number —
+                        // 1 主页 / 2 公共 / 3 我的 / 4 分享 /
+                        // 5 群组 / 6 页面 / 7 索引 / 8 设置 /
+                        // 9 回收站 are all taken.
+                        "all" => ("10", "全部"),
                         "library" => ("3", "我的"),
                         "inbox" => ("4", "分享"),
                         "groups" => ("5", "群组"),

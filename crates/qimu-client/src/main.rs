@@ -481,6 +481,20 @@ fn card_tag_row(ui: &mut egui::Ui, pages: Option<i64>, add: impl FnOnce(&mut egu
     });
 }
 
+/// The 全部 wall's source marker (user ruling 2026-11-30):
+/// merged entries carry their owning zone's label in `_src`,
+/// and each zone card's tag row leads its caller chips with
+/// it, so a card on the merged wall says where it lives
+/// （公共 / 我的 / 分享 / 群组）. Zone walls never stamp
+/// `_src`, so this is a no-op there. The chip rides the tag
+/// row only — the content area grows no zone heading.
+fn src_zone_chip(ui: &mut egui::Ui, item: &Value) {
+    let label = s(item, "_src");
+    if !label.is_empty() {
+        chip(ui, &label, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+    }
+}
+
 /// Type tag from the unified content model (user ruling
 /// 2026-11-25): a unit holding exactly one page IS a 单页; a
 /// unit holding more is a 内容块 (pages composed in order).
@@ -3618,10 +3632,17 @@ enum ConfirmAction {
 /// are page-level; the deck is a frame. The live/pending lists
 /// stay App-level data caches, like units/indexes.
 struct ShowroomState {
-    zone: String, // plaza | library | inbox | groups
+    zone: String, // all | plaza | library | inbox | groups
     folder: Option<String>,
     library_view: usize,
     share_source: usize,
+    /// The 全部 zone's sidebar filter (user ruling
+    /// 2026-11-30): 0 = every zone, 1..=4 = plaza / library /
+    /// inbox / groups only. A pure presentation filter over
+    /// the merged wall — the zone itself stays "all".
+    all_filter: usize,
+    /// The 全部 zone's sidebar search text (title match).
+    all_search: String,
     group_id: Option<String>,
     selected_card: Option<String>,
     stack: NavStack<SrFrame>,
@@ -3630,10 +3651,12 @@ struct ShowroomState {
 impl Default for ShowroomState {
     fn default() -> Self {
         Self {
-            zone: std::env::var("QIMU_ZONE").unwrap_or_else(|_| "plaza".into()),
+            zone: std::env::var("QIMU_ZONE").unwrap_or_else(|_| "all".into()),
             folder: None,
             library_view: 0,
             share_source: 0,
+            all_filter: 0,
+            all_search: String::new(),
             group_id: None,
             selected_card: None,
             stack: NavStack::new(SrFrame::Wall),
@@ -11448,12 +11471,12 @@ impl App {
     }
 
     fn sr_nav_body(&mut self, ui: &mut egui::Ui) {
-        let zones = ["plaza", "library", "inbox", "groups"];
+        let zones = ["all", "plaza", "library", "inbox", "groups"];
         let active = zones
             .iter()
             .position(|id| *id == self.showroom.zone)
             .unwrap_or(0);
-        let labels = ["公共", "我的", "分享", "群组"];
+        let labels = ["全部", "公共", "我的", "分享", "群组"];
         ui.horizontal(|ui| {
             if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
                 self.showroom.zone = zones[next].to_string();
@@ -11463,6 +11486,14 @@ impl App {
                 // (user ruling 2026-11-24); the groups zone has
                 // no 全部 row and keeps its current group.
                 match zones[next] {
+                    // Entering 全部 lands on its unfiltered
+                    // wall and re-reads the four zones' lists
+                    // through their existing refresh slices
+                    // (user ruling 2026-11-30).
+                    "all" => {
+                        self.showroom.all_filter = 0;
+                        self.refresh_all_zone_sources();
+                    }
                     "plaza" => self.showroom.folder = None,
                     "library" => self.showroom.library_view = 0,
                     "inbox" => self.showroom.share_source = 0,
@@ -11472,6 +11503,60 @@ impl App {
         });
         ui.add_space(8.0);
         match self.showroom.zone.as_str() {
+            "all" => {
+                // The 全部 sidebar (user ruling 2026-11-30):
+                // a create header, a search box, and the zone
+                // filter rows — NO folder tree (the zone owns
+                // no folders; a folder created here is created
+                // with the library scope and lands in the
+                // library tree). The filter rows are a pure
+                // presentation filter over the merged wall;
+                // the zone itself stays "all".
+                if self.sr_header_row(ui, "全部", ChromeIcon::FolderPlus, tr("新建文件夹")) {
+                    self.sr_new_folder("library");
+                }
+                if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none())
+                {
+                    self.folder_edit_row(
+                        ui,
+                        0.0,
+                        ChromeIcon::Folder,
+                        palette_color(ICON_TINT),
+                    );
+                    ui.add_space(2.0);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.showroom.all_search)
+                        .hint_text(tr("搜索"))
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                let counts = self.all_zone_counts();
+                for (idx, (label, icon)) in [
+                    ("全部", ChromeIcon::Settings),
+                    ("公共", ChromeIcon::Showroom),
+                    ("我的", ChromeIcon::Folder),
+                    ("分享", ChromeIcon::Share),
+                    ("群组", ChromeIcon::Directory),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if tree_row(
+                        ui,
+                        self.showroom.all_filter == idx,
+                        0.0,
+                        Some(icon),
+                        &format!("{label} · {}", counts[idx]),
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        self.showroom.all_filter = idx;
+                        self.showroom.stack.pop_to(0);
+                    }
+                }
+            }
             "library" => {
                 if self.sr_header_row(ui, "目录", ChromeIcon::FolderPlus, tr("新建文件夹")) {
                     self.sr_new_folder("library");
@@ -17967,113 +18052,121 @@ impl App {
                     self.showroom_cards(
                         ui,
                         &self.local_showroom.clone(),
-                        |app, ui, e, width| {
-                            // Cover: the item's pinned first
-                            // resolved version; the plaza helper
-                            // reads showroom_live only, so local
-                            // rows fall back to the source index's
-                            // cover here.
-                            let cover = e["resolved_entries"]
-                                .as_array()
-                                .and_then(|a| a.first())
-                                .map(|en| s(&en["resolved"], "id"))
-                                .filter(|v| !v.is_empty())
-                                .unwrap_or_else(|| {
-                                    app.index_covers
-                                        .get(&s(e, "source_index_id"))
-                                        .cloned()
-                                        .unwrap_or_default()
-                                });
-                            let lid = s(e, "id");
-                            let selected =
-                                app.showroom.selected_card.as_deref() == Some(lid.as_str());
-                            let cover_rect = app.showroom_card(
-                                ui,
-                                width,
-                                &s(e, "title"),
-                                &cover,
-                                selected,
-                                app.card_mine(&s(e, "submitted_by")),
-                                |_app, ui| {
-                                    let pages = showroom_pages(e).len() as i64;
-                                    card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
-                                        match s(e, "state").as_str() {
-                                            "pending" => chip(
-                                                ui,
-                                                "待审",
-                                                palette_color(CHIP_ORANGE_FG),
-                                                CHIP_ORANGE_BG,
-                                            ),
-                                            "rejected" => chip(
-                                                ui,
-                                                "已驳回",
-                                                palette_color(ROSE),
-                                                ROSE_SOFT_BG,
-                                            ),
-                                            _ => chip(
-                                                ui,
-                                                "正式版",
-                                                palette_color(CHIP_GREEN_FG),
-                                                CHIP_GREEN_BG,
-                                            ),
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "演示厅 · {}",
-                                                s(e, "submitted_by")
-                                            ))
-                                            .size(10.5)
-                                            .color(palette_color(TEXT_WEAK)),
-                                        );
-                                    });
-                                },
-                            );
-                            // Selection takes the real value
-                            // (the unified card's selected
-                            // state): a click on the cover marks
-                            // the card, and the bottom bar's
-                            // delete resolves it through the
-                            // same showroom target its own 删除
-                            // action uses.
-                            let response = ui.interact(
-                                cover_rect,
-                                ui.scope_id().with(("library-local", &lid)),
-                                egui::Sense::click(),
-                            );
-                            response.context_menu(|ui| {
-                                if ui.button("打开详情").clicked() {
-                                    app.open_showroom_deck(e);
-                                }
-                                if ui.button("开始演示").clicked() {
-                                    app.open_showroom_deck(e);
-                                    if !app.present_via_deckcraft(
-                                        &s(e, "id"),
-                                        &s(e, "title"),
-                                        DcMode::Play,
-                                        0,
-                                    ) {
-                                        app.start_present_from_deck(ui);
-                                    }
-                                }
-                                let src = s(e, "source_index_id");
-                                if !src.is_empty() && ui.button("申请公开").clicked() {
-                                    let title = s(e, "title");
-                                    app.open_push_dialog(&src, &title);
-                                }
-                                if ui.button("删除").clicked() {
-                                    app.trash_add("showroom", &s(e, "id"));
-                                }
-                            });
-                            if response.clicked() {
-                                app.showroom.selected_card = Some(lid.clone());
-                            }
-                            if response.double_clicked() {
-                                app.open_showroom_deck(e);
-                            }
-                        },
+                        Self::showroom_local_card,
                     );
                 }
             });
+    }
+
+    /// One 本地演示 card — the library zone's own showroom
+    /// rows. Extracted verbatim from library_view's inline
+    /// closure so the 全部 wall dispatches library-owned
+    /// entries to the very same card (user ruling
+    /// 2026-11-30); behaviour is the closure's, unchanged.
+    fn showroom_local_card(&mut self, ui: &mut egui::Ui, e: &Value, width: f32) {
+        // Cover: the item's pinned first
+        // resolved version; the plaza helper
+        // reads showroom_live only, so local
+        // rows fall back to the source index's
+        // cover here.
+        let cover = e["resolved_entries"]
+            .as_array()
+            .and_then(|a| a.first())
+            .map(|en| s(&en["resolved"], "id"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                self.index_covers
+                    .get(&s(e, "source_index_id"))
+                    .cloned()
+                    .unwrap_or_default()
+            });
+        let lid = s(e, "id");
+        let selected =
+            self.showroom.selected_card.as_deref() == Some(lid.as_str());
+        let cover_rect = self.showroom_card(
+            ui,
+            width,
+            &s(e, "title"),
+            &cover,
+            selected,
+            self.card_mine(&s(e, "submitted_by")),
+            |_app, ui| {
+                let pages = showroom_pages(e).len() as i64;
+                card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
+                    src_zone_chip(ui, e);
+                    match s(e, "state").as_str() {
+                        "pending" => chip(
+                            ui,
+                            "待审",
+                            palette_color(CHIP_ORANGE_FG),
+                            CHIP_ORANGE_BG,
+                        ),
+                        "rejected" => chip(
+                            ui,
+                            "已驳回",
+                            palette_color(ROSE),
+                            ROSE_SOFT_BG,
+                        ),
+                        _ => chip(
+                            ui,
+                            "正式版",
+                            palette_color(CHIP_GREEN_FG),
+                            CHIP_GREEN_BG,
+                        ),
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "演示厅 · {}",
+                            s(e, "submitted_by")
+                        ))
+                        .size(10.5)
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                });
+            },
+        );
+        // Selection takes the real value
+        // (the unified card's selected
+        // state): a click on the cover marks
+        // the card, and the bottom bar's
+        // delete resolves it through the
+        // same showroom target its own 删除
+        // action uses.
+        let response = ui.interact(
+            cover_rect,
+            ui.scope_id().with(("library-local", &lid)),
+            egui::Sense::click(),
+        );
+        response.context_menu(|ui| {
+            if ui.button("打开详情").clicked() {
+                self.open_showroom_deck(e);
+            }
+            if ui.button("开始演示").clicked() {
+                self.open_showroom_deck(e);
+                if !self.present_via_deckcraft(
+                    &s(e, "id"),
+                    &s(e, "title"),
+                    DcMode::Play,
+                    0,
+                ) {
+                    self.start_present_from_deck(ui);
+                }
+            }
+            let src = s(e, "source_index_id");
+            if !src.is_empty() && ui.button("申请公开").clicked() {
+                let title = s(e, "title");
+                self.open_push_dialog(&src, &title);
+            }
+            if ui.button("删除").clicked() {
+                self.trash_add("showroom", &s(e, "id"));
+            }
+        });
+        if response.clicked() {
+            self.showroom.selected_card = Some(lid.clone());
+        }
+        if response.double_clicked() {
+            self.open_showroom_deck(e);
+        }
     }
 
     fn inbox_view(&mut self, ui: &mut egui::Ui) {
@@ -18133,6 +18226,7 @@ impl App {
                     && !app.sr_bundle_cached(&id);
                 let pages = showroom_pages(item).len() as i64;
                 card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
+                    src_zone_chip(ui, item);
                     if offline {
                         // Offline with no complete local bundle
                         // (T3 ruling): a status chip instead of
@@ -19567,8 +19661,141 @@ impl App {
         }
     }
 
-    /// The zone wall (root frame body): the plaza card grid, or
-    /// the library / inbox / groups sub-view for the zone.
+    /// Re-read the four zones' entry lists through their
+    /// existing refresh slices (user ruling 2026-11-30: the
+    /// 全部 zone adds no data layer of its own — entering it
+    /// re-runs the loads each zone already owns).
+    fn refresh_all_zone_sources(&mut self) {
+        self.refresh_local();
+        self.reread_showroom_live();
+        self.reread_library();
+        self.reread_inbox();
+        self.reread_group_spaces();
+    }
+
+    /// The 全部 wall's merged entries (user ruling
+    /// 2026-11-30): the four zones' loaded showroom entries
+    /// in one list, deduped by entry id — a share record's
+    /// entry id is its `item_id`, the other lists carry it
+    /// in `id`. Ownership priority 我的 > 群组 > 分享 >
+    /// 公共: the highest-priority zone's record wins, and
+    /// the winner is stamped with `_zone` / `_src` so the
+    /// wall renders it with its owning zone's card and the
+    /// tag row carries the source chip. Sorted newest first
+    /// (updated_ms when a record carries one, else
+    /// created_ms — no list's records carry an updated
+    /// stamp today). The library zone contributes its own
+    /// showroom rows (local_showroom): its 收藏 are
+    /// references into the other zones' entries (already
+    /// represented by the owning records), and its 缓存 /
+    /// 组装 are a local cache list and assembly records,
+    /// not showroom entries.
+    fn all_zone_entries(&self) -> Vec<Value> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<Value> = Vec::new();
+        let mut push = |item: &Value, id: String, zone: &str, label: &str| {
+            if id.is_empty() || !seen.insert(id) {
+                return;
+            }
+            let mut entry = item.clone();
+            entry["_zone"] = json!(zone);
+            entry["_src"] = json!(label);
+            out.push(entry);
+        };
+        for item in &self.local_showroom {
+            let id = s(item, "id");
+            push(item, id, "library", "我的");
+        }
+        for space in &self.group_spaces {
+            if let Some(items) = space["items"].as_array() {
+                for item in items {
+                    let id = s(item, "item_id");
+                    push(item, id, "groups", "群组");
+                }
+            }
+        }
+        for item in &self.inbox {
+            let id = s(item, "item_id");
+            push(item, id, "inbox", "分享");
+        }
+        for item in &self.showroom_live {
+            let id = s(item, "id");
+            push(item, id, "plaza", "公共");
+        }
+        out.sort_by(|a, b| {
+            let key = |e: &Value| {
+                let updated = i(e, "updated_ms");
+                if updated > 0 {
+                    updated
+                } else {
+                    i(e, "created_ms")
+                }
+            };
+            key(b).cmp(&key(a))
+        });
+        out
+    }
+
+    /// Per-filter entry counts for the 全部 sidebar rows,
+    /// after the wall's dedupe: [全部, 公共, 我的, 分享,
+    /// 群组].
+    fn all_zone_counts(&self) -> [usize; 5] {
+        let entries = self.all_zone_entries();
+        let mut counts = [0usize; 5];
+        counts[0] = entries.len();
+        for e in &entries {
+            match s(e, "_zone").as_str() {
+                "plaza" => counts[1] += 1,
+                "library" => counts[2] += 1,
+                "inbox" => counts[3] += 1,
+                "groups" => counts[4] += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
+    /// The 全部 wall: the merged entries under the sidebar's
+    /// zone filter and search text. No zone heading — the
+    /// content area never names zones (user ruling
+    /// 2026-11-24); each card's source chip carries its
+    /// zone instead.
+    fn all_wall(&mut self, ui: &mut egui::Ui) {
+        let filter = self.showroom.all_filter;
+        let query = self.showroom.all_search.trim().to_lowercase();
+        let items = self
+            .all_zone_entries()
+            .into_iter()
+            .filter(|e| match filter {
+                1 => s(e, "_zone") == "plaza",
+                2 => s(e, "_zone") == "library",
+                3 => s(e, "_zone") == "inbox",
+                4 => s(e, "_zone") == "groups",
+                _ => true,
+            })
+            .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
+            .collect::<Vec<_>>();
+        egui::ScrollArea::vertical()
+            .id_salt("showroom-all")
+            .show(ui, |ui| {
+                self.showroom_cards(ui, &items, Self::showroom_all_card);
+            });
+    }
+
+    /// One card on the 全部 wall: dispatched to the owning
+    /// zone's own card, so the entry keeps its zone's action
+    /// set and delete semantics (user ruling 2026-11-30).
+    fn showroom_all_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
+        match s(item, "_zone").as_str() {
+            "library" => self.showroom_local_card(ui, item, width),
+            "inbox" | "groups" => self.showroom_shared_card(ui, item, width),
+            _ => self.showroom_plaza_card(ui, item, width),
+        }
+    }
+
+    /// The zone wall (root frame body): the plaza card grid,
+    /// the 全部 merged wall, or the library / inbox / groups
+    /// sub-view for the zone.
     fn showroom_wall(&mut self, ui: &mut egui::Ui) {
         // No zone-name heading here: content areas never display
         // board/zone names (user ruling 2026-11-24); the sidebar
@@ -19589,6 +19816,10 @@ impl App {
                     .color(palette_color(TEXT_WEAK)),
             );
             ui.add_space(4.0);
+        }
+        if self.showroom.zone == "all" {
+            self.all_wall(ui);
+            return;
         }
         if self.showroom.zone == "library" {
             self.library_view(ui);
@@ -19659,6 +19890,7 @@ impl App {
                     // failed request. The cover and title stay
                     // as they are.
                     card_tag_row(ui, Some(pages), |ui| {
+                        src_zone_chip(ui, item);
                         chip(
                             ui,
                             "离线不可用",
@@ -19668,7 +19900,9 @@ impl App {
                     });
                     return;
                 }
-                card_tag_row(ui, Some(pages), |_| {});
+                card_tag_row(ui, Some(pages), |ui| {
+                    src_zone_chip(ui, item);
+                });
                 ui.horizontal_wrapped(|ui| {
                 if ui.small_button("打开详情").clicked() {
                     app.open_showroom_deck(item);
