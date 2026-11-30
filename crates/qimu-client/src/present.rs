@@ -1203,6 +1203,12 @@ impl App {
             titles,
             scripts,
             edits,
+            editing: None,
+            edit_focus: false,
+            edit_failed: None,
+            note_tracks: std::collections::HashMap::new(),
+            page_press: None,
+            page_drag: None,
             script_on: true,
             saved_once: false,
             closed: false,
@@ -1284,19 +1290,79 @@ impl App {
         }
     }
 
+    /// Commit one row's open note editor by its track (the
+    /// notes convergence, user ruling 2026-11-30): the mine
+    /// track writes only the local KV (an empty buffer
+    /// deletes the personal note, the #406 save_my_note
+    /// rule) and always closes; the official track goes
+    /// through save_present_script, and a save that did not
+    /// file (a failure) keeps the editor open with its
+    /// buffer and marks the row in `edit_failed` — the #406
+    /// failure discipline. A filed commit closes the editor.
+    fn commit_present_row(&mut self, st: &mut SrPresentState, idx: usize) {
+        let Some(page) = st.pages.get(idx) else {
+            return;
+        };
+        let (vid, slot) = (page.version_id.clone(), page.slot);
+        let mine = self.org_attached()
+            && st
+                .note_tracks
+                .get(&(vid.clone(), slot))
+                .is_some_and(|t| t.mine);
+        if mine {
+            let text = st.edits.get(idx).cloned().unwrap_or_default();
+            store_my_note(&vid, slot, &text);
+            let entry = st
+                .note_tracks
+                .entry((vid, slot))
+                .or_insert(PresentNoteTrack {
+                    mine: true,
+                    my_note: None,
+                });
+            entry.my_note = if text.is_empty() { None } else { Some(text) };
+            if st.editing == Some(idx) {
+                st.editing = None;
+            }
+        } else {
+            self.save_present_script(st, idx);
+            let filed = st
+                .pages
+                .get(idx)
+                .is_some_and(|p| st.edits.get(idx) == Some(&p.note));
+            if filed {
+                if st.editing == Some(idx) {
+                    st.editing = None;
+                }
+                if st.edit_failed == Some(idx) {
+                    st.edit_failed = None;
+                }
+            } else {
+                st.edit_failed = Some(idx);
+            }
+        }
+    }
+
     /// The 讲稿视图 (prototype presentDlg): a full-page stream —
-    /// one row per page, the rendered slide on the left (1.7fr)
-    /// and its script panel on the right (1fr), the script
-    /// editable in place and committed on focus loss. The
-    /// header mirrors the prototype's: title + meta on the left,
-    /// 讲稿 toggle / 开始演示 / 导出 PPTX / 关闭预览 on the
-    /// right. 开始演示 closes this frame first (the prototype's
-    /// closePageView-then-openPlay order) and goes through the
-    /// one unified presentation path — never a second engine
-    /// entry. The slide face is the real rendered page (the
-    /// prototype's big-slide is a text mock of it); the page
-    /// title and 第 N 页 sit in a caption row under the image,
-    /// where the mock carries its foot line.
+    /// one row per page, the rendered slide on the left and
+    /// its note box on the right, at the layout the cleanup
+    /// ruling set (title-only header, the slide at 0.40 of
+    /// the row, the note box as tall as the slide). The note
+    /// box carries the site-standard note discipline merged
+    /// from #406 (notes convergence, user ruling 2026-11-30):
+    /// a display state and an edit state, a double-click on
+    /// the box opens the editor, Esc cancels, focus loss
+    /// commits in place (never a version bump), a failed
+    /// save keeps the editor and its buffer, and in org mode
+    /// the box is dual-track — the official script read-only,
+    /// a personal note stored only on this machine. Rows
+    /// reorder two ways that coexist: the 前移/后移 buttons
+    /// and a long-press drag on the slide (the #211 wall's
+    /// gate, seam and ghost); either way the parallel arrays
+    /// permute together, each page keeps its title, its edit
+    /// buffer and its identity-keyed track, and the new
+    /// order folds into the deck frame's working order when
+    /// this page closes (see sync_present_notes) — never an
+    /// immediate write to the pinned order.
     pub(super) fn showroom_present(&mut self, ui: &mut egui::Ui, st: &mut SrPresentState) {
         let item = st.item.clone();
         // Layout cleanup (user ruling 2026-11-30): no
@@ -1321,17 +1387,33 @@ impl App {
             return;
         }
         ui.add_space(10.0);
+        let org_on = self.org_attached();
+        // Row outcomes, collected during the render and
+        // applied after the scroll area (the frame's standing
+        // pattern: a commit's index addresses the pre-move
+        // order, and a move permutes the very arrays the rows
+        // render from).
         let mut save_idx: Option<usize> = None;
-        // S5 (drill-align §5): the page whose script edit Esc
-        // cancelled this frame, if any — handled after the
-        // scroll area, next to the focus-loss save it pre-empts.
+        // S5: the page whose script edit Esc cancelled this
+        // frame, if any — handled after the scroll area, next
+        // to the focus-loss save it pre-empts.
         let mut cancel_idx: Option<usize> = None;
-        // A row's 前移/后移 click is collected here and applied
-        // after the list renders (the retired in-frame notes
-        // list's note_move pattern): (from, insertion seam) in
-        // the pre-move sequence — the move buttons pass the
-        // adjacent seam, exactly as the old list did.
+        // A note box double-clicked this frame: its editor
+        // opens after the scroll area (opening seeds the
+        // buffer, which the render above must not see move).
+        let mut open_idx: Option<usize> = None;
+        // A dual-track toggle click: (page identity, mine).
+        let mut track_flip: Option<((String, usize), bool)> = None;
+        // A reorder collected this frame — a 前移/后移 click
+        // or a drag drop: (from, insertion seam) in the
+        // pre-move sequence. Both channels share this one
+        // application path below.
         let mut page_move: Option<(usize, usize)> = None;
+        // Drag surfaces collected during the row render: the
+        // slides (press surface) and the full rows (seam
+        // geometry), in display order.
+        let mut img_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt(("showroom-present", item["id"].as_str()))
             .show(ui, |ui| {
@@ -1342,8 +1424,33 @@ impl App {
                         st.pages[idx].slot,
                     );
                     let title = st.titles.get(idx).cloned().unwrap_or_default();
-                    let editable = st.scripts.contains_key(&vid);
-                    ui.horizontal_top(|ui| {
+                    let covered = st.scripts.contains_key(&vid);
+                    // Dual-track state for this page identity,
+                    // loaded lazily on first render (org mode
+                    // only — outside it the box is the one
+                    // official note, edited as before). An
+                    // existing personal note makes its track
+                    // the default (the #406 derivation).
+                    let (track_mine, track_my) = if org_on {
+                        let t = st
+                            .note_tracks
+                            .entry((vid.clone(), slot))
+                            .or_insert_with(|| {
+                                let my = load_my_note(&vid, slot);
+                                PresentNoteTrack {
+                                    mine: my.is_some(),
+                                    my_note: my,
+                                }
+                            });
+                        (t.mine, t.my_note.clone())
+                    } else {
+                        (false, None)
+                    };
+                    let mine_track = org_on && track_mine;
+                    let shown = present_row_shown(st, idx, org_on);
+                    let row_editable = if org_on { mine_track } else { covered };
+                    let is_editing = st.editing == Some(idx);
+                    let row = ui.horizontal_top(|ui| {
                         let avail = ui.available_width();
                         let gap = 14.0;
                         let slide_w = if st.script_on {
@@ -1358,7 +1465,7 @@ impl App {
                             avail
                         };
                         let img_h = slide_w * 9.0 / 16.0;
-                        ui.allocate_ui(
+                        let col = ui.allocate_ui(
                             egui::vec2(slide_w, slide_w * 9.0 / 16.0 + 30.0),
                             |ui| {
                                 ui.vertical(|ui| {
@@ -1394,18 +1501,26 @@ impl App {
                                                 // rightmost and the
                                                 // reading order is
                                                 // 第 N 页 · 前移 · 后移.
+                                                // A click collected
+                                                // while a row drag
+                                                // is live belongs to
+                                                // the drag, never to
+                                                // a button (the #216
+                                                // rail's guard).
                                                 if ui
                                                     .add_enabled(
                                                         idx + 1 < total,
                                                         egui::Button::new("后移"),
                                                     )
                                                     .clicked()
+                                                    && st.page_drag.is_none()
                                                 {
                                                     page_move = Some((idx, idx + 2));
                                                 }
                                                 if ui
                                                     .add_enabled(idx > 0, egui::Button::new("前移"))
                                                     .clicked()
+                                                    && st.page_drag.is_none()
                                                 {
                                                     page_move = Some((idx, idx - 1));
                                                 }
@@ -1423,12 +1538,30 @@ impl App {
                                 });
                             },
                         );
+                        // The drag's press surface: the slide
+                        // image at the column's top (the
+                        // caption row below it carries the
+                        // buttons and is never a drag surface).
+                        img_rects.push((
+                            idx,
+                            egui::Rect::from_min_size(
+                                col.response.rect.min,
+                                egui::vec2(slide_w, img_h),
+                            ),
+                        ));
                         if st.script_on {
                             let note_w = (avail - gap - slide_w).max(160.0);
+                            let mut box_rect: Option<egui::Rect> = None;
+                            // The in-box track toggle's union
+                            // rect (org mode), captured while
+                            // the frame renders so the hit layer
+                            // below can carve it out (the #406
+                            // placement discipline).
+                            let mut toggle_rect: Option<egui::Rect> = None;
                             ui.allocate_ui(egui::vec2(note_w, img_h), |ui| {
-                                egui::Frame::NONE
+                                let frame = egui::Frame::NONE
                                     .fill(palette_color(HOVER_BG))
-                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .corner_radius(egui::CornerRadius::same(12))
                                     .inner_margin(egui::Margin {
                                         left: 14,
                                         right: 14,
@@ -1448,7 +1581,56 @@ impl App {
                                         ui.set_min_height(
                                             (img_h - 24.0).max(0.0),
                                         );
-                                        if editable {
+                                        if org_on {
+                                            // Dual-track toggle at
+                                            // the right end of the
+                                            // box's own top row
+                                            // (the #406 placement,
+                                            // merged 2026-11-30);
+                                            // disabled while this
+                                            // row's editor is open,
+                                            // as in #406.
+                                            ui.horizontal(|ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add_enabled_ui(!is_editing, |ui| {
+                                                            let mine_resp = ui
+                                                                .selectable_label(
+                                                                    track_mine,
+                                                                    tr("我的备注"),
+                                                                );
+                                                            if mine_resp.clicked() {
+                                                                track_flip = Some((
+                                                                    (vid.clone(), slot),
+                                                                    true,
+                                                                ));
+                                                            }
+                                                            let official_resp = ui
+                                                                .selectable_label(
+                                                                    !track_mine,
+                                                                    tr("官方备注"),
+                                                                );
+                                                            if official_resp.clicked() {
+                                                                track_flip = Some((
+                                                                    (vid.clone(), slot),
+                                                                    false,
+                                                                ));
+                                                            }
+                                                            toggle_rect = Some(
+                                                                mine_resp
+                                                                    .rect
+                                                                    .union(official_resp.rect),
+                                                            );
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(6.0);
+                                        }
+                                        if is_editing {
                                             let resp = ui.add(
                                                 egui::TextEdit::multiline(
                                                     &mut st.edits[idx],
@@ -1458,21 +1640,30 @@ impl App {
                                                 .frame(egui::Frame::NONE)
                                                 .hint_text("暂无讲稿"),
                                             );
-                                            // S5: Esc while this editor
-                                            // holds focus cancels the
-                                            // edit — the site-wide
-                                            // edit-surface rule (#406's
-                                            // note edit, the unit
-                                            // detail's meta edits). The
+                                            if st.edit_focus {
+                                                resp.request_focus();
+                                                st.edit_focus = false;
+                                            }
+                                            // S5: Esc while this
+                                            // editor holds focus
+                                            // cancels the edit —
+                                            // the site-wide
+                                            // edit-surface rule
+                                            // (#406's note edit,
+                                            // the unit detail's
+                                            // meta edits). The
                                             // global back key is
-                                            // focus-gated and never sees
-                                            // this Esc, so the frame
-                                            // takes it itself: surrender
-                                            // focus and let the cancel
-                                            // handling below restore
-                                            // the buffer; the focus-loss
-                                            // save the surrender sets up
-                                            // is suppressed there.
+                                            // focus-gated and
+                                            // never sees this Esc,
+                                            // so the frame takes
+                                            // it itself: surrender
+                                            // focus and let the
+                                            // cancel handling
+                                            // below restore the
+                                            // buffer; the
+                                            // focus-loss save the
+                                            // surrender sets up is
+                                            // suppressed there.
                                             if resp.has_focus()
                                                 && ui.input(|i| {
                                                     i.key_pressed(egui::Key::Escape)
@@ -1484,45 +1675,341 @@ impl App {
                                             if resp.lost_focus() {
                                                 save_idx = Some(idx);
                                             }
-                                        } else if st.pages[idx].note.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new("暂无讲稿")
-                                                    .color(palette_color(TEXT_WEAK)),
-                                            );
                                         } else {
-                                            ui.label(&st.pages[idx].note);
+                                            // Display state (the
+                                            // standard box's form):
+                                            // the note as weak
+                                            // text; the editor
+                                            // exists only while
+                                            // the row is being
+                                            // edited.
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(if shown.is_empty() {
+                                                        "这一页暂无备注。"
+                                                    } else {
+                                                        &shown
+                                                    })
+                                                    .size(13.5)
+                                                    .color(palette_color(TEXT_WEAK)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        if mine_track && track_my.is_none() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
+                                                )
+                                                .size(11.5)
+                                                .color(palette_color(TEXT_FAINT)),
+                                            );
                                         }
                                     });
+                                box_rect = Some(frame.response.rect);
                             });
+                            if !is_editing {
+                                // Whole-box hit layer (the
+                                // #406 discipline, merged
+                                // 2026-11-30): laid over the
+                                // frame's rect, so the padding
+                                // ring and blank space are live
+                                // too — a double-click anywhere
+                                // in the box opens the editor,
+                                // a single click deliberately
+                                // does nothing. The in-box
+                                // toggle's rect is carved out
+                                // as up to four strips, exactly
+                                // #406's construction, so the
+                                // toggle stays clickable and a
+                                // double-click on it never
+                                // opens the editor. Click/hover
+                                // senses only — drags fall
+                                // through to the page
+                                // ScrollArea.
+                                if let Some(full_rect) = box_rect {
+                                    let mut hit_rects: Vec<egui::Rect> = Vec::new();
+                                    match toggle_rect {
+                                        Some(t) => {
+                                            let strips = [
+                                                egui::Rect::from_min_max(
+                                                    full_rect.min,
+                                                    egui::pos2(full_rect.max.x, t.min.y),
+                                                ),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(full_rect.min.x, t.min.y),
+                                                    egui::pos2(t.min.x, t.max.y),
+                                                ),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(t.max.x, t.min.y),
+                                                    egui::pos2(full_rect.max.x, t.max.y),
+                                                ),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(full_rect.min.x, t.max.y),
+                                                    full_rect.max,
+                                                ),
+                                            ];
+                                            for r in strips {
+                                                if r.width() > 0.0 && r.height() > 0.0 {
+                                                    hit_rects.push(r);
+                                                }
+                                            }
+                                        }
+                                        None => hit_rects.push(full_rect),
+                                    }
+                                    for (part, hit_rect) in hit_rects.iter().enumerate() {
+                                        let box_resp = ui.interact(
+                                            *hit_rect,
+                                            ui.scope_id().with((
+                                                "note_box_212",
+                                                vid.as_str(),
+                                                slot,
+                                                part,
+                                            )),
+                                            if row_editable {
+                                                egui::Sense::click()
+                                            } else {
+                                                egui::Sense::hover()
+                                            },
+                                        );
+                                        if row_editable {
+                                            if box_resp.double_clicked() {
+                                                open_idx = Some(idx);
+                                            }
+                                            let _ = box_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("双击编辑备注");
+                                        } else if org_on {
+                                            let _ = box_resp.on_hover_text(
+                                                "官方备注只读；要记录个人备注，请切换到「我的备注」。",
+                                            );
+                                        } else {
+                                            let _ = box_resp.on_hover_text(
+                                                "此版本讲稿数据不完整，备注只读。",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     });
+                    row_rects.push((idx, row.response.rect));
                     ui.add_space(16.0);
+                }
+                // Row drag resolution (user ruling 2026-11-30):
+                // the #211 wall's long-press discipline in one
+                // column — the raw-pointer pattern the #216
+                // rail uses, run against the slide rects
+                // collected above. While a drag is armed, the
+                // insertion seam paints across the indicated
+                // row boundary and the dragged slide floats as
+                // the ghost; the release collects the drop as
+                // a page_move, so the drag and the buttons
+                // share the one application path below. The
+                // seam is the first row whose vertical center
+                // the pointer has not passed — the wall's
+                // insertion seam in its vertical-list form.
+                let seam_of = |pos: egui::Pos2| -> usize {
+                    for (i, r) in &row_rects {
+                        if pos.y < r.center().y {
+                            return *i;
+                        }
+                    }
+                    row_rects.len()
+                };
+                let pointer = ui.input(|i| i.pointer.interact_pos());
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                let primary_released = ui.input(|i| i.pointer.primary_released());
+                let now = ui.input(|i| i.time);
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    st.page_press = None;
+                    st.page_drag = None;
+                }
+                if let Some(pos) = pointer {
+                    if primary_down && st.page_drag.is_none() {
+                        if st.page_press.is_none()
+                            && ui.input(|i| i.pointer.primary_pressed())
+                        {
+                            if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                                if let Some((idx, _)) =
+                                    img_rects.iter().find(|(_, r)| r.contains(origin))
+                                {
+                                    st.page_press = Some(PagePress {
+                                        slot: *idx,
+                                        gate: LongPressGate::start(now, origin),
+                                    });
+                                }
+                            }
+                        }
+                        let mut cancel = false;
+                        let mut arm = None;
+                        if let Some(press) = &mut st.page_press {
+                            match press.gate.update(ui.ctx()) {
+                                LongPressStep::Keep => {}
+                                LongPressStep::Cancel => cancel = true,
+                                LongPressStep::Arm => arm = Some(press.slot),
+                            }
+                        }
+                        if cancel {
+                            st.page_press = None;
+                        }
+                        if let Some(slot) = arm {
+                            // An open note editor commits
+                            // before the order moves under it
+                            // (its row index is positional) —
+                            // the #216 rail's rule, collected
+                            // here and applied below.
+                            if save_idx.is_none() {
+                                save_idx = st.editing;
+                            }
+                            st.page_drag = Some(slot);
+                        }
+                    }
+                    if let Some(from) = st.page_drag {
+                        let target = seam_of(pos);
+                        let painter = ui.painter();
+                        if let Some((_, r)) = row_rects.get(target) {
+                            painter.hline(
+                                r.x_range(),
+                                r.top() - 4.0,
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        } else if let Some((_, r)) = row_rects.last() {
+                            painter.hline(
+                                r.x_range(),
+                                r.bottom() + 4.0,
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        }
+                        if let Some(page) = st.pages.get(from) {
+                            let (gvid, gslot) = (page.version_id.clone(), page.slot);
+                            let gw = img_rects
+                                .iter()
+                                .find(|(i, _)| *i == from)
+                                .map(|(_, r)| r.width())
+                                .unwrap_or(200.0);
+                            let ghost = egui::Rect::from_min_size(
+                                pos - egui::vec2(gw / 2.0, 10.0),
+                                egui::vec2(gw, gw * 9.0 / 16.0),
+                            );
+                            if let Some(tex) = self.thumb(&gvid, gslot) {
+                                painter.image(
+                                    tex.id(),
+                                    ghost,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                                );
+                            } else {
+                                painter
+                                    .rect_filled(ghost, 0.0, palette_color(HOVER_BG));
+                            }
+                            painter.rect_stroke(
+                                ghost,
+                                0.0,
+                                egui::Stroke::new(1.5, ACCENT),
+                                egui::StrokeKind::Middle,
+                            );
+                        }
+                    }
+                    if primary_released {
+                        if let Some(from) = st.page_drag.take() {
+                            let target = seam_of(pos);
+                            if page_move.is_none() {
+                                page_move = Some((from, target));
+                            }
+                        }
+                        st.page_press = None;
+                    }
+                } else if !primary_down {
+                    st.page_press = None;
+                    st.page_drag = None;
                 }
             });
         // S5: an Esc-cancelled edit restores its buffer from
-        // the page's saved script and never reaches the save
-        // path — Esc means the edit did not happen.
+        // the row's shown text and never reaches the save
+        // path — Esc means the edit did not happen. The
+        // editor closes with it, and a recorded save failure
+        // for the row is moot once its buffer is restored.
         if let Some(idx) = cancel_idx {
             if save_idx == Some(idx) {
                 save_idx = None;
             }
-            if let (Some(edit), Some(page)) =
-                (st.edits.get_mut(idx), st.pages.get(idx))
-            {
-                *edit = page.note.clone();
+            if idx < st.edits.len() {
+                st.edits[idx] = present_row_shown(st, idx, org_on);
+            }
+            if st.editing == Some(idx) {
+                st.editing = None;
+            }
+            if st.edit_failed == Some(idx) {
+                st.edit_failed = None;
             }
         }
         if let Some(idx) = save_idx {
-            self.save_present_script(st, idx);
+            self.commit_present_row(st, idx);
         }
-        // Apply a collected reorder click AFTER any note save
-        // (the save's index addresses the pre-move order). The
-        // three parallel arrays permute together, so each page
-        // keeps its title and its edit buffer; the new order
-        // itself folds into the deck frame's working order when
-        // this page closes (see sync_present_notes) — never an
-        // immediate write to the pinned order.
+        // A dual-track toggle flip lands in the identity-keyed
+        // track map; the row's shown text re-derives from it
+        // next frame.
+        if let Some(((fvid, fslot), mine)) = track_flip {
+            let entry = st
+                .note_tracks
+                .entry((fvid.clone(), fslot))
+                .or_insert_with(|| {
+                    let my = load_my_note(&fvid, fslot);
+                    PresentNoteTrack {
+                        mine: my.is_some(),
+                        my_note: my,
+                    }
+                });
+            entry.mine = mine;
+        }
+        // Opening a row's editor: another row's open editor
+        // commits first (the #216 page-switch rule), then the
+        // buffer seeds from the row's shown text — unless the
+        // row carries a failed commit's buffer on the same
+        // track, which re-entering must show, not overwrite
+        // (the failure-retention discipline; edit_failed only
+        // ever records official-track failures, and the mine
+        // track never re-seeds from it).
+        if let Some(idx) = open_idx {
+            if let Some(cur) = st.editing {
+                if cur != idx {
+                    self.commit_present_row(st, cur);
+                }
+            }
+            if st.editing != Some(idx) && idx < st.pages.len() {
+                let mine_now = org_on
+                    && st
+                        .note_tracks
+                        .get(&(
+                            st.pages[idx].version_id.clone(),
+                            st.pages[idx].slot,
+                        ))
+                        .is_some_and(|t| t.mine);
+                let keep_failed = st.edit_failed == Some(idx) && !mine_now;
+                if !keep_failed && idx < st.edits.len() {
+                    st.edits[idx] = present_row_shown(st, idx, org_on);
+                }
+                st.edit_failed = None;
+                st.editing = Some(idx);
+                st.edit_focus = true;
+            }
+        }
+        // Apply a collected reorder AFTER any note commit
+        // (the commit's index addresses the pre-move order).
+        // An editor still open over the move closes first —
+        // its row index is positional; its buffer permutes
+        // with its page below, and a failed commit's buffer
+        // survives the close through edit_failed (above).
         if let Some((from, seam)) = page_move {
+            if let Some(cur) = st.editing {
+                self.commit_present_row(st, cur);
+                st.editing = None;
+            }
             fn move_one<T>(v: &mut Vec<T>, from: usize, seam: usize) {
                 if from >= v.len() {
                     return;
@@ -1794,4 +2281,27 @@ impl App {
         Some(Overlay::Present(p))
     }
 
+}
+
+/// The text one 讲稿视图 row's note box displays (the #406
+/// dual-track derivation, merged into #212 by the notes
+/// convergence, user ruling 2026-11-30): in org mode on the
+/// mine track, the personal note — or the official script
+/// as its not-yet-saved base; everywhere else the official
+/// script itself.
+fn present_row_shown(st: &SrPresentState, idx: usize, org_on: bool) -> String {
+    let Some(page) = st.pages.get(idx) else {
+        return String::new();
+    };
+    if org_on {
+        if let Some(t) = st
+            .note_tracks
+            .get(&(page.version_id.clone(), page.slot))
+        {
+            if t.mine {
+                return t.my_note.clone().unwrap_or_else(|| page.note.clone());
+            }
+        }
+    }
+    page.note.clone()
 }

@@ -120,6 +120,19 @@ pub(super) enum SrFrame {
 /// 随模式摘除，用户 2026-11-30 令补回）：调序在本帧内交换相邻
 /// 行，弹栈时经同一回写落为详情帧的工作序（DeckState.reorder，
 /// 与墙面拖拽同一机制），不即时改钉版页序。
+/// One page's dual-track note state in the 讲稿视图 (org
+/// mode, user ruling 2026-11-30 — the #406 discipline merged
+/// into #212): which track the page's note box shows, and the
+/// personal note loaded for it from the local client-settings
+/// KV (None = none stored on this machine; the mine track
+/// then displays the official script as its base). Keyed in
+/// SrPresentState by page identity (version id + slot), so a
+/// row reorder never scrambles tracks.
+pub(super) struct PresentNoteTrack {
+    pub(super) mine: bool,
+    pub(super) my_note: Option<String>,
+}
+
 pub(super) struct SrPresentState {
     pub(super) item: Value,
     pub(super) pages: Vec<ShowroomPage>,
@@ -137,8 +150,44 @@ pub(super) struct SrPresentState {
     /// Per-page edit buffers, seeded from the pages' scripts;
     /// a buffer commits on focus loss （就地保存， prototype
     /// presentCommit) through the same scripts path the unit
-    /// detail uses — saving never bumps a version.
+    /// detail uses — saving never bumps a version. Since the
+    /// notes convergence (user ruling 2026-11-30) a buffer is
+    /// live only while its row's editor is open (`editing`);
+    /// opening an editor seeds the buffer from the row's shown
+    /// text (its track's), exactly the #406 note box's
+    /// discipline.
     pub(super) edits: Vec<String>,
+    /// The row whose note editor is open, if any (the #406 /
+    /// #216 two-state discipline merged into #212, user
+    /// ruling 2026-11-30): every other row renders its note
+    /// as display text, and a double-click on its box opens
+    /// the editor. Opening one row's editor first commits
+    /// the row being edited, the #216 page-switch rule.
+    pub(super) editing: Option<usize>,
+    /// One-shot focus request for the freshly opened editor
+    /// (the #406 note_edit_focus pattern).
+    pub(super) edit_focus: bool,
+    /// The row whose last official-track commit did not file
+    /// (a failed save): its buffer in `edits` is unsaved text
+    /// that re-opening the editor must keep, not re-seed —
+    /// the failure-retention discipline, recorded explicitly
+    /// so a track flip can never re-file one track's text
+    /// into the other.
+    pub(super) edit_failed: Option<usize>,
+    /// Dual-track note state per page identity (org mode):
+    /// lazily loaded from the local KV on first render of a
+    /// row, keyed by (version id, slot) — never by row
+    /// position, so reorders cannot misfile a personal note.
+    pub(super) note_tracks:
+        std::collections::HashMap<(String, usize), PresentNoteTrack>,
+    /// Row drag reorder (user ruling 2026-11-30: the #211
+    /// wall's long-press drag, merged into #212 alongside
+    /// the 前移/后移 buttons): the candidate press on a row's
+    /// slide (slot + the shared gate) and the row being
+    /// dragged once the gate arms — SrNormalState's rail
+    /// drag fields, same discipline.
+    pub(super) page_press: Option<PagePress>,
+    pub(super) page_drag: Option<usize>,
     /// 讲稿栏开关 (prototype 讲稿：开/关）: off hides the note
     /// column and the slides take the full row width.
     pub(super) script_on: bool,

@@ -563,11 +563,11 @@ fn set_version_scripts(detail: &mut Value, vid: &str, scripts: &[Value]) {
 /// (#406 dual-track, user ruling 2026-11-30): personal
 /// notes live ONLY in the local client-settings KV — never
 /// on the server — keyed by (version, slot).
-fn my_note_key(version_id: &str, slot: usize) -> String {
+pub(super) fn my_note_key(version_id: &str, slot: usize) -> String {
     format!("my_note:{version_id}:{slot}")
 }
 
-fn load_my_note(version_id: &str, slot: usize) -> Option<String> {
+pub(super) fn load_my_note(version_id: &str, slot: usize) -> Option<String> {
     client_settings()
         .get(&my_note_key(version_id, slot))
         .and_then(Value::as_str)
@@ -578,7 +578,7 @@ fn load_my_note(version_id: &str, slot: usize) -> Option<String> {
 /// Store a personal note; an empty text removes the key
 /// (the save_client_settings patch semantics: null deletes),
 /// which is the ruling's "saving empty deletes the note".
-fn store_my_note(version_id: &str, slot: usize, text: &str) {
+pub(super) fn store_my_note(version_id: &str, slot: usize, text: &str) {
     let mut patch = serde_json::Map::new();
     patch.insert(
         my_note_key(version_id, slot),
@@ -871,6 +871,11 @@ impl App {
             self.discard_embedded_normal();
         }
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            // The commit above filed (or deliberately kept)
+            // the buffers; an editor left marked open would
+            // point at a stale slot in the next view.
+            st.notes_editing = None;
+            st.notes_edit_base = None;
             st.deck_view = view;
             if view == UnitDeckView::Notes {
                 seed_unit_notes(st);
@@ -889,6 +894,8 @@ impl App {
         }
         self.commit_top_unit_notes();
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            st.notes_editing = None;
+            st.notes_edit_base = None;
             st.deck_view = UnitDeckView::Detail;
         }
         true
@@ -1053,15 +1060,22 @@ impl App {
 
     /// 备注视图 (#212) of the bar version, natively in the
     /// detail body: one row per page — the page's real
-    /// thumbnail, its title, and its script in a multiline
-    /// editor. The buffers are the UnitState scripts pair
-    /// the detail reserved for this (seeded from the
-    /// version's full scripts array); a focus loss folds
-    /// the buffers back through the same full-array PUT
-    /// #406 and #212 use (save_light_note /
+    /// thumbnail, its title, and its script. The buffers are
+    /// the UnitState scripts pair the detail reserved for
+    /// this (seeded from the version's full scripts array);
+    /// a focus loss folds the buffers back through the same
+    /// full-array PUT #406 and #212 use (save_light_note /
     /// save_present_script), so editing here is the
     /// standing in-place save — never a version bump,
-    /// never a partial array.
+    /// never a partial array. The edit discipline is the
+    /// #212 standard's (notes convergence, user ruling
+    /// 2026-11-30): a row renders its buffer as display
+    /// text until a double-click on it opens its editor;
+    /// Esc cancels back to the buffer as it was when the
+    /// editor opened; focus loss commits. The layout stays
+    /// this page's own (the 320 thumbnail, the strong title
+    /// line) — the convergence aligns the discipline, not
+    /// the shape.
     fn unit_notes_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         let Some((uv, _)) = resolve_unit_bar_version(st) else {
             ui.add_space(20.0);
@@ -1081,7 +1095,15 @@ impl App {
             ui.label(egui::RichText::new("该版本暂无页面").color(palette_color(TEXT_WEAK)));
             return;
         }
+        // An editor marker past the page list (the version
+        // changed under it) is void.
+        if st.notes_editing.is_some_and(|slot| slot >= page_count) {
+            st.notes_editing = None;
+            st.notes_edit_base = None;
+        }
         let mut commit = false;
+        let mut cancel_slot: Option<usize> = None;
+        let mut open_slot: Option<usize> = None;
         for slot in 0..page_count {
             ui.horizontal_top(|ui| {
                 self.thumb_ui(ui, &version_id, slot, 320.0);
@@ -1098,18 +1120,107 @@ impl App {
                     );
                     ui.add_space(6.0);
                     if slot < st.scripts_edit.len() {
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut st.scripts_edit[slot])
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(4),
-                        );
-                        if resp.lost_focus() {
-                            commit = true;
+                        if st.notes_editing == Some(slot) {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut st.scripts_edit[slot])
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(4),
+                            );
+                            if st.notes_edit_focus {
+                                resp.request_focus();
+                                st.notes_edit_focus = false;
+                            }
+                            // Esc cancels (the standard's
+                            // rule): the slot's buffer goes
+                            // back to what it was when the
+                            // editor opened, and the focus
+                            // surrender it causes must not
+                            // turn into a commit — checked
+                            // inline here and again below.
+                            if resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                cancel_slot = Some(slot);
+                                resp.surrender_focus();
+                            }
+                            if resp.lost_focus() && cancel_slot != Some(slot) {
+                                commit = true;
+                            }
+                        } else {
+                            // Display state: the buffer as
+                            // weak text in an area the
+                            // editor's own height (the rows
+                            // do not jump when an editor
+                            // opens), live to a double-click
+                            // — the standard's entry
+                            // gesture, in this page's own
+                            // frameless form.
+                            let text = st.scripts_edit[slot].clone();
+                            let area = ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 76.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(if text.is_empty() {
+                                                "这一页暂无备注。"
+                                            } else {
+                                                &text
+                                            })
+                                            .size(13.5)
+                                            .color(palette_color(TEXT_WEAK)),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                            let box_resp = ui.interact(
+                                area.response.rect,
+                                ui.scope_id().with(("note_box_101", slot)),
+                                egui::Sense::click(),
+                            );
+                            if box_resp.double_clicked() {
+                                open_slot = Some(slot);
+                            }
+                            let _ = box_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("双击编辑备注");
                         }
                     }
                 });
             });
             ui.add_space(12.0);
+        }
+        if let Some(slot) = cancel_slot {
+            // Esc: restore the slot's buffer to its
+            // open-time value. The buffers are this view's
+            // source of truth, so the restore is what makes
+            // the cancel real; the commit the surrender
+            // would have caused is suppressed at the editor.
+            if let Some(base) = st.notes_edit_base.clone() {
+                if let Some(buf) = st.scripts_edit.get_mut(slot) {
+                    *buf = base;
+                }
+            }
+            st.notes_editing = None;
+            st.notes_edit_base = None;
+        } else if let Some(slot) = open_slot {
+            // Opening another slot's editor commits the one
+            // being edited first (the #216 page-switch
+            // rule); the fold below performs it. The new
+            // editor's base is the buffer as it stands —
+            // which may be an earlier failed commit's
+            // unsaved text, and a later Esc returns to
+            // exactly that, never further back.
+            if st.notes_editing.is_some() && st.notes_editing != Some(slot) {
+                commit = true;
+            }
+            st.notes_editing = Some(slot);
+            st.notes_edit_base = st.scripts_edit.get(slot).cloned();
+            st.notes_edit_focus = true;
+        } else if commit {
+            st.notes_editing = None;
+            st.notes_edit_base = None;
         }
         if commit {
             self.commit_unit_notes(st);
@@ -6228,6 +6339,22 @@ pub(super) struct UnitState {
     pub(super) deck_view: UnitDeckView,
     pub(super) scripts_for: Option<String>, // version id whose 讲稿 is being edited
     pub(super) scripts_edit: Vec<String>,
+    /// The notes view's open editor (notes convergence,
+    /// user ruling 2026-11-30 — the #212 standard's
+    /// two-state discipline): the slot whose note is being
+    /// edited in place; every other slot renders its buffer
+    /// as display text, and a double-click on it opens the
+    /// editor. None = all display.
+    pub(super) notes_editing: Option<usize>,
+    /// One-shot focus request for the freshly opened note
+    /// editor (the #406 note_edit_focus pattern).
+    pub(super) notes_edit_focus: bool,
+    /// The open editor's buffer as it was when the editor
+    /// opened: Esc restores the slot's buffer to exactly
+    /// this (which may itself be an earlier failed commit's
+    /// unsaved text — cancel discards only this session's
+    /// typing, never an older leavings).
+    pub(super) notes_edit_base: Option<String>,
     pub(super) translate_to: String,
     /// Set by the frame's own close actions （返回 / 删除内容块）;
     /// the dispatcher pops instead of putting the frame back.
@@ -6271,6 +6398,9 @@ impl UnitState {
             deck_view: UnitDeckView::Detail,
             scripts_for: None,
             scripts_edit: Vec::new(),
+            notes_editing: None,
+            notes_edit_focus: false,
+            notes_edit_base: None,
             translate_to: String::new(),
             closed: false,
         }
