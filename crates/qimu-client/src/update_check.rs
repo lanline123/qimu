@@ -123,3 +123,49 @@ pub(super) fn lan_update_check(server: &str) -> Result<Option<String>, String> {
     note += "（仅提示，不会自动下载安装）";
     Ok(Some(note))
 }
+
+impl App {
+    /// The primary update channel under the login-state split
+    /// (user ruling 2026-11-30): a named session checks its
+    /// organization server's /update/ mirror; every other
+    /// state (anonymous, unconnected) checks GitHub Releases.
+    /// A loopback server is never an update source, so a named
+    /// session against one lands on GitHub too.
+    pub(super) fn update_channel(&self) -> UpdateChannel {
+        if self.named_session_active() && !server_is_loopback(&self.server) {
+            UpdateChannel::LanMirror
+        } else {
+            UpdateChannel::Github
+        }
+    }
+
+    /// Update check (craft-update protocol layer; prompt only —
+    /// never downloads or installs). Runs on a worker thread
+    /// against the channel update_channel selects. A failed
+    /// LAN-mirror probe is reported as an error and never
+    /// falls back to GitHub (user ruling 2026-11-30: a named
+    /// session's updates come from its organization mirror
+    /// only — a silent detour to a public channel would defeat
+    /// the split). The result lands via upd_rx.
+    pub(super) fn check_update(&mut self, manual: bool) {
+        let channel = self.update_channel();
+        let server = self.server.clone();
+        let tx = self.upd_tx.clone();
+        std::thread::spawn(move || {
+            let (used, res) = match channel {
+                UpdateChannel::LanMirror => match lan_update_check(&server) {
+                    Err(lan_err) => (
+                        UpdateChannel::LanMirror,
+                        Err(format!("组织服务器镜像不可用（{lan_err}）")),
+                    ),
+                    ok => (UpdateChannel::LanMirror, ok),
+                },
+                UpdateChannel::Github => (UpdateChannel::Github, github_update_check()),
+            };
+            let _ = tx.send((manual, used, res));
+        });
+    }
+
+    // ---- connection management ----
+
+}

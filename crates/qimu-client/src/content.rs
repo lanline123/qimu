@@ -1,0 +1,3220 @@
+//! 页面墙域（#6）：内容墙状态、墙渲染与流式网格、条目打开与元数据编辑（详情面板在 content_detail.rs）。
+
+use super::*;
+
+
+/// Content page state. Only page-level fields live here: the
+/// folder filter (driven by the nav frame, covers every frame)
+/// and the import group (wall toolbar). The
+/// open block's detail and forms — formerly Option-assembled on
+/// this struct — live in the frames of `stack` now (drill-down
+/// discipline: a frame owns its identity and its drafts, created
+/// on push, destroyed on pop).
+pub(super) struct ContentState {
+    pub(super) folder_filter: Option<String>,
+    /// One-shot scroll intent for the content wall, registered
+    /// by exactly one action: a sidebar folder click made while
+    /// the wall itself is the visible frame (see ct_nav_body).
+    /// `Some(None)` = scroll to the top (the 全部 row);
+    /// `Some(Some(id))` = scroll to that folder's block. The
+    /// wall takes it in the same frame it was registered (the
+    /// sidebar renders before the body), so it can never
+    /// survive into a drill-down return, a page re-entry or
+    /// any other later render — those change the selection
+    /// only and never scroll (user ruling 2026-11-26,
+    /// direction B: scrolling is event-driven, never derived
+    /// from a selection difference).
+    pub(super) scroll_intent: Option<Option<String>>,
+    pub(super) import_group: String,
+    /// Content page mode: the local-cache management view
+    /// (prototype #6b) replaces the wall while this is set.
+    pub(super) cache_open: bool,
+    pub(super) stack: NavStack<ContentFrame>,
+}
+
+impl Default for ContentState {
+    fn default() -> Self {
+        Self {
+            folder_filter: None,
+            scroll_intent: None,
+            import_group: String::new(),
+            cache_open: false,
+            stack: NavStack::new(ContentFrame::Wall(WallState::default())),
+        }
+    }
+}
+
+/// Content frames: the maintenance wall (prototype wallView) and
+/// the block drill-down (prototype drillView).
+pub(super) enum ContentFrame {
+    Wall(WallState),
+    Unit(UnitState),
+}
+
+/// Which field of a folder-flow block header is being edited in
+/// place (content page folder flow, user ruling 2026-11-24).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FlowField {
+    Name,
+    Note,
+}
+
+/// One in-place edit on a folder-flow block header: double-click
+/// the folder name or its note to open it; Enter or focus loss
+/// commits, Esc cancels.
+#[derive(Clone)]
+pub(super) struct FlowEdit {
+    pub(super) folder_id: String,
+    pub(super) field: FlowField,
+    pub(super) text: String,
+}
+
+
+#[derive(Default)]
+pub(super) struct WallState {
+    pub(super) search_text: String,
+    pub(super) search_hits: Option<Value>,
+    /// Single-click selection on the wall (the accent ring). The
+    /// drill-down itself is the Unit frame, not this field. This
+    /// field is also the range-selection anchor: every card click
+    /// (plain or Ctrl/⌘) moves it to the clicked card, and a
+    /// Shift+click selects the display-order range between it
+    /// and the clicked card without moving it.
+    pub(super) selected: Option<String>,
+    /// Ctrl/⌘-click multi-selection (组合 / 剪贴板复制·剪切的前置):
+    /// unit ids, in click order. `selected` stays the anchor card.
+    /// A Shift+click replaces this set with the anchor-to-target
+    /// range; Ctrl+Shift+click appends the range to it. A plain
+    /// click (no Ctrl/⌘, no Shift) clears the set — it is a fresh
+    /// single selection — and a click on the wall's blank
+    /// background clears it together with the anchor (user
+    /// ruling 2026-11-26).
+    pub(super) multi: Vec<String>,
+    /// Folder-flow header edit currently open on a folder block
+    /// (name or note), if any.
+    pub(super) flow_edit: Option<FlowEdit>,
+    /// Focus request for the flow header editor's first frame.
+    pub(super) flow_edit_focus: bool,
+    /// Measured layout heights for the folder-flow
+    /// virtualization (see FlowMetrics).
+    pub(super) flow_metrics: FlowMetrics,
+    /// The pixels-per-point `flow_metrics` was measured at; a
+    /// zoom change rescales every font metric and invalidates
+    /// the measurements.
+    pub(super) flow_metrics_ppp: f32,
+    /// Card rects of the current frame's folder flow, in
+    /// display order: (unit id, home folder — None for the
+    /// folder-less tail group, rect). Rebuilt by every
+    /// content_wall render; the card drag's seam / merge
+    /// resolution reads them after the scroll area, the way the
+    /// folder tree reads its row rects. Only real-built cards
+    /// appear — a virtualized spacer row has no rect and cannot
+    /// be a drop target.
+    pub(super) card_rects: Vec<(String, Option<String>, egui::Rect)>,
+    /// Folder-block regions of the current frame's flow: (home
+    /// folder, region from the block's header top to its grid's
+    /// end). A drop inside a block but not on a card appends to
+    /// that block's folder.
+    pub(super) block_rects: Vec<(Option<String>, egui::Rect)>,
+    /// Empty-folder placeholder rects of the current frame: an
+    /// append drop onto an empty folder paints its feedback
+    /// frame on the placeholder itself.
+    pub(super) empty_rects: Vec<(Option<String>, egui::Rect)>,
+    /// Folder header-row rects of the current frame (name row +
+    /// rule, full flow width), real-built headers only — a
+    /// virtualized header spacer sits outside the visible band
+    /// and can never be pointed at. The blank-click hit test
+    /// reads them: a header row is content, never background.
+    pub(super) header_rects: Vec<egui::Rect>,
+    /// A primary press that landed on the wall's blank
+    /// background (inside the viewport but on no card, header
+    /// row or placeholder), remembered until the release: a
+    /// release near the press point, still on background, is a
+    /// blank click and clears the selection (user ruling
+    /// 2026-11-26). Any other release consumes it silently.
+    pub(super) blank_press: Option<egui::Pos2>,
+}
+
+/// Card count at which the content wall's folder flow switches
+/// to virtualized rendering (see `App::content_wall`).
+pub(super) const FLOW_VIRTUALIZE_MIN: usize = 200;
+
+
+/// Layout heights the folder-flow virtualization measured from
+/// real widgets. Fonts come from the system provider, so a
+/// header's height and a card's body height are runtime facts,
+/// not constants the code can hard-code. A metric is only
+/// trusted after a real widget produced it; until then the wall
+/// builds the real widget (the pre-virtualization path), which
+/// is also what keeps the first frames pixel-identical.
+#[derive(Default)]
+pub(super) struct FlowMetrics {
+    /// Total cursor advance of one folder header (name row +
+    /// gap + rule, including the layout's trailing item
+    /// spacing), by folder id.
+    pub(super) header_by_folder: std::collections::HashMap<String, f32>,
+    /// The same advance per depth bucket (0 / 1 / 2+), for
+    /// folders whose own header has not been measured yet.
+    pub(super) header_by_depth: [Option<f32>; 3],
+    /// Effective card height minus the cover height, per
+    /// [pick-insert mode][lead rendition has a latest version].
+    /// A card's height over its cover does not depend on the
+    /// card's width (the title truncates to one line and the
+    /// meta row is fixed-height), so this one number sizes a
+    /// card at any width: height = cover height + this (the
+    /// stored value already includes the 89pt body floor of
+    /// `card_h`, since it is measured off a real card).
+    pub(super) card_body: [[Option<f32>; 2]; 2],
+}
+
+impl FlowMetrics {
+    pub(super) fn header_adv_for(&self, folder_id: &str, depth: usize) -> Option<f32> {
+        self.header_by_folder
+            .get(folder_id)
+            .copied()
+            .or(self.header_by_depth[depth.min(2)])
+    }
+
+    pub(super) fn record_header(&mut self, folder_id: &str, depth: usize, adv: f32) {
+        self.header_by_folder.insert(folder_id.to_string(), adv);
+        self.header_by_depth[depth.min(2)] = Some(adv);
+    }
+
+    pub(super) fn card_h(&self, insert: bool, has_version: bool, cover_h: f32) -> Option<f32> {
+        self.card_body[insert as usize][has_version as usize].map(|body| cover_h + body)
+    }
+}
+
+/// Whether a wall item's lead rendition has a latest version —
+/// the card-variant key of the flow metrics. Must agree with
+/// the `latest` extraction in `App::flow_unit_card`.
+pub(super) fn flow_item_has_version(item: &Value) -> bool {
+    item.get("renditions")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .and_then(|r| r.get("latest"))
+        .is_some_and(|l| l.is_object())
+}
+
+/// Which header meta field the inline editor is standing in
+/// for (prototype data-dbl-edit on the detail header).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetaField {
+    Name,
+    Description,
+}
+
+/// One open content block: its detail payload plus every
+/// detail-period form (publish, per-page language bindings,
+/// scripts editor, AI translation target). Drafts die with the
+/// frame — what used to leak from one block into the next through
+/// ContentState now cannot.
+/// The version policy of the index entry this block detail was
+/// opened THROUGH (audit R1): the #101 header's third hint
+/// segment is entry data （锁定版本 / 跟随最新）, and the same
+/// block can sit in several indexes under different policies —
+/// so the policy travels with the entry path that opened the
+/// detail, never with the block itself. Set only by the index
+/// entry path (`start_pick_pages`); every other entry point
+/// leaves it None and the header renders the prototype's
+/// default form (a block's policy defaults to follow — the
+/// segment reads 跟随最新）.
+#[derive(Clone)]
+pub(super) enum EntryPolicyView {
+    FollowLatest,
+    Locked { semver: String },
+}
+
+/// The header view of one index entry's stored policy
+/// (`"follow_latest"` | `{"locked": {"version_id": …}}`). The
+/// locked display number prefers the entry's captured
+/// `locked_semver`; the resolved version (which for a locked
+/// entry IS the locked version) backs it up.
+pub(super) fn entry_policy_view(entry: &Value, resolved: &Value) -> EntryPolicyView {
+    if entry.get("policy").and_then(|p| p.get("locked")).is_some() {
+        let semver = entry
+            .get("locked_semver")
+            .and_then(|x| x.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| s(resolved, "semver"));
+        EntryPolicyView::Locked { semver }
+    } else {
+        EntryPolicyView::FollowLatest
+    }
+}
+impl App {
+    pub(super) fn open_unit_detail(&mut self, unit_id: &str) {
+        self.open_unit_detail_with_stack(unit_id, false);
+    }
+
+    /// Drill into an embedded child unit without clearing the parent
+    /// #101 frame so the bottom bar back button / Esc returns step by step.
+    pub(super) fn push_unit_detail(&mut self, unit_id: &str) {
+        self.open_unit_detail_with_stack(unit_id, true);
+    }
+
+    pub(super) fn open_unit_detail_with_stack(&mut self, unit_id: &str, push: bool) {
+        // Lazy import: an unsplit page is unusable — every entry
+        // that would open it (wall, home, search, history…) lands
+        // here, so the guard lives here: the click just boosts
+        // the page's split instead.
+        if let Some((pid, idx)) = self.lazy_unit_page.get(unit_id).cloned() {
+            self.lazy_boost(&pid, idx);
+            return;
+        }
+        // A staged import's one-page wrappers are about to be
+        // absorbed by grouping (audit N1): opening one now would
+        // leave the detail frame pointing at a permanently
+        // deleted id, and any edit made in it would be silently
+        // discarded. Refuse until the import settles.
+        if self.importing.is_some() && self.import_open_units.iter().any(|u| u == unit_id) {
+            self.say("该页正在导入成块，完成后再打开");
+            return;
+        }
+        if push
+            && matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id)
+        {
+            return;
+        }
+        // The wall ring follows the open block when entered from top level.
+        if !push {
+            if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
+                w.selected = Some(unit_id.to_string());
+            }
+        }
+        self.discard_embedded_normal();
+        match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
+            Ok(v) => {
+                let mut st = UnitState::new(unit_id, v.clone());
+                // default the publish target to the unit's first rendition
+                if let Some(first) = v
+                    .get("renditions")
+                    .and_then(|r| r.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|r| r.get("rendition"))
+                {
+                    st.publish_form = s(first, "form");
+                    st.publish_lang = s(first, "lang");
+                }
+                if let Some(u) = v.get("unit") {
+                    let rev = i(u, "current_revision");
+                    let ver = if rev > 0 {
+                        format!("r{rev}")
+                    } else {
+                        String::new()
+                    };
+                    self.note_recent("unit", unit_id, &s(u, "name"), &ver);
+                }
+                self.load_attachments(unit_id);
+                st.bindings = self
+                    .call_work("GET", &format!("/v1/units/{unit_id}/page-bindings"), None)
+                    .ok()
+                    .and_then(|b| b.get("bindings").and_then(|x| x.as_array()).cloned())
+                    .unwrap_or_default();
+                if !push {
+                    self.content.stack.pop_to(0);
+                }
+                self.content.stack.push(ContentFrame::Unit(st));
+            }
+            Err(e) => self.msg = format!("打开失败：{e}"),
+        }
+    }
+
+    pub(super) fn reload_unit_detail(&mut self, unit_id: &str) {
+        if self.rendering_unit.as_deref() == Some(unit_id) {
+            self.pending_unit_reload = Some(unit_id.to_string());
+            return;
+        }
+        let same_unit = matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id);
+        if !same_unit {
+            self.open_unit_detail(unit_id);
+            return;
+        }
+        let detail = match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
+            Ok(detail) => detail,
+            Err(error) => {
+                self.msg = format!("刷新失败：{error}");
+                return;
+            }
+        };
+        let bindings = match self.call_work(
+            "GET",
+            &format!("/v1/units/{unit_id}/page-bindings"),
+            None,
+        ) {
+            Ok(value) => value
+                .get("bindings")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default(),
+            Err(error) => {
+                self.msg = format!("刷新绑定失败：{error}");
+                return;
+            }
+        };
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            st.detail = detail.clone();
+            st.bindings = bindings.clone();
+            st.bind_pick = None;
+        }
+        for overlay in &mut self.overlays {
+            if let Overlay::Light(light) = overlay {
+                if light.unit_id == unit_id {
+                    light.bindings = bindings.clone();
+                    light.targets = binding_targets(&detail, &s(&light.version, "id"));
+                }
+            }
+        }
+    }
+
+    /// Close the block drill-down (the former detail = None):
+    /// pop the content stack back to the wall and clear the wall
+    /// selection, exactly what the old field pair did.
+    pub(super) fn close_unit_detail(&mut self) {
+        self.index_maintenance_return = None;
+        self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+        self.discard_embedded_normal();
+        self.content.stack.pop_to(0);
+        if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
+            w.selected = None;
+        }
+    }
+
+    pub(super) fn return_from_index_maintenance(&mut self) -> bool {
+        let Some(ret) = self.index_maintenance_return.take() else {
+            return false;
+        };
+        self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+        self.discard_embedded_normal();
+        self.content.stack.pop_to(0);
+        self.page = Page::Index;
+        self.open_index_detail_as(&ret.index_id, ret.branch);
+        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+            st.entry_sel.clear();
+            st.entry_anchor = Some(ret.entry_pos);
+        }
+        self.msg = "已返回索引编辑".into();
+        true
+    }
+
+    pub(super) fn load_attachments(&mut self, parent_id: &str) {
+        if let Ok(v) = self.call_work(
+            "GET",
+            &format!("/v1/attachments?parent_id={parent_id}"),
+            None,
+        ) {
+            let arr = v
+                .get("attachments")
+                .and_then(|a| a.as_array())
+                .cloned()
+                .unwrap_or_default();
+            self.att_cache.insert(parent_id.to_string(), arr);
+        }
+    }
+
+    /// Open the in-client PDF preview for an attachment: download it on a
+    /// worker thread, render page 0 with PdfCraft, keep the bytes for flips.
+    pub(super) fn pdf_open(&mut self, att: &Value) {
+        let att_id = s(att, "id");
+        let filename = s(att, "filename");
+        self.pdf_seq += 1;
+        let seq = self.pdf_seq;
+        self.pdf_view = Some(PdfView {
+            att_id: att_id.clone(),
+            filename,
+            bytes: None,
+            page: 0,
+            pages: 0,
+            tex: None,
+            note: "正在加载…".into(),
+            seq,
+        });
+        let (server, token, tx) = (self.server.clone(), self.token.clone(), self.pdf_tx.clone());
+        // Local-first P4: an attachment held by the local library
+        // is read from its CAS first (the T0 thumbnail pattern);
+        // anything else keeps the server download below, unchanged.
+        let local = self.local.clone();
+        std::thread::spawn(move || {
+            let out = match local
+                .as_deref()
+                .and_then(|store| store.attachment_bytes(&att_id))
+            {
+                Some(bytes) => {
+                    let bytes = std::sync::Arc::new(bytes);
+                    render_pdf_page(&bytes, 0).map(|img| (bytes, img))
+                }
+                None => raw_call(
+                    &server,
+                    token.as_deref(),
+                    "GET",
+                    &format!("/v1/attachments/{att_id}/download"),
+                    None,
+                    false,
+                )
+                .and_then(|v| {
+                    v.get("data_base64")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| "附件下载响应异常".to_string())
+                })
+                .and_then(|b| b64d(&b))
+                .map(std::sync::Arc::new)
+                .and_then(|bytes| render_pdf_page(&bytes, 0).map(|img| (bytes, img))),
+            };
+            match out {
+                Ok((bytes, img)) => {
+                    let _ = tx.send((att_id, seq, 0, Some(bytes), Ok(img)));
+                }
+                Err(e) => {
+                    let _ = tx.send((att_id, seq, 0, None, Err(e)));
+                }
+            }
+        });
+    }
+
+    /// Grid-end add card on the content page: blank block, or a block
+    /// whose first version is pasted in from PowerPoint.
+    pub(super) fn content_add_card(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
+            egui::StrokeKind::Middle,
+        );
+        let mut blank = resp.clicked();
+        let mut paste = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(64.0);
+                ui.label(
+                    egui::RichText::new("+")
+                        .size(34.0)
+                        .color(palette_color(TEXT_FAINT)),
+                );
+                ui.label(
+                    egui::RichText::new("新建内容块")
+                        .size(13.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let w = ui.available_width();
+                    ui.add_space((w - 196.0).max(0.0) / 2.0);
+                    if ui
+                        .add_sized(
+                            [92.0, 28.0],
+                            egui::Button::new(egui::RichText::new("新建空白块").size(11.5))
+                                .fill(palette_color(BTN_BG))
+                                .corner_radius(6),
+                        )
+                        .clicked()
+                    {
+                        blank = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [104.0, 28.0],
+                            egui::Button::new(egui::RichText::new("粘贴 PPT 页新建").size(11.5))
+                                .fill(palette_color(BTN_BG))
+                                .corner_radius(6),
+                        )
+                        .clicked()
+                    {
+                        paste = true;
+                    }
+                });
+            });
+        });
+        // Same re-assertion as the empty-folder placeholder:
+        // the scope above ends by assigning the parent cursor
+        // from the child's min_rect, which is shorter than this
+        // card — without this the flow would resume inside the
+        // card's frame. (This function currently has no call
+        // sites; the guard stays so the trap does not revive
+        // with it.)
+        ui.advance_cursor_after_rect(rect);
+        if paste {
+            self.create_unit_from_paste();
+        } else if blank {
+            self.create_blank_unit();
+        }
+    }
+
+    pub(super) fn create_blank_unit(&mut self) {
+        if !self.need_identity_local("新建内容块") {
+            return;
+        }
+        let r = self.call_work(
+            "POST",
+            "/v1/units",
+            Some(json!({
+                "name": "未命名内容块",
+                "group_id": self.content.import_group,
+                "folder_id": self.content.folder_filter,
+            })),
+        );
+        match r {
+            Ok(v) => {
+                let id = if !s(&v, "id").is_empty() {
+                    s(&v, "id")
+                } else {
+                    s(&v.get("unit").cloned().unwrap_or(json!({})), "id")
+                };
+                // Phase-1 (design §3.1 point 7): read-after-
+                // write — the detail open below navigates from
+                // the refreshed list, so consume at once.
+                self.changed_now(Change::Units);
+                if !id.is_empty() {
+                    self.open_unit_detail(&id);
+                }
+            }
+            Err(e) => self.msg = format!("新建失败：{e}"),
+        }
+    }
+
+    /// Paste path: capture the slides copied in PowerPoint through the
+    /// bridge, create a block and publish the fragment as its first
+    /// version. QIMU_PASTE_FRAGMENT points at a prepared fragment file
+    /// and stands in for the bridge capture in headless verification.
+    pub(super) fn create_unit_from_paste(&mut self) {
+        if !self.need_identity_local("粘贴新建") {
+            return;
+        }
+        let mut from_bridge = false;
+        let frag: Option<std::path::PathBuf> = std::env::var("QIMU_PASTE_FRAGMENT")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(
+                || match qimu_bridge::platform_bridge().capture_copied_slides() {
+                    Ok(p) => {
+                        from_bridge = p.is_some();
+                        p
+                    }
+                    Err(e) => {
+                        self.msg = format!("无法读取 PowerPoint 剪贴板：{e}");
+                        None
+                    }
+                },
+            );
+        let Some(path) = frag else {
+            self.msg = "先在 PowerPoint 里复制页面，再点「粘贴 PPT 页新建」".into();
+            return;
+        };
+        let read = std::fs::read(&path);
+        if from_bridge {
+            // Audit2 E-L2: bridge captures are one-shot temps (the
+            // QIMU_PASTE_FRAGMENT fixture file is the caller's own
+            // and is never deleted).
+            let _ = std::fs::remove_file(&path);
+        }
+        let Ok(bytes) = read else {
+            self.msg = "读取粘贴片段失败".into();
+            return;
+        };
+        if let Some(uid) = self.publish_bytes_as_unit(&bytes, "未命名内容块", "剪贴板粘贴新建")
+        {
+            // Undo (Ctrl+Z): the pasted block files into the
+            // trash (see UndoAction::CreatedUnits).
+            self.push_undo(
+                "粘贴新建内容块".to_string(),
+                UndoAction::CreatedUnits { ids: vec![uid.clone()] },
+            );
+            self.msg = "已粘贴新建内容块".into();
+            // Phase-1 (design §3.1 point 8): same read-after-
+            // write shape as point 7.
+            self.changed_now(Change::Units);
+            self.open_unit_detail(&uid);
+        }
+    }
+
+    /// Create a content block from raw PPTX bytes and publish them
+    /// as its first version. Shared by 粘贴新建 and every clipboard
+    /// paste path. Returns the new unit id; failures land in
+    /// `self.msg`.
+    pub(super) fn publish_bytes_as_unit(&mut self, bytes: &[u8], name: &str, note: &str) -> Option<String> {
+        let folder = self.content.folder_filter.clone();
+        self.publish_bytes_as_unit_to(bytes, name, note, folder)
+    }
+
+    /// publish_bytes_as_unit with an explicit home folder
+    /// (None = the library root): 解除组合 lands the split
+    /// single-page blocks in the original block's own folder,
+    /// not in whatever folder the wall happens to target.
+    pub(super) fn publish_bytes_as_unit_to(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        note: &str,
+        folder_id: Option<String>,
+    ) -> Option<String> {
+        let created = self.call_work(
+            "POST",
+            "/v1/units",
+            Some(json!({
+                "name": name,
+                "group_id": self.content.import_group,
+                "folder_id": folder_id,
+            })),
+        );
+        let uid = match created {
+            Ok(v) => {
+                if !s(&v, "id").is_empty() {
+                    s(&v, "id")
+                } else {
+                    s(&v.get("unit").cloned().unwrap_or(json!({})), "id")
+                }
+            }
+            Err(e) => {
+                self.msg = format!("新建失败：{e}");
+                return None;
+            }
+        };
+        if uid.is_empty() {
+            self.msg = "新建失败：服务器未返回内容块".into();
+            return None;
+        }
+        match self.call_work(
+            "POST",
+            &format!("/v1/units/{uid}/publish"),
+            Some(json!({
+                "data_base64": b64e(bytes),
+                "form": "标准",
+                "lang": "zh",
+                "bump": "minor",
+                "note": note,
+            })),
+        ) {
+            Ok(_) => Some(uid),
+            Err(e) => {
+                self.msg = format!("发布失败：{e}");
+                None
+            }
+        }
+    }
+
+    // ---------------- PPT clipboard (PPT 剪贴板) ----------------
+    //
+    // The clipboard holds ONE fragment .pptx on disk plus a JSON
+    // sidecar. PowerPoint interop goes through the bridge both ways:
+    // capture (already shipped) reads slides PowerPoint put on the
+    // system clipboard; publish (qimu-bridge) lets PowerPoint itself
+    // render the fragment onto the system clipboard, because its
+    // slide format is a private serialization. Copy/cut always fill
+    // the in-app clipboard; the PowerPoint leg is best-effort and
+    // the status message says honestly whether it happened.
+
+    pub(super) fn unit_name(&self, uid: &str) -> String {
+        for item in &self.units {
+            if let Some(unit) = item.get("unit") {
+                if s(unit, "id") == uid {
+                    return s(unit, "name");
+                }
+            }
+        }
+        uid.to_string()
+    }
+
+    pub(super) fn unit_latest_version(&self, uid: &str) -> Option<Value> {
+        for item in &self.units {
+            let Some(unit) = item.get("unit") else {
+                continue;
+            };
+            if s(unit, "id") != uid {
+                continue;
+            }
+            let rends = item.get("renditions")?.as_array()?;
+            let latest = rends.first()?.get("latest")?;
+            if !latest.is_object() || s(latest, "id").is_empty() {
+                return None;
+            }
+            return Some(latest.clone());
+        }
+        None
+    }
+
+    pub(super) fn unit_latest_version_id(&self, uid: &str) -> Option<String> {
+        self.unit_latest_version(uid).map(|v| s(&v, "id"))
+    }
+
+    /// Page count of a block's lead rendition's latest version,
+    /// from the wall list payload (the same `latest.page_count`
+    /// the wall cards print). None when the block or its version
+    /// is unknown.
+    pub(super) fn unit_latest_page_count(&self, uid: &str) -> Option<i64> {
+        for item in &self.units {
+            let Some(unit) = item.get("unit") else {
+                continue;
+            };
+            if s(unit, "id") != uid {
+                continue;
+            }
+            let rends = item.get("renditions")?.as_array()?;
+            let latest = rends.first()?.get("latest")?;
+            if !latest.is_object() {
+                return None;
+            }
+            return Some(i(latest, "page_count"));
+        }
+        None
+    }
+
+    pub(super) fn unit_lead_rendition(&self, uid: &str) -> Option<String> {
+        for item in &self.units {
+            let Some(unit) = item.get("unit") else {
+                continue;
+            };
+            if s(unit, "id") != uid {
+                continue;
+            }
+            let rends = item.get("renditions")?.as_array()?;
+            let id = s(rends.first()?.get("rendition")?, "id");
+            if id.is_empty() {
+                return None;
+            }
+            return Some(id);
+        }
+        None
+    }
+
+    pub(super) fn version_fragment_bytes(&mut self, vid: &str) -> Result<Vec<u8>, String> {
+        let resp = self
+            .call_work("GET", &format!("/v1/versions/{vid}/fragment"), None)
+            .map_err(|e| format!("{e}"))?;
+        let data = resp
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or("服务器未返回片段数据")?;
+        b64d(data).map_err(|_| "片段数据损坏".to_string())
+    }
+
+    pub(super) fn ct_nav_body(&mut self, ui: &mut egui::Ui) {
+        // 目录 header row with the new-folder button at its right
+        // end (user ruling 2026-11-24, correcting the same-day
+        // removal): the button moved here from the tree's 全部 row.
+        self.sr_folder_header(ui, "content");
+        let mut selected = self.content.folder_filter.clone();
+        self.folder_tree(ui, &mut selected, false, "content");
+        let changed = self.content.folder_filter != selected;
+        if changed && self.content.stack.depth() == 1 {
+            // The wall itself is the visible frame and the user
+            // just clicked a sidebar folder: the one action
+            // allowed to scroll the wall (user ruling
+            // 2026-11-26, direction B). Register the one-shot
+            // intent; content_wall takes it later in this same
+            // frame (the sidebar renders before the body).
+            self.content.scroll_intent = Some(selected.clone());
+        }
+        if changed && self.pick.is_none() && self.content.stack.depth() > 1 {
+            // A folder click inside a drill-down pops back to
+            // the wall and changes the selection, but registers
+            // no scroll intent — the wall keeps the position it
+            // had when the drill-down was opened.
+            self.close_unit_detail();
+        }
+        self.content.folder_filter = selected;
+    }
+
+    pub(super) fn ct_main_body(&mut self, ui: &mut egui::Ui) {
+        // Frame-state take-out: a frame's form state is rendered
+        // alongside &mut self, which borrowing the stack would
+        // forbid. A placeholder wall frame sits in the taken
+        // frame's place meanwhile — it is never rendered; the
+        // taken frame is what gets drawn.
+        let depth = self.content.stack.depth();
+        let mut frame = self
+            .content
+            .stack
+            .replace_top(ContentFrame::Wall(WallState::default()));
+        let closed = match &mut frame {
+            ContentFrame::Unit(st) => {
+                self.rendering_unit = Some(st.unit_id.clone());
+                if let Some(light_pos) = self
+                    .overlays
+                    .iter()
+                    .rposition(|o| matches!(o, Overlay::Light(_)))
+                {
+                    let modal_above = light_pos + 1 < self.overlays.len();
+                    let light_unit = st.unit_id.clone();
+                    // Keep the Unit frame back on the stack while light_ui
+                    // runs so light_ui and binding callbacks can inspect it.
+                    self.content.stack.replace_top(frame);
+                    if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                        let next = ui
+                            .add_enabled_ui(!modal_above, |ui| self.light_ui(ui, light))
+                            .inner;
+                        if let Some(back) = next {
+                            let at = light_pos.min(self.overlays.len());
+                            self.overlays.insert(at, back);
+                        }
+                    }
+                    self.rendering_unit = None;
+                    let _ = light_unit;
+                    if let Some(unit_id) = self.pending_unit_reload.take() {
+                        self.reload_unit_detail(&unit_id);
+                    }
+                    return;
+                }
+                // #101 mount (user ruling 2026-11-30): only the
+                // vertical page padding comes from the body
+                // frame, sides zeroed. The title box's horizontal
+                // 22px is its own style definition, applied by
+                // the title box itself (UNIT_HEADER_SIDE_INSET);
+                // the pick bar rides the page side inset — two
+                // 22px lines, numerically equal, independently
+                // sourced.
+                body_frame()
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 20,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        if self.pick.is_some() {
+                            page_side_frame().show(ui, |ui| self.pick_bar(ui));
+                        }
+                        self.unit_detail(ui, st);
+                    });
+                self.rendering_unit = None;
+                st.closed
+            }
+            ContentFrame::Wall(w) => {
+                self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+                if self.content.cache_open && self.pick.is_none() {
+                    // The cache view replaces the wall this
+                    // frame, so a scroll intent registered from
+                    // the sidebar has nowhere to land: drop it
+                    // rather than letting it fire when the wall
+                    // comes back (direction B: only the click
+                    // made while the wall shows may scroll it).
+                    self.content.scroll_intent = None;
+                    self.content_cache_body(ui);
+                } else {
+                    self.content_wall(ui, w);
+                }
+                false
+            }
+        };
+        if self.content.stack.depth() == depth {
+            if closed {
+                if !self.return_from_index_maintenance() {
+                    self.content.stack.pop();
+                }
+            } else {
+                self.content.stack.replace_top(frame);
+            }
+        }
+        if let Some(unit_id) = self.pending_unit_reload.take() {
+            self.reload_unit_detail(&unit_id);
+        }
+    }
+
+    /// The maintenance wall (root frame body): the block card
+    /// grid (plus the deep-jump back link when arriving from Home).
+    /// Whether `p` is blank wall background: inside the scroll
+    /// viewport but on no card, folder header row or
+    /// empty-folder placeholder of the current frame. Gaps
+    /// between cards, the tail of a card row and the space
+    /// below the last block are background; everything the
+    /// flow built as content is not.
+    pub(super) fn wall_blank_hit(w: &WallState, viewport: egui::Rect, p: egui::Pos2) -> bool {
+        viewport.contains(p)
+            && !w.card_rects.iter().any(|(_, _, r)| r.contains(p))
+            && !w.header_rects.iter().any(|r| r.contains(p))
+            && !w.empty_rects.iter().any(|(_, r)| r.contains(p))
+    }
+
+    pub(super) fn content_wall(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
+        // Card drag long-press gate (user ruling 2026-11-25):
+        // the folder tree's gate in the same shape — a press on
+        // a card arms only after it has rested
+        // LONG_PRESS_SECS within
+        // FOLDER_PRESS_MOVE_TOLERANCE; until then the card is a
+        // plain click target and the wall scrolls exactly as
+        // before. The press itself is created in flow_unit_card;
+        // the drop is resolved after the render
+        // (card_drag_resolve), when every card rect is known.
+        enum CardPressStep {
+            Keep,
+            Cancel,
+            Arm,
+        }
+        let step = match &mut self.card_press {
+            None => CardPressStep::Keep,
+            Some(press) => match press.gate.update(ui.ctx()) {
+                LongPressStep::Keep => CardPressStep::Keep,
+                LongPressStep::Cancel => CardPressStep::Cancel,
+                LongPressStep::Arm => CardPressStep::Arm,
+            },
+        };
+        match step {
+            CardPressStep::Cancel => self.card_press = None,
+            CardPressStep::Arm => {
+                if let Some(press) = &self.card_press {
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        CardDrag {
+                            ids: press.ids.clone(),
+                        },
+                    );
+                }
+            }
+            CardPressStep::Keep => {}
+        }
+        if let Some(press) = &self.card_press {
+            if press.gate.armed {
+                // Keep the payload warm every frame, the way
+                // dnd_drag_source does for its own drags.
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    CardDrag {
+                        ids: press.ids.clone(),
+                    },
+                );
+            }
+        }
+        // Escape aborts a drag at the plugin level (the payload
+        // is cleared at pass start): mirror that in the press
+        // state so the ghost disappears too.
+        if matches!(&self.card_press, Some(p) if p.gate.armed)
+            && egui::DragAndDrop::payload::<CardDrag>(ui.ctx()).is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            self.card_press = None;
+        }
+        // This page's mount narrows the shared frame's right
+        // margin to 12 (user ruling 2026-11-30): the other 10 of
+        // the page's 22px right line is the wall scroll area's
+        // right reserve (see the ScrollArea below), which parks
+        // the floating scroll bar inside the gap instead of over
+        // the last column. body_frame() itself — and every other
+        // page's 22 — is untouched.
+        body_frame()
+            .inner_margin(egui::Margin {
+                left: PAGE_PAD_L as i8,
+                right: 12,
+                top: 20,
+                bottom: 14,
+            })
+            .show(ui, |ui| {
+            if self.pick.is_some() {
+                // The pick bar is frame content, not scroll
+                // content: hand the reserve back so the bar
+                // keeps the page's 22px right line unchanged.
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 10,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| self.pick_bar(ui));
+            }
+            // The toolbar row renders ONLY when it has content —
+            // the home deep-jump's back link (user ruling
+            // 2026-11-30: an always-rendered but empty row still
+            // eats 19px of solid canvas above the wall and reads
+            // as part of the top cover layer; the showroom wall
+            // and the index overview already guard the row this
+            // way). No search box, no import actions and no
+            // import-group picker on the wall (user ruling
+            // 2026-11-24): the wall is the block grid only.
+            // Imports stay on the home / sidebar entries
+            // (act_import_ppt is wired there).
+            if self.pick.is_none() && self.deep_source == Some(Page::Home) {
+                ui.horizontal(|ui| {
+                    if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
+                        self.deep_source = None;
+                        self.page = Page::Home;
+                    }
+                });
+            } // pick.is_none() toolbar block
+            // No spacer under the toolbar row (top-height
+            // unification, user ruling 2026-11-28): the first
+            // folder head follows the frame's 20pt top directly,
+            // the prototype's mod-band position.
+            if let Some(hits) = w.search_hits.clone() {
+                ui.label(egui::RichText::new("搜索结果").strong());
+                if let Some(arr) = hits.get("hits").and_then(|h| h.as_array()) {
+                    for h in arr {
+                        let u = h.get("unit").cloned().unwrap_or(json!({}));
+                        let v = h.get("version").cloned().unwrap_or(json!({}));
+                        if ui
+                            .button(format!("{} · v{}", s(&u, "name"), s(&v, "semver")))
+                            .clicked()
+                        {
+                            self.open_unit_detail(&s(&u, "id"));
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+            }
+            let my_name = self
+                .user
+                .as_ref()
+                .map(|u| s(u, "display_name"))
+                .unwrap_or_default();
+            // The scroll viewport, stashed from inside the
+            // closure for the blank-click hit test after the
+            // render (NOTHING until the closure first runs).
+            let mut wall_viewport = egui::Rect::NOTHING;
+            egui::ScrollArea::vertical()
+                .id_salt("content-wall")
+                // Right reserve (user ruling 2026-11-30): the
+                // floating scroll bar allocates no layout width
+                // (ScrollStyle::floating_allocated_width is 0) and
+                // paints over the content's right edge — 4pt at
+                // rest, up to the 10pt bar_width over the bar
+                // area — so the last column's visible right gap
+                // grew past the page's 22 whenever the bar
+                // showed. This 10pt right content margin parks
+                // the bar in the gap: the grid's right edge now
+                // sits at 12 (frame, at this page's mount) + 10
+                // (this reserve) = 22 from the content column's
+                // right edge, bar or no bar.
+                .content_margin(egui::Margin {
+                    left: 0,
+                    right: 10,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                    // Card grid (prototype .grid): fluid columns,
+                    // 12px gaps. Column rule = the #211 standard
+                    // (user ruling 2026-11-30: the #6 and #7 card
+                    // widths take #211 as the standard):
+                    // showroom_columns with a 280 minimum decides
+                    // the count and the floored equal-stretch
+                    // width. That width is a painted footprint --
+                    // a #211 tile allocates it exactly, stroke
+                    // inside the allocation -- while a wall card's
+                    // frame claims its content width plus the
+                    // 2x1.5 stroke ring (the index overview's
+                    // back-out), so the content width backs the
+                    // ring out and the painted card lands on the
+                    // #211 width.
+                    let (columns, grid_w) = showroom_columns(ui, 280.0);
+                    let per_row = columns as f32;
+                    let card_w = (grid_w - 3.0).max(3.0);
+                    let cover_h = card_w * 9.0 / 16.0;
+                    let card_h = cover_h + CARD_BODY_H;
+                    // Folder flow (user ruling 2026-11-24): the wall
+                    // does NOT filter to the sidebar's folder any
+                    // more. Every folder renders as one continuous
+                    // block — header row (folder name + its note in
+                    // small type), a rule under the header, then the
+                    // folder's cards — in depth-first tree order;
+                    // a folder with no blocks keeps a one-card-high
+                    // placeholder so its section still shows.
+                    // Folder-less blocks close the flow as one
+                    // untitled group (no fake folder name). The
+                    // sidebar selection only scrolls the matching
+                    // block into view; it stays the create / import
+                    // target folder, never a display filter.
+                    // Scope isolation (user ruling 2026-11-25): the
+                    // flow shows the content board's own folders
+                    // only — the same set as the page's left
+                    // sidebar tree (scope "content"). Other boards'
+                    // folders (showroom plaza, index, …) never
+                    // render as blocks here.
+                    let mut folders = self.folders.clone();
+                    folders.retain(|f| s(f, "scope") == "content");
+                    folders.sort_by_key(|f| i(f, "sort"));
+                    fn depth_of(folders: &[Value], f: &Value) -> usize {
+                        let mut d = 0;
+                        let mut cur = s(f, "parent_id");
+                        while !cur.is_empty() && d < 8 {
+                            d += 1;
+                            match folders.iter().find(|x| s(x, "id") == cur) {
+                                Some(p) => cur = s(p, "parent_id"),
+                                None => break,
+                            }
+                        }
+                        d
+                    }
+                    let mut ordered: Vec<Value> = Vec::new();
+                    fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
+                        for f in folders {
+                            if s(f, "parent_id") == parent {
+                                out.push(f.clone());
+                                let id = s(f, "id");
+                                walk(folders, &id, out);
+                            }
+                        }
+                    }
+                    walk(&folders, "", &mut ordered);
+                    for f in &folders {
+                        if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
+                            ordered.push(f.clone());
+                        }
+                    }
+                    let all_units = self.units.clone();
+                    let unit_folder = |it: &Value| -> String {
+                        s(&it.get("unit").cloned().unwrap_or(json!({})), "folder_id")
+                    };
+                    // Scroll positioning is event-driven (user
+                    // ruling 2026-11-26, direction B): take the
+                    // one-shot intent a sidebar folder click
+                    // registered while this wall was showing, and
+                    // act on it exactly once. Every other change
+                    // of `folder_filter` — drill-down returns,
+                    // page re-entry resets, deep-jump presets,
+                    // folder-delete drains — reaches this render
+                    // with no intent pending and leaves the
+                    // scroll position exactly where the user
+                    // left it.
+                    let scroll_intent = self.content.scroll_intent.take();
+                    if matches!(scroll_intent, Some(None)) {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    // Folder-flow virtualization (2026-11-25): once
+                    // the wall holds FLOW_VIRTUALIZE_MIN blocks or
+                    // more, a folder header or a card row whose rect
+                    // misses the visible band (the scroll viewport,
+                    // widened by one screenful above and below) is
+                    // replaced by an equal-height spacer instead of
+                    // built widgets. Positions, the total content
+                    // height and the scrollbar are unchanged: every
+                    // spacer advances the cursor by exactly the
+                    // amount the real widgets would have (see
+                    // FlowMetrics for where the heights come from,
+                    // and flow_grid_virtual for the row geometry).
+                    // Anything not yet measured builds for real, so
+                    // the first frames render exactly like the
+                    // un-virtualized wall; below the threshold the
+                    // wall takes the original path verbatim.
+                    let virt = all_units.len() >= FLOW_VIRTUALIZE_MIN;
+                    let clip = ui.clip_rect();
+                    wall_viewport = clip;
+                    let band = egui::Rect::from_min_max(
+                        egui::pos2(clip.min.x, clip.min.y - clip.height()),
+                        egui::pos2(clip.max.x, clip.max.y + clip.height()),
+                    );
+                    if (w.flow_metrics_ppp - ui.ctx().pixels_per_point()).abs() > 0.001 {
+                        w.flow_metrics = FlowMetrics::default();
+                        w.flow_metrics_ppp = ui.ctx().pixels_per_point();
+                    }
+                    // This frame's card geometry for the card
+                    // drag's drop resolution — filled by the
+                    // folder loop below, read after the render.
+                    w.card_rects.clear();
+                    w.block_rects.clear();
+                    w.empty_rects.clear();
+                    w.header_rects.clear();
+                    let per_row_n = (per_row as usize).max(1);
+                    let mut first_block = true;
+                    for f in &ordered {
+                        let fid = s(f, "id");
+                        let depth = depth_of(&folders, f);
+                        let items: Vec<Value> = all_units
+                            .iter()
+                            .filter(|it| unit_folder(it) == fid)
+                            .cloned()
+                            .collect();
+                        if !first_block {
+                            ui.add_space(14.0);
+                        }
+                        first_block = false;
+                        // The block's drop region for the card
+                        // drag starts at its header (registered
+                        // after the block's grid, below).
+                        let block_top = ui.cursor().min.y;
+                        let is_anchor = matches!(
+                            &scroll_intent,
+                            Some(Some(want)) if want == &fid
+                        );
+                        let editing_this =
+                            matches!(&w.flow_edit, Some(e) if e.folder_id == fid);
+                        // On the virtualized path a header fully
+                        // outside the band becomes one spacer
+                        // allocation whose advance equals the
+                        // header's measured advance (a single
+                        // allocation advances by its height plus
+                        // the layout's trailing item spacing,
+                        // hence the −12). The scroll-anchor target
+                        // and the folder under edit always build
+                        // for real: the anchor needs the header's
+                        // rect, and the editor must not be dropped.
+                        let header_spacer = if virt && !is_anchor && !editing_this {
+                            let top = ui.cursor().min.y;
+                            w.flow_metrics.header_adv_for(&fid, depth).filter(|adv| {
+                                !band.intersects(egui::Rect::from_min_size(
+                                    egui::pos2(band.min.x, top),
+                                    egui::vec2(band.width(), *adv),
+                                ))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(adv) = header_spacer {
+                            ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), (adv - 12.0).max(0.0)),
+                                egui::Sense::hover(),
+                            );
+                        } else {
+                            let y0 = ui.cursor().min.y;
+                            self.flow_folder_header(ui, w, f, depth, is_anchor);
+                            // The header row is content for
+                            // the blank-click hit test (its
+                            // double-click rename must never
+                            // read as a background click).
+                            w.header_rects.push(egui::Rect::from_min_max(
+                                egui::pos2(clip.min.x, y0),
+                                egui::pos2(clip.max.x, ui.cursor().min.y),
+                            ));
+                            if !editing_this {
+                                let adv = ui.cursor().min.y - y0;
+                                w.flow_metrics.record_header(&fid, depth, adv);
+                            }
+                        }
+                        if items.is_empty() {
+                            // Empty folder: a one-card-high frame
+                            // where its cards would be (the
+                            // content_add_card placeholder's frame),
+                            // carrying the two import entries (user
+                            // ruling 2026-11-25): 导入 PPT opens the
+                            // picker and files the deck into THIS
+                            // folder (act_import_ppt_into), and 智能
+                            // 分块导入 renders in the greyed
+                            // placeholder form until the AI proposer
+                            // lands. The buttons live inside the
+                            // frame's allocation; the flow's geometry
+                            // (and FlowMetrics, which never measured
+                            // this frame) keys off that allocation
+                            // alone — which is why the cursor is
+                            // re-asserted past the frame right after
+                            // the button scope below (see there). The
+                            // placeholder shows exactly while the
+                            // folder holds no unit rows: lazy-open
+                            // wrapper units are unit rows, so it
+                            // disappears the moment an import starts
+                            // landing, and returns if the folder is
+                            // emptied again.
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(card_w, card_h),
+                                egui::Sense::hover(),
+                            );
+                            w.empty_rects.push((Some(fid.clone()), rect));
+                            ui.painter().rect_stroke(
+                                rect,
+                                6.0,
+                                egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
+                                egui::StrokeKind::Middle,
+                            );
+                            let mut do_import = false;
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(rect),
+                                |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space((rect.height() - 28.0) / 2.0);
+                                        // The smart-import button
+                                        // is hand-painted (the
+                                        // placeholder doctrine of
+                                        // tool_slot_placeholder /
+                                        // deckbar_placeholder: a
+                                        // disabled widget swallows
+                                        // its hover text), so both
+                                        // widths are measured up
+                                        // front to centre the pair.
+                                        let smart_label = tr("智能分块导入");
+                                        let smart_galley = ui.painter().layout_no_wrap(
+                                            smart_label.to_string(),
+                                            egui::FontId::proportional(12.5),
+                                            palette_color(TEXT_WEAK).gamma_multiply(0.5),
+                                        );
+                                        let smart_w = smart_galley.size().x + 24.0;
+                                        let import_label = tr("导入 PPT");
+                                        let import_galley = ui.painter().layout_no_wrap(
+                                            import_label.to_string(),
+                                            egui::FontId::proportional(12.5),
+                                            egui::Color32::WHITE,
+                                        );
+                                        let import_w = import_galley.size().x + 32.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let w = ui.available_width();
+                                            ui.add_space(
+                                                (w - import_w - 8.0 - smart_w).max(0.0)
+                                                    / 2.0,
+                                            );
+                                            // The primary form,
+                                            // identical to
+                                            // btn_primary's
+                                            // construction (accent
+                                            // fill, white 12.5 label,
+                                            // radius 6, 28 high) at
+                                            // the measured width.
+                                            if ui
+                                                .add_sized(
+                                                    [import_w, 28.0],
+                                                    egui::Button::new(
+                                                        egui::RichText::new(import_label)
+                                                            .size(12.5)
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT)
+                                                    .corner_radius(6),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_import = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            let (srect, sresp) = ui.allocate_exact_size(
+                                                egui::vec2(smart_w, 28.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                srect,
+                                                6.0,
+                                                palette_color(BTN_BG).gamma_multiply(0.5),
+                                            );
+                                            let spos =
+                                                srect.center() - smart_galley.size() / 2.0;
+                                            ui.painter().galley(
+                                                spos,
+                                                smart_galley,
+                                                palette_color(TEXT_WEAK).gamma_multiply(0.5),
+                                            );
+                                            sresp.on_hover_text(tr(
+                                                "智能分块导入（AI 即将上线）",
+                                            ));
+                                        });
+                                    });
+                                },
+                            );
+                            // The button scope above must not size
+                            // this block: scope_builder closes by
+                            // advancing the parent cursor past the
+                            // child Ui's min_rect, and the placer's
+                            // advance ASSIGNS the cursor
+                            // (Layout::advance_after_rects), so the
+                            // centred button row — whose min_rect is
+                            // only about half the frame — pulls the
+                            // cursor back up into the frame just
+                            // allocated, and the next folder's header
+                            // renders inside the placeholder (the
+                            // collapsed-placeholder bug, user report
+                            // 2026-11-25). Re-assert the frame's own
+                            // advance so the placeholder occupies
+                            // exactly one card height in the flow, on
+                            // the plain and virtualized paths alike
+                            // (this branch always builds for real).
+                            ui.advance_cursor_after_rect(rect);
+                            if do_import {
+                                self.act_import_ppt_into(Some(fid.clone()));
+                            }
+                        } else if virt {
+                            self.flow_grid_virtual(
+                                ui,
+                                w,
+                                &items,
+                                card_w,
+                                card_h,
+                                cover_h,
+                                per_row_n,
+                                Some(&fid),
+                                &my_name,
+                                band,
+                                is_anchor,
+                            );
+                        } else {
+                            self.flow_grid_plain(
+                                ui,
+                                w,
+                                &items,
+                                card_w,
+                                card_h,
+                                per_row_n,
+                                Some(&fid),
+                                &my_name,
+                            );
+                        }
+                        w.block_rects.push((
+                            Some(fid.clone()),
+                            egui::Rect::from_min_max(
+                                egui::pos2(clip.min.x, block_top),
+                                egui::pos2(clip.max.x, ui.cursor().min.y),
+                            ),
+                        ));
+                        ui.add_space(12.0);
+                    }
+                    // Folder-less blocks (and blocks whose folder
+                    // no longer exists — or whose folder id names
+                    // another board's folder, which this flow never
+                    // renders as a block): one untitled card group
+                    // closing the flow. Units live only on this
+                    // board, so a block filed under a foreign folder
+                    // has no other home surface; it joins the loose
+                    // group instead of vanishing (orphan check
+                    // 2026-11-30).
+                    let root_items: Vec<Value> = all_units
+                        .iter()
+                        .filter(|it| {
+                            let fid = unit_folder(it);
+                            fid.is_empty()
+                                || !folders.iter().any(|f| s(f, "id") == fid)
+                        })
+                        .cloned()
+                        .collect();
+                    if !root_items.is_empty() {
+                        if !first_block {
+                            ui.add_space(14.0);
+                        }
+                        let root_top = ui.cursor().min.y;
+                        if virt {
+                            self.flow_grid_virtual(
+                                ui,
+                                w,
+                                &root_items,
+                                card_w,
+                                card_h,
+                                cover_h,
+                                per_row_n,
+                                None,
+                                &my_name,
+                                band,
+                                false,
+                            );
+                        } else {
+                            self.flow_grid_plain(
+                                ui,
+                                w,
+                                &root_items,
+                                card_w,
+                                card_h,
+                                per_row_n,
+                                None,
+                                &my_name,
+                            );
+                        }
+                        w.block_rects.push((
+                            None,
+                            egui::Rect::from_min_max(
+                                egui::pos2(clip.min.x, root_top),
+                                egui::pos2(clip.max.x, ui.cursor().min.y),
+                            ),
+                        ));
+                    }
+                });
+            // Card drag: resolve the drop against this frame's
+            // card geometry and paint the seam / ghost (see the
+            // gate at the top of this function). A drop on a
+            // sidebar folder has already been consumed by the
+            // folder tree, which renders before this panel and
+            // cleared the press.
+            self.card_drag_resolve(ui, w);
+            // Blank-background click clears the selection (user
+            // ruling 2026-11-26): a primary press inside the
+            // viewport that lands on background is remembered in
+            // `w.blank_press`; a release within
+            // BLANK_CLICK_TRAVEL of it, still on background,
+            // drops the anchor and the multi-selection together,
+            // and the deck bar's count and greying follow on
+            // their own (they read these two fields every frame —
+            // no refresh path is involved). A press that travels
+            // is a scroll, not a click; a press that starts or
+            // ends on content belongs to that content — a card
+            // press never records a candidate, so a drag's
+            // release over background cannot clear the set it is
+            // moving. Pick mode and open dialogs shield the
+            // selection, the same shield the keyboard shortcuts
+            // use (`delete_key_dialog_open`).
+            let (bg_pressed, bg_released, bg_pos) = ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_released(),
+                    i.pointer.interact_pos(),
+                )
+            });
+            if bg_pressed {
+                let hit = bg_pos
+                    .is_some_and(|p| Self::wall_blank_hit(w, wall_viewport, p));
+                w.blank_press =
+                    if hit && self.pick.is_none() && !self.delete_key_dialog_open() {
+                        bg_pos
+                    } else {
+                        None
+                    };
+            }
+            if bg_released {
+                if let Some(origin) = w.blank_press.take() {
+                    let on_blank = bg_pos.is_some_and(|p| {
+                        p.distance(origin) <= BLANK_CLICK_TRAVEL
+                            && Self::wall_blank_hit(w, wall_viewport, p)
+                    });
+                    if on_blank
+                        && self.pick.is_none()
+                        && !self.delete_key_dialog_open()
+                    {
+                        w.selected = None;
+                        w.multi.clear();
+                    }
+                }
+            }
+            // The press watch ends with the gesture.
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.card_press = None;
+            }
+        });
+    }
+
+    /// The page count of a unit's latest version, from the wall
+    /// payload (None when the unit is unknown or has no latest
+    /// version). The card drag reads it for the merge gate: a
+    /// source must be exactly one page, a target at least one.
+    pub(super) fn unit_page_count(&self, uid: &str) -> Option<i64> {
+        let item = self.units.iter().find(|it| {
+            it.get("unit").and_then(|u| u.get("id")).and_then(|v| v.as_str())
+                == Some(uid)
+        })?;
+        let latest = item.get("renditions")?.as_array()?.first()?.get("latest")?;
+        if !latest.is_object() {
+            return None;
+        }
+        Some(i(latest, "page_count"))
+    }
+
+    /// The card drag's drop resolution, run after the wall's
+    /// render with this frame's card geometry — the folder
+    /// tree's post-loop shape. While the drag is armed it paints
+    /// the insertion seam (or the merge target's dashed frame)
+    /// and the ghost; on release it performs the drop. Sidebar
+    /// drops are consumed by the folder tree, which renders
+    /// before the wall, so a release over the sidebar never
+    /// reaches this code with a live press.
+    pub(super) fn card_drag_resolve(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
+        let Some(press) = self.card_press.clone() else {
+            return;
+        };
+        if !press.gate.armed {
+            return;
+        }
+        let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+        let Some(pos) = pos else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        // The drop target under the pointer: Seam(home folder,
+        // seat) — a seat of Some(id) inserts in front of that
+        // card, None appends to the folder's group — or a merge
+        // target card.
+        enum Drop {
+            Seam(Option<String>, Option<String>),
+            Merge(String),
+        }
+        let mut target: Option<Drop> = None;
+        if let Some((hid, hfolder, hrect)) = w
+            .card_rects
+            .iter()
+            .find(|(_, _, r)| r.contains(pos))
+            .map(|(id, f, r)| (id.clone(), f.clone(), *r))
+        {
+            // Merge eligibility (user ruling 2026-11-25): a
+            // lone, fully split single-page source dropped on a
+            // different, fully split target. Anything else — a
+            // multi-page source, a multi-select drag, an
+            // unsplit side — falls through to the plain seam,
+            // so a mistaken merge can never happen.
+            let merge_ok = press.ids.len() == 1
+                && press.ids[0] != hid
+                && self.unit_page_count(&press.ids[0]) == Some(1)
+                && !self.lazy_unit_page.contains_key(&hid)
+                && self.unit_page_count(&hid).is_some_and(|n| n >= 1);
+            let centre = egui::Rect::from_center_size(hrect.center(), hrect.size() * 0.5);
+            if merge_ok && centre.contains(pos) {
+                // ONTO feedback: the folder tree's dashed frame.
+                let r = hrect.shrink(0.5);
+                let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+                let corners = [
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                    r.left_top(),
+                ];
+                for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                    ui.painter().add(shape);
+                }
+                target = Some(Drop::Merge(hid));
+            } else if pos.x < hrect.center().x {
+                target = Some(Drop::Seam(hfolder, Some(hid)));
+            } else {
+                // After the hovered card: seat in front of its
+                // successor in the same folder group, or at the
+                // group's end.
+                let next = w
+                    .card_rects
+                    .iter()
+                    .skip_while(|(id, _, _)| id != &hid)
+                    .nth(1)
+                    .filter(|(_, f, _)| *f == hfolder)
+                    .map(|(id, _, _)| id.clone());
+                target = Some(Drop::Seam(hfolder, next));
+            }
+        } else if let Some((bfolder, _)) = w
+            .block_rects
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(f, r)| (f.clone(), *r))
+        {
+            // Inside a folder's block but not on a card:
+            // append to that block's folder.
+            target = Some(Drop::Seam(bfolder, None));
+        } else if !w.block_rects.is_empty() {
+            // Above the first block / below the last one: seat
+            // at the nearest block's edge.
+            let first = w.block_rects[0].clone();
+            let last = w.block_rects[w.block_rects.len() - 1].clone();
+            if pos.y < first.1.top() {
+                let before = w
+                    .card_rects
+                    .iter()
+                    .find(|(_, f, _)| *f == first.0)
+                    .map(|(id, _, _)| id.clone());
+                target = Some(Drop::Seam(first.0, before));
+            } else {
+                target = Some(Drop::Seam(last.0, None));
+            }
+        }
+        // Seam feedback, in the folder drag's language: a 2pt
+        // accent line in the gap at the seat.
+        if let Some(Drop::Seam(folder, before)) = &target {
+            let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
+            match before {
+                Some(bid) => {
+                    if let Some((_, _, r)) = w.card_rects.iter().find(|(id, _, _)| id == bid) {
+                        let x = (r.left() - 6.0).max(clip.left() + 1.0);
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(x, r.top() + 2.0),
+                                egui::pos2(x, r.bottom() - 2.0),
+                            ],
+                            accent,
+                        );
+                    }
+                }
+                None => {
+                    // Append: after the folder's last card on
+                    // its row, under the last row when the row
+                    // is full, or the empty placeholder's frame
+                    // when the folder holds no cards.
+                    let last_in = w
+                        .card_rects
+                        .iter()
+                        .filter(|(_, f, _)| f == folder)
+                        .last()
+                        .map(|(id, f, r)| (id.clone(), f.clone(), *r));
+                    if let Some((_, _, r)) = last_in {
+                        if r.right() + 12.0 < clip.right() {
+                            let x = r.right() + 6.0;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(x, r.top() + 2.0),
+                                    egui::pos2(x, r.bottom() - 2.0),
+                                ],
+                                accent,
+                            );
+                        } else {
+                            let y = r.bottom() + 6.0;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(clip.left() + 4.0, y),
+                                    egui::pos2(clip.right() - 4.0, y),
+                                ],
+                                accent,
+                            );
+                        }
+                    } else if let Some((_, r)) =
+                        w.empty_rects.iter().find(|(f, _)| f == folder)
+                    {
+                        ui.painter().rect_stroke(
+                            *r,
+                            6.0,
+                            egui::Stroke::new(1.0, palette_color(ACCENT)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+        }
+        // The ghost, painted last so it floats over the wall —
+        // the folder ghost's language: transparent, accent
+        // outline and text only, wearing the pressed card's
+        // size and grip, clamped into the wall. A multi-card
+        // drag says how many cards are travelling.
+        let mut top_left = pos - press.grab;
+        top_left.x = top_left
+            .x
+            .clamp(clip.left(), (clip.right() - press.size.x).max(clip.left()));
+        top_left.y = top_left
+            .y
+            .clamp(clip.top(), (clip.bottom() - press.size.y).max(clip.top()));
+        let ghost = egui::Rect::from_min_size(top_left, press.size);
+        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+        // Perform the drop on release.
+        if ui.input(|i| i.pointer.any_released()) {
+            match target {
+                Some(Drop::Merge(tid)) => {
+                    let src = press.ids[0].clone();
+                    self.card_drag_merge(&src, &tid, w);
+                }
+                Some(Drop::Seam(folder, before)) => {
+                    self.card_drag_move(press.ids.clone(), folder, before);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Perform a card drag's move: rehome the batch into
+    /// `folder` (None = the folder-less tail group) seated in
+    /// front of `before` (None = the group's end). Dropping the
+    /// batch in front of one of its own members, or exactly
+    /// where it already sits, is a quiet no-op — the folder
+    /// drag's caliber. Used by the wall's own resolution and by
+    /// the sidebar folder tree's card drop.
+    pub(super) fn card_drag_move(
+        &mut self,
+        ids: Vec<String>,
+        folder: Option<String>,
+        before: Option<String>,
+    ) {
+        if let Some(b) = &before {
+            if ids.contains(b) {
+                return;
+            }
+        }
+        // Already exactly there? Only a same-folder drop can
+        // be: simulate it on the display order and compare.
+        let cur_folder = |id: &str| -> Option<String> {
+            let f = self
+                .units
+                .iter()
+                .find(|it| {
+                    it.get("unit").and_then(|u| u.get("id")).and_then(|v| v.as_str())
+                        == Some(id)
+                })
+                .map(|it| {
+                    it.get("unit")
+                        .and_then(|u| u.get("folder_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            if !f.is_empty() && self.folders.iter().any(|x| s(x, "id") == f) {
+                Some(f)
+            } else {
+                None
+            }
+        };
+        if ids.iter().all(|id| cur_folder(id) == folder) {
+            let order = self.wall_display_order();
+            let mut next: Vec<String> = order
+                .iter()
+                .filter(|id| !ids.contains(id))
+                .cloned()
+                .collect();
+            let at = match &before {
+                Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
+                None => {
+                    // The target group's end in display order:
+                    // just past its last remaining member.
+                    let mut end = next.len();
+                    for (idx, id) in next.iter().enumerate() {
+                        if cur_folder(id) == folder {
+                            end = idx + 1;
+                        }
+                    }
+                    end
+                }
+            };
+            for (k, id) in ids.iter().enumerate() {
+                next.insert(at + k, id.clone());
+            }
+            if next == order {
+                return;
+            }
+        }
+        if !self.need_identity_local("移动内容块") {
+            return;
+        }
+        // Undo snapshot (Ctrl+Z): move_units renumbers the
+        // whole library's seats, so the pre-image is every
+        // unit's home + seat, taken before the call.
+        let undo_positions = self
+            .local
+            .as_ref()
+            .map(|l| l.undo_snapshot_unit_positions());
+        let moved = ids.len();
+        match self.call_work(
+            "POST",
+            "/v1/units/move",
+            Some(json!({
+                "ids": ids,
+                "folder_id": folder,
+                "before_id": before,
+            })),
+        ) {
+            Ok(_) => {
+                self.msg = format!("已移动 {} 个内容块", moved);
+                if let Some(positions) = undo_positions {
+                    let label = if moved == 1 {
+                        "移动内容块".to_string()
+                    } else {
+                        format!("移动 {moved} 个内容块")
+                    };
+                    self.push_undo(label, UndoAction::MoveUnits { positions });
+                }
+                self.changed(Change::Units);
+            }
+            Err(e) => self.msg = format!("移动失败：{e}"),
+        }
+    }
+
+    /// Perform a card drag's merge: append the source
+    /// single-page unit's page to the target's draft and
+    /// dissolve the source (see Store::merge_unit_page_into —
+    /// the source does NOT go to the trash; what merged was the
+    /// reference layer, and its page entity stays in the page
+    /// store).
+    pub(super) fn card_drag_merge(&mut self, source: &str, target: &str, w: &mut WallState) {
+        if !self.need_identity_local("并入页面") {
+            return;
+        }
+        let target_name = self
+            .units
+            .iter()
+            .find(|it| {
+                it.get("unit").and_then(|u| u.get("id")).and_then(|v| v.as_str())
+                    == Some(target)
+            })
+            .map(|it| it.get("unit").map(|u| s(u, "name")).unwrap_or_default())
+            .unwrap_or_default();
+        // Undo snapshots (Ctrl+Z): the source unit's full
+        // pre-image (the merge dissolves it) and the target's
+        // working-version row, resolved by the merge's own rule
+        // inside the store moments before the call. If either
+        // snapshot is unavailable the merge still runs — it
+        // simply records no undo entry.
+        let undo_snaps = self.local.as_ref().and_then(|l| {
+            let src = l.undo_snapshot_unit(source)?;
+            let pre = l.undo_snapshot_working_version(target)?;
+            Some((src, pre))
+        });
+        let merge_resp = self.call_work(
+            "POST",
+            &format!("/v1/units/{target}/merge-page"),
+            Some(json!({ "source_id": source })),
+        );
+        match merge_resp {
+            Ok(v) => {
+                if let (Some(local), Some((src_snap, pre_snap))) =
+                    (self.local.clone(), undo_snaps)
+                {
+                    let post_id = v
+                        .get("version")
+                        .map(|ver| s(ver, "id"))
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| s(&v, "id"));
+                    if let Some(post_snap) = local.undo_snapshot_version(&post_id) {
+                        self.push_undo(
+                            format!("并入页面到《{target_name}》"),
+                            UndoAction::MergePage {
+                                target_id: target.to_string(),
+                                source: src_snap,
+                                pre: pre_snap,
+                                post: post_snap,
+                            },
+                        );
+                    }
+                }
+                self.msg = format!("已并入《{target_name}》的草稿");
+                // The source unit is gone: prune it from the
+                // selection so the deck bar never counts a
+                // dissolved card.
+                w.multi.retain(|id| id != source);
+                if w.selected.as_deref() == Some(source) {
+                    w.selected = None;
+                }
+                self.changed(Change::Units);
+            }
+            Err(e) => self.msg = format!("并入失败：{e}"),
+        }
+    }
+
+    /// The folder-flow card grid on the plain (below-threshold)
+    /// path: rows of `per_row` cards chunked by hand and built
+    /// with plain `ui.horizontal` — the exact row geometry
+    /// `flow_grid_virtual` spacers for, so the wall looks the
+    /// same on both sides of FLOW_VIRTUALIZE_MIN. Do NOT
+    /// "simplify" this back to `ui.horizontal_wrapped`: a wall
+    /// card is an `egui::Frame`, and a Frame allocates in its
+    /// parent by exact rect (`Frame::end` →
+    /// `Ui::allocate_rect`), which never passes through the
+    /// placer's wrap check (`Layout::next_frame`) — in a
+    /// wrapping layout the cards march right in a single row
+    /// past the clip edge and the overflow is unreachable (the
+    /// 2026-11-25 33-card folder: one visible row of ~6,
+    /// deleting the front cards surfaced the next ones).
+    /// Size-first widgets (buttons, labels) wrap fine; Frame
+    /// cards never do, so every card grid in this client chunks
+    /// its rows itself (see also `showroom_cards` and
+    /// `index_overview`).
+    pub(super) fn flow_grid_plain(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut WallState,
+        items: &[Value],
+        card_w: f32,
+        card_h: f32,
+        per_row: usize,
+        folder: Option<&str>,
+        my_name: &str,
+    ) {
+        for row in items.chunks(per_row.max(1)) {
+            ui.horizontal(|ui| {
+                for item in row {
+                    self.flow_unit_card(ui, w, item, card_w, card_h, folder, my_name);
+                }
+            });
+        }
+    }
+
+    /// The folder-flow card grid on the virtualized path: the
+    /// same rows `flow_grid_plain` forms — fluid columns
+    /// of `card_w` with 12pt gaps, a row's height the tallest
+    /// card in it, cards centred within their row (`ui.horizontal`
+    /// is the row's own layout) — but a
+    /// row whose rect misses `band` is one equal-height spacer
+    /// allocation instead of built cards. A spacer row advances
+    /// the cursor by its height plus the layout's trailing item
+    /// spacing, exactly the advance of the real row widget, so
+    /// rows below it land at the same positions either way. Row
+    /// heights come from the measured per-variant card heights
+    /// (FlowMetrics); a row holding an unmeasured variant builds
+    /// for real, as does every row of the scroll-anchor target
+    /// block (`force_real`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flow_grid_virtual(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut WallState,
+        items: &[Value],
+        card_w: f32,
+        card_h: f32,
+        cover_h: f32,
+        per_row: usize,
+        folder: Option<&str>,
+        my_name: &str,
+        band: egui::Rect,
+        force_real: bool,
+    ) {
+        let insert = matches!(self.pick, Some(PickState::Insert { .. }));
+        for row in items.chunks(per_row) {
+            let row_h: Option<f32> = if force_real {
+                None
+            } else {
+                let mut acc = 0.0f32;
+                let mut measured = true;
+                for item in row {
+                    match w
+                        .flow_metrics
+                        .card_h(insert, flow_item_has_version(item), cover_h)
+                    {
+                        Some(h) => acc = acc.max(h),
+                        None => {
+                            measured = false;
+                            break;
+                        }
+                    }
+                }
+                if measured {
+                    Some(acc)
+                } else {
+                    None
+                }
+            };
+            let top = ui.cursor().min.y;
+            let spacer = match row_h {
+                Some(h)
+                    if !band.intersects(egui::Rect::from_min_size(
+                        egui::pos2(band.min.x, top),
+                        egui::vec2(band.width(), h),
+                    )) =>
+                {
+                    Some(h)
+                }
+                _ => None,
+            };
+            if let Some(h) = spacer {
+                ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), h),
+                    egui::Sense::hover(),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    for item in row {
+                        self.flow_unit_card(ui, w, item, card_w, card_h, folder, my_name);
+                    }
+                });
+            }
+        }
+    }
+
+    /// One folder block header in the content wall's folder flow:
+    /// the folder name on the left (strong; its size steps down
+    /// with tree depth) with the folder's note in small type
+    /// beside it, and a solid rule underneath. Both texts edit in
+    /// place on double-click (FlowEdit). `scroll_here` positions
+    /// this block at the top of the wall (sidebar selection).
+    pub(super) fn flow_folder_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut WallState,
+        f: &Value,
+        depth: usize,
+        scroll_here: bool,
+    ) {
+        let fid = s(f, "id");
+        let name = s(f, "name");
+        let note = s(f, "note");
+        let name_size = match depth {
+            0 => 15.0,
+            1 => 13.5,
+            _ => 12.5,
+        };
+        let editing_name = matches!(
+            &w.flow_edit,
+            Some(e) if e.folder_id == fid && e.field == FlowField::Name
+        );
+        let editing_note = matches!(
+            &w.flow_edit,
+            Some(e) if e.folder_id == fid && e.field == FlowField::Note
+        );
+        let row = ui.horizontal(|ui| {
+            if depth > 0 {
+                ui.add_space(depth as f32 * 16.0);
+            }
+            if editing_name {
+                self.flow_edit_field(ui, w, name_size);
+            } else {
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&name)
+                            .strong()
+                            .size(name_size)
+                            .color(palette_color(TEXT_MAIN)),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+                if resp.double_clicked() {
+                    w.flow_edit = Some(FlowEdit {
+                        folder_id: fid.clone(),
+                        field: FlowField::Name,
+                        text: name.clone(),
+                    });
+                    w.flow_edit_focus = true;
+                }
+            }
+            ui.add_space(4.0);
+            if editing_note {
+                self.flow_edit_field(ui, w, 12.0);
+            } else if note.is_empty() {
+                // An empty note still needs its double-click
+                // target: a faint hint inside the control (a
+                // control placeholder, not a wall empty-state
+                // text — the distinction the 2026-11-24
+                // empty-text ruling keeps).
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr("添加备注"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK).gamma_multiply(0.55)),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+                if resp.double_clicked() {
+                    w.flow_edit = Some(FlowEdit {
+                        folder_id: fid.clone(),
+                        field: FlowField::Note,
+                        text: String::new(),
+                    });
+                    w.flow_edit_focus = true;
+                }
+            } else {
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&note)
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+                if resp.double_clicked() {
+                    w.flow_edit = Some(FlowEdit {
+                        folder_id: fid.clone(),
+                        field: FlowField::Note,
+                        text: note.clone(),
+                    });
+                    w.flow_edit_focus = true;
+                }
+            }
+        });
+        if scroll_here {
+            ui.scroll_to_rect(row.response.rect, Some(egui::Align::TOP));
+        }
+        ui.add_space(6.0);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, palette_color(SEPARATOR));
+    }
+
+    /// The in-place text field of a folder-flow header edit.
+    /// Losing focus commits (Enter surrenders focus, so it
+    /// commits too — the unit-detail header editor's contract);
+    /// Esc cancels. Sizing follows the display state, like
+    /// idx_edit_field's (2026-11-30 fix): the caller passes
+    /// the display font size (folder name by depth / note 12),
+    /// the width is measured from the current text, and the
+    /// height is the 28px row height — the old caller-fixed
+    /// 240/300×26 box in the default Body font shrank depth-0
+    /// names from 15px to 13.5 and clipped long names.
+    /// The index backbar's in-place editor (name / note),
+    /// mirroring flow_edit_field's contract exactly: LEFT_CENTER
+    /// galley alignment, focus requested once, Esc cancels,
+    /// focus loss (incl. Enter) commits. Returns (commit,
+    /// cancel); the caller commits after the frame closes so
+    /// the state borrow is free. Sizing follows the display
+    /// state (2026-11-30 fix): per-kind font (name 17 / note
+    /// 12.5 — TextEdit has no weight channel, so the name's
+    /// strong face is a declared approximation while editing),
+    /// content-measured width, and the bar's 28px row height;
+    /// the old fixed 240×26 Body-font box shrank the text it
+    /// was editing and clipped anything wider than 240.
+    pub(super) fn idx_edit_field(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut IndexDetailState,
+    ) -> (bool, bool) {
+        let mut commit = false;
+        let mut cancel = false;
+        if let Some((kind, text)) = &mut st.idx_edit {
+            let font = egui::FontId::new(
+                match *kind {
+                    IdxEditKind::Name => 14.5,
+                    IdxEditKind::Note => 12.5,
+                },
+                egui::FontFamily::Proportional,
+            );
+            // Content-measured width (chip()'s layout_no_wrap
+            // measure) + the TextEdit's chrome and cursor
+            // allowance, clamped to [160, available minus the
+            // right tab cluster's reserve], re-measured every
+            // frame so the field grows with the text but never
+            // eats the tabs / repick button.
+            let measured = ui
+                .painter()
+                .layout_no_wrap(text.clone(), font.clone(), palette_color(TEXT_MAIN))
+                .size()
+                .x;
+            let cap = (ui.available_width() - IDX_BAR_CLUSTER_RESERVE).max(160.0);
+            let width = (measured + 28.0).clamp(160.0, cap);
+            let resp = ui.add_sized(
+                [width, 28.0],
+                egui::TextEdit::singleline(text)
+                    .font(font)
+                    .align(egui::Align2::LEFT_CENTER),
+            );
+            if st.idx_edit_focus {
+                resp.request_focus();
+                st.idx_edit_focus = false;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            } else if resp.lost_focus() {
+                commit = true;
+            }
+        }
+        (commit, cancel)
+    }
+
+    /// Commit a backbar edit: the name goes through the rename
+    /// endpoint, the note through the note endpoint (core store
+    /// on the local dispatch and the server alike — the
+    /// endpoints were added with this feature, mirroring the
+    /// folder pair). An emptied name is refused; an emptied
+    /// note simply clears the note. Returns true when the edit
+    /// landed and the detail should reload.
+    pub(super) fn idx_edit_commit(&mut self, st: &mut IndexDetailState) -> bool {
+        let Some((kind, text)) = st.idx_edit.take() else {
+            return false;
+        };
+        let id = st.index_id.clone();
+        match kind {
+            IdxEditKind::Name => {
+                let name = text.trim().to_string();
+                if name.is_empty() {
+                    self.msg = "索引名不能为空".into();
+                    return false;
+                }
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/indexes/{id}/rename"),
+                    Some(json!({ "name": name })),
+                ) {
+                    Ok(_) => {
+                        self.msg = "已重命名".into();
+                        true
+                    }
+                    Err(e) => {
+                        self.msg = format!("重命名失败：{e}");
+                        false
+                    }
+                }
+            }
+            IdxEditKind::Note => {
+                let note = text.trim().to_string();
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/indexes/{id}/note"),
+                    Some(json!({ "note": note })),
+                ) {
+                    Ok(_) => {
+                        self.msg = "已保存备注".into();
+                        true
+                    }
+                    Err(e) => {
+                        self.msg = format!("备注保存失败：{e}");
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn flow_edit_field(&mut self, ui: &mut egui::Ui, w: &mut WallState, font_size: f32) {
+        let mut commit = false;
+        let mut cancel = false;
+        if let Some(edit) = &mut w.flow_edit {
+            // LEFT_CENTER align (the folder_edit_row fix's rule:
+            // the builder align outranks every other placement
+            // input) — without it the single-line galley anchors
+            // to the top of the box and the text rides high.
+            let font = egui::FontId::new(font_size, egui::FontFamily::Proportional);
+            let measured = ui
+                .painter()
+                .layout_no_wrap(edit.text.clone(), font.clone(), palette_color(TEXT_MAIN))
+                .size()
+                .x;
+            let width = (measured + 28.0).clamp(160.0, ui.available_width().max(160.0));
+            let resp = ui.add_sized(
+                [width, 28.0],
+                egui::TextEdit::singleline(&mut edit.text)
+                    .font(font)
+                    .align(egui::Align2::LEFT_CENTER),
+            );
+            if w.flow_edit_focus {
+                resp.request_focus();
+                w.flow_edit_focus = false;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            } else if resp.lost_focus() {
+                commit = true;
+            }
+        }
+        if commit {
+            self.flow_edit_commit(w);
+        }
+        if cancel {
+            w.flow_edit = None;
+        }
+    }
+
+    /// Commit a folder-flow header edit: the name goes through
+    /// the rename endpoint, the note through the note endpoint —
+    /// both served by the core store on the local dispatch and
+    /// the server alike. An emptied name is refused (folder names
+    /// are never blank); an emptied note simply clears the note.
+    pub(super) fn flow_edit_commit(&mut self, w: &mut WallState) {
+        if !self.need_identity_local("编辑文件夹") {
+            return;
+        }
+        let Some(edit) = w.flow_edit.take() else {
+            return;
+        };
+        // Undo (Ctrl+Z): the pre-image is the folder's current
+        // name / note in the loaded folder list.
+        let old_folder = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == edit.folder_id)
+            .cloned()
+            .unwrap_or(json!({}));
+        match edit.field {
+            FlowField::Name => {
+                let name = edit.text.trim().to_string();
+                if name.is_empty() {
+                    self.msg = "文件夹名不能为空".into();
+                    return;
+                }
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/folders/{}/rename", edit.folder_id),
+                    Some(json!({ "name": name })),
+                ) {
+                    Ok(_) => {
+                        self.msg = "已重命名".into();
+                        let old = s(&old_folder, "name");
+                        if !old.is_empty() {
+                            self.push_undo(
+                                format!("重命名文件夹「{old}」"),
+                                UndoAction::FolderRenamed {
+                                    id: edit.folder_id.clone(),
+                                    old_name: old,
+                                },
+                            );
+                        }
+                        self.reload_folders();
+                    }
+                    Err(e) => self.msg = format!("重命名失败：{e}"),
+                }
+            }
+            FlowField::Note => {
+                let note = edit.text.trim().to_string();
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/folders/{}/note", edit.folder_id),
+                    Some(json!({ "note": note })),
+                ) {
+                    Ok(_) => {
+                        self.msg = "已保存备注".into();
+                        self.push_undo(
+                            "修改文件夹备注".to_string(),
+                            UndoAction::FolderNote {
+                                id: edit.folder_id.clone(),
+                                old_note: s(&old_folder, "note"),
+                            },
+                        );
+                        self.reload_folders();
+                    }
+                    Err(e) => self.msg = format!("备注保存失败：{e}"),
+                }
+            }
+        }
+    }
+
+    /// One block card inside a folder-flow section (or the
+    /// folder-less tail group): the standard wall card and its
+    /// click contract, unchanged from the filtered wall — single
+    /// click selects, Ctrl/⌘-click toggles the multi-selection,
+    /// double-click opens the block's drill-down.
+    pub(super) fn flow_unit_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut WallState,
+        item: &Value,
+        card_w: f32,
+        card_h: f32,
+        folder: Option<&str>,
+        my_name: &str,
+    ) {
+        let unit = item.get("unit").cloned().unwrap_or(json!({}));
+        let uid = s(&unit, "id");
+        let rends = item
+            .get("renditions")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let latest = rends
+            .first()
+            .and_then(|r| r.get("latest"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let title = s(&unit, "name");
+        let cover = s(&latest, "id");
+        // Lazy import: a wrapper whose page has not split yet is
+        // display-only — it renders (its cover comes from the
+        // backing deck) but is not usable: no selection ring, no
+        // open, no insert; clicking it boosts its split.
+        let lazy_page = self.lazy_unit_page.get(&uid).cloned();
+        let unsplit = lazy_page.is_some();
+        let outer = self.std_card(
+            ui,
+            StdCard {
+                width: card_w,
+                min_height: card_h,
+                title: &title,
+                cover: &cover,
+                selected: !unsplit
+                    && if matches!(self.pick, Some(PickState::Insert { .. })) {
+                        self.insert_pick_selected(&uid)
+                    } else {
+                        w.selected.as_deref() == Some(uid.as_str()) || w.multi.contains(&uid)
+                    },
+                scope: None,
+                variant: if !my_name.is_empty() && s(&unit, "maintainer") == my_name {
+                    CardVariant::Mine
+                } else {
+                    CardVariant::Normal
+                },
+            },
+            |app, ui| {
+                ui.horizontal(|ui| {
+                    if unsplit {
+                        chip(
+                            ui,
+                            "待拆分",
+                            palette_color(CHIP_ORANGE_FG),
+                            CHIP_ORANGE_BG,
+                        );
+                    }
+                    if latest.is_object() {
+                        chip(
+                            ui,
+                            &format!("v{}", s(&latest, "semver")),
+                            palette_color(ACCENT_DEEP),
+                            CHIP_BLUE_BG,
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{} 页", i(&latest, "page_count")))
+                                .small()
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("暂无版本")
+                                .small()
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                });
+                if !unsplit && matches!(app.pick, Some(PickState::Insert { .. })) {
+                    ui.add_space(8.0);
+                    if let Some(PickState::Insert { selected, .. }) = &app.pick {
+                        if let Some(order) = selected
+                            .iter()
+                            .position(|pick| pick.unit_id == uid)
+                        {
+                            chip(
+                                ui,
+                                &format!("第 {} 个插入", order + 1),
+                                palette_color(CHIP_GREEN_FG),
+                                CHIP_GREEN_BG,
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("单击选择 · 再点取消")
+                                    .small()
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                    }
+                }
+            },
+        );
+        // Feed the folder-flow virtualization's card metric:
+        // this card's height over its cover, filed under its
+        // variant (pick-insert mode × has a latest version).
+        let insert = matches!(self.pick, Some(PickState::Insert { .. }));
+        w.flow_metrics.card_body[insert as usize][latest.is_object() as usize] =
+            Some(outer.response.rect.height() - card_w * 9.0 / 16.0);
+        // Card drag bookkeeping: register this card's rect for
+        // the drop resolution after the render, and dim the
+        // dragged set's own slots the way the folder tree dims
+        // its lifted row (the ghost floats over the wall).
+        w.card_rects.push((
+            uid.clone(),
+            folder.map(|f| f.to_string()),
+            outer.response.rect,
+        ));
+        let drag_armed = matches!(&self.card_press, Some(p) if p.gate.armed);
+        if drag_armed
+            && self
+                .card_press
+                .as_ref()
+                .is_some_and(|p| p.ids.iter().any(|id| id == &uid))
+        {
+            ui.painter().rect_filled(
+                outer.response.rect,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
+            );
+        }
+        // Click handling rides on an explicit interact over
+        // the card rect: allocate_ui's own response carries no
+        // click sense, which is why double-click never fired
+        // (James 2026-11-15). Single click selects, double
+        // click opens the maintenance drill-down — the same
+        // contract as the web prototype.
+        if unsplit {
+            // Viewport priority feed: this card was just
+            // rendered, i.e. it sits in (or near) the visible
+            // band — its page is queued ahead of the background
+            // order at the next drain, and its thumbnail was
+            // already requested by the cover draw above.
+            self.lazy_visible_boost.insert(uid.clone());
+        }
+        let click = ui.interact(
+            outer.response.rect,
+            egui::Id::unique(("unit_card", &uid)),
+            egui::Sense::click(),
+        );
+        let import_locked =
+            self.importing.is_some() && self.import_open_units.iter().any(|u| u == &uid);
+        // A fresh primary press on this card starts the card
+        // drag's long-press watch (the gate at content_wall's
+        // top arms it). Unsplit and import-locked cards never
+        // start one — their clicks are spoken for (boost / a
+        // toast) — and neither do cards while a pick is running
+        // or another press is already live.
+        if self.card_press.is_none()
+            && self.pick.is_none()
+            && !unsplit
+            && !import_locked
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| outer.response.rect.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(outer.response.rect.center());
+            // The dragged set: the deck bar's effective
+            // selection when the pressed card belongs to it —
+            // `multi` when non-empty, else the single selection
+            // — re-ordered into display order; the pressed card
+            // alone otherwise. Unsplit members are dropped
+            // defensively (they cannot be dragged).
+            let effective: Vec<String> = if !w.multi.is_empty() {
+                w.multi.clone()
+            } else if let Some(sel) = &w.selected {
+                vec![sel.clone()]
+            } else {
+                Vec::new()
+            };
+            let mut ids: Vec<String> = if effective.iter().any(|id| id == &uid) {
+                self.wall_display_order()
+                    .into_iter()
+                    .filter(|id| effective.contains(id))
+                    .collect()
+            } else {
+                vec![uid.clone()]
+            };
+            ids.retain(|id| !self.lazy_unit_page.contains_key(id));
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.card_press = Some(CardPress {
+                    ids,
+                    title: title.clone(),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - outer.response.rect.min,
+                    size: outer.response.rect.size(),
+                });
+            }
+        }
+        if drag_armed {
+            // An armed drag owns this gesture: no select, no
+            // open — content_wall resolves the drop after the
+            // render.
+        } else if let Some((pid, idx)) = &lazy_page {
+            // Unsplit page: any click only moves the page to the
+            // front of the split queue (the user's one explicit
+            // priority entry) and says so. No selection, no open.
+            if click.clicked() || click.double_clicked() {
+                let (pid, idx) = (pid.clone(), *idx);
+                self.lazy_boost(&pid, idx);
+            }
+        } else if import_locked && (click.clicked() || click.double_clicked()) {
+            self.say("该页正在导入成块，完成后再操作");
+        } else if matches!(self.pick, Some(PickState::Insert { .. })) && click.clicked() {
+            self.toggle_insert_pick_item(item);
+        } else if click.double_clicked() {
+            if self.pick.is_none() {
+                self.open_unit_detail(&uid);
+            }
+        } else if click.clicked() {
+            // Ctrl/⌘-click toggles the card in the
+            // multi-selection （组合 / 剪贴板的前置）;
+            // a plain click is a fresh single selection: it
+            // clears the multi-selection and moves the range
+            // anchor (`w.selected`) to the clicked card.
+            // Shift+click instead selects the display-order
+            // range from the anchor to this card (Ctrl+Shift
+            // appends the range) and leaves the anchor where
+            // it is; with no usable anchor it falls back to a
+            // plain click.
+            let mods = ui.ctx().input(|inp| inp.modifiers);
+            let multi_key = mods.command || mods.ctrl;
+            if mods.shift && self.wall_range_select(w, &uid, multi_key) {
+                // Range applied; the anchor stays put.
+            } else {
+                if multi_key {
+                    if let Some(pos) = w.multi.iter().position(|u| u == &uid) {
+                        w.multi.remove(pos);
+                    } else {
+                        w.multi.push(uid.clone());
+                    }
+                } else {
+                    // A plain click drops the multi-selection
+                    // (user ruling 2026-11-26): until now only
+                    // the anchor moved and the deck bar kept
+                    // acting on the old set, so the click read
+                    // as a no-op. This runs at the click — the
+                    // release — never at the press: the press
+                    // above already captured the set it would
+                    // drag from the pre-click selection, and an
+                    // armed drag never reaches this branch, so
+                    // a batch drag keeps its set intact and only
+                    // a true click converges to one card.
+                    w.multi.clear();
+                }
+                w.selected = Some(uid.clone());
+            }
+        }
+        // Page-merge entry (fingerprint dedup phase 2,
+        // design §5.5): the wall card's context menu carries
+        // it — the bottom bar's action set is a settled
+        // ruling and stays untouched. The item exists only
+        // when the effective selection is exactly two
+        // single-page, entity-backed units with this card
+        // among them; anything else is not a mergeable pair,
+        // so no menu shows at all.
+        if !unsplit && !import_locked && self.pick.is_none() {
+            let effective: Vec<String> = if !w.multi.is_empty() {
+                w.multi.clone()
+            } else if let Some(sel) = &w.selected {
+                vec![sel.clone()]
+            } else {
+                Vec::new()
+            };
+            if effective.len() == 2 && effective.iter().any(|id| id == &uid) {
+                let page_of = |unit_id: &str| -> Option<String> {
+                    let it = self.units.iter().find(|it| {
+                        it.get("unit")
+                            .map(|u| s(u, "id") == unit_id)
+                            .unwrap_or(false)
+                    })?;
+                    let latest = it
+                        .get("renditions")
+                        .and_then(|r| r.get(0))
+                        .and_then(|r| r.get("latest"))?;
+                    if i(latest, "page_count") != 1 {
+                        return None;
+                    }
+                    let pid = latest
+                        .get("pages")
+                        .and_then(|p| p.get(0))
+                        .map(|p| s(p, "id"))
+                        .unwrap_or_default();
+                    if pid.is_empty() {
+                        None
+                    } else {
+                        Some(pid)
+                    }
+                };
+                if let (Some(pa), Some(pb)) = (page_of(&effective[0]), page_of(&effective[1])) {
+                    if pa != pb {
+                        click.context_menu(|ui| {
+                            if ui.button("将所选两页合并为同一页").clicked() {
+                                self.open_page_merge(&pa, &pb);
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The content wall's card ids in display order: the
+    /// folder flow flattened — each content-scope folder's
+    /// blocks in depth-first tree order (a folder's own blocks
+    /// keep the units list order), then the folder-less tail
+    /// group. This must match the order `content_wall` renders
+    /// in; it is computed on demand (only a Shift+click needs
+    /// it), so the render path itself is untouched.
+    pub(super) fn wall_display_order(&self) -> Vec<String> {
+        let mut folders = self.folders.clone();
+        folders.retain(|f| s(f, "scope") == "content");
+        folders.sort_by_key(|f| i(f, "sort"));
+        let mut ordered: Vec<Value> = Vec::new();
+        fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
+            for f in folders {
+                if s(f, "parent_id") == parent {
+                    out.push(f.clone());
+                    let id = s(f, "id");
+                    walk(folders, &id, out);
+                }
+            }
+        }
+        walk(&folders, "", &mut ordered);
+        for f in &folders {
+            if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
+                ordered.push(f.clone());
+            }
+        }
+        let unit_folder = |it: &Value| -> String {
+            s(&it.get("unit").cloned().unwrap_or(json!({})), "folder_id")
+        };
+        let unit_id =
+            |it: &Value| -> String { s(&it.get("unit").cloned().unwrap_or(json!({})), "id") };
+        let mut out: Vec<String> = Vec::new();
+        for f in &ordered {
+            let fid = s(f, "id");
+            for it in self.units.iter().filter(|it| unit_folder(it) == fid) {
+                out.push(unit_id(it));
+            }
+        }
+        for it in self.units.iter().filter(|it| {
+            let fid = unit_folder(it);
+            fid.is_empty() || !self.folders.iter().any(|f| s(f, "id") == fid)
+        }) {
+            out.push(unit_id(it));
+        }
+        out
+    }
+
+    /// Shift+click on a wall card: select the display-order
+    /// range between the anchor (`w.selected`, moved by the
+    /// last plain / Ctrl click) and `target`. Without Ctrl the
+    /// range replaces the multi-selection; with Ctrl it is
+    /// appended to it (ids already present keep their place).
+    /// Unsplit (not-yet-usable) cards inside the range are
+    /// skipped, matching their click exclusion — they can
+    /// never be selected. The anchor itself does not move.
+    /// Returns false when there is no usable anchor — none
+    /// set, or either end is outside the current display
+    /// order (a stale anchor after the wall's contents
+    /// changed) — and the caller falls back to a plain click.
+    pub(super) fn wall_range_select(&self, w: &mut WallState, target: &str, append: bool) -> bool {
+        let Some(anchor) = w.selected.clone() else {
+            return false;
+        };
+        let order = self.wall_display_order();
+        let (Some(a), Some(t)) = (
+            order.iter().position(|id| id == &anchor),
+            order.iter().position(|id| id == target),
+        ) else {
+            return false;
+        };
+        let (lo, hi) = if a <= t { (a, t) } else { (t, a) };
+        let range: Vec<String> = order[lo..=hi]
+            .iter()
+            .filter(|id| !self.lazy_unit_page.contains_key(*id))
+            .cloned()
+            .collect();
+        if append {
+            for id in range {
+                if !w.multi.contains(&id) {
+                    w.multi.push(id);
+                }
+            }
+        } else {
+            w.multi = range;
+        }
+        true
+    }
+
+    /// Content page · local cache management (prototype #6b
+    /// wallCacheView): the same on-device cache the showroom 我的
+    /// zone lists as cards, here as management rows — stats hero,
+    /// capacity bar, and per-entry 打开 / 常驻 / 移除 actions on
+    /// the existing cache machinery (open_cache / remove_cache /
+    /// the persisted cache index). Pinning persists a flag on the
+    /// entry; the client cache has no eviction pass yet, so today
+    /// the flag is state (shown in the stats and the row badge),
+    /// not yet a behavior difference.
+    pub(super) fn content_cache_body(&mut self, ui: &mut egui::Ui) {
+        body_frame().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr("本地缓存"))
+                    .strong()
+                    .size(16.0)
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            ui.add_space(8.0);
+            let entries = self.cache_entries.clone();
+            let used_bytes: i64 = entries.iter().map(|e| i(e, "bytes")).sum();
+            let cap_mb = self
+                .cache_policy
+                .get("max_mb")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(500);
+            let pinned = entries
+                .iter()
+                .filter(|e| e.get("pinned").and_then(|v| v.as_bool()) == Some(true))
+                .count();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("已缓存条目 · {}", entries.len()))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "总占用 {:.1} MB / 上限 {} MB",
+                        used_bytes as f64 / 1_048_576.0,
+                        cap_mb
+                    ))
+                    .size(12.5)
+                    .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new(format!("常驻条数 · {}", pinned))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            });
+            ui.add_space(10.0);
+            let pct = if cap_mb > 0 {
+                (used_bytes as f64 / (cap_mb as f64 * 1024.0 * 1024.0)).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let bar_w = ui.available_width().min(560.0);
+            let (track, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(track, 3.0, palette_color(HOVER_BG));
+            if pct > 0.0 {
+                let fill_rect =
+                    egui::Rect::from_min_size(track.min, egui::vec2(track.width() * pct, 6.0));
+                ui.painter().rect_filled(fill_rect, 3.0, ACCENT);
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "本地已用 {:.1} MB / 上限 {} MB",
+                    used_bytes as f64 / 1_048_576.0,
+                    cap_mb
+                ))
+                .size(11.5)
+                .color(palette_color(TEXT_WEAK)),
+            );
+            ui.add_space(14.0);
+            if entries.is_empty() {
+                return;
+            }
+            // 0 open · 1 toggle pin · 2 remove — applied after the
+            // render pass, like the review queue's action locals.
+            let mut act: Option<(String, u8)> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("content_cache")
+                .show(ui, |ui| {
+                    for e in &entries {
+                        let key = s(e, "key");
+                        let is_pinned = e.get("pinned").and_then(|v| v.as_bool()) == Some(true);
+                        egui::Frame::NONE
+                            .fill(palette_color(PANEL_BG))
+                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(s(e, "title"))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(palette_color(TEXT_MAIN)),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} 页 · {:.1} MB · 缓存于 {}{}",
+                                                i(e, "page_count"),
+                                                i(e, "bytes") as f64 / 1_048_576.0,
+                                                fmt_time(i(e, "cached_ms")),
+                                                match e
+                                                    .get("blocks")
+                                                    .and_then(|b| b.as_array())
+                                                {
+                                                    Some(b) if !b.is_empty() => {
+                                                        format!(" · {} 个内容块", b.len())
+                                                    }
+                                                    _ => String::new(),
+                                                }
+                                            ))
+                                            .size(11.5)
+                                            .color(palette_color(TEXT_WEAK)),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if btn_default(ui, tr("移除缓存")).clicked() {
+                                                act = Some((key.clone(), 2));
+                                            }
+                                            if btn_default(
+                                                ui,
+                                                if is_pinned {
+                                                    tr("取消常驻")
+                                                } else {
+                                                    tr("设为常驻")
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                act = Some((key.clone(), 1));
+                                            }
+                                            if btn_default(ui, tr("打开")).clicked() {
+                                                act = Some((key.clone(), 0));
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                if is_pinned {
+                                    chip(
+                                        ui,
+                                        tr("已缓存 · 常驻本地"),
+                                        palette_color(ACCENT_DEEP),
+                                        CHIP_BLUE_BG,
+                                    );
+                                } else {
+                                    chip(
+                                        ui,
+                                        tr("已缓存"),
+                                        palette_color(CHIP_GREEN_FG),
+                                        CHIP_GREEN_BG,
+                                    );
+                                }
+                            });
+                        ui.add_space(8.0);
+                    }
+                });
+            if let Some((key, what)) = act {
+                match what {
+                    0 => self.open_cache(&key),
+                    2 => self.remove_cache(&key),
+                    _ => {
+                        if let Some(e) = self.cache_entries.iter_mut().find(|e| s(e, "key") == key)
+                        {
+                            let now = e.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                            e["pinned"] = json!(!now);
+                        }
+                        save_cache_index(&self.cache_entries);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Inline header meta editor (prototype data-dbl-edit): a
+    /// single-line field standing in for the header text while
+    /// editing. Focus loss commits (the prototype's focusout
+    /// save); Esc cancels. Empty or unchanged text saves
+    /// nothing, exactly as saveDrillMeta treats it.
+    pub(super) fn meta_edit_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitState, field: MetaField) {
+        let mut commit = false;
+        let mut cancel = false;
+        if let Some((f, text)) = &mut st.meta_edit {
+            if *f == field {
+                // SPEC 差 33: the prototype sizes the inline
+                // editor to the text (name ~min(560, max(160,
+                // len×12.4+32)); description the same family at
+                // a smaller per-char advance). egui has no
+                // content-sized singleline input, so the width
+                // is computed from the current text — declared
+                // approximation.
+                let chars = text.chars().count() as f32;
+                let width = match field {
+                    MetaField::Name => (chars * 12.4 + 32.0).clamp(160.0, 560.0),
+                    MetaField::Description => (chars * 8.0 + 32.0).clamp(120.0, 560.0),
+                };
+                // Font follows the display state (2026-11-30
+                // fix): the field used to fall back to the
+                // 13.5px Body font, so the 17px header name
+                // visibly shrank on double-click. Declared
+                // approximation, same as idx_edit_field: no
+                // weight channel, so the name edits in regular
+                // weight at the display size.
+                let font = egui::FontId::new(
+                    match field {
+                        MetaField::Name => 17.0,
+                        MetaField::Description => 13.0,
+                    },
+                    egui::FontFamily::Proportional,
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(text).desired_width(width).font(font),
+                );
+                if st.meta_edit_focus {
+                    resp.request_focus();
+                    st.meta_edit_focus = false;
+                }
+                if resp.lost_focus() {
+                    commit = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            }
+        }
+        if cancel {
+            st.meta_edit = None;
+        } else if commit {
+            self.commit_meta_edit(st);
+        }
+    }
+
+    pub(super) fn commit_meta_edit(&mut self, st: &mut UnitState) {
+        let Some((field, text)) = st.meta_edit.take() else {
+            return;
+        };
+        let text = text.trim().to_string();
+        let unit = st.detail.get("unit").cloned().unwrap_or(json!({}));
+        let current = match field {
+            MetaField::Name => s(&unit, "name"),
+            MetaField::Description => s(&unit, "description"),
+        };
+        if text.is_empty() || text == current {
+            return;
+        }
+        let body = match field {
+            MetaField::Name => json!({ "name": text }),
+            MetaField::Description => json!({ "description": text }),
+        };
+        let uid = st.unit_id.clone();
+        match self.call_work("PATCH", &format!("/v1/units/{uid}"), Some(body)) {
+            Ok(_) => {
+                self.reload_unit_detail(&uid);
+                // The wall card carries the name and the intro
+                // line: mark Units so the rename shows on return
+                // (this used to ride on the return path's
+                // refresh_all, removed 2026-11-25).
+                self.changed(Change::Units);
+            }
+            Err(e) => self.msg = format!("保存失败：{e}"),
+        }
+    }
+
+    pub(super) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if self.embedded_normal.is_some() {
+                self.close_embedded_normal();
+            } else if st.bind_pick.is_some() {
+                st.bind_pick = None;
+                self.msg = "已取消页面挑选".into();
+            }
+        }
+        let detail = st.detail.clone();
+        let unit = detail.get("unit").cloned().unwrap_or(json!({}));
+        // Prototype #101 removes the top breadcrumb/back row and starts
+        // directly with the unit header; back navigation rides on the
+        // bottom bar back button and Esc (stack pop one level at a time).
+        self.unit_header_ui(ui, st, &unit);
+        // Below the title box the body rides the page side
+        // inset (22px): the embedded editor frame and the
+        // scroll area (thumbnails / kids / version wall) keep
+        // the page line, while the title box above carries
+        // its own 22px spec (its style definition —
+        // UNIT_HEADER_SIDE_INSET). This frame is the detail's
+        // last statement, so the editor branch's returns end
+        // the detail exactly as the old bare returns did.
+        page_side_frame().show(ui, |ui| {
+
+            if self
+                .embedded_normal
+                .as_ref()
+                .is_some_and(|state| state.unit_id == st.unit_id)
+            {
+                let Some(mut state) = self.embedded_normal.take() else {
+                    return;
+                };
+                egui::Frame::new()
+                    .fill(palette_color(PANEL_BG))
+                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                    .corner_radius(8)
+                    .show(ui, |ui| {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), ui.available_height()),
+                            egui::Sense::hover(),
+                        );
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        state.editor.ui(&mut child);
+                    });
+                self.embedded_normal = Some(state);
+                return;
+            }
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                // pick-pages mode: the entry's currently resolved version,
+                // page by page with checkboxes (initial state = the entry's
+                // existing excerpt, all pages when there is none)
+                let pick_vid = match &self.pick {
+                    Some(PickState::Pages {
+                        unit_id,
+                        version_id,
+                        ..
+                    }) if *unit_id == s(&unit, "id") => Some(version_id.clone()),
+                    _ => None,
+                };
+                if let Some(vid) = pick_vid {
+                    let total = detail
+                        .get("renditions")
+                        .and_then(|r| r.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find_map(|r| {
+                                r.get("versions").and_then(|v| v.as_array()).and_then(|vs| {
+                                    vs.iter()
+                                        .find(|v| s(v, "id") == vid)
+                                        .map(|v| i(v, "page_count") as usize)
+                                })
+                            })
+                        })
+                        .unwrap_or(0);
+                    ui.label(
+                        egui::RichText::new("当前解析版本 · 逐页勾选")
+                            .strong()
+                            .size(16.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for p in 0..total {
+                            ui.vertical(|ui| {
+                                self.thumb_ui(ui, &vid, p, 200.0);
+                                if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
+                                    if p < sel.len() {
+                                        ui.checkbox(&mut sel[p], format!("第 {} 页", p + 1));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("全选").clicked() {
+                            if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
+                                for b in sel.iter_mut() {
+                                    *b = true;
+                                }
+                            }
+                        }
+                        if ui.small_button("清空").clicked() {
+                            if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
+                                for b in sel.iter_mut() {
+                                    *b = false;
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                self.unit_101_body(ui, st);
+            });
+        });
+    }
+}

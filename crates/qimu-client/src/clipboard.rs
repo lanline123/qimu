@@ -1,0 +1,861 @@
+//! 剪贴板域：片段存储与缓存加密（cache_key/encrypt_bytes）、复制/粘贴/合并编排。
+
+use super::*;
+
+
+/// The in-app PPT clipboard (PPT 剪贴板): one fragment .pptx — the
+/// same currency as a version fragment — plus a small JSON sidecar
+/// (page count, source label, when it was taken). It lives in the
+/// cache dir, so it survives restarts exactly like the offline
+/// cache; PowerPoint interop is layered on top of it through the
+/// bridge (see `App::clip_store`).
+pub(super) fn clip_fragment_path() -> std::path::PathBuf {
+    cache_dir().join("ppt-clipboard.pptx")
+}
+
+pub(super) fn clip_meta_path() -> std::path::PathBuf {
+    cache_dir().join("ppt-clipboard.json")
+}
+
+/// Name for a block born from one clipboard page: the page's first
+/// non-empty text run, trimmed — 未命名内容块 when the page carries
+/// no text at all.
+pub(super) fn clip_page_name(single: &qimu_core::pptx::Package, idx: usize) -> String {
+    if let Ok(runs) = qimu_core::pptx::slide_text_runs(single, 0) {
+        for run in runs {
+            let t = run.trim();
+            if !t.is_empty() {
+                return t.chars().take(24).collect();
+            }
+        }
+    }
+    let _ = idx;
+    "未命名内容块".to_string()
+}
+
+pub(super) fn load_clip_meta() -> Option<Value> {
+    if !clip_fragment_path().exists() {
+        return None;
+    }
+    let meta: Value = std::fs::read_to_string(clip_meta_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())?;
+    if i(&meta, "pages") > 0 {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+/// At-rest encryption for the offline cache (§3.17: 静态加密必需）:
+/// AES-256-GCM with a per-machine key kept inside the cache directory
+/// (cache.key), so the key travels with the cache when the user moves it.
+pub(super) fn read_key_file(path: &std::path::Path) -> Option<[u8; 32]> {
+    let hex = std::fs::read_to_string(path).ok()?;
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
+pub(super) fn key_hex(key: &[u8; 32]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(super) fn cache_key() -> Option<[u8; 32]> {
+    use aes_gcm::aead::rand_core::RngCore;
+    use aes_gcm::aead::OsRng;
+    let dir = cache_dir();
+    let path = dir.join("cache.key");
+    if let Some(key) = read_key_file(&path) {
+        return Some(key);
+    }
+    // Audit2 E-M3: a key file that EXISTS but does not parse is not
+    // the same as no key file. Everything already cached was
+    // encrypted under it; silently minting a fresh key (the old
+    // behavior) orphaned the whole cache behind a misleading
+    // "decryption failed". Preserve the corrupt file under a
+    // timestamped name and log it, so the loss is diagnosable and
+    // the file itself survives for any recovery attempt.
+    if path.exists() {
+        let stamp = qimu_core::auth::now_ms();
+        let preserved = dir.join(format!("cache.key.corrupt-{stamp}"));
+        if std::fs::rename(&path, &preserved).is_ok() {
+            startup_log(&format!(
+                "cache.key was unreadable; preserved as {} — previously cached content cannot be decrypted",
+                preserved.display()
+            ));
+        }
+    }
+    // Pre-move key location (~/.qimu/cache.key): reuse it so snapshots
+    // encrypted before the move still open; copy it into the cache dir.
+    let legacy = qimu_home().join("cache.key");
+    if legacy != path {
+        if let Some(key) = read_key_file(&legacy) {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = craft_atomic::atomic_write(&path, key_hex(&key).as_bytes());
+            return Some(key);
+        }
+    }
+    let mut key = [0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    let _ = std::fs::create_dir_all(&dir);
+    if craft_atomic::atomic_write(&path, key_hex(&key).as_bytes()).is_ok() {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+pub(super) fn encrypt_bytes(key: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::aead::rand_core::RngCore;
+    use aes_gcm::aead::{Aead, OsRng};
+    use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ct = cipher.encrypt(Nonce::from_slice(&nonce), plain).ok()?;
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&ct);
+    Some(out)
+}
+
+pub(super) fn decrypt_bytes(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::aead::Aead;
+    use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+    if data.len() < 12 {
+        return None;
+    }
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    cipher
+        .decrypt(Nonce::from_slice(&data[..12]), &data[12..])
+        .ok()
+}
+impl App {
+    /// The bottom bar's PPT clipboard chip text; None = chip hidden.
+    pub(super) fn clip_badge(&self) -> Option<String> {
+        self.ppt_clip
+            .as_ref()
+            .map(|m| format!("PPT 剪贴板 · {} 页", i(m, "pages")))
+    }
+
+    /// Store fragment bytes as the clipboard content. When
+    /// `offer_to_powerpoint` is set, also publish them to the system
+    /// clipboard through the bridge and report the outcome honestly.
+    /// Store the in-app clipboard fragment + its sidecar.
+    /// Returns true only when BOTH files actually landed —
+    /// audit2 E-H1: cut operations used to proceed (trashing /
+    /// re-versioning the source) without checking this, judging
+    /// success by the stale `ppt_clip` of a previous copy; a failed
+    /// store then destroyed the source while the clipboard held
+    /// old content. Both writes are atomic (E-L1: the fragment
+    /// used to be overwritten in place, the sidecar's result
+    /// swallowed).
+    pub(super) fn clip_store(&mut self, bytes: &[u8], source: &str, offer_to_powerpoint: bool) -> bool {
+        let pkg = match qimu_core::pptx::Package::load(bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                self.say(format!("复制失败：不是有效的 PPTX 片段（{e}）"));
+                return false;
+            }
+        };
+        let pages = qimu_core::pptx::slides(&pkg).map(|v| v.len()).unwrap_or(0);
+        if pages == 0 {
+            self.say("复制失败：片段里没有页面");
+            return false;
+        }
+        if craft_atomic::atomic_write(&clip_fragment_path(), bytes).is_err() {
+            self.say("复制失败：本地剪贴板写入失败");
+            return false;
+        }
+        let meta = json!({
+            "pages": pages,
+            "source": source,
+            "created_ms": qimu_core::auth::now_ms(),
+        });
+        if craft_atomic::atomic_write(
+            &clip_meta_path(),
+            serde_json::to_string(&meta).unwrap_or_default().as_bytes(),
+        )
+        .is_err()
+        {
+            // Fragment and meta must stay a pair (audit L1):
+            // drop the fragment just written and clear the badge
+            // state rather than leave a clipboard whose badge
+            // (meta) and content (fragment) disagree.
+            let _ = std::fs::remove_file(clip_fragment_path());
+            self.ppt_clip = None;
+            self.say("复制失败：本地剪贴板元信息写入失败");
+            return false;
+        }
+        self.ppt_clip = Some(meta);
+        if !offer_to_powerpoint {
+            self.say(format!("已复制 {pages} 页到 PPT 剪贴板"));
+            return true;
+        }
+        match qimu_bridge::platform_bridge().publish_slides_to_clipboard(&clip_fragment_path()) {
+            Ok(true) => {
+                self.say(format!("已复制 {pages} 页到 PPT 剪贴板（可直接粘贴到 PowerPoint）"))
+            }
+            Ok(false) => {
+                self.say(format!(
+                    "已复制 {pages} 页到 PPT 剪贴板（PowerPoint 未运行，未同步到系统剪贴板）"
+                ))
+            }
+            Err(e) => {
+                self.say(format!("已复制 {pages} 页到 PPT 剪贴板（同步到 PowerPoint 失败：{e}）"))
+            }
+        }
+        true
+    }
+
+    /// The clipboard bytes, adopting whatever PowerPoint last put on
+    /// the system clipboard when the in-app clipboard is empty (the
+    /// same capture path 粘贴新建 uses).
+    pub(super) fn clip_source_bytes(&mut self) -> Option<Vec<u8>> {
+        if self.ppt_clip.is_some() {
+            // The badge says the clipboard holds pages; if the
+            // fragment behind it cannot be read, say exactly that
+            // (audit L1) instead of falling through to the
+            // PowerPoint capture and ending at "剪贴板是空的" —
+            // a message that contradicts the badge.
+            match std::fs::read(clip_fragment_path()) {
+                Ok(bytes) => return Some(bytes),
+                Err(e) => {
+                    self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
+                    return None;
+                }
+            }
+        }
+        match qimu_bridge::platform_bridge().capture_copied_slides() {
+            Ok(Some(path)) => {
+                let read = std::fs::read(&path);
+                // Audit2 E-L2: the capture file is a one-shot temp
+                // in the OS temp dir; it used to stay there forever.
+                let _ = std::fs::remove_file(&path);
+                match read {
+                    Ok(bytes) => {
+                        self.clip_store(&bytes, "PowerPoint", false);
+                        Some(bytes)
+                    }
+                    Err(e) => {
+                        self.msg = format!("读取 PowerPoint 剪贴板失败：{e}");
+                        None
+                    }
+                }
+            }
+            Ok(None) => {
+                self.msg = "PPT 剪贴板是空的".into();
+                None
+            }
+            Err(e) => {
+                self.msg = format!("读取 PowerPoint 剪贴板失败：{e}");
+                None
+            }
+        }
+    }
+
+    pub(super) fn clip_clear(&mut self) {
+        let _ = std::fs::remove_file(clip_fragment_path());
+        let _ = std::fs::remove_file(clip_meta_path());
+        self.ppt_clip = None;
+        self.msg = "已清空 PPT 剪贴板".into();
+    }
+
+    /// 粘贴：逐页成块 (each clipboard page becomes its own block) or
+    /// 整组成块 (all pages become one multi-page block).
+    pub(super) fn clip_paste(&mut self, split_into_blocks: bool) {
+        if !self.need_identity_local("粘贴") {
+            return;
+        }
+        // In an open index detail the paste lands as ENTRIES of
+        // the current index (user ruling 2026-11-27): the
+        // fragment is published as content blocks through this
+        // function's own machinery, then inserted through the
+        // entry channel confirm_insert_pick lands through.
+        if self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Detail(_))
+        {
+            self.clip_paste_into_index(split_into_blocks);
+            return;
+        }
+        let Some(bytes) = self.clip_source_bytes() else {
+            return;
+        };
+        let source = self
+            .ppt_clip
+            .as_ref()
+            .map(|m| s(m, "source"))
+            .unwrap_or_default();
+        // Undo (Ctrl+Z): the blocks this paste creates, in
+        // either shape, recorded as one entry at the end.
+        let mut created: Vec<String> = Vec::new();
+        if split_into_blocks {
+            let pkg = match qimu_core::pptx::Package::load(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.msg = format!("粘贴失败：{e}");
+                    return;
+                }
+            };
+            let singles = match qimu_core::pptx::split(&pkg) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.msg = format!("粘贴失败：{e}");
+                    return;
+                }
+            };
+            // Report the same {made}/{total} accounting as
+            // clip_ungroup_unit (audit M4): a page that fails to
+            // serialize or publish is counted and named in the
+            // summary, never silently skipped.
+            let total = singles.len();
+            let mut made = 0usize;
+            let mut failed = 0usize;
+            for (idx, one) in singles.iter().enumerate() {
+                let name = clip_page_name(one, idx);
+                let Ok(b) = one.to_bytes() else {
+                    failed += 1;
+                    continue;
+                };
+                if let Some(nid) =
+                    self.publish_bytes_as_unit(&b, &name, "剪贴板逐页成块")
+                {
+                    made += 1;
+                    created.push(nid);
+                } else {
+                    failed += 1;
+                }
+            }
+            if failed == 0 {
+                self.say(format!("已逐页成块：新建 {made} 个内容块"));
+            } else {
+                self.say(format!(
+                    "逐页成块未全部完成：新建 {made}/{total} 个内容块，{failed} 页失败"
+                ));
+            }
+        } else {
+            let name = if source.is_empty() {
+                "剪贴板内容块".to_string()
+            } else {
+                source.clone()
+            };
+            if let Some(nid) =
+                self.publish_bytes_as_unit(&bytes, &name, "剪贴板整组成块")
+            {
+                created.push(nid);
+                self.msg = "已整组成块：新建 1 个内容块".into();
+            }
+        }
+        if !created.is_empty() {
+            let label = if created.len() == 1 {
+                "粘贴成块".to_string()
+            } else {
+                format!("粘贴成块（{} 个）", created.len())
+            };
+            self.push_undo(label, UndoAction::CreatedUnits { ids: created });
+        }
+        // Phase-1 (design §3.1 point 9): both paste shapes only
+        // ever add units.
+        self.changed(Change::Units);
+    }
+
+    /// 解除组合：split one multi-page block back into one
+    /// single-page block per page — the inverse of 组合为内容块.
+    /// The split/publish machinery is clip_paste's （逐页成块）:
+    /// pptx::split into single-page packages, each published as
+    /// its own block, named like a per-page paste, but homed in
+    /// the ORIGINAL block's folder. The original goes to the
+    /// recycle bin (trash_add, the same path cut uses) only
+    /// after every page landed as a new block — a partial
+    /// failure keeps the original untouched.
+    /// Returns true only when the split fully landed AND the
+    /// original reached the recycle bin (audit N3): the deck-bar
+    /// handler clears the selection on success only.
+    pub(super) fn clip_ungroup_unit(&mut self, uid: &str) -> bool {
+        if !self.need_identity_local("解除组合") {
+            return false;
+        }
+        let name = self.unit_name(uid);
+        let Some(vid) = self.unit_latest_version_id(uid) else {
+            self.say(format!("解除组合失败：「{name}」没有可用的版本"));
+            return false;
+        };
+        let frag = match self.version_fragment_bytes(&vid) {
+            Ok(b) => b,
+            Err(e) => {
+                self.say(format!("解除组合失败：{e}"));
+                return false;
+            }
+        };
+        let pkg = match qimu_core::pptx::Package::load(&frag) {
+            Ok(p) => p,
+            Err(e) => {
+                self.say(format!("解除组合失败：{e}"));
+                return false;
+            }
+        };
+        let singles = match qimu_core::pptx::split(&pkg) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("解除组合失败：{e}"));
+                return false;
+            }
+        };
+        if singles.len() < 2 {
+            self.say(format!("「{name}」只有一页，无需解除组合"));
+            return false;
+        }
+        // The original block's home folder (empty = root).
+        let folder: Option<String> = self
+            .units
+            .iter()
+            .find_map(|item| {
+                let unit = item.get("unit")?;
+                if s(unit, "id") == uid {
+                    Some(s(unit, "folder_id"))
+                } else {
+                    None
+                }
+            })
+            .filter(|f| !f.is_empty());
+        let total = singles.len();
+        let mut made = 0usize;
+        let mut created: Vec<String> = Vec::new();
+        for (idx, one) in singles.iter().enumerate() {
+            let pname = clip_page_name(one, idx);
+            let Ok(b) = one.to_bytes() else { continue };
+            if let Some(nid) =
+                self.publish_bytes_as_unit_to(&b, &pname, "解除组合", folder.clone())
+            {
+                made += 1;
+                created.push(nid);
+            }
+        }
+        // The recycle-bin outcome is part of the report (audit
+        // N2): a failed trash_add used to be overwritten by the
+        // success wording, telling the user the original was in
+        // the bin while it still sat on the wall.
+        let mut fully_done = false;
+        if made == total {
+            // Undo recording is suspended across this trash_add:
+            // the ungroup records ONE composite entry below (the
+            // funnel would otherwise record the original's trash
+            // row as a standalone delete).
+            self.undo_suspend += 1;
+            let trashed = self.trash_add("unit", uid);
+            self.undo_suspend -= 1;
+            if trashed {
+                fully_done = true;
+                self.say(format!(
+                    "已解除组合「{name}」：拆为 {made} 个单页内容块，原内容块已移入回收站"
+                ));
+            } else {
+                self.say(format!(
+                    "已解除组合「{name}」：拆为 {made} 个单页内容块，但原内容块移入回收站失败，仍保留在页面墙上"
+                ));
+            }
+        } else if made > 0 {
+            self.say(format!(
+                "解除组合未完成：已新建 {made}/{total} 个单页内容块，原内容块「{name}」保留未动"
+            ));
+        } else {
+            self.say(format!(
+                "解除组合失败：未能新建任何单页内容块，原内容块「{name}」保留未动"
+            ));
+        }
+        // Undo (Ctrl+Z): a full ungroup records one composite
+        // entry — trash the split blocks AND bring the original
+        // back. A partial ungroup (some pages landed, original
+        // untouched) records just the created blocks.
+        if fully_done {
+            if let Some(local) = self.local.clone() {
+                match local.undo_trash_find("unit", uid) {
+                    Some(row) => {
+                        self.push_undo(
+                            format!("解除组合「{name}」"),
+                            UndoAction::Ungroup {
+                                created,
+                                original: row,
+                            },
+                        );
+                    }
+                    None => {
+                        if !created.is_empty() {
+                            self.push_undo(
+                                format!("解除组合「{name}」"),
+                                UndoAction::CreatedUnits { ids: created },
+                            );
+                        }
+                    }
+                }
+            }
+        } else if !created.is_empty() {
+            self.push_undo(
+                format!("解除组合「{name}」（部分）"),
+                UndoAction::CreatedUnits { ids: created },
+            );
+        }
+        // Phase-1 (design §3.1 point 10): the split blocks are
+        // new units; the original's move to the bin already
+        // emitted its own events through trash_add.
+        self.changed(Change::Units);
+        fully_done
+    }
+
+    // ---------------- copy / cut sources ----------------
+
+    /// The selected pages of a fragment as one merged fragment:
+    /// split to single-page fragments, then cross-source assemble.
+    pub(super) fn clip_pick_pages(&self, frag: &[u8], pages: &[usize]) -> Result<Vec<u8>, String> {
+        let pkg = qimu_core::pptx::Package::load(frag)?;
+        let singles = qimu_core::pptx::split(&pkg)?;
+        let mut picked = Vec::new();
+        for &p in pages {
+            match singles.get(p) {
+                Some(one) => picked.push(one.clone()),
+                None => return Err(format!("第 {} 页不存在", p + 1)),
+            }
+        }
+        if picked.is_empty() {
+            return Err("没有选中页面".into());
+        }
+        qimu_core::assemble::assemble(&picked)?.to_bytes()
+    }
+
+    /// All pages of the given blocks, in the given order, as one
+    /// fragment (each block contributes its latest version).
+    pub(super) fn clip_bytes_from_units(&mut self, unit_ids: &[String]) -> Result<Vec<u8>, String> {
+        let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
+        for uid in unit_ids {
+            let vid = self
+                .unit_latest_version_id(uid)
+                .ok_or_else(|| format!("「{}」没有可用的版本", self.unit_name(uid)))?;
+            let frag = self.version_fragment_bytes(&vid)?;
+            let pkg = qimu_core::pptx::Package::load(&frag)?;
+            singles.extend(qimu_core::pptx::split(&pkg)?);
+        }
+        if singles.is_empty() {
+            return Err("没有可复制的页面".into());
+        }
+        qimu_core::assemble::assemble(&singles)?.to_bytes()
+    }
+
+    /// 复制到 PPT 剪贴板 / 剪切：whole blocks from the content wall.
+    /// Cut sends each source block to the recycle bin (回收站) —
+    /// only after the clipboard holds its pages.
+    /// Returns whether the operation fully succeeded (audit
+    /// N3): for a copy, the clipboard holds the new fragment; for
+    /// a cut, additionally every original reached the recycle
+    /// bin. The deck-bar handler clears the selection on success
+    /// only.
+    pub(super) fn clip_copy_units(&mut self, unit_ids: &[String], cut: bool) -> bool {
+        let what = if cut {
+            "剪切内容块"
+        } else {
+            "复制内容块"
+        };
+        if !self.need_identity_local(what) {
+            return false;
+        }
+        if unit_ids.is_empty() {
+            self.say("先选中内容块");
+            return false;
+        }
+        let label = if unit_ids.len() == 1 {
+            self.unit_name(&unit_ids[0])
+        } else {
+            format!("{} 个内容块", unit_ids.len())
+        };
+        match self.clip_bytes_from_units(unit_ids) {
+            Ok(bytes) => {
+                if !self.clip_store(&bytes, &label, true) {
+                    return false;
+                }
+                if !cut {
+                    return true;
+                }
+                // Per-unit trash outcomes are counted, not
+                // overwritten by the success wording (audit N2).
+                // Undo recording is suspended across the loop:
+                // the cut records ONE batch entry below, not one
+                // delete entry per source block.
+                self.undo_suspend += 1;
+                let mut trashed = 0usize;
+                let mut trashed_ids: Vec<String> = Vec::new();
+                for uid in unit_ids {
+                    if self.trash_add("unit", uid) {
+                        trashed += 1;
+                        trashed_ids.push(uid.clone());
+                    }
+                }
+                self.undo_suspend -= 1;
+                if !trashed_ids.is_empty() {
+                    let pairs: Vec<(&str, &str)> = trashed_ids
+                        .iter()
+                        .map(|id| ("unit", id.as_str()))
+                        .collect();
+                    self.record_trash_undo(format!("剪切 {label}"), &pairs);
+                }
+                let all = trashed == unit_ids.len();
+                if all {
+                    self.say(format!("已剪切 {label}（原内容块已移入回收站）"));
+                } else {
+                    self.say(format!(
+                        "已剪切 {label}，但 {} 个原内容块移入回收站失败，仍保留在页面墙上",
+                        unit_ids.len() - trashed
+                    ));
+                }
+                // Phase-1 (design §3.1 point 11, as re-checked
+                // against this baseline): the pure-copy path
+                // returns above and never refreshed — this point
+                // sits in the CUT branch, whose library writes
+                // ride through trash_add (which emits Units +
+                // Trash itself). Per the design's fallback rule
+                // for points that do write the library, Units is
+                // marked here as a backstop.
+                self.changed(Change::Units);
+                all
+            }
+            Err(e) => {
+                self.say(format!("{}失败：{e}", if cut { "剪切" } else { "复制" }));
+                false
+            }
+        }
+    }
+
+    /// Copy a showroom deck (演示厅成品) into the clipboard via its
+    /// personal export — the deck-bar 复制到PPT剪贴板 wiring point.
+    pub(super) fn clip_copy_deck(&mut self, item: &Value) {
+        let resp = self.call(
+            "POST",
+            &format!("/v1/showroom/{}/export", s(item, "id")),
+            Some(json!({ "kind": "personal", "include_notes": true })),
+        );
+        match resp {
+            Ok(v) => match v.get("data_base64").and_then(|x| x.as_str()) {
+                Some(data) => match b64d(data) {
+                    Ok(bytes) => {
+                        self.clip_store(&bytes, &s(item, "title"), true);
+                    }
+                    Err(_) => self.msg = "复制失败：演示稿数据损坏".into(),
+                },
+                None => self.msg = "复制失败：服务器未返回演示稿".into(),
+            },
+            Err(e) => self.msg = format!("复制失败：{e}"),
+        }
+    }
+
+    /// Copy selected pages of one version (unit-detail page picking).
+    pub(super) fn clip_copy_pages(&mut self, version_id: &str, pages: &[usize], source: &str) {
+        match self.version_fragment_bytes(version_id) {
+            Ok(frag) => match self.clip_pick_pages(&frag, pages) {
+                Ok(picked) => {
+                    self.clip_store(&picked, source, true);
+                }
+                Err(e) => self.msg = format!("复制失败：{e}"),
+            },
+            Err(e) => self.msg = format!("复制失败：{e}"),
+        }
+    }
+
+    /// Cut selected pages of a block: the pages land in the
+    /// clipboard first; the remainder is published back to the same
+    /// block as a new version — or, when nothing remains, the block
+    /// goes to the recycle bin instead.
+    pub(super) fn clip_cut_pages(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+        pages: &[usize],
+        form: &str,
+        lang: &str,
+    ) {
+        if !self.need_identity_local("剪切页面") {
+            return;
+        }
+        let frag = match self.version_fragment_bytes(version_id) {
+            Ok(b) => b,
+            Err(e) => {
+                self.msg = format!("剪切失败：{e}");
+                return;
+            }
+        };
+        let total = qimu_core::pptx::Package::load(&frag)
+            .ok()
+            .and_then(|p| qimu_core::pptx::slides(&p).ok())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let stored = match self.clip_pick_pages(&frag, pages) {
+            Ok(picked) => self.clip_store(&picked, &self.unit_name(unit_id), true),
+            Err(e) => {
+                self.msg = format!("剪切失败：{e}");
+                return;
+            }
+        };
+        if !stored {
+            // Audit2 E-H1: the clipboard does not hold the cut
+            // pages — the source block must stay exactly as it is.
+            return;
+        }
+        if total == 0 || pages.len() >= total {
+            if self.trash_add("unit", unit_id) {
+                self.say("已剪切全部页面（原内容块已移入回收站）");
+            } else {
+                self.say("已剪切全部页面，但原内容块移入回收站失败，仍保留在页面墙上");
+            }
+            // Phase-1 (design §3.1 point 12).
+            self.changed(Change::Units);
+            return;
+        }
+        let rest: Vec<usize> = (0..total).filter(|p| !pages.contains(p)).collect();
+        match self.clip_pick_pages(&frag, &rest) {
+            Ok(rest_bytes) => match self.call_work(
+                "POST",
+                &format!("/v1/units/{unit_id}/publish"),
+                Some(json!({
+                    "data_base64": b64e(&rest_bytes),
+                    "form": form,
+                    "lang": lang,
+                    "bump": "minor",
+                    "note": "剪切页面",
+                })),
+            ) {
+                Ok(_) => {
+                    self.msg = format!("已剪切 {} 页（原内容块已发布新版本）", pages.len());
+                    // Phase-1 (design §3.1 point 13).
+                    self.changed(Change::Units);
+                }
+                Err(e) => self.msg = format!("页面已复制到剪贴板，但源块发布新版本失败：{e}"),
+            },
+            Err(e) => self.msg = format!("剪切失败：{e}"),
+        }
+    }
+
+    // ---------------- 组合 (combine) ----------------
+
+    /// 组合为新内容块：the selected blocks' pages, in selection
+    /// order, assembled into one new block.
+    pub(super) fn clip_combine_units(&mut self, unit_ids: &[String]) -> bool {
+        if !self.need_identity_local("组合") {
+            return false;
+        }
+        if unit_ids.len() < 2 {
+            self.say("组合需要至少选中 2 个内容块");
+            return false;
+        }
+        match self.clip_bytes_from_units(unit_ids) {
+            Ok(bytes) => {
+                let name = format!(
+                    "{} 等 {} 个内容块组合",
+                    self.unit_name(&unit_ids[0]),
+                    unit_ids.len()
+                );
+                if let Some(new_id) =
+                    self.publish_bytes_as_unit(&bytes, &name, "组合新建")
+                {
+                    self.say(format!("已组合为新内容块「{name}」"));
+                    // Undo (Ctrl+Z): the created block files
+                    // into the trash (see UndoAction::CreatedUnits).
+                    self.push_undo(
+                        format!("组合为内容块「{name}」"),
+                        UndoAction::CreatedUnits { ids: vec![new_id] },
+                    );
+                    // Phase-1 (design §3.1 point 14).
+                    self.changed(Change::Units);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(e) => {
+                self.say(format!("组合失败：{e}"));
+                false
+            }
+        }
+    }
+
+    /// 组合为新索引：one index whose entries are the selected
+    /// blocks' lead renditions, in selection order.
+    pub(super) fn clip_combine_index(&mut self, unit_ids: &[String]) -> bool {
+        if !self.need_identity_local("组合为新索引") {
+            return false;
+        }
+        if unit_ids.len() < 2 {
+            self.say("组合为新索引需要至少选中 2 个内容块");
+            return false;
+        }
+        let mut entries = Vec::new();
+        for uid in unit_ids {
+            match self.unit_lead_rendition(uid) {
+                Some(rid) => entries.push(json!({ "unit_id": uid, "rendition_id": rid })),
+                None => {
+                    self.say(format!("「{}」没有可用的版本形态", self.unit_name(uid)));
+                    return false;
+                }
+            }
+        }
+        let group_id = self.groups.first().map(|g| s(g, "id")).unwrap_or_default();
+        let name = format!(
+            "{} 等 {} 个内容块索引",
+            self.unit_name(&unit_ids[0]),
+            unit_ids.len()
+        );
+        match self.call_work(
+            "POST",
+            "/v1/indexes",
+            Some(json!({
+                "name": name,
+                "group_id": group_id,
+                "scope": "company",
+                "entries": entries,
+            })),
+        ) {
+            Ok(v) => {
+                self.say(format!("已组合为新索引「{name}」"));
+                // Undo (Ctrl+Z): the created index files into
+                // the trash (see UndoAction::CreatedUnits).
+                let created_id = s(&v, "id");
+                if !created_id.is_empty() {
+                    self.push_undo(
+                        format!("组合为索引「{name}」"),
+                        UndoAction::CreatedIndex { id: created_id },
+                    );
+                }
+                // Phase-1 (design §3.1 point 15): a new index
+                // (meta for the new id) over a units-backed
+                // entry set; consumed at once — the caller acts
+                // on the refreshed lists.
+                let new_id = s(&v, "id");
+                self.mark(Change::Units);
+                self.mark(Change::Indexes);
+                if new_id.is_empty() {
+                    self.mark(Change::IndexMeta);
+                } else {
+                    self.mark_index_meta(&new_id);
+                }
+                self.flush_dirty_now();
+                true
+            }
+            Err(e) => {
+                self.say(format!("组合为新索引失败：{e}"));
+                false
+            }
+        }
+    }
+
+    // The content wall's own clipboard/combine strip
+    // (content_clip_bar) was removed by the 2026-11-25 deck-bar
+    // consolidation ruling: the selection count, copy / cut,
+    // combine, clear-selection and the two pastes now live only
+    // in the bottom bar's action group (shell.rs
+    // deckbar_actions), which calls the same clip_* methods.
+    // clip_clear keeps its implementation — its only entry went
+    // away with the strip, an accepted consequence of that
+    // ruling (a fresh copy/cut overwrites the clipboard anyway).
+}

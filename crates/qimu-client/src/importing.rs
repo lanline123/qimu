@@ -1,0 +1,1527 @@
+//! 导入域：PPT 导入管线、懒加载 worker、重复导入/页面合并/疑似重复提示。
+
+use super::*;
+
+
+/// Events from the import worker thread. `Opened` is the staged
+/// import's (line ⑤) intermediate beat: stage 1 has landed every
+/// page as a one-page unit, so the UI refreshes and shows the
+/// deck while grouping still runs on the worker — the import is
+/// NOT finished, `importing` stays set, and exactly one terminal
+/// `Done` still follows per import (Ok is the success wording
+/// the caller's flow computed from the import payload, Err the
+/// failure wording).
+pub(super) enum ImportEvent {
+    Opened(u64, String, Vec<String>),
+    Done(u64, Result<String, String>),
+    /// Lazy import (2026-11-25): a deck finished opening — its
+    /// pages are on the wall as wrappers and the durable split
+    /// state exists under this pending id. Carries no generation:
+    /// the lazy pipeline only exists over the local library,
+    /// which account/mode switches do not invalidate (G4 N4:
+    /// local-mode imports are account-independent and keep
+    /// running across them).
+    /// Carries the whole-deck duplicate match when the open
+    /// hit one (fingerprint dedup phase 1) — the deck is held
+    /// in the store and the duplicate prompt decides its fate.
+    LazyOpened(String, Option<Value>),
+    /// Lazy import: one page's split step landed (see
+    /// LazyProgressInfo). Sent by the split worker after EVERY
+    /// page, always paired with a repaint request on the wake
+    /// context — a background event that does not wake the frame
+    /// loop is the freeze line's F1 bug and must not recur here.
+    LazyProgress(LazyProgressInfo),
+}
+
+/// One lazy split step's report to the UI.
+pub(super) struct LazyProgressInfo {
+    pub(super) pending_id: String,
+    pub(super) index: usize,
+    pub(super) split_count: usize,
+    pub(super) slide_count: usize,
+    /// This step folded at least one block (the wall's unit set
+    /// changed: wrappers were absorbed into a block unit).
+    pub(super) grouped: bool,
+    pub(super) done: bool,
+    pub(super) failed: bool,
+    pub(super) error: String,
+}
+
+/// One still-splitting deck as the UI mirrors it (the durable
+/// truth lives in the core's pending-import records; this is
+/// the display + queue-bookkeeping copy).
+#[derive(Clone)]
+pub(super) struct LazyPendingUi {
+    pub(super) stem: String,
+    pub(super) slide_count: usize,
+    pub(super) split_count: usize,
+    pub(super) failed: bool,
+    pub(super) error: String,
+}
+
+/// The whole-deck duplicate prompt's payload (fingerprint
+/// dedup phase 1, design §4.4): a lazy import opened and its
+/// page sequence exactly matched an existing index; the deck
+/// sits held in the store (state "dup_hold") until the user
+/// picks one of the three ways out.
+#[derive(Clone)]
+pub(super) struct ImportDupPrompt {
+    pub(super) pending_id: String,
+    pub(super) filename: String,
+    pub(super) index_id: String,
+    pub(super) index_name: String,
+    pub(super) branch: String,
+    pub(super) tag_name: Option<String>,
+    pub(super) page_count: i64,
+    pub(super) created_ms: i64,
+}
+
+impl ImportDupPrompt {
+    /// From a store match (the `duplicate` object of a
+    /// LazyOpened payload or of a held LazyState).
+    pub(super) fn from_match(pending_id: &str, filename: &str, d: &Value) -> ImportDupPrompt {
+        let branch = s(d, "branch");
+        ImportDupPrompt {
+            pending_id: pending_id.to_string(),
+            filename: filename.to_string(),
+            index_id: s(d, "index_id"),
+            index_name: s(d, "index_name"),
+            branch: if branch.is_empty() {
+                "main".to_string()
+            } else {
+                branch
+            },
+            tag_name: d
+                .get("tag_name")
+                .and_then(|t| t.as_str())
+                .map(|t| t.to_string()),
+            page_count: i(d, "page_count"),
+            created_ms: i(d, "created_ms"),
+        }
+    }
+}
+
+/// One side of the page-merge confirmation (fingerprint
+/// dedup phase 2, design §5.5), parsed from the store's
+/// merge-preview payload (the page entity's own fields ride
+/// flattened alongside the dialog's extras).
+#[derive(Clone)]
+pub(super) struct MergeSideView {
+    pub(super) page_id: String,
+    pub(super) title: String,
+    pub(super) desc: String,
+    pub(super) created_ms: i64,
+    pub(super) ref_count: i64,
+    pub(super) containers: Vec<String>,
+    pub(super) thumb_version_id: String,
+    pub(super) thumb_pos: usize,
+    pub(super) unit_name: String,
+}
+
+impl MergeSideView {
+    pub(super) fn from_json(v: &Value) -> MergeSideView {
+        MergeSideView {
+            page_id: s(v, "id"),
+            title: s(v, "title"),
+            desc: s(v, "desc"),
+            created_ms: i(v, "created_ms"),
+            ref_count: i(v, "ref_count"),
+            containers: v
+                .get("containers")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            thumb_version_id: s(v, "thumb_version_id"),
+            thumb_pos: i(v, "thumb_pos").max(0) as usize,
+            unit_name: s(v, "unit_name"),
+        }
+    }
+}
+
+/// The page-merge confirmation dialog's state: the two
+/// sides, the currently chosen winner (a page id — the
+/// preview's recommendation at open, flippable in the
+/// dialog), and the live-pin guard's verdict when the
+/// merge is blocked.
+#[derive(Clone)]
+pub(super) struct PageMergeDialog {
+    pub(super) a: MergeSideView,
+    pub(super) b: MergeSideView,
+    pub(super) winner: String,
+    pub(super) pinned_by: Option<String>,
+}
+
+/// One page of a suspected near-duplicate pair (phase 3,
+/// design §6), parsed from the store's suspected-pairs
+/// payload.
+#[derive(Clone)]
+pub(super) struct PairPageView {
+    pub(super) page_id: String,
+    pub(super) title: String,
+    pub(super) thumb_version_id: String,
+    pub(super) thumb_pos: usize,
+    pub(super) unit_id: Option<String>,
+}
+
+impl PairPageView {
+    pub(super) fn from_json(v: Option<&Value>) -> PairPageView {
+        let v = v.cloned().unwrap_or(Value::Null);
+        PairPageView {
+            page_id: s(&v, "page_id"),
+            title: s(&v, "title"),
+            thumb_version_id: s(&v, "thumb_version_id"),
+            thumb_pos: i(&v, "thumb_pos").max(0) as usize,
+            unit_id: v
+                .get("unit_id")
+                .and_then(|u| u.as_str())
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Commands to the lazy split worker. Priority, highest first:
+/// Boost (a page card the user clicked) > Visible (the wall's
+/// current viewport) > the worker's own background order (oldest
+/// deck first, page order within it).
+pub(super) enum LazyCmd {
+    Boost(Vec<(String, usize)>),
+    Visible(Vec<(String, usize)>),
+    Kick,
+}
+
+/// The staged import sequence (line ⑤) shared by the import
+/// actions, run on the caller's worker thread: stage 1 "open"
+/// lands every page as a one-page unit — an `Opened` beat tells
+/// the UI to refresh onto the new cards — then stage 2 groups
+/// the pages into section / supplied blocks while a warm-up
+/// thread renders the imported pages' thumbnails in page order
+/// (page-entity keyed: a page renders at most once per library,
+/// cached pages return from disk). With no local library open,
+/// the one-shot /v1/import runs the same two core stages
+/// composed server-side. Returns the group stage's payload
+/// (`slide_count`, `units`, …).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn staged_import_thread(
+    local: &Option<std::sync::Arc<local_store::LocalStore>>,
+    server: &str,
+    token: Option<&str>,
+    tx: &std::sync::mpsc::Sender<ImportEvent>,
+    gen: u64,
+    name: &str,
+    bytes: &[u8],
+    folder_id: &Option<String>,
+    group_id: &str,
+    blocks: Option<Value>,
+    wake: Option<&egui::Context>,
+) -> Result<Value, String> {
+    let data = b64e(bytes);
+    if local.is_none() {
+        let mut body = json!({
+            "filename": name,
+            "data_base64": data,
+            "folder_id": folder_id,
+            "group_id": group_id,
+        });
+        if let Some(b) = blocks {
+            body["blocks"] = b;
+        }
+        return work_call_thread(local, server, token, "POST", "/v1/import", Some(body));
+    }
+    let mut open_body = json!({
+        "filename": name,
+        "data_base64": data,
+        "folder_id": folder_id,
+        "group_id": group_id,
+    });
+    if let Some(b) = &blocks {
+        open_body["blocks"] = b.clone();
+    }
+    let opened = work_call_thread(
+        local,
+        server,
+        token,
+        "POST",
+        "/v1/import/open",
+        Some(open_body),
+    )?;
+    let slide_count = opened
+        .get("slide_count")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    // The wrapper unit ids ride along so the UI can lock those
+    // cards until grouping settles (audit N1): a wrapper opened,
+    // edited or trashed mid-grouping would be silently discarded
+    // — or fail the whole group stage after half of it landed.
+    let wrapper_ids: Vec<String> = opened
+        .get("pages")
+        .and_then(|p| p.as_array())
+        .map(|arr| arr.iter().map(|p| s(p, "unit_id")).filter(|u| !u.is_empty()).collect())
+        .unwrap_or_default();
+    let _ = tx.send(ImportEvent::Opened(
+        gen,
+        format!("已打开「{name}」：{slide_count} 页，正在成块…"),
+        wrapper_ids,
+    ));
+    // Wake the frame loop so the beat is collected (and the
+    // freshly landed cards painted) now, not whenever the next
+    // input event happens to schedule a frame.
+    if let Some(ctx) = wake {
+        ctx.request_repaint();
+    }
+    if let (Some(local_arc), Some(pages)) = (
+        local.clone(),
+        opened.get("pages").and_then(|p| p.as_array()),
+    ) {
+        let page_ids: Vec<String> = pages
+            .iter()
+            .map(|p| s(p, "page_id"))
+            .filter(|id| !id.is_empty())
+            .collect();
+        std::thread::spawn(move || {
+            for pid in &page_ids {
+                let _ = local_render::page_thumb(&local_arc, pid);
+            }
+        });
+    }
+    let mut group_body = json!({
+        "opened": opened,
+        "folder_id": folder_id,
+        "group_id": group_id,
+    });
+    if let Some(b) = blocks {
+        group_body["blocks"] = b;
+    }
+    work_call_thread(
+        local,
+        server,
+        token,
+        "POST",
+        "/v1/import/group",
+        Some(group_body),
+    )
+}
+
+/// The lazy import split worker (user ruling 2026-11-25): a
+/// long-lived background thread that drains every pending
+/// import page by page through the local face's lazy-split
+/// route — one page per call, so the store lock is held for a
+/// single page's split and the UI thread never parks behind it
+/// (the freeze line's F3 discipline). Page choice, highest
+/// priority first: pages the user clicked (Boost) > pages in
+/// the wall's current viewport (Visible) > background order
+/// (oldest pending deck first, page order inside it — the
+/// worker re-reads the durable states for this tier, so a
+/// restart or a forgotten deck can never desync it). After
+/// every page it reports progress on the import channel AND
+/// requests a repaint on the wake context: an event that does
+/// not wake the frame loop is the freeze line's F1 bug.
+///
+/// Pacing: in the default posture the worker yields 30 ms
+/// between pages so interactive thumbnail renders and other
+/// local calls interleave — the split is still the background's
+/// main job and runs continuously. Turbo （极速分割） removes
+/// the yield entirely. The store is a single serial connection,
+/// so no mode parallelizes splits against each other; turbo is
+/// honestly "no throttling", never fake concurrency.
+pub(super) fn lazy_worker_thread(
+    local: std::sync::Arc<local_store::LocalStore>,
+    cmd_rx: std::sync::mpsc::Receiver<LazyCmd>,
+    tx: std::sync::mpsc::Sender<ImportEvent>,
+    wake: Option<egui::Context>,
+    turbo: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::collections::VecDeque;
+    let mut boost: VecDeque<(String, usize)> = VecDeque::new();
+    let mut visible: VecDeque<(String, usize)> = VecDeque::new();
+    // Consecutive split-step failures per (deck, page), held
+    // ONLY in this worker's memory: a page that errors
+    // LAZY_PAGE_MAX_ATTEMPTS times in a row is deterministic,
+    // not transient, and its deck is marked failed (below)
+    // instead of being retried forever. A successful step
+    // clears the page's count; a user click (Boost) clears it
+    // too — a manual retry gets a fresh budget. A worker (or
+    // app) restart starts every count at zero, so a deck still
+    // marked "splitting" gets to prove itself again; a deck
+    // already marked failed is durable state and never revives
+    // on its own.
+    let mut fail_counts: std::collections::HashMap<(String, usize), u32> =
+        std::collections::HashMap::new();
+    // Whether any deck might still have unsplit pages. The
+    // worker only spawns when a pending deck exists, and every
+    // new deck arrives with a command, so once a background pick
+    // finds nothing, the worker blocks on the channel instead
+    // of polling the state list forever.
+    let mut dirty = true;
+    loop {
+        // Collect commands; block while there is nothing queued
+        // (a Kick or a fresh Boost/Visible is what wakes us).
+        if boost.is_empty() && visible.is_empty() {
+            let got = if dirty {
+                cmd_rx.recv_timeout(std::time::Duration::from_millis(300))
+            } else {
+                cmd_rx
+                    .recv()
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+            };
+            match got {
+                Ok(cmd) => {
+                    dirty = true;
+                    apply_lazy_cmd(cmd, &mut boost, &mut visible, &mut fail_counts);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            dirty = true;
+            apply_lazy_cmd(cmd, &mut boost, &mut visible, &mut fail_counts);
+        }
+        let next = boost.pop_front().or_else(|| visible.pop_front());
+        let next = match next {
+            Some(p) => Some(p),
+            None if dirty => {
+                let pick = lazy_background_pick(&local);
+                if pick.is_none() {
+                    dirty = false;
+                }
+                pick
+            }
+            None => None,
+        };
+        let Some((pending_id, index)) = next else {
+            continue;
+        };
+        let body = json!({ "pending_id": pending_id, "index": index });
+        let r = local
+            .dispatch("POST", "/v1/import/lazy-split", Some(&body))
+            .unwrap_or_else(|| Err("本地库未接管分割请求".to_string()));
+        match r {
+            Ok(v) => {
+                // A landed step clears the page's failure count:
+                // only CONSECUTIVE failures count toward the cap.
+                fail_counts.remove(&(pending_id.clone(), index));
+                let info = LazyProgressInfo {
+                    pending_id: pending_id.clone(),
+                    index,
+                    split_count: i(&v, "split_count") as usize,
+                    slide_count: i(&v, "slide_count") as usize,
+                    grouped: v
+                        .get("grouped_units")
+                        .and_then(|g| g.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false),
+                    done: v.get("done").and_then(|x| x.as_bool()).unwrap_or(false),
+                    failed: v.get("failed").and_then(|x| x.as_bool()).unwrap_or(false),
+                    error: s(&v, "error"),
+                };
+                if info.failed || info.done {
+                    boost.retain(|(p, _)| p != &pending_id);
+                    visible.retain(|(p, _)| p != &pending_id);
+                    fail_counts.retain(|(p, _), _| p != &pending_id);
+                }
+                let _ = tx.send(ImportEvent::LazyProgress(info));
+                if let Some(ctx) = &wake {
+                    ctx.request_repaint();
+                }
+            }
+            Err(e) => {
+                // A failed step. Transient causes (a briefly
+                // locked file, a store hiccup) keep the old
+                // posture: back off briefly and let a later pick
+                // retry the page. But the SAME page failing
+                // LAZY_PAGE_MAX_ATTEMPTS times in a row is a
+                // deterministic failure (diagnosis 2026-11-25,
+                // suspect 2): mark the whole deck failed with
+                // this step's own error text — the existing
+                // failed presentation (red status slot + 忽略;
+                // re-importing the deck heals it) — purge its
+                // queued pages, and stop working on it, instead
+                // of retrying it forever while the status slot
+                // hangs on "splitting" and every page behind it
+                // starves.
+                let key = (pending_id.clone(), index);
+                let attempts = {
+                    let c = fail_counts.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                if attempts < LAZY_PAGE_MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                } else {
+                    fail_counts.remove(&key);
+                    let body = json!({ "pending_id": pending_id, "error": e });
+                    let marked = local
+                        .dispatch("POST", "/v1/import/lazy-fail", Some(&body))
+                        .and_then(|r| r.ok());
+                    boost.retain(|(p, _)| p != &pending_id);
+                    visible.retain(|(p, _)| p != &pending_id);
+                    let info = LazyProgressInfo {
+                        pending_id: pending_id.clone(),
+                        index,
+                        split_count: marked
+                            .as_ref()
+                            .map(|v| i(v, "split_count") as usize)
+                            .unwrap_or(0),
+                        slide_count: marked
+                            .as_ref()
+                            .map(|v| i(v, "slide_count") as usize)
+                            .unwrap_or(0),
+                        grouped: false,
+                        done: false,
+                        failed: true,
+                        error: e,
+                    };
+                    let _ = tx.send(ImportEvent::LazyProgress(info));
+                    if let Some(ctx) = &wake {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        if !turbo.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+}
+
+/// How many consecutive failures of the SAME page's split step
+/// the worker tolerates before calling the failure terminal:
+/// the first failures may be transient (a briefly locked file,
+/// a store hiccup) and keep the old back-off-and-retry posture;
+/// the third in a row is treated as deterministic.
+pub(super) const LAZY_PAGE_MAX_ATTEMPTS: u32 = 3;
+
+pub(super) fn apply_lazy_cmd(
+    cmd: LazyCmd,
+    boost: &mut std::collections::VecDeque<(String, usize)>,
+    visible: &mut std::collections::VecDeque<(String, usize)>,
+    fail_counts: &mut std::collections::HashMap<(String, usize), u32>,
+) {
+    match cmd {
+        // Front of the queue, argument order preserved: the
+        // first page named is the next page split. A click is a
+        // MANUAL retry: the page's failure count resets, so a
+        // page the user explicitly asks for again gets a fresh
+        // attempt budget.
+        LazyCmd::Boost(pages) => {
+            for p in pages.into_iter().rev() {
+                fail_counts.remove(&p);
+                boost.push_front(p);
+            }
+        }
+        LazyCmd::Visible(pages) => {
+            for p in pages.into_iter().rev() {
+                if !visible.contains(&p) {
+                    visible.push_front(p);
+                }
+            }
+        }
+        LazyCmd::Kick => {}
+    }
+}
+
+/// The worker's background pick: the oldest pending deck's
+/// first unresolved page, straight from the durable states. A
+/// page whose wrapper was deleted before its split is gone:
+/// resolved, but `split` stays false for it forever — it must
+/// be skipped here, or the pick lands on it every round and
+/// every page behind it starves (diagnosis 2026-11-25,
+/// suspect 4). A deck whose pages all read resolved but whose
+/// record still exists (grouping / the deck-level gate not yet
+/// run — e.g. right after a restart) is picked once at its
+/// first page, which runs exactly that advance inside the core.
+pub(super) fn lazy_background_pick(
+    local: &local_store::LocalStore,
+) -> Option<(String, usize)> {
+    let states = local
+        .dispatch("POST", "/v1/import/lazy-list", None)
+        .and_then(|r| r.ok())?;
+    for st in states.as_array()? {
+        if s(st, "state") == "failed" || s(st, "state") == "dup_hold" {
+            // failed: terminal until dismissed. dup_hold:
+            // waiting on the duplicate decision — the worker
+            // must not advance it underneath the prompt.
+            continue;
+        }
+        let pid = s(st, "pending_id");
+        let pages = st.get("pages").and_then(|p| p.as_array())?;
+        if let Some(p) = pages.iter().find(|p| {
+            p.get("split").and_then(|x| x.as_bool()) != Some(true)
+                && p.get("gone").and_then(|x| x.as_bool()) != Some(true)
+        }) {
+            return Some((pid, i(p, "index") as usize));
+        }
+        if !pages.is_empty() {
+            return Some((pid, i(&pages[0], "index") as usize));
+        }
+    }
+    None
+}
+impl App {
+    /// The org sweep's tail side effect: a default import group
+    /// from the first local group, when none was ever chosen.
+    /// Depends on the (local) groups list, not on any org slice.
+    pub(super) fn default_import_group(&mut self) {
+        if self.content.import_group.is_empty() {
+            if let Some(g) = self.groups.first() {
+                self.content.import_group = g
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+    }
+
+    /// 智能分块导入 (AI-analysis split). Retained for the
+    /// future AI proposer: since the 2026-11-24 ruling its only
+    /// toolbar slot renders as a greyed placeholder
+    /// (tool_slot_placeholder in shell.rs's Content arm), so
+    /// this has no live caller until the AI feature lands.
+    pub(super) fn act_import_split(&mut self) {
+        if !self.need_identity_local("智能分块导入") {
+            return;
+        }
+        if self.importing.is_some() {
+            self.msg = "正在导入，请稍候…".into();
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PowerPoint", &["pptx"])
+            .pick_file()
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let folder_id = self.content.folder_filter.clone();
+                let group_id = self.content.import_group.clone();
+                let (local, server, token, tx) = (
+                    self.local.clone(),
+                    self.server.clone(),
+                    self.token.clone(),
+                    self.import_tx.clone(),
+                );
+                let gen = self.import_gen;
+                self.importing = Some(name.clone());
+                self.msg = format!("正在导入「{name}」…");
+                // The propose + import sequence runs on a worker
+                // thread (the translation precedent): both calls
+                // parse and rebuild the whole deck, which froze
+                // the interface for the duration when it ran here.
+                let wake = self.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let data = b64e(&bytes);
+                    let done = (|| -> Result<String, String> {
+                        let p = work_call_thread(
+                            &local,
+                            &server,
+                            token.as_deref(),
+                            "POST",
+                            "/v1/import/propose",
+                            Some(json!({ "data_base64": &data })),
+                        )
+                        .map_err(|e| format!("提块失败：{e}"))?;
+                        let blocks = p.get("blocks").cloned().unwrap_or(json!([]));
+                        let names: Vec<String> = blocks
+                            .as_array()
+                            .map(|arr| arr.iter().map(|b| s(b, "name")).collect())
+                            .unwrap_or_default();
+                        staged_import_thread(
+                            &local,
+                            &server,
+                            token.as_deref(),
+                            &tx,
+                            gen,
+                            &name,
+                            &bytes,
+                            &folder_id,
+                            &group_id,
+                            Some(blocks),
+                            wake.as_ref(),
+                        )
+                        .map_err(|e| format!("导入失败：{e}"))?;
+                        Ok(format!(
+                            "智能分块导入完成：{} 块（{}）",
+                            names.len(),
+                            names.join("、")
+                        ))
+                    })();
+                    let _ = tx.send(ImportEvent::Done(gen, done));
+                    if let Some(ctx) = &wake {
+                        ctx.request_repaint();
+                    }
+                });
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    // ---- lazy import (2026-11-25) ----
+
+    pub(super) fn lazy_send(&self, cmd: LazyCmd) {
+        if let Some(tx) = &self.lazy_cmd_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub(super) fn lazy_ensure_worker(&mut self) {
+        if self.lazy_cmd_tx.is_some() {
+            return;
+        }
+        let Some(local) = self.local.clone() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let event_tx = self.import_tx.clone();
+        let wake = self.lazy_wake_ctx.clone();
+        let turbo = self.lazy_turbo.clone();
+        std::thread::spawn(move || {
+            lazy_worker_thread(local, rx, event_tx, wake, turbo);
+        });
+        self.lazy_cmd_tx = Some(tx);
+    }
+
+    /// Adopt one durable split state (from lazy-list) into the
+    /// UI mirror: the deck's unsplit unit -> page map is rebuilt
+    /// wholesale, so a sync after grouping can never leave stale
+    /// "unusable" entries behind.
+    pub(super) fn lazy_adopt_state(&mut self, st: &Value) {
+        let pid = s(st, "pending_id");
+        if pid.is_empty() {
+            return;
+        }
+        self.lazy_unit_page.retain(|_, (p, _)| p != &pid);
+        if let Some(pages) = st.get("pages").and_then(|p| p.as_array()) {
+            for pg in pages {
+                if pg.get("split").and_then(|x| x.as_bool()) != Some(true) {
+                    let uid = s(pg, "unit_id");
+                    if !uid.is_empty() {
+                        self.lazy_unit_page
+                            .insert(uid, (pid.clone(), i(pg, "index") as usize));
+                    }
+                }
+            }
+        }
+        self.lazy_pendings.insert(
+            pid.clone(),
+            LazyPendingUi {
+                stem: s(st, "stem"),
+                slide_count: i(st, "slide_count") as usize,
+                split_count: i(st, "split_count") as usize,
+                failed: s(st, "state") == "failed",
+                error: s(st, "error"),
+            },
+        );
+        if s(st, "state") == "dup_hold" && self.import_dup_prompt.is_none() {
+            // A client that restarted while the duplicate
+            // decision was outstanding re-presents the prompt
+            // (the store re-derives the match into the state).
+            if let Some(d) = st.get("duplicate").filter(|d| !d.is_null()) {
+                self.import_dup_prompt = Some(ImportDupPrompt::from_match(
+                    &pid,
+                    &s(st, "filename"),
+                    d,
+                ));
+            }
+        }
+    }
+
+    pub(super) fn lazy_sync_pending(&mut self, pending_id: &str) {
+        if let Ok(v) = self.call_work("POST", "/v1/import/lazy-list", Some(json!({}))) {
+            if let Some(st) = v
+                .as_array()
+                .and_then(|a| a.iter().find(|x| s(x, "pending_id") == pending_id))
+            {
+                let st = st.clone();
+                self.lazy_adopt_state(&st);
+            }
+        }
+    }
+
+    /// Startup resume: re-adopt every durable pending import
+    /// and restart the worker if any deck is still splitting.
+    pub(super) fn lazy_resume(&mut self) {
+        if self.local.is_none() {
+            return;
+        }
+        if let Ok(v) = self.call_work("POST", "/v1/import/lazy-list", Some(json!({}))) {
+            if let Some(arr) = v.as_array() {
+                let states = arr.clone();
+                for st in &states {
+                    self.lazy_adopt_state(st);
+                }
+            }
+        }
+        if !self.lazy_pendings.is_empty() {
+            self.lazy_ensure_worker();
+            self.lazy_send(LazyCmd::Kick);
+        }
+    }
+
+    /// Clicking an unsplit page card: the page jumps to the
+    /// front of the split queue — the user's one explicit
+    /// priority entry — with visible feedback.
+    pub(super) fn lazy_boost(&mut self, pending_id: &str, index: usize) {
+        self.lazy_ensure_worker();
+        self.lazy_send(LazyCmd::Boost(vec![(pending_id.to_string(), index)]));
+        let stem = self
+            .lazy_pendings
+            .get(pending_id)
+            .map(|p| p.stem.clone())
+            .unwrap_or_default();
+        self.msg = format!("已优先拆分「{stem}」第 {} 页，马上就好", index + 1);
+    }
+
+    pub(super) fn lazy_on_progress(&mut self, info: LazyProgressInfo) {
+        if info.done {
+            let stem = self
+                .lazy_pendings
+                .get(&info.pending_id)
+                .map(|p| p.stem.clone())
+                .unwrap_or_default();
+            let done_units: Vec<String> = self
+                .lazy_unit_page
+                .iter()
+                .filter(|(_, (p, _))| p == &info.pending_id)
+                .map(|(u, _)| u.clone())
+                .collect();
+            self.lazy_pendings.remove(&info.pending_id);
+            self.lazy_unit_page
+                .retain(|_, (p, _)| p != &info.pending_id);
+            self.msg = format!("「{stem}」分割完成");
+            // Phase-1 (design §3.1 point 2): the terminal beat —
+            // full local snapshot + index meta, consumed at once;
+            // the split throttle never defers completion.
+            self.mark(Change::LocalWork);
+            self.mark(Change::IndexMeta);
+            self.flush_dirty_now();
+            // Phase-3 suspected-duplicate hint for the pages
+            // this deck just brought in (design §6).
+            self.check_suspected_after_import(&done_units);
+            return;
+        }
+        if info.failed {
+            if let Some(p) = self.lazy_pendings.get_mut(&info.pending_id) {
+                p.failed = true;
+                p.error = info.error.clone();
+                p.split_count = info.split_count;
+            }
+            self.msg = format!("分割失败：{}", info.error);
+            return;
+        }
+        // The page that just split leaves the unusable set.
+        self.lazy_unit_page
+            .retain(|_, (p, idx)| !(p == &info.pending_id && *idx == info.index));
+        if let Some(p) = self.lazy_pendings.get_mut(&info.pending_id) {
+            p.split_count = info.split_count;
+            p.slide_count = info.slide_count;
+        }
+        if info.grouped {
+            // Folding absorbed wrappers into a block unit: the
+            // wall's unit set changed, and this deck's remaining
+            // map entries are rebuilt exactly.
+            self.lazy_sync_pending(&info.pending_id);
+            // Phase-1 (design §3.1 point 1): the old code paid a
+            // full refresh_all per folded block (S per deck);
+            // now the beat only marks Units+Indexes — the frame
+            // point consumes them, throttled to one local
+            // re-read per 500ms while the split runs.
+            self.changed(Change::Units);
+            self.changed(Change::Indexes);
+        }
+    }
+
+    /// Toolbar split status (shell tool row): present only
+    /// while some deck is still splitting (or one failed) —
+    /// aggregate progress, a thin bar, and the turbo toggle;
+    /// disappears on its own when the last deck finishes.
+    pub(super) fn lazy_status_slot(&mut self, ui: &mut egui::Ui) {
+        if self.lazy_pendings.is_empty() {
+            return;
+        }
+        let total: usize = self.lazy_pendings.values().map(|p| p.slide_count).sum();
+        let done_n: usize = self.lazy_pendings.values().map(|p| p.split_count).sum();
+        let failed: Vec<String> = self
+            .lazy_pendings
+            .iter()
+            .filter(|(_, p)| p.failed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ui.add_space(10.0);
+        ui.separator();
+        if !failed.is_empty() {
+            let first_error = failed
+                .first()
+                .and_then(|id| self.lazy_pendings.get(id))
+                .map(|p| p.error.clone())
+                .unwrap_or_default();
+            ui.label(
+                egui::RichText::new("分割失败")
+                    .size(12.5)
+                    .color(egui::Color32::from_rgb(0xD9, 0x5F, 0x5F)),
+            )
+            .on_hover_text(first_error);
+            if ui.small_button("忽略").on_hover_text("忽略").clicked() {
+                for pid in &failed {
+                    let _ = self.call_work(
+                        "POST",
+                        "/v1/import/lazy-forget",
+                        Some(json!({ "pending_id": pid })),
+                    );
+                    self.lazy_pendings.remove(pid);
+                    self.lazy_unit_page.retain(|_, (p, _)| p != pid);
+                }
+                self.msg = "已忽略分割失败的导入记录（已拆好的页不受影响）".into();
+            }
+            return;
+        }
+        ui.label(
+            egui::RichText::new(format!("分割中 {done_n}/{total} 页"))
+                .size(12.5)
+                .color(palette_color(TEXT_WEAK)),
+        );
+        let frac = if total > 0 {
+            done_n as f32 / total as f32
+        } else {
+            0.0
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 5.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 2.5, palette_color(CHIP_GRAY_BG));
+        let mut fill = rect;
+        fill.max.x = rect.min.x + rect.width() * frac.clamp(0.0, 1.0);
+        painter.rect_filled(fill, 2.5, ACCENT);
+        let turbo = self.lazy_turbo.load(std::sync::atomic::Ordering::Relaxed);
+        let label = if turbo { "极速分割·开" } else { "极速分割" };
+        if ui.small_button(label).on_hover_text("极速分割").clicked() {
+            let on = !turbo;
+            self.lazy_turbo
+                .store(on, std::sync::atomic::Ordering::Relaxed);
+            self.msg = if on {
+                "极速分割：全速拆分中".into()
+            } else {
+                "已退出极速分割".into()
+            };
+        }
+    }
+
+    /// 导入 PPT (content page action, also its toolbar slot): import
+    /// a whole deck into the current folder/group. The import call
+    /// itself runs on a worker thread (see act_import_split); the
+    /// completion event lands in the drain in `ui`, which shows
+    /// the message and refreshes.
+    pub(super) fn act_import_ppt(&mut self) {
+        let folder_id = self.content.folder_filter.clone();
+        self.act_import_ppt_into(folder_id);
+    }
+
+    /// 导入 PPT into an explicit target folder: the folder id is
+    /// captured by value here and rides the worker closure into
+    /// the lazy-open / staged-import body, so the deck's blocks
+    /// land in THIS folder even if the sidebar selection moves
+    /// while the asynchronous import runs (the empty-folder
+    /// placeholder's import button passes its own folder; the
+    /// toolbar / home entries pass the current selection via
+    /// act_import_ppt). The pipeline below already threads
+    /// folder_id end to end — `lazy_open` files its wrapper units
+    /// under it and the pending record carries it into the fold,
+    /// so grouped blocks land there too.
+    pub(super) fn act_import_ppt_into(&mut self, folder_id: Option<String>) {
+        if !self.need_identity_local("导入 PPT") {
+            return;
+        }
+        if self.importing.is_some() {
+            self.msg = "正在导入，请稍候…".into();
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PowerPoint", &["pptx"])
+            .pick_file()
+        {
+            self.import_ppt_path(path, folder_id);
+        }
+    }
+
+    /// Import one PPTX from a known path: the body the
+    /// file picker's selection lands in, shared with the
+    /// showroom sidebar's merged 粘贴链接 / 分享码 dialog
+    /// (user ruling 2026-11-30) — the link channel's
+    /// artifact IS this file (generate_share_link writes
+    /// the PPTX and hands over its file:// path), so
+    /// fetching a pasted link is importing the file it
+    /// points at. The identity / already-importing gates
+    /// stay with the callers; this body is the pipeline
+    /// itself, unchanged.
+    pub(super) fn import_ppt_path(&mut self, path: std::path::PathBuf, folder_id: Option<String>) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let group_id = self.content.import_group.clone();
+            let (local, server, token, tx) = (
+                self.local.clone(),
+                self.server.clone(),
+                self.token.clone(),
+                self.import_tx.clone(),
+            );
+            let gen = self.import_gen;
+            self.importing = Some(name.clone());
+            if local.is_some() {
+                // Lazy import (user ruling 2026-11-25): open
+                // only — the deck lands on the wall at once,
+                // backed by the whole file, and the split
+                // worker turns its pages into entities in the
+                // background. The REST path below is
+                // unchanged (server imports stay staged
+                // one-shot this round).
+                self.msg = format!("正在打开「{name}」…");
+                let wake = self.lazy_wake_ctx.clone();
+                std::thread::spawn(move || {
+                    let body = json!({
+                        "filename": name,
+                        "data_base64": b64e(&bytes),
+                        "folder_id": folder_id,
+                        "group_id": group_id,
+                    });
+                    let r = work_call_thread(
+                        &local,
+                        &server,
+                        token.as_deref(),
+                        "POST",
+                        "/v1/import/lazy-open",
+                        Some(body),
+                    );
+                    match r {
+                        Ok(v) => {
+                            let dup = v
+                                .get("duplicate")
+                                .cloned()
+                                .filter(|d| !d.is_null());
+                            let _ = tx.send(ImportEvent::LazyOpened(
+                                s(&v, "pending_id"),
+                                dup,
+                            ));
+                        }
+                        Err(e) => {
+                            let _ =
+                                tx.send(ImportEvent::Done(gen, Err(format!("导入失败：{e}"))));
+                        }
+                    }
+                    if let Some(ctx) = &wake {
+                        ctx.request_repaint();
+                    }
+                });
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            self.msg = format!("正在导入「{name}」…");
+            let wake = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let r = staged_import_thread(
+                    &local,
+                    &server,
+                    token.as_deref(),
+                    &tx,
+                    gen,
+                    &name,
+                    &bytes,
+                    &folder_id,
+                    &group_id,
+                    None,
+                    wake.as_ref(),
+                );
+                let done = match r {
+                    Ok(v) => Ok(format!(
+                        "导入完成：{} 页，校验通过",
+                        v.get("slide_count").and_then(|x| x.as_i64()).unwrap_or(0)
+                    )),
+                    Err(e) => Err(format!("导入失败：{e}")),
+                };
+                let _ = tx.send(ImportEvent::Done(gen, done));
+                if let Some(ctx) = &wake {
+                    ctx.request_repaint();
+                }
+            });
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Whole-deck duplicate prompt (fingerprint dedup phase
+    /// 1, design §4.4): a lazy import finished opening and
+    /// its page sequence exactly matches an existing index.
+    /// The deck is held in the store (state "dup_hold") —
+    /// nothing has split or folded — so cancelling costs
+    /// nothing but the pending row. Three ways out: open the
+    /// existing index (the default), import anyway (the
+    /// worker then proceeds exactly as for any other deck),
+    /// or cancel. The ✕ takes the cancel path.
+    pub(super) fn import_dup_window(&mut self, ui: &mut egui::Ui) {
+        let Some(p) = self.import_dup_prompt.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut act: Option<&'static str> = None;
+        egui::Window::new("这份 PPT 已经导入过了")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(640.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(600.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(
+                                egui::RichText::new("这份 PPT 已经导入过了")
+                                    .strong()
+                                    .size(19.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                        });
+                    });
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Min),
+                        |ui| {
+                            if dlg_close_x(ui) {
+                                act = Some("cancel");
+                            }
+                        },
+                    );
+                });
+                ui.add_space(8.0);
+                let tag_note = match &p.tag_name {
+                    Some(t) => format!("（命中的是它的发布版「{t}」）"),
+                    None => String::new(),
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "《{}》与本次导入的《{}》页序完全一致（共 {} 页），导入于 {}。{}",
+                        p.index_name,
+                        p.filename,
+                        p.page_count,
+                        fmt_time(p.created_ms),
+                        tag_note,
+                    ))
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "重复导入不会新增任何页面（页面已全部在库中），只会多出一个内容相同的索引。",
+                    )
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if btn_primary(ui, "打开已有索引").clicked() {
+                                act = Some("open");
+                            }
+                            if btn_default(ui, "仍要导入一份新的").clicked() {
+                                act = Some("proceed");
+                            }
+                            if btn_weak(ui, "取消").clicked() {
+                                act = Some("cancel");
+                            }
+                        },
+                    );
+                });
+            });
+        if !open {
+            act = Some("cancel");
+        }
+        let Some(act) = act else { return };
+        self.import_dup_prompt = None;
+        match act {
+            "open" => {
+                let _ = self.call_work(
+                    "POST",
+                    "/v1/import/lazy-dup-decision",
+                    Some(json!({ "pending_id": p.pending_id, "proceed": false })),
+                );
+                self.lazy_pendings.remove(&p.pending_id);
+                self.lazy_unit_page
+                    .retain(|_, (pid, _)| pid != &p.pending_id);
+                self.page = Page::Index;
+                self.open_index_detail_as(&p.index_id, p.branch.clone());
+            }
+            "proceed" => {
+                match self.call_work(
+                    "POST",
+                    "/v1/import/lazy-dup-decision",
+                    Some(json!({ "pending_id": p.pending_id, "proceed": true })),
+                ) {
+                    Ok(_) => {
+                        self.lazy_sync_pending(&p.pending_id);
+                        self.lazy_ensure_worker();
+                        self.lazy_send(LazyCmd::Kick);
+                    }
+                    Err(e) => {
+                        self.msg = format!("继续导入失败：{e}");
+                    }
+                }
+            }
+            _ => {
+                let _ = self.call_work(
+                    "POST",
+                    "/v1/import/lazy-dup-decision",
+                    Some(json!({ "pending_id": p.pending_id, "proceed": false })),
+                );
+                self.lazy_pendings.remove(&p.pending_id);
+                self.lazy_unit_page
+                    .retain(|_, (pid, _)| pid != &p.pending_id);
+                self.msg = "已取消导入（页面已在库中，未做任何改动）".into();
+            }
+        }
+    }
+
+    /// Open the page-merge confirmation for two page
+    /// entities (fingerprint dedup phase 2, design §5.5):
+    /// fetch the store's preview — both sides' labels and
+    /// reference counts, the recommended winner, the
+    /// live-pin verdict — and show the dialog. A refusal
+    /// (the two ids already resolve to one page) lands as a
+    /// plain message: that is the answer when the pair was
+    /// merged moments ago.
+    pub(super) fn open_page_merge(&mut self, a_id: &str, b_id: &str) {
+        match self.call_work(
+            "POST",
+            "/v1/pages/merge-preview",
+            Some(json!({ "a_id": a_id, "b_id": b_id })),
+        ) {
+            Ok(v) => {
+                let a = MergeSideView::from_json(&v.get("a").cloned().unwrap_or(Value::Null));
+                let b = MergeSideView::from_json(&v.get("b").cloned().unwrap_or(Value::Null));
+                self.page_merge = Some(PageMergeDialog {
+                    a,
+                    b,
+                    winner: s(&v, "default_winner"),
+                    pinned_by: v
+                        .get("pinned_by")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string),
+                });
+            }
+            Err(e) => self.msg = format!("无法合并：{e}"),
+        }
+    }
+
+    /// Page-merge confirmation (fingerprint dedup phase 2,
+    /// design §5.5): the two pages side by side — thumbnail,
+    /// title, source containers, first registration,
+    /// reference count — with the surviving page chosen
+    /// between them (the preview's recommendation
+    /// preselected, flippable). The merged-away page stays
+    /// as the winner's historical variant; every reference
+    /// resolves to the winner from then on. A live-showroom
+    /// pin on either page blocks the confirm here with its
+    /// reason, before anything is attempted.
+    pub(super) fn page_merge_window(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = self.page_merge.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut act: Option<&'static str> = None;
+        let mut flip: Option<String> = None;
+        egui::Window::new("将两页合并为同一页")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(700.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("将两页合并为同一页")
+                            .strong()
+                            .size(19.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if dlg_close_x(ui) {
+                            act = Some("cancel");
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_top(|ui| {
+                    for side in [&d.a, &d.b] {
+                        ui.vertical(|ui| {
+                            ui.set_width(338.0);
+                            self.thumb_ui(ui, &side.thumb_version_id, side.thumb_pos, 338.0);
+                            ui.add_space(6.0);
+                            let title = if side.title.is_empty() {
+                                "（无标题）"
+                            } else {
+                                side.title.as_str()
+                            };
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .strong()
+                                    .size(15.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            let src = if !side.containers.is_empty() {
+                                side.containers.join("、")
+                            } else if !side.unit_name.is_empty() {
+                                side.unit_name.clone()
+                            } else {
+                                "—".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("来源：{src}"))
+                                    .size(13.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                            let reg = if side.created_ms > 0 {
+                                fmt_time(side.created_ms)
+                            } else {
+                                "—".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "首次登记：{reg} · 被引用 {} 处",
+                                    side.ref_count
+                                ))
+                                .size(13.0)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            ui.add_space(6.0);
+                            if d.winner == side.page_id {
+                                chip(
+                                    ui,
+                                    "主页面（合并后保留）",
+                                    palette_color(CHIP_GREEN_FG),
+                                    CHIP_GREEN_BG,
+                                );
+                            } else if btn_default(ui, "以此页为主页面").clicked() {
+                                flip = Some(side.page_id.clone());
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "合并后：所有内容块与索引中的引用都指向主页面；被合并的页面不删除，作为主页面的历史版本保留，可在页面详情里还原为独立页。",
+                    )
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                if let Some(t) = &d.pinned_by {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "该页正被演示《{t}》钉为正式版引用，请先更新该演示或将其下架，再进行合并。"
+                        ))
+                        .size(13.5)
+                        .color(palette_color(ROSE)),
+                    );
+                }
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if d.pinned_by.is_none() && btn_primary(ui, "合并为同一页").clicked() {
+                        act = Some("merge");
+                    }
+                    if btn_weak(ui, "取消").clicked() {
+                        act = Some("cancel");
+                    }
+                });
+            });
+        if !open {
+            act = Some("cancel");
+        }
+        if let Some(w) = flip {
+            if let Some(dlg) = &mut self.page_merge {
+                dlg.winner = w;
+            }
+        }
+        let Some(act) = act else { return };
+        self.page_merge = None;
+        if act == "merge" {
+            let loser = if d.winner == d.a.page_id {
+                d.b.page_id.clone()
+            } else {
+                d.a.page_id.clone()
+            };
+            match self.call_work(
+                "POST",
+                "/v1/pages/merge",
+                Some(json!({ "winner_id": d.winner, "loser_id": loser })),
+            ) {
+                Ok(_) => {
+                    self.push_undo(
+                        "合并页面".into(),
+                        UndoAction::PageMerged {
+                            loser_id: loser,
+                            winner_id: d.winner.clone(),
+                        },
+                    );
+                    self.thumbs.clear();
+                    self.msg = "已合并为同一页".into();
+                    self.changed(Change::Units);
+                }
+                Err(e) => self.msg = format!("合并失败：{e}"),
+            }
+        }
+    }
+
+    /// Phase-3 suspected-duplicate check at an import's
+    /// completion beat (design §6): fetch the store's
+    /// suspected pairs and keep only those involving a page
+    /// this import brought in (matched through the pair
+    /// side's wrapper unit). A non-empty result opens the
+    /// pair list; the check stays silent otherwise and on
+    /// any failure — it is a hint channel, never a blocker.
+    pub(super) fn check_suspected_after_import(&mut self, unit_ids: &[String]) {
+        if unit_ids.is_empty() || self.suspected_prompt.is_some() {
+            return;
+        }
+        let Ok(v) = self.call_work("GET", "/v1/pages/suspected-pairs", None) else {
+            return;
+        };
+        let mut hits: Vec<(PairPageView, PairPageView)> = Vec::new();
+        if let Some(arr) = v.get("pairs").and_then(|p| p.as_array()) {
+            for pair in arr {
+                let a = PairPageView::from_json(pair.get("a"));
+                let b = PairPageView::from_json(pair.get("b"));
+                let involved = [&a, &b].iter().any(|side| {
+                    side.unit_id
+                        .as_ref()
+                        .is_some_and(|u| unit_ids.iter().any(|x| x == u))
+                });
+                if involved {
+                    hits.push((a, b));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            self.suspected_prompt = Some(hits);
+        }
+    }
+
+    /// Suspected near-duplicate pairs (fingerprint dedup
+    /// phase 3, design §6): shown after an import completes
+    /// when a pair involves a just-imported page. A hint
+    /// only — the two pages stand side by side for a visual
+    /// check, and a pair's 合并 button opens the phase-2
+    /// merge confirmation; nothing here touches data.
+    pub(super) fn suspected_window(&mut self, ui: &mut egui::Ui) {
+        let Some(pairs) = self.suspected_prompt.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut merge: Option<(String, String)> = None;
+        egui::Window::new("发现疑似重复的页面")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(640.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("发现疑似重复的页面")
+                            .strong()
+                            .size(19.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if dlg_close_x(ui) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "发现 {} 组疑似同一页的不同版本：文字内容相同、版式比例相同，但内容并不完全一致。仅作提示，不会自动合并；确认是同一页时可点「合并」核对。",
+                        pairs.len()
+                    ))
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(8.0);
+                for (a, b) in &pairs {
+                    ui.horizontal_top(|ui| {
+                        for side in [a, b] {
+                            ui.vertical(|ui| {
+                                ui.set_width(240.0);
+                                self.thumb_ui(
+                                    ui,
+                                    &side.thumb_version_id,
+                                    side.thumb_pos,
+                                    240.0,
+                                );
+                                ui.add_space(4.0);
+                                let title = if side.title.is_empty() {
+                                    "（无标题）"
+                                } else {
+                                    side.title.as_str()
+                                };
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .size(13.0)
+                                        .color(palette_color(TEXT_MAIN)),
+                                );
+                            });
+                            ui.add_space(8.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.add_space(30.0);
+                            if btn_primary(ui, "合并").clicked() {
+                                merge = Some((a.page_id.clone(), b.page_id.clone()));
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if btn_weak(ui, "关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open {
+            close = true;
+        }
+        if close {
+            self.suspected_prompt = None;
+        }
+        if let Some((a, b)) = merge {
+            self.suspected_prompt = None;
+            self.open_page_merge(&a, &b);
+        }
+    }
+
+}

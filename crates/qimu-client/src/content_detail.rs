@@ -1576,11 +1576,8 @@ impl App {
     // the toolbar strip (8/10/10) holding the bind bar and the
     // caption. Rows are chunked explicitly (the Frame-in-
     // horizontal_wrapped construction cannot wrap — the trio2
-    // finding). Column math was the CSS grid's
-    // minmax(230px, 1fr) (equal columns, no width floor)
-    // until the 2026-11-30 ruling put this wall's thumbnail
-    // width on the #6 standard (showroom_columns, 280
-    // minimum) — see the computation below.
+    // finding), with the CSS grid's minmax(230px, 1fr) column
+    // math: equal columns, no width floor.
     // ------------------------------------------------------------
     fn unit_thumbs_ui(
         &mut self,
@@ -1670,15 +1667,9 @@ impl App {
         // @2597 concatenation). The draft/working drag hint
         // that stood here is removed; the drag itself is
         // unchanged (seam + ghost still teach it in motion).
-        // Width standard (user ruling 2026-11-30): this
-        // wall's thumbnails follow #6 — the shared
-        // showroom_columns rule at the 280 minimum — instead
-        // of the prototype grid's own minmax(230px, 1fr)
-        // math, so at the same window width a #101 thumb
-        // cell is exactly a #6 card wide. The -4 below
-        // stays: it is this cell's own frame back-out, not
-        // a width rule.
-        let (cols, cell_w) = showroom_columns(ui, 280.0);
+        let avail = ui.available_width();
+        let cols = (((avail + 12.0) / (230.0 + 12.0)).floor() as usize).max(1);
+        let cell_w = (avail - 12.0 * (cols as f32 - 1.0)) / cols as f32;
         let inner_w = (cell_w - 4.0).max(120.0);
         if (inner_w - st.thumb_cell_w).abs() > 0.5 {
             st.thumb_cell_h.clear();
@@ -2580,12 +2571,9 @@ impl App {
         ui.add_space(20.0);
         ui.label(egui::RichText::new("内嵌内容块").strong().size(16.0));
         ui.add_space(4.0);
-        // Width standard (user ruling 2026-11-30): the
-        // kid cards' covers follow #6 too — showroom_columns
-        // at the 280 minimum, replacing this wall's own
-        // minmax(230px, 1fr) math and its 170 floor. The -2
-        // stays: it is this card's own frame back-out.
-        let (cols, cell_w) = showroom_columns(ui, 280.0);
+        let avail = ui.available_width();
+        let cols = (((avail + 12.0) / (230.0 + 12.0)).floor() as usize).max(1);
+        let cell_w = ((avail - 12.0 * (cols as f32 - 1.0)) / cols as f32).max(170.0);
         let inner_w = (cell_w - 2.0).max(120.0);
         if (inner_w - st.kid_card_w).abs() > 0.5 {
             st.kid_card_h.clear();
@@ -2937,14 +2925,17 @@ impl App {
             Vec::new()
         };
         keys.extend(versions.iter().map(|v| s(v, "id")));
-        // Geometry (user ruling 2026-11-30): the version
-        // cards take the #6 width standard — showroom_columns
-        // at the 280 minimum — replacing the prototype
-        // grid's repeat(auto-fill, minmax(248px, 1fr)) with
-        // its 300px cap and the <=640px full-width rule; a
-        // single full-width column now falls out of the
-        // shared formula on its own at narrow widths.
-        let (cols, card_w) = showroom_columns(ui, 280.0);
+        // Geometry: repeat(auto-fill, minmax(248px, 1fr)) with
+        // a 300px cap; at most 640px wide the cards go full
+        // width, one per row.
+        let avail = ui.available_width();
+        let (cols, card_w) = if avail <= 640.0 {
+            (1, avail)
+        } else {
+            let c = (((avail + 12.0) / (248.0 + 12.0)).floor() as usize).max(1);
+            let w = ((avail - 12.0 * (c as f32 - 1.0)) / c as f32).min(300.0);
+            (c, w)
+        };
         // H2 (visual pass 2026-11-26): measured heights are
         // only valid at the card width they were taken at.
         if (card_w - st.hist_card_w).abs() > 0.5 {
@@ -3600,24 +3591,19 @@ impl App {
             return;
         }
         ui.add_space(9.0);
-        // H1, re-based (user ruling 2026-11-30): the strip
-        // lives inside a version card, so the #6 rule is
-        // folded into the card's inner width — the same
-        // formula (280 minimum; the strip's own 6 gap kept)
-        // decides how many fit per row, and every thumb in
-        // the strip takes that one width (the #6 wall's
-        // equal-columns output), replacing the >=120px fit
-        // and the old flex-grow that stretched a wrapped
-        // lone thumb across the row.
-        let per_row = (((inner_w + 6.0) / (280.0 + 6.0)).floor() as usize)
+        // H1: as many per row as fit at >=120px (+6 gap);
+        // each row's thumbs then share the row width equally
+        // (flex-grow), so a wrapped lone thumb spans the row.
+        let per_row = (((inner_w + 6.0) / 126.0).floor() as usize)
             .max(1)
             .min(page_count);
-        let thumb_w = (inner_w - 6.0 * (per_row as f32 - 1.0)) / per_row as f32;
         for row_start in (0..page_count).step_by(per_row) {
             if row_start > 0 {
                 ui.add_space(6.0);
             }
             let row_end = (row_start + per_row).min(page_count);
+            let row_len = (row_end - row_start) as f32;
+            let thumb_w = (inner_w - 6.0 * (row_len - 1.0)) / row_len;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for p in row_start..row_end {
@@ -3846,19 +3832,20 @@ impl App {
                     paint_tag_text(&inner, badge_rect, galley, fg);
                 }
                 // Thumbnail strip at the card's own geometry:
-                // the strip's column math, textures at the page
+                // the strip's flex math, textures at the page
                 // ghost's alpha 205, clipped at the card's foot.
                 if let Some(v) = version.as_ref() {
                     let page_count = i(v, "page_count").max(0) as usize;
                     if page_count > 0 {
                         let thumb_vid = s(v, "id");
-                        let per_row = (((inner_w + 6.0) / (280.0 + 6.0)).floor() as usize)
+                        let per_row = (((inner_w + 6.0) / 126.0).floor() as usize)
                             .max(1)
                             .min(page_count);
-                        let thumb_w = (inner_w - 6.0 * (per_row as f32 - 1.0)) / per_row as f32;
                         let mut y = origin.y + VH_TAG_H + 9.0;
                         for row_start in (0..page_count).step_by(per_row) {
                             let row_end = (row_start + per_row).min(page_count);
+                            let row_len = (row_end - row_start) as f32;
+                            let thumb_w = (inner_w - 6.0 * (row_len - 1.0)) / row_len;
                             let img_w = (thumb_w - 3.0).max(60.0);
                             let img_h = img_w * 9.0 / 16.0;
                             for (n, p) in (row_start..row_end).enumerate() {
@@ -5753,5 +5740,137 @@ mod tests {
             thumbs_rect.max.y < caption_rect.min.y,
             "thumbs={thumbs_rect:?}, caption={caption_rect:?}"
         );
+    }
+}
+
+
+pub(super) struct UnitState {
+    pub(super) unit_id: String,
+    pub(super) detail: Value,
+    /// The entry policy carried in by the opening path (see
+    /// EntryPolicyView); survives detail reloads, which mutate
+    /// this state in place.
+    pub(super) entry_policy: Option<EntryPolicyView>,
+    pub(super) publish_bump: usize, // 0 major 1 minor 2 patch
+    pub(super) publish_form: String,
+    pub(super) publish_lang: String,
+    pub(super) publish_note: String,
+    pub(super) publish_file: Option<std::path::PathBuf>,
+    pub(super) bindings: Vec<Value>,
+    pub(super) selected_rendition: Option<String>,
+    /// The history version the user clicked in the version list:
+    /// the card selection, and the version the bottom-bar views
+    /// open (views unification, user ruling 2026-11-25). Since
+    /// the rebuild2 page the WALL no longer follows the pick —
+    /// the prototype's history cards only select (user ruling
+    /// 2026-11-25 21:22, DIFFERENCES 差 4) — the wall always
+    /// shows the rendition's working head. Cleared by the
+    /// rendition chips; survives detail reloads (reload mutates
+    /// the frame in place).
+    pub(super) selected_version: Option<String>,
+    /// True when the user selected the unnumbered working card
+    /// directly (needed when `row.working` is absent and the
+    /// card mirrors `row.latest` so clicking it does not also
+    /// highlight the numbered `latest` card).
+    pub(super) selected_working_card: bool,
+    pub(super) selected_page: Option<usize>,
+    /// #101 wall page drag (mirrors DeckState's N4 fields):
+    /// the candidate press (slot + long-press gate) and the
+    /// slot being dragged once the gate arms. The governed
+    /// reorder entry decides where a drop lands (draft/working
+    /// in place, published via the working draft) — the wall
+    /// itself is always draggable.
+    pub(super) page_press: Option<PagePress>,
+    pub(super) page_drag: Option<usize>,
+    pub(super) bind_pick: Option<PageBindingPick>,
+    /// The #101 bind panel's open state (prototype bindPanel):
+    /// which page of the shown version it serves, and the target
+    /// language its candidates currently show.
+    pub(super) bind_panel: Option<BindPanelState>,
+    /// Header meta inline edit: (field, draft text) while the
+    /// title or the intro is being edited in place.
+    pub(super) meta_edit: Option<(MetaField, String)>,
+    pub(super) meta_edit_focus: bool,
+    /// Kids zone selection (prototype: a child card's single
+    /// click only selects it; the drill is the main button or
+    /// a cover double-click).
+    pub(super) kid_sel: Option<String>,
+    /// History renumber inline edit (super admin): (version
+    /// id, text) while a card's bigver is being edited.
+    pub(super) renum_edit: Option<(String, String)>,
+    pub(super) renum_focus: bool,
+    /// History card drag (line reorder / draft insert): the
+    /// candidate press (the card's key — a version id, or the
+    /// working card's key — plus its long-press gate) and the
+    /// card being dragged once the gate arms.
+    pub(super) vh_press: Option<VhPress>,
+    pub(super) vh_drag: Option<String>,
+    /// Last history-card background click (card key, time) for
+    /// the double-click → open #406 rule.
+    pub(super) vh_last_click: Option<(String, f64)>,
+    /// History card row equalization (visual pass 2026-11-26,
+    /// H2): last measured NATURAL outer height per card key
+    /// ("working" or a version id) at `hist_card_w` card width.
+    /// The prototype's .vh-list is align-items:stretch; egui
+    /// has no stretch, so each row pads its cards to the row's
+    /// tallest natural height measured on the previous frame
+    /// (the FlowMetrics measured-height precedent).
+    pub(super) hist_card_h: std::collections::HashMap<String, f32>,
+    /// The card width `hist_card_h` was measured at; a width
+    /// change invalidates the measurements.
+    pub(super) hist_card_w: f32,
+    /// Wall thumbnail cell height equalization per row.
+    pub(super) thumb_cell_h: std::collections::HashMap<usize, f32>,
+    pub(super) thumb_cell_w: f32,
+    /// Embedded child card height equalization per row.
+    pub(super) kid_card_h: std::collections::HashMap<String, f32>,
+    pub(super) kid_card_w: f32,
+    pub(super) scripts_for: Option<String>, // version id whose 讲稿 is being edited
+    pub(super) scripts_edit: Vec<String>,
+    pub(super) translate_to: String,
+    /// Set by the frame's own close actions （返回 / 删除内容块）;
+    /// the dispatcher pops instead of putting the frame back.
+    pub(super) closed: bool,
+}
+
+impl UnitState {
+    pub(super) fn new(unit_id: &str, detail: Value) -> Self {
+        Self {
+            unit_id: unit_id.to_string(),
+            detail,
+            entry_policy: None,
+            publish_bump: 1, // default preselect: minor （小版本）, as at App::new before
+            publish_form: String::new(),
+            publish_lang: String::new(),
+            publish_note: String::new(),
+            publish_file: None,
+            bindings: Vec::new(),
+            selected_rendition: None,
+            selected_version: None,
+            selected_working_card: false,
+            selected_page: None,
+            page_press: None,
+            page_drag: None,
+            bind_pick: None,
+            bind_panel: None,
+            meta_edit: None,
+            meta_edit_focus: false,
+            kid_sel: None,
+            renum_edit: None,
+            renum_focus: false,
+            vh_press: None,
+            vh_drag: None,
+            vh_last_click: None,
+            hist_card_h: std::collections::HashMap::new(),
+            hist_card_w: 0.0,
+            thumb_cell_h: std::collections::HashMap::new(),
+            thumb_cell_w: 0.0,
+            kid_card_h: std::collections::HashMap::new(),
+            kid_card_w: 0.0,
+            scripts_for: None,
+            scripts_edit: Vec::new(),
+            translate_to: String::new(),
+            closed: false,
+        }
     }
 }

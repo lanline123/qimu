@@ -326,3 +326,218 @@ pub(super) fn load_present_engine() -> PresentEngine {
         _ => PresentEngine::Builtin,
     }
 }
+
+impl App {
+    /// Persistent external-open failure notice (user
+    /// ruling 2026-11-30): an open failure — a failed
+    /// read-back validation, a failed launch — must not
+    /// live only in the status line, which the user
+    /// misses while looking at the application that was
+    /// supposed to open. The notice rides the modal
+    /// confirm shell with an acknowledgement action; its
+    /// body carries the cache file's full path so the
+    /// user can open the file by hand to verify it. The
+    /// status line keeps the same text for the record.
+    pub(super) fn ext_open_fail(&mut self, body: String) {
+        self.msg = body.clone();
+        self.overlays.push(Overlay::Confirm(ConfirmState {
+            title: "外部打开失败".to_string(),
+            body,
+            confirm_label: "知道了".to_string(),
+            danger: false,
+            action: ConfirmAction::Acknowledge,
+        }));
+    }
+
+    /// External-open group （底栏「外部打开」, user ruling
+    /// 2026-11-30): resolve the subject's assembled PPTX and
+    /// write it into the cache for the application the user
+    /// picked. The bytes are the share link form's
+    /// acquisition (ext_open_subject_bytes — notes included,
+    /// nothing persisted); the file carries the unified
+    /// opener's content-stamp naming (extopen-…, beside the
+    /// present-… copies), so a re-open never reads back a
+    /// stale deck and all three doors share one artifact
+    /// per subject content. Before the path is handed
+    /// back, the written file is read back and validated
+    /// (ext_open_validate): a file that does not parse or
+    /// holds no slide opens nothing and is reported as a
+    /// persistent notice naming the file.
+    pub(super) fn ext_open_cache_path(
+        &mut self,
+        subject: &prototype_dialogs::ShareSubject,
+    ) -> Option<(String, std::path::PathBuf)> {
+        let (title, bytes) = match self.ext_open_subject_bytes(subject) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = format!("外部打开失败：{e}");
+                return None;
+            }
+        };
+        let dir = cache_dir();
+        let path = dir.join(format!("extopen-{}.pptx", dc_content_stamp64(&bytes)));
+        if let Err(e) =
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes))
+        {
+            self.msg = format!("外部打开失败：写出演示文件失败：{e}");
+            return None;
+        }
+        if let Err(e) = ext_open_validate(&path) {
+            self.ext_open_fail(format!(
+                "外部打开失败：{e}\n演示文件路径：{}\n可双击该文件直接打开验证。",
+                path.display()
+            ));
+            return None;
+        }
+        Some((title, path))
+    }
+
+    /// 用 PowerPoint 打开 (external-open group): a PLAIN
+    /// file open in PowerPoint's editing view — the
+    /// detected POWERPNT.EXE is launched with the cached
+    /// file as its argument, the WPS door's shape; no
+    /// slide show starts. The bridge's COM open
+    /// (open_and_present) no longer serves this door
+    /// (user ruling 2026-11-30, on the qimu-101ppt
+    /// diagnosis: the COM hand-off reported success
+    /// without ever verifying a document had opened, and
+    /// users saw a blank PowerPoint); COM stays with the
+    /// 放映打开方式 PowerPoint engine (open_via_powerpoint),
+    /// that seat presents, this one hands the deck over
+    /// for editing, and neither reads the other's setting.
+    pub(super) fn ext_open_in_powerpoint(
+        &mut self,
+        subject: &prototype_dialogs::ShareSubject,
+    ) {
+        let Some(powerpnt) = self.ext_apps.powerpoint.clone() else {
+            self.msg = "未检测到 PowerPoint：请先安装 PowerPoint 后再试".into();
+            return;
+        };
+        let Some((title, path)) = self.ext_open_cache_path(subject) else {
+            return;
+        };
+        match std::process::Command::new(&powerpnt).arg(&path).spawn() {
+            Ok(_) => self.msg = format!("已在 PowerPoint 打开：{title}"),
+            Err(e) => self.ext_open_fail(format!(
+                "PowerPoint 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
+                path.display()
+            )),
+        }
+    }
+
+    /// 用 WPS 打开 (external-open group): WPS 演示 has no
+    /// bridge — the cached file is handed to wpp.exe as a
+    /// plain document open (its editing view, no show).
+    pub(super) fn ext_open_in_wps(&mut self, subject: &prototype_dialogs::ShareSubject) {
+        let Some(wpp) = self.ext_apps.wps.clone() else {
+            self.msg = "未检测到 WPS 演示：请先安装 WPS Office 后再试".into();
+            return;
+        };
+        let Some((title, path)) = self.ext_open_cache_path(subject) else {
+            return;
+        };
+        match std::process::Command::new(&wpp).arg(&path).spawn() {
+            Ok(_) => self.msg = format!("已在 WPS 打开：{title}"),
+            Err(e) => self.ext_open_fail(format!(
+                "WPS 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
+                path.display()
+            )),
+        }
+    }
+
+    /// 用 DeckCraft 打开 (external-open group): the same
+    /// cached PPTX through the existing jump, in DeckCraft's
+    /// editable Normal view — an open, not a presentation
+    /// (the present-engine DeckCraft seat keeps its own
+    /// modes and messages; dc_jump reports its failures).
+    pub(super) fn ext_open_in_deckcraft(
+        &mut self,
+        subject: &prototype_dialogs::ShareSubject,
+    ) {
+        if self.ext_apps.deckcraft.is_none() {
+            self.msg = "未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试".into();
+            return;
+        }
+        let Some((title, path)) = self.ext_open_cache_path(subject) else {
+            return;
+        };
+        self.dc_jump(&path, &title, DcMode::Normal, 0);
+    }
+
+    /// DeckCraft as the PRIMARY engine （设置「放映打开方式」=
+    /// DeckCraft, ruling 2026-11-25): the external jump, promoted
+    /// from its fallback seat. A missing DeckCraft app or a failed
+    /// jump is reported and ends the open — the user's chosen
+    /// engine never degrades silently into the hosted show, so
+    /// every outcome returns true ("handled": callers must not
+    /// drop into the built-in presenter behind the user's back).
+    /// `dc_jump`'s own failure messages stay as they are.
+    pub(super) fn open_via_deckcraft_primary(
+        &mut self,
+        path: &std::path::Path,
+        title: &str,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        if deckcraft_app_path().is_none() {
+            self.msg = "未检测到 DeckCraft 桌面应用：放映打开方式已设为 DeckCraft，请先安装 DeckCraft 后再试（或在 设置 → 演示偏好 改回内置放映）".into();
+            return true;
+        }
+        self.dc_jump(path, title, mode, from);
+        true
+    }
+
+    /// PowerPoint as the engine （设置「放映打开方式」=
+    /// PowerPoint, ruling 2026-11-25): the deck bytes — already
+    /// resolved with notes by the caller's export path — land in
+    /// the cache directory under a content stamp (the same naming
+    /// discipline as the present/ copies, so a re-open never reads
+    /// back a stale deck), and the bridge opens them in
+    /// PowerPoint: 播放 starts the slide show, 演示者视图 also
+    /// asks for the presenter view, 普通视图 opens without a
+    /// show. Any failure is reported and ends the open; no silent
+    /// switch to another engine, so every outcome returns true.
+    pub(super) fn open_via_powerpoint(
+        &mut self,
+        title: &str,
+        bytes: &[u8],
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        if matches!(mode, DcMode::Thumbnails | DcMode::Notes) {
+            self.msg = "PowerPoint 打开方式不支持缩略图或备注视图，请在 设置 → 演示偏好 切换到 DeckCraft".into();
+            return true;
+        }
+        let dir = cache_dir();
+        let path = dir.join(format!("present-{}.pptx", dc_content_stamp64(bytes)));
+        if let Err(e) =
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, bytes))
+        {
+            self.msg = format!("PowerPoint 打开失败：写出演示文件失败：{e}");
+            return true;
+        }
+        let pmode = match mode {
+            DcMode::Play => qimu_bridge::PresentMode::Play,
+            DcMode::Normal => qimu_bridge::PresentMode::Reading,
+            DcMode::Presenter => qimu_bridge::PresentMode::Presenter,
+            DcMode::Thumbnails | DcMode::Notes => unreachable!(),
+        };
+        match qimu_bridge::platform_bridge().open_and_present(&path, pmode, from) {
+            Ok(()) => {
+                self.msg = match mode {
+                    DcMode::Play => format!("已在 PowerPoint 开始演示：{title}"),
+                    DcMode::Normal => format!("已在 PowerPoint 打开：{title}"),
+                    DcMode::Presenter => {
+                        format!("已在 PowerPoint 开始演示：{title}（演示者视图）")
+                    }
+                    DcMode::Thumbnails | DcMode::Notes => unreachable!(),
+                };
+            }
+            Err(e) => {
+                self.msg = format!("PowerPoint 打开失败：{e}");
+            }
+        }
+        true
+    }
+
+}

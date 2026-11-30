@@ -524,3 +524,192 @@ pub(super) fn q_seg_pills(ui: &mut egui::Ui, labels: &[&str], selected: usize) -
     });
     changed
 }
+
+
+/// Breadcrumb bar: renders the whole stack; returns the depth of a
+/// clicked crumb (the top crumb is current and not clickable).
+pub(super) fn crumb_bar(ui: &mut egui::Ui, crumbs: &[&str]) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        for (idx, label) in crumbs.iter().enumerate() {
+            if idx > 0 {
+                ui.label(egui::RichText::new("›").color(palette_color(TEXT_FAINT)));
+            }
+            if idx + 1 == crumbs.len() {
+                ui.label(
+                    egui::RichText::new(*label)
+                        .size(12.5)
+                        .color(palette_color(TEXT_MAIN))
+                        .strong(),
+                );
+            } else if text_action(ui, label, palette_color(ACCENT_DEEP), 12.5) {
+                clicked = Some(idx);
+            }
+        }
+    });
+    clicked
+}
+impl App {
+    /// Icon-only action button: an IconPark glyph (20px) inside a 30px
+    /// hot zone, with a hover tooltip and an accessibility label — an
+    /// icon button is never shipped without its name (hard floor).
+    pub(super) fn icon_button(&mut self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) -> bool {
+        self.icon_button_tinted(ui, icon, label, palette_color(ICON_TINT))
+    }
+
+    /// The brand logo at `size` px (shell tool row, login popup,
+    /// about dialog) — the real Q-ribbon image, not a drawn tile.
+    pub(super) fn logo_ui(&mut self, ui: &mut egui::Ui, size: f32) {
+        let id = self.tex_icon(ui, "logo", *LOGO_PNG);
+        ui.image((id, egui::vec2(size, size)));
+    }
+
+    /// Load the brand PNG into the texture cache once per client.
+    pub(super) fn tex_icon(
+        &mut self,
+        ui: &egui::Ui,
+        name: &'static str,
+        bytes: &'static [u8],
+    ) -> egui::TextureId {
+        if !self.icon_tex.contains_key(name) {
+            let img = image::load_from_memory(bytes).expect("embedded icon png");
+            let mut rgba = img.to_rgba8();
+            if name != "logo" {
+                for pixel in rgba.pixels_mut() {
+                    pixel.0[..3].fill(255);
+                }
+            }
+            let (w, h) = rgba.dimensions();
+            let ci =
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+            let tex = ui
+                .ctx()
+                .load_texture(name, ci, egui::TextureOptions::LINEAR);
+            self.icon_tex.insert(name, tex);
+        }
+        self.icon_tex.get(name).expect("icon texture").id()
+    }
+
+    /// Same as `icon_button`, with a texture tint — used to weaken the
+    /// glyph when it reports a state (e.g. already cached) rather than
+    /// a fresh action.
+    pub(super) fn icon_button_tinted(
+        &mut self,
+        ui: &mut egui::Ui,
+        icon: ChromeIcon,
+        label: &str,
+        tint: egui::Color32,
+    ) -> bool {
+        // craft-ui's IconButton (storytold/craft-libs) with its native
+        // interaction model — hover/pressed/focus painting and the
+        // accessibility response come from the component; qimu supplies
+        // the style values and paints its IconPark glyph, as the
+        // component is designed for ("application-supplied colors and
+        // painting"). 30px hot zone, 20px glyph, tooltip as before.
+        let visuals = |fill: egui::Color32| craft_ui::buttons::ButtonVisuals {
+            fill,
+            stroke: egui::Stroke::NONE,
+            icon: tint,
+        };
+        let style = craft_ui::buttons::IconButtonStyle {
+            normal: visuals(egui::Color32::TRANSPARENT),
+            hovered: visuals(palette_color(ICON_HOVER)),
+            pressed: None,
+            selected: visuals(palette_color(ICON_HOVER)),
+            corner_radius: egui::CornerRadius::same(6),
+            focus_stroke: egui::Stroke::new(1.0, ACCENT),
+        };
+        let resp = craft_ui::buttons::IconButton::new(label, egui::vec2(30.0, 30.0), &style).show(
+            ui,
+            |ui, rect, icon_tint| {
+                ChromeIcons.paint(ui, icon, rect.center(), 20.0, icon_tint);
+            },
+        );
+        resp.on_hover_text(label).clicked()
+    }
+
+    /// Toolbar slot: a 28×26 craft-ui IconButton carrying an
+    /// IconPark glyph at 15px — the prototype's .tool geometry
+    /// (28×26, 6px radius). Its colours are the fixed bars'
+    /// shared three-state set (`bar_button_style`, ruling
+    /// 2026-11-30): grey when it cannot be clicked, an accent
+    /// outline at rest, accent-filled with a white glyph while
+    /// active (.ticon.on / .pagetabs.on). The label doubles as
+    /// tooltip and accessibility name.
+    pub(super) fn tool_slot(
+        &mut self,
+        ui: &mut egui::Ui,
+        enabled: bool,
+        active: bool,
+        label: &str,
+        icon: ChromeIcon,
+    ) -> bool {
+        self.tool_slot_sized(ui, enabled, active, label, icon, 26.0)
+            .clicked()
+    }
+
+    pub(super) fn tool_slot_sized(
+        &mut self,
+        ui: &mut egui::Ui,
+        enabled: bool,
+        active: bool,
+        label: &str,
+        icon: ChromeIcon,
+        height: f32,
+    ) -> egui::Response {
+        let style = bar_button_style(enabled, None);
+        let resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                craft_ui::buttons::IconButton::new(label, egui::vec2(28.0, height), &style)
+                    .selected(enabled && active)
+                    .show(ui, |ui, rect, icon_tint| {
+                        ChromeIcons.paint(ui, icon, rect.center(), 15.0, icon_tint);
+                    })
+            })
+            .inner;
+        resp.on_hover_text(label).on_disabled_hover_text(label)
+    }
+
+    /// Toolbar placeholder slot: a tool whose feature is not
+    /// built yet, rendered in the tool row's disabled form
+    /// (muted glyph at half strength, no fill, no click) with a
+    /// hover tooltip that says so — the toolbar counterpart of
+    /// shell.rs's deckbar_placeholder, at tool-slot geometry
+    /// (28x26, 15px glyph). Painted by hand rather than through
+    /// a disabled scope because a disabled scope swallows
+    /// hover and the tooltip must still work.
+    pub(super) fn tool_slot_placeholder(&mut self, ui: &mut egui::Ui, label: &str, icon: ChromeIcon) {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::hover());
+        let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
+        ChromeIcons.paint(ui, icon, rect.center(), 15.0, glyph);
+        resp.on_hover_text(label);
+    }
+
+    /// Panel-footer icon button: 28×28 craft-ui IconButton with a
+    /// 15px glyph — the prototype's .sp-foot action scale (28px
+    /// rows, 15px glyphs, 6px radius).
+    pub(super) fn small_icon_button(&mut self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) -> bool {
+        let visuals = |fill: egui::Color32| craft_ui::buttons::ButtonVisuals {
+            fill,
+            stroke: egui::Stroke::NONE,
+            icon: palette_color(ICON_TINT),
+        };
+        let style = craft_ui::buttons::IconButtonStyle {
+            normal: visuals(egui::Color32::TRANSPARENT),
+            hovered: visuals(palette_color(ICON_HOVER)),
+            pressed: None,
+            selected: visuals(palette_color(ICON_HOVER)),
+            corner_radius: egui::CornerRadius::same(6),
+            focus_stroke: egui::Stroke::new(1.0, ACCENT),
+        };
+        let resp = craft_ui::buttons::IconButton::new(label, egui::vec2(28.0, 28.0), &style).show(
+            ui,
+            |ui, rect, icon_tint| {
+                ChromeIcons.paint(ui, icon, rect.center(), 15.0, icon_tint);
+            },
+        );
+        resp.on_hover_text(label).clicked()
+    }
+
+}

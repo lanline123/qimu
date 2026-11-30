@@ -62,6 +62,10 @@ impl App {
                         ui.menu_button(egui::RichText::new(tr("视图")).size(12.0), |ui| {
                             ui.set_min_width(160.0);
                             for page in Page::ALL {
+                                if page == Page::Products && !super::settings_ui::products_enabled()
+                                {
+                                    continue;
+                                }
                                 if ui.button(tr(page.label())).clicked() {
                                     self.navigate_to(page);
                                     ui.close();

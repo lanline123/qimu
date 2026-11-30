@@ -58,12 +58,12 @@ pub(super) const ENT_FEATURE_ROWS: &[(&str, &str, &str)] = &[
     (
         "migration",
         "本地迁移",
-        "允许本组织成员把一台电脑上的启幕本地库经本服务器中继迁移到另一台电脑",
+        "允许本组织成员把一台电脑上的启幕本地库经本服务器中继迁移到另一台电脑；需开通企业订阅后可用",
     ),
     (
         "products",
         "产品下发",
-        "允许服务器管理员把产品资料下发同步到组织成员的启幕（产品页「服务器下发」）；未开启时产品仅本地保存与分享",
+        "允许服务器管理员把产品资料下发到组织成员的启幕（下发产品与本地产品同墙显示、带云标签，可缓存到本地离线使用）；未开启时产品下发不可用，产品仅本地保存与分享",
     ),
 ];
 
@@ -145,9 +145,45 @@ fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width().min(900.0));
+            // Fill the content area edge to edge (user ruling
+            // 2026-11-30): st_main_body's frame already holds
+            // the 22px side margins, so the card takes the full
+            // available width — no capped, left-hanging column.
+            ui.set_width(ui.available_width());
             add_contents(ui);
         });
+}
+
+/// 设置页小字行距倍数（用户口径 2026-11-30：设置内的小字
+/// 提示/说明文字行距统一为 1.5 倍）。经分叉版 epaint 的
+/// TextFormat::line_height 落地：行高 = 字号 × 本倍数，文字
+/// 在行高内垂直居中（CSS 式）。本文件既有的弱色小字（11.5 /
+/// 12.0 两档）已逐处挂上；新写的小字一律走 note_rt，不要再
+/// 手写无行距的弱色小字。
+pub(super) const SETTINGS_NOTE_LINE_HEIGHT: f32 = 1.5;
+
+/// 设置页共用小字提示样式：弱色（TEXT_WEAK）小字 + 1.5 倍
+/// 行距（见 SETTINGS_NOTE_LINE_HEIGHT）。字号由调用方给
+/// （现行小字为 11.5 / 12.0 两档）。
+pub(super) fn note_rt(text: impl Into<String>, size: f32) -> egui::RichText {
+    egui::RichText::new(text)
+        .size(size)
+        .color(palette_color(TEXT_WEAK))
+        .line_height(Some(size * SETTINGS_NOTE_LINE_HEIGHT))
+}
+
+/// 本机「产品功能」开关（用户口径 2026-11-30：产品功能要在
+/// 设置里能开启关闭）。存 client-settings 的 products_enabled，
+/// 缺省开——产品模块此前一直可用，缺省关会让老用户升级后
+/// 产品入口凭空消失。关掉后工具栏页签与「视图」菜单不再列
+/// 「产品」，navigate_to(Page::Products) 一律改落主页；本机
+/// 已保存的产品数据不动。与服务器企业功能「产品下发」是
+/// 两回事：下发决定服务器产品能不能同步下来，本开关决定
+/// 本机要不要这个模块。
+pub(super) fn products_enabled() -> bool {
+    client_settings()["products_enabled"]
+        .as_bool()
+        .unwrap_or(true)
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
@@ -162,6 +198,7 @@ fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
         ui.label(
             egui::RichText::new(tr(subtitle))
                 .size(12.0)
+                .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                 .color(palette_color(TEXT_WEAK)),
         );
     }
@@ -174,6 +211,7 @@ fn readonly_admin_notice(ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new(tr("部门管理员当前只读查看，无权修改公司级全局配置。"))
                 .size(12.0)
+                .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                 .color(palette_color(TEXT_WEAK)),
         );
     });
@@ -330,6 +368,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr(caption))
                         .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
             }
@@ -390,6 +429,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(tr("暂无部门"))
                             .size(12.0)
+                            .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                             .color(palette_color(TEXT_WEAK)),
                     );
                 }
@@ -556,6 +596,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(tr("还没有常用联系人。"))
                             .size(12.0)
+                            .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                             .color(palette_color(TEXT_WEAK)),
                     );
                 } else {
@@ -643,6 +684,7 @@ impl App {
                         ui.label(
                             egui::RichText::new(tr("暂无可添加的公司成员（需要组织连接且有权限）。"))
                                 .size(11.5)
+                                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                                 .color(palette_color(TEXT_WEAK)),
                         );
                     }
@@ -678,6 +720,34 @@ impl App {
                     self.say(format!("已从个人通讯录移除「{p}」"));
                 }
             }
+        });
+
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "产品功能",
+                "控制本机是否启用「产品」模块；这是本机开关，与服务器的企业订阅设置互相独立。",
+            );
+            let mut on = products_enabled();
+            if ui.checkbox(&mut on, tr("开启产品功能")).changed() {
+                save_client_settings(json!({ "products_enabled": on }));
+                self.say(if on {
+                    "产品功能已开启"
+                } else {
+                    "产品功能已关闭"
+                });
+            }
+            ui.add_space(6.0);
+            ui.label(note_rt(
+                tr("关闭后，工具栏与「视图」菜单不再显示「产品」入口；本机已保存的产品数据不会被删除，重新开启即可继续使用。"),
+                11.5,
+            ));
+            ui.add_space(4.0);
+            ui.label(note_rt(
+                tr("「服务器下发」需开启企业订阅（产品下发）：在「企业订阅」设置中开通订阅并打开「产品下发」开关后，服务器下发的产品才会同步到本机。"),
+                11.5,
+            ));
         });
 
         ui.add_space(12.0);
@@ -774,6 +844,7 @@ impl App {
                     "「内置放映」在启幕内放映（默认）；「DeckCraft」用 DeckCraft 桌面应用打开；「PowerPoint」把稿件写到缓存目录并用 PowerPoint 打开，播放与演示者视图会自动开始放映。所选应用不可用时会明确提示，不会自动改用其他方式。",
                 )
                 .size(11.5)
+                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                 .color(palette_color(TEXT_WEAK)),
             );
             ui.add_space(10.0);
@@ -818,6 +889,7 @@ impl App {
                     "移动、并入、删除、组合、粘贴与文件夹操作等可按 Ctrl+Z 逐步撤回，按 Ctrl+Y（或 Ctrl+Shift+Z）重做刚撤回的操作（本次运行内有效）。设为 0 关闭撤回与重做；调小步数会立即丢弃最早的记录。",
                 )
                 .size(11.5)
+                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                 .color(palette_color(TEXT_WEAK)),
             );
         });
@@ -883,6 +955,7 @@ impl App {
                     cap_mb
                 ))
                 .size(12.0)
+                .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                 .color(palette_color(TEXT_WEAK)),
             );
             ui.add_space(8.0);
@@ -920,6 +993,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr("管理员已禁止本地离线缓存，无法开启自动缓存。"))
                         .size(11.5)
+                        .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(ROSE)),
                 );
             }
@@ -977,6 +1051,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(&self.settings.local_backup_note)
                         .size(11.5)
+                        .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
             }
@@ -997,6 +1072,7 @@ impl App {
                 "离线缓存的加密快照保存在这个目录，装在本机的所有账号共用；与管理员下发的缓存策略无关。",
             )
             .size(11.5)
+            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
         ui.add_space(8.0);
@@ -1010,6 +1086,7 @@ impl App {
                 total_bytes as f64 / 1_048_576.0
             ))
             .size(11.5)
+            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
         let user_set = client_settings()
@@ -1024,6 +1101,7 @@ impl App {
                             "未手动指定路径：当前使用平台默认位置（Windows 优先 D 盘、macOS 优先非系统卷）。",
                         )
                         .size(11.5)
+                        .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                     );
                 }
@@ -1098,6 +1176,9 @@ impl App {
         ui.label(
             egui::RichText::new(local_diag)
                 .size(if local_failed { 12.5 } else { 11.5 })
+                .line_height(Some(
+                    (if local_failed { 12.5 } else { 11.5 }) * SETTINGS_NOTE_LINE_HEIGHT,
+                ))
                 .color(palette_color(if local_failed { ROSE } else { TEXT_WEAK })),
         );
         ui.add_space(12.0);
@@ -1113,6 +1194,7 @@ impl App {
                 "本地库（内容块、索引、页面与演示数据）存放的目录。改选新目录后，本次运行继续使用当前目录不受影响；软件会在下次启动时把当前库完整复制到新目录并核对内容，核对通过才切换，失败则继续使用当前目录并给出提示。新目录里已有其他启幕库时不会覆盖或合并，保存会被拒绝。",
             )
             .size(11.5)
+            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
         ui.add_space(4.0);
@@ -1138,6 +1220,7 @@ impl App {
                 local_store::bootstrap_path().display()
             ))
             .size(11.5)
+            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
         if let Some(pend) = local_store::read_bootstrap().pending_relocate {
@@ -1205,6 +1288,7 @@ impl App {
                 "升级时旧库被搬到标准目录、且新库核对通过并启用之后，怎么处置原来的旧库：「询问」每次弹窗问你（默认）；「删除」直接删；「不删除」一直保留。搬迁未成功时旧库就是正在使用的库，任何设置下都不会删。",
             )
             .size(11.5)
+            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
     }
@@ -1413,6 +1497,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr("匿名连接无需设置或修改密码。"))
                         .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
             } else {
@@ -1749,6 +1834,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr("该范围暂无成员。"))
                         .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
             }
@@ -1786,6 +1872,7 @@ impl App {
                             ui.label(
                                 egui::RichText::new(dept_name_of(&udept))
                                     .size(11.5)
+                                    .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                                     .color(palette_color(TEXT_WEAK)),
                             );
                             if disabled {
@@ -2162,6 +2249,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr("暂无授权记录。"))
                         .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
             }
@@ -2383,6 +2471,7 @@ impl App {
                     "待审投稿超过保留天数仍未审批的，服务器会自动清理其暂存文件，提交记录标记为「已过期」（记录保留，提交人可重新提交）。设为 0 表示永不过期。",
                 )
                 .size(11.5)
+                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                 .color(palette_color(TEXT_WEAK)),
             );
         });
@@ -2403,6 +2492,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(format!("主机名：{host} · 数据目录：{data_dir}"))
                         .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
                 if last_ms > 0 {
@@ -2420,6 +2510,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(tr("尚未通过界面触发过服务器备份。"))
                             .size(11.5)
+                            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                             .color(palette_color(TEXT_WEAK)),
                     );
                 }
@@ -2510,6 +2601,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(mnote)
                             .size(11.5)
+                            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                             .color(palette_color(TEXT_WEAK)),
                     );
                     if is_super && ui.button("移除").clicked() {
@@ -2661,6 +2753,7 @@ impl App {
                                     "已启用 · 块内绑定与整页切换可选"
                                 })
                                 .size(11.5)
+                                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                                 .color(palette_color(TEXT_WEAK)),
                             );
                             ui.with_layout(
@@ -2800,6 +2893,7 @@ impl App {
                             format!("提供方：{prov} · 模型：{model}")
                         })
                         .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                     );
                     if ui.button(tr("刷新状态")).clicked() {
@@ -3096,6 +3190,7 @@ impl App {
                         fmt_time(self.settings.ent_expires_ms)
                     ))
                     .size(12.0)
+                    .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                     .color(palette_color(TEXT_WEAK)),
                 );
             }
@@ -3116,6 +3211,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr("下方开关可以预先设置，但订阅开通前不会生效。"))
                         .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
                 ui.add_space(8.0);
@@ -3143,6 +3239,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(tr(desc))
                         .size(11.5)
+                        .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
                         .color(palette_color(TEXT_WEAK)),
                 );
                 ui.add_space(8.0);
@@ -3189,6 +3286,13 @@ impl App {
                 "本地迁移",
                 "把这台电脑上的启幕本地库（设置、资产与目录结构）经组织服务器中继，迁移到另一台电脑。",
             );
+            // 常驻小字注明（用户 2026-11-30 令）：本地迁移是企业订阅
+            // 功能之一，与下方五态门控提示并存、不替代。
+            ui.label(note_rt(
+                tr("本功能为企业订阅功能，需开启企业订阅后可用。"),
+                11.5,
+            ));
+            ui.add_space(8.0);
             if self.user.is_none() && !self.org_online() {
                 ui.label(
                     egui::RichText::new(tr("本地迁移需要先连接组织服务器。"))
@@ -3484,5 +3588,413 @@ mod tests {
         ];
         let json_str = encode_company_materials(&orig);
         assert_eq!(parse_company_materials(&json_str), orig);
+    }
+}
+
+
+#[derive(Default)]
+pub(super) struct SettingsState {
+    pub(super) section: usize,
+    pub(super) ai_provider: String,
+    pub(super) ai_endpoint: String,
+    pub(super) ai_model: String,
+    pub(super) ai_key: String,
+    pub(super) ai_has_key: bool,
+    pub(super) ai_loaded: bool,
+    /// Pending-submission retention days & global self-maintenance policy
+    /// (server setting, super-only section 「高级功能与备份」); loaded on first open.
+    pub(super) sub_ttl_days: i64,
+    pub(super) sub_ttl_loaded: bool,
+    pub(super) pub_self_maint: bool,
+    pub(super) pub_default_mode: String,
+    pub(super) pub_minor_mode: String,
+    // 企业订阅设置页草稿与本地迁移面板状态（企业一期）。
+    pub(super) ent_loaded: bool,
+    pub(super) ent_subscribed: bool,
+    pub(super) ent_features: BTreeMap<String, bool>,
+    pub(super) ent_expires_ms: i64,
+    pub(super) mig_status_loaded: bool,
+    // 本地迁移面板运行态（二期）：链接输入/输出、阶段与进度、
+    // 待确认的接收清单、终局说明。worker 在 main.rs 的 mig_* 方法。
+    pub(super) mig_link_in: String,
+    pub(super) mig_link_out: String,
+    pub(super) mig_link_expires_ms: i64,
+    pub(super) mig_running: bool,
+    pub(super) mig_is_source: bool,
+    pub(super) mig_phase: String,
+    pub(super) mig_progress: Option<(u64, u64)>,
+    pub(super) mig_offer: Option<Value>,
+    pub(super) mig_offer_local: Option<(usize, usize, usize)>,
+    pub(super) mig_note: String,
+    pub(super) mig_backup_path: String,
+    pub(super) glossary_text: String,
+    pub(super) glossary_src: String,
+    pub(super) glossary_dst: String,
+    pub(super) profile: BTreeMap<String, String>,
+    pub(super) company: BTreeMap<String, String>,
+    pub(super) company_mat_name: String,
+    pub(super) company_mat_note: String,
+    pub(super) languages_text: String,
+    pub(super) lang_input: String,
+    pub(super) dept_name: String,
+    pub(super) dept_rename: String,
+    pub(super) org_sel_dept: Option<String>,
+    pub(super) user_name: String,
+    pub(super) user_display: String,
+    pub(super) user_password: String,
+    pub(super) user_dept_pick: String,
+    pub(super) user_role_pick: String,
+    pub(super) edit_user_id: String,
+    pub(super) edit_user_dept: String,
+    pub(super) edit_user_role: String,
+    pub(super) group_name: String,
+    pub(super) grants_loaded: bool,
+    pub(super) grant_group: String,
+    pub(super) grant_subject_type: String,
+    pub(super) grant_subject_id: String,
+    pub(super) grant_capability: String,
+    pub(super) pw_old: String,
+    pub(super) pw_new: String,
+    pub(super) pw_new2: String,
+    pub(super) pw_status: String,
+    pub(super) contact_input: String,
+    pub(super) contact_picker_open: bool,
+    pub(super) org_contacts: Vec<Value>,
+    pub(super) org_contacts_loaded: bool,
+    pub(super) local_backup_note: String,
+    pub(super) server_backup_info: Option<Value>,
+    pub(super) server_backup_loaded: bool,
+}
+impl App {
+    /// 设置 → 服务器：saved connections, add-by-login, LAN discovery.
+    pub(super) fn settings_servers(&mut self, ui: &mut egui::Ui) {
+        // What an account is for (user ruling 2026-11-25): the
+        // account is the ticket into the organization, never a
+        // sync channel for local material.
+        ui.label(
+            egui::RichText::new("关于账号")
+                .strong()
+                .size(14.0)
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("登录账号用于访问组织已公开的内容，并使用提交、审批、群组与分享等组织功能。启幕不做云同步：你的素材与文件夹只保存在本机电脑；服务器目录可通过侧边栏的「同步服务器目录」按需同步到本地，同步后断开服务器也能使用。")
+                .size(11.5)
+                .color(palette_color(TEXT_WEAK)),
+        );
+        ui.add_space(14.0);
+        ui.label(
+            egui::RichText::new("已保存的服务器")
+                .strong()
+                .size(16.0)
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(6.0);
+        if self.conns.is_empty() {
+            ui.label(
+                egui::RichText::new("暂无保存的服务器。在下方手动添加，或搜索局域网服务器。")
+                    .size(11.5)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+        }
+        let mut action: Option<(usize, &'static str)> = None;
+        for i in 0..self.conns.len() {
+            let c = self.conns[i].clone();
+            let is_active = self.active == Some(i);
+            egui::Frame::NONE
+                .fill(palette_color(CARD_BG))
+                .stroke(egui::Stroke::new(1.0, palette_color(CARD_BORDER)))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&c.name)
+                                .strong()
+                                .size(13.5)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                        if is_active {
+                            ui.label(
+                                egui::RichText::new("当前")
+                                    .size(11.0)
+                                    .color(palette_color(ACCENT_DEEP)),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("删除").clicked() {
+                                action = Some((i, "delete"));
+                            }
+                            if c.token.is_some() && ui.button("断开").clicked() {
+                                action = Some((i, "disconnect"));
+                            }
+                            // 关闭服务器 (user ruling 2026-11-25):
+                            // shown on every card and never greyed
+                            // for permission — the click prompts
+                            // when the identity cannot close it
+                            // (button-state standard).
+                            if ui.button("关闭服务器").clicked() {
+                                action = Some((i, "shutdown"));
+                            }
+                            if !is_active && ui.button("设为当前").clicked() {
+                                action = Some((i, "activate"));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let (status, color) = match c.status {
+                        ConnStatus::Connected => ("已连接", palette_color(CHIP_GREEN_FG)),
+                        ConnStatus::Failed => ("连接失败", palette_color(ROSE)),
+                        ConnStatus::LoggedOut => ("未登录", palette_color(TEXT_WEAK)),
+                        ConnStatus::Anonymous => {
+                            ("匿名连接", egui::Color32::from_rgb(0x2F, 0x6B, 0xF5))
+                        }
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if c.anon {
+                                format!("{} · 匿名", c.url)
+                            } else {
+                                format!("{} · {}", c.url, c.username)
+                            })
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                        );
+                        ui.label(egui::RichText::new(status).size(11.5).color(color));
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        if let Some((i, op)) = action {
+            match op {
+                "activate" => self.activate(i),
+                "disconnect" => self.disconnect_conn(i),
+                "shutdown" => self.ask_shutdown_server(i),
+                "delete" => {
+                    if i < self.conns.len() {
+                        let was_active = self.active == Some(i);
+                        self.conns.remove(i);
+                        if was_active {
+                            // The active identity's server is gone:
+                            // reset the account context (the old code
+                            // kept the deleted server's user object
+                            // and every org surface on screen), then
+                            // re-enter through the first still-connected
+                            // saved server, if any — activate()
+                            // revalidates it and loads that account.
+                            self.active = None;
+                            self.user = None;
+                            self.token = None;
+                            self.clear_account_state();
+                            if let Some(j) = (0..self.conns.len())
+                                .find(|&j| self.conns[j].status == ConnStatus::Connected)
+                            {
+                                self.activate(j);
+                            }
+                        } else if let Some(a) = self.active {
+                            if a > i {
+                                self.active = Some(a - 1);
+                            }
+                        }
+                        self.persist_conns();
+                        self.msg = "已删除该服务器".into();
+                    }
+                }
+                _ => {}
+            }
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("添加服务器")
+                .strong()
+                .size(16.0)
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(6.0);
+        let mut fetch_name = false;
+        egui::Grid::new("add_server_grid")
+            .num_columns(2)
+            .spacing([10.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("服务器地址");
+                ui.add_sized(
+                    [380.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.add_url)
+                        .hint_text("http://192.168.1.10:8730"),
+                );
+                ui.end_row();
+                ui.label("服务器名称");
+                ui.horizontal(|ui| {
+                    ui.set_width(380.0);
+                    ui.add_sized(
+                        [282.0, 30.0],
+                        egui::TextEdit::singleline(&mut self.add_name)
+                            .hint_text("自定义名称，或从服务器获取"),
+                    );
+                    fetch_name = ui
+                        .add_enabled(
+                            !self.add_url.trim().is_empty(),
+                            egui::Button::new("获取名称")
+                                .corner_radius(6)
+                                .min_size(egui::vec2(90.0, 30.0)),
+                        )
+                        .clicked();
+                });
+                ui.end_row();
+                ui.label("账号");
+                ui.add_sized(
+                    [380.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.add_user),
+                );
+                ui.end_row();
+                ui.label("密码");
+                ui.add_sized(
+                    [380.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.add_pass).password(true),
+                );
+                ui.end_row();
+            });
+        if fetch_name {
+            self.fetch_add_server_name();
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.add_url.trim().is_empty(),
+                    egui::Button::new(
+                        egui::RichText::new("登录并添加").color(egui::Color32::WHITE),
+                    )
+                    .fill(ACCENT)
+                    .corner_radius(6)
+                    .min_size(egui::vec2(120.0, 30.0)),
+                )
+                .clicked()
+            {
+                self.add_server_login();
+            }
+            if ui
+                .add_enabled(
+                    !self.add_url.trim().is_empty(),
+                    egui::Button::new(egui::RichText::new("匿名添加"))
+                        .corner_radius(6)
+                        .min_size(egui::vec2(120.0, 30.0)),
+                )
+                .clicked()
+            {
+                self.add_server_anon();
+            }
+        });
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("局域网发现")
+                    .strong()
+                    .size(16.0)
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            if self.disc_scanning {
+                ui.label(
+                    egui::RichText::new("搜索中…")
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            } else if ui.button("搜索局域网服务器").clicked() {
+                self.start_discovery();
+            }
+        });
+        ui.add_space(6.0);
+        if self.discovered.is_empty() {
+            ui.label(
+                egui::RichText::new("点「搜索局域网服务器」自动发现同一局域网内的启幕服务器。")
+                    .size(11.5)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+        }
+        let mut use_server: Option<(String, String)> = None;
+        for d in self.discovered.clone() {
+            let name = s(&d, "name");
+            let url = s(&d, "url");
+            let ver = s(&d, "version");
+            egui::Frame::NONE
+                .fill(palette_color(CARD_BG))
+                .stroke(egui::Stroke::new(1.0, palette_color(CARD_BORDER)))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if name.is_empty() {
+                                "启幕服务器"
+                            } else {
+                                &name
+                            })
+                            .size(13.0)
+                            .color(palette_color(TEXT_MAIN)),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{url} · v{ver}"))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("添加并登录").clicked() {
+                                use_server = Some((url.clone(), name.clone()));
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        if let Some((url, name)) = use_server {
+            self.add_url = url;
+            self.add_name = if name.is_empty() {
+                "启幕服务器".to_string()
+            } else {
+                name
+            };
+            self.msg =
+                "服务器名称和地址已填入上方表单：输入账号密码点「登录并添加」，或点「匿名添加」浏览公开内容"
+                    .into();
+        }
+        ui.add_space(14.0);
+        ui.label(
+            egui::RichText::new("软件更新")
+                .strong()
+                .size(16.0)
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("当前版本 v{}", env!("CARGO_PKG_VERSION")))
+                    .size(11.5)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+            if ui.button("检查更新").clicked() {
+                self.check_update(true);
+            }
+        });
+        ui.label(
+            egui::RichText::new(match self.update_channel() {
+                UpdateChannel::LanMirror => "更新通道：组织服务器镜像（已登录）",
+                UpdateChannel::Github => "更新通道：GitHub 发布（未登录）",
+            })
+            .size(11.5)
+            .color(palette_color(TEXT_WEAK)),
+        );
+        if let Some(note) = &self.upd_note {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(note.clone())
+                    .size(11.5)
+                    .color(palette_color(ACCENT_DEEP)),
+            );
+        }
     }
 }

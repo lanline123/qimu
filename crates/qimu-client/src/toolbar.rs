@@ -45,6 +45,12 @@ impl App {
                         if page == Page::Settings {
                             continue;
                         }
+                        // No Products tab while the local
+                        // product feature is off (settings
+                        // ruling 2026-11-30).
+                        if page == Page::Products && !super::settings_ui::products_enabled() {
+                            continue;
+                        }
                         let tab = ChromeIcons.tool(
                             ui,
                             page.icon(),

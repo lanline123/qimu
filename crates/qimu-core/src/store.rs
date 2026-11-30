@@ -10764,6 +10764,65 @@ impl Store {
         self.get_product(id)
     }
 
+    /// Land a full product snapshot under its existing id
+    /// (the dispatch-pull / cache landing): the row and its
+    /// materials are written verbatim — id, origin and owner
+    /// preserved — replacing any snapshot this store already
+    /// holds of the same product. This is how a server-side
+    /// product (a dispatched catalog entry) becomes a local
+    /// copy the library can serve offline; the server's own
+    /// row is untouched, and deleting the local copy
+    /// (delete_product) returns the product to reference-only.
+    pub fn import_product_snapshot(
+        &self,
+        product: &ProductRec,
+        materials: &[ProductMaterialRec],
+    ) -> SResult<ProductRec> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    product.id,
+                    product.name,
+                    product.intro,
+                    product.cover_ref,
+                    product.origin,
+                    product.owner_id,
+                    product.folder_id,
+                    product.created_ms,
+                    product.updated_ms,
+                    product.sort
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM product_materials WHERE product_id=?1",
+                params![product.id],
+            )
+            .map_err(db_err)?;
+        for m in materials {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        m.id,
+                        product.id,
+                        m.kind,
+                        m.title,
+                        m.ref_kind,
+                        m.ref_id,
+                        m.path,
+                        m.url,
+                        m.sort,
+                        m.created_ms
+                    ],
+                )
+                .map_err(db_err)?;
+        }
+        self.get_product(&product.id)
+    }
+
     /// Delete a product and its materials (the materials are
     /// the product's own rows — references they pointed at are
     /// untouched).

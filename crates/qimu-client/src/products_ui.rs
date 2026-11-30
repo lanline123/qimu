@@ -1,19 +1,47 @@
 //! The product page (product module phase 1, 2026-11-30):
 //! a top-level board beside 演示厅 / 索引 / 页面 — sidebar
-//! with source filter + folder tree, a wall of product cards
-//! (a card designed for products, not a deck card copy), and
-//! a drill detail aggregating the product's related
-//! materials (PPT decks / indexes, PDF documents, links).
+//! with a folder tree, a wall of product cards (a card
+//! designed for products, not a deck card copy), and a drill
+//! detail aggregating the product's related materials (PPT
+//! decks / indexes, PDF documents, links).
 //!
 //! Products are working data: every read and write goes
 //! through call_work, so the local library serves what it
 //! holds and products it does not hold (shared to the
 //! signed-in user, or server-dispatched) fall through to
-//! REST. Without an enterprise subscription the module is
-//! local + sharing only — the server dispatch face stays
-//! gated shut (see the server's /v1/products/dispatched).
+//! REST. The wall does not split by origin (user ruling
+//! 2026-11-30): local and dispatched products share one
+//! wall — a dispatched card carries a cloud tag instead of
+//! an origin chip, and offers 缓存 / 取消缓存 in the showroom
+//! deck card's posture (cache = land the product and its
+//! material rows in the local library; uncache = drop that
+//! copy, back to reference-only). The dispatched catalog
+//! itself stays behind the enterprise gate on the server
+//! (see /v1/products/dispatched); the hint about that gate
+//! lives only in the settings page's 产品下发 row, never on
+//! this page.
 
 use super::*;
+
+/// The cloud tag (user ruling 2026-11-30): a server-dispatched
+/// product wears no origin chip — wherever its origin shows,
+/// it is this tag: the 11px globe badge the server-synced
+/// sidebar folders wear (same icon, same tint, same
+/// 「来自服务器」 hover), with a weak text label. Local
+/// products wear nothing.
+fn pd_cloud_tag(ui: &mut egui::Ui) {
+    let (slot, resp) = ui.allocate_exact_size(egui::vec2(11.0, 18.0), egui::Sense::hover());
+    let icon_rect = egui::Rect::from_center_size(slot.center(), egui::vec2(11.0, 11.0));
+    ChromeIcon::Globe
+        .image(11.0, palette_color(ICON_TINT))
+        .paint_at(ui, icon_rect);
+    resp.on_hover_text("来自服务器");
+    ui.label(
+        egui::RichText::new("服务器下发")
+            .size(11.0)
+            .color(palette_color(TEXT_WEAK)),
+    );
+}
 
 impl App {
     /// Refresh the product list + folder caches from
@@ -22,10 +50,98 @@ impl App {
     pub(super) fn reread_products(&mut self) {
         self.products.stale = false;
         if let Ok(v) = self.call_work("GET", "/v1/products", None) {
-            self.products.items = v["products"].as_array().cloned().unwrap_or_default();
+            let mut items = v["products"].as_array().cloned().unwrap_or_default();
+            // Stamp the rows this library itself served: an
+            // admin-origin row among them is a cached copy.
+            // (When the local library failed to open, call_work
+            // fell through to REST — then nothing here is a
+            // local copy and nothing may claim to be one.)
+            if self.local.is_some() {
+                for p in items.iter_mut() {
+                    p["_local"] = json!(true);
+                }
+            }
+            // Merge the server-dispatched catalog into the
+            // same wall (user ruling 2026-11-30: one wall, no
+            // origin split). Rows the library already holds
+            // win by id — they are the cached copies. Any
+            // failure (offline, signed out, the enterprise
+            // 产品下发 gate shut server-side) just leaves the
+            // wall with what it has: the gate's hint lives in
+            // settings, never as a prompt here.
+            if self.org_online() {
+                if let Ok(v) = self.call("GET", "/v1/products/dispatched", None) {
+                    let held: Vec<String> = items.iter().map(|p| s(p, "id")).collect();
+                    for mut p in v["products"].as_array().cloned().unwrap_or_default() {
+                        if held.contains(&s(&p, "id")) {
+                            continue;
+                        }
+                        // The dispatched payload carries the
+                        // full materials; the wall row wants
+                        // the counts the local list computes.
+                        let mats = p["materials"].as_array().cloned().unwrap_or_default();
+                        p["material_count"] = json!(mats.len());
+                        let mut kinds = serde_json::Map::new();
+                        for m in &mats {
+                            let k = s(m, "kind");
+                            let n = kinds.get(&k).and_then(|x| x.as_i64()).unwrap_or(0);
+                            kinds.insert(k, json!(n + 1));
+                        }
+                        p["material_kinds"] = Value::Object(kinds);
+                        p["_remote"] = json!(true);
+                        items.push(p);
+                    }
+                }
+            }
+            self.products.items = items;
         }
         if let Ok(v) = self.call_work("GET", "/v1/product-folders", None) {
             self.products.folders = v["folders"].as_array().cloned().unwrap_or_default();
+        }
+    }
+
+    /// Cache a server-dispatched product (the showroom deck
+    /// card's 缓存 posture, product form): fetch the full
+    /// server payload and land it in the local library through
+    /// the local cache route, so the product and its material
+    /// rows open offline. The materials' targets keep their
+    /// own posture — a referenced deck still follows the
+    /// showroom cache, a PDF its path, a link its URL.
+    pub(super) fn pd_cache_product(&mut self, id: &str, name: &str) {
+        let detail = match self.call("GET", &format!("/v1/products/{id}"), None) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("缓存失败：{e}");
+                return;
+            }
+        };
+        let body = json!({
+            "product": detail["product"].clone(),
+            "materials": detail["materials"].clone(),
+        });
+        match self.call_work("POST", &format!("/v1/products/{id}/cache"), Some(body)) {
+            Ok(_) => {
+                self.products.stale = true;
+                self.msg = format!("已缓存到本地：{name}");
+            }
+            Err(e) => self.msg = format!("缓存失败：{e}"),
+        }
+    }
+
+    /// Uncache: drop the local copy of a dispatched product;
+    /// it returns to reference-only and its card offers 缓存
+    /// again whenever the server is reachable.
+    pub(super) fn pd_uncache_product(&mut self, id: &str, name: &str) {
+        match self.call_work(
+            "POST",
+            &format!("/v1/products/{id}/uncache"),
+            Some(json!({})),
+        ) {
+            Ok(_) => {
+                self.products.stale = true;
+                self.msg = format!("已取消缓存：{name}");
+            }
+            Err(e) => self.msg = format!("取消缓存失败：{e}"),
         }
     }
 
@@ -77,42 +193,11 @@ impl App {
     // ---------------- sidebar ----------------
 
     pub(super) fn pd_nav_body(&mut self, ui: &mut egui::Ui) {
-        // Source filter rows （全部 / 服务器下发 / 我的）: the
-        // origin stamp made visible as the showroom's zone
-        // rows make theirs.
-        let total = self.products.items.len();
-        let admin = self
-            .products
-            .items
-            .iter()
-            .filter(|p| s(p, "origin") == "admin")
-            .count();
-        for (idx, label, icon, count) in [
-            (0usize, "全部", ChromeIcon::All, total),
-            (1usize, "服务器下发", ChromeIcon::Globe, admin),
-            (2usize, "我的", ChromeIcon::Folder, total - admin),
-        ] {
-            if tree_row(
-                ui,
-                self.products.source_filter == idx,
-                0.0,
-                Some(icon),
-                &format!("{label} · {count}"),
-                12.5,
-            )
-            .clicked()
-            {
-                self.products.source_filter = idx;
-                self.products.stack.pop_to(0);
-            }
-        }
-        if !super::settings_ui::enterprise_feature_on(&self.enterprise_status, "products") {
-            ui.label(
-                egui::RichText::new(tr("「服务器下发」需开启企业订阅（产品下发）"))
-                    .size(11.0)
-                    .color(palette_color(TEXT_WEAK)),
-            );
-        }
+        // No source rows (user ruling 2026-11-30): the wall
+        // does not split 服务器下发 / 我的, and the enterprise
+        // hint about 产品下发 lives only in the settings page's
+        // enterprise section — the sidebar is search + the
+        // folder tree, nothing else.
         ui.add_space(4.0);
         ui.add(
             egui::TextEdit::singleline(&mut self.products.search)
@@ -270,11 +355,6 @@ impl App {
         self.products
             .items
             .iter()
-            .filter(|p| match self.products.source_filter {
-                1 => s(p, "origin") == "admin",
-                2 => s(p, "origin") != "admin",
-                _ => true,
-            })
             .filter(|p| match &self.products.folder_sel {
                 None => true,
                 Some(fid) if fid.is_empty() => p["folder_id"].is_null(),
@@ -301,18 +381,6 @@ impl App {
                         .size(12.0)
                         .color(palette_color(TEXT_WEAK)),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let filter_name = match self.products.source_filter {
-                        1 => "服务器下发",
-                        2 => "我的",
-                        _ => "全部",
-                    };
-                    ui.label(
-                        egui::RichText::new(tr(filter_name))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                });
             });
         });
         ui.add_space(12.0);
@@ -413,14 +481,20 @@ impl App {
 
     /// The product card (designed for products, phase 1): the
     /// unified card skeleton (cover on top, title, body) with a
-    /// product body — a material-composition line and an
-    /// origin-led tag row — in place of the deck card's page
-    /// count and status chips.
+    /// product body — a material-composition line and a tag
+    /// row — in place of the deck card's page count and status
+    /// chips. A dispatched product's tag row leads with the
+    /// cloud tag (never an origin chip), and its body carries
+    /// the cache action row in the showroom deck card's
+    /// posture.
     fn pd_product_card(&mut self, ui: &mut egui::Ui, p: &Value, width: f32, order: &[String]) {
         let id = s(p, "id");
         let name = s(p, "name");
         let cover = s(p, "cover_ref");
         let origin = s(p, "origin");
+        // A dispatched product whose row this library served
+        // is a cached copy; a `_remote` row is reference-only.
+        let cached = p["_local"].as_bool().unwrap_or(false);
         let intro = s(p, "intro");
         let mc = i(p, "material_count");
         let kinds = p["material_kinds"].clone();
@@ -459,7 +533,7 @@ impl App {
                 scope: None,
                 variant: CardVariant::Normal,
             },
-            |_app, ui| {
+            |app, ui| {
                 ui.label(
                     egui::RichText::new(info)
                         .size(11.5)
@@ -467,19 +541,46 @@ impl App {
                 );
                 card_tag_row(ui, None, |ui| {
                     if origin == "admin" {
-                        chip(
-                            ui,
-                            "服务器下发",
-                            palette_color(CHIP_GREEN_FG),
-                            CHIP_GREEN_BG,
-                        );
-                    } else {
-                        chip(ui, "个人", palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                        pd_cloud_tag(ui);
                     }
                     if !folder_name.is_empty() {
                         chip(ui, &folder_name, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
                     }
                 });
+                if origin == "admin" {
+                    // The cache row, in the showroom plaza
+                    // card's posture: the download tool slot
+                    // reads 缓存到本地 until the product is
+                    // cached, then 已缓存（点击更新缓存） with
+                    // the slot accent-filled; 取消缓存 beside
+                    // it drops the local copy. Offline and
+                    // uncached there is nothing to offer, so
+                    // the row stays away (the plaza card's own
+                    // gating).
+                    if cached {
+                        ui.horizontal(|ui| {
+                            if app.tool_slot(
+                                ui,
+                                true,
+                                true,
+                                "已缓存（点击更新缓存）",
+                                ChromeIcon::Download,
+                            ) {
+                                app.pd_cache_product(&id, &name);
+                            }
+                            if text_action(ui, "取消缓存", palette_color(TEXT_WEAK), 12.0) {
+                                app.pd_uncache_product(&id, &name);
+                            }
+                        });
+                    } else if app.org_online() {
+                        ui.horizontal(|ui| {
+                            if app.tool_slot(ui, true, false, "缓存到本地", ChromeIcon::Download)
+                            {
+                                app.pd_cache_product(&id, &name);
+                            }
+                        });
+                    }
+                }
             },
         );
         self.products.frame_rects.push(resp.response.rect);
@@ -511,6 +612,14 @@ impl App {
     // ---------------- detail ----------------
 
     fn pd_detail_editable(&self, st: &ProductDetailState) -> bool {
+        // A dispatched product stays read-only even when a
+        // cached copy sits in this library (phase-1 posture:
+        // shared / dispatched rows read-only) — the copy is
+        // removed through the card's 取消缓存， never edited
+        // into divergence from the catalog.
+        if s(&st.detail["product"], "origin") == "admin" {
+            return false;
+        }
         st.detail["local"] == true || s(&st.detail["product"], "owner_id") == self.my_id
     }
 
@@ -604,14 +713,7 @@ impl App {
                         .color(palette_color(TEXT_MAIN)),
                 );
                 if s(&product, "origin") == "admin" {
-                    chip(
-                        ui,
-                        "服务器下发",
-                        palette_color(CHIP_GREEN_FG),
-                        CHIP_GREEN_BG,
-                    );
-                } else {
-                    chip(ui, "个人", palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                    pd_cloud_tag(ui);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let updated = i(&product, "updated_ms");
@@ -1086,4 +1188,92 @@ impl App {
             }
         }
     }
+}
+
+
+/// Product page state (product module phase 1, 2026-11-30):
+/// the wall's folder selection and search, the product list
+/// cache the wall renders, and the drill stack. The wall does
+/// not split by origin (user ruling 2026-11-30): local and
+/// server-dispatched products share one wall; a dispatched
+/// card carries a cloud tag, and its row says whether this
+/// library holds a cached copy (`_local`) or only the server
+/// reference (`_remote`) — both stamps are client-side only,
+/// set by reread_products.
+/// Products are working data served through call_work (the
+/// local library first, REST for products this library does
+/// not hold — shared or dispatched ones).
+pub(super) struct ProductsState {
+    /// Folder selection: None = every folder; Some(id) = that
+    /// folder; Some("") = 未分组 (folder_id null).
+    pub(super) folder_sel: Option<String>,
+    pub(super) search: String,
+    /// The product list cache (list payload rows, each with
+    /// material_count). Fed by reread_products.
+    pub(super) items: Vec<Value>,
+    pub(super) folders: Vec<Value>,
+    /// Set whenever the list may have changed; the wall takes
+    /// it on entry and after every mutation.
+    pub(super) stale: bool,
+    pub(super) selected: Option<String>,
+    /// Ctrl/⌘ multi-selection under the shared selection model.
+    pub(super) multi: Vec<String>,
+    /// Card rects of the current wall render (blank-click hit
+    /// test), rebuilt by every wall render.
+    pub(super) frame_rects: Vec<egui::Rect>,
+    pub(super) create_open: bool,
+    pub(super) create_name: String,
+    pub(super) create_intro: String,
+    pub(super) folder_create_open: bool,
+    pub(super) folder_name: String,
+    pub(super) stack: NavStack<ProductsFrame>,
+}
+
+impl Default for ProductsState {
+    fn default() -> Self {
+        Self {
+            folder_sel: None,
+            search: String::new(),
+            items: Vec::new(),
+            folders: Vec::new(),
+            stale: true,
+            selected: None,
+            multi: Vec::new(),
+            frame_rects: Vec::new(),
+            create_open: false,
+            create_name: String::new(),
+            create_intro: String::new(),
+            folder_create_open: false,
+            folder_name: String::new(),
+            stack: NavStack::new(ProductsFrame::Wall),
+        }
+    }
+}
+
+/// One frame of the product drill stack: the wall, or one
+/// product's detail (materials aggregate).
+pub(super) enum ProductsFrame {
+    Wall,
+    Detail(ProductDetailState),
+}
+
+/// The open product's detail frame state: the detail payload
+/// ({product, materials, local?}) plus the add-material form
+/// drafts. The frame owns its drafts (drill-down discipline).
+pub(super) struct ProductDetailState {
+    pub(super) product_id: String,
+    pub(super) detail: Value,
+    /// Header edit drafts (name / intro), seeded from the
+    /// payload at open time.
+    pub(super) name_draft: String,
+    pub(super) intro_draft: String,
+    /// Add-material tab: 0 = 演示/索引, 1 = PDF 文档, 2 = 链接.
+    pub(super) mat_tab: usize,
+    pub(super) pdf_title: String,
+    pub(super) pdf_path: String,
+    pub(super) link_title: String,
+    pub(super) link_url: String,
+    /// Material id armed for the two-step inline delete.
+    pub(super) confirm_delete_material: Option<String>,
+    pub(super) confirm_delete_product: bool,
 }

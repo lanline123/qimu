@@ -143,3 +143,166 @@ pub const BADGE_BAD_BG: egui::Color32 =
     egui::Color32::from_rgba_unmultiplied_const(0xF2, 0x55, 0x5A, 36);
 /// Solid danger button fill with white text.
 pub const DANGER_BG: egui::Color32 = egui::Color32::from_rgb(0xB9, 0x1C, 0x1C);
+
+
+pub(super) fn apply_modern_style(ctx: &egui::Context) {
+    let light = LIGHT_THEME.get();
+    ctx.set_theme(if light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
+    let mut style = (*ctx.global_style()).clone();
+    let mut v = if light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    v.panel_fill = palette_color(CHROME);
+    v.window_fill = palette_color(CARD_BG);
+    // egui's default window stroke is gray-60 (#3C3C3C) — brighter
+    // than anything the framework draws; windows, popups and menus
+    // all take it. Press it to the separator tier (#26262B).
+    v.window_stroke = egui::Stroke::new(1.0, palette_color(SEPARATOR));
+    // extreme_bg serves as the text-field fill: inset #1A1A1A, darker
+    // than panels and cards alike, no stroke (spec §1).
+    v.extreme_bg_color = palette_color(FIELD_BG);
+    v.faint_bg_color = palette_color(CHROME);
+    // Text selection: the prototype accent's hue (the prototype sets
+    // no ::selection rule, so the framework's alpha 90 is kept); the
+    // selection stroke doubles as the focused text field's outline,
+    // so it carries the accent.
+    v.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0x2F, 0x6B, 0xF5, 90);
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = palette_color(ACCENT_DEEP);
+    v.warn_fg_color = palette_color(CHIP_ORANGE_FG);
+    v.error_fg_color = palette_color(ROSE);
+    let foreground = palette_color(TEXT_MAIN);
+    v.override_text_color = Some(foreground);
+    v.weak_text_color = Some(palette_color(TEXT_FAINT));
+    // Windows/dialogs: the prototype's dialog cascade resolves to
+    // 10px (18px → 14px → 10px rules of equal specificity, last wins).
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    // Menus/popovers take the prototype's menu tier: .ctx-menu /
+    // .edit-menu are 8px.
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    // Shadows live only on windows/popups: the prototype's single
+    // --shadow token (0 14px 34px rgba(0,0,0,.5)); cards and chrome
+    // layer by brightness + border alone.
+    let shadow = if light {
+        egui::Color32::from_rgba_unmultiplied(20, 25, 40, 26)
+    } else {
+        egui::Color32::from_black_alpha(128)
+    };
+    v.window_shadow = egui::epaint::Shadow {
+        offset: [0, 14],
+        blur: 34,
+        spread: 0,
+        color: shadow,
+    };
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 14],
+        blur: 34,
+        spread: 0,
+        color: shadow,
+    };
+    // Widget-level corner radius 6 across the board: the prototype's
+    // final tightening layer puts every control (.btn, inputs, .tree
+    // button, seg containers, chips) at 6px. egui has a single widget
+    // radius, so the remaining tiers (dialog 10, toast 8, badge 4,
+    // slide 4, pills 999) live at call sites.
+    let r = egui::CornerRadius::same(6);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = r;
+        w.fg_stroke.color = foreground;
+    }
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, palette_color(SEPARATOR));
+    // State ladder (prototype, skin layer §5): buttons/fields rest
+    // on --panel2 with a 1px --line2 border; button hover steps to
+    // --panel3 (.btn:hover), weak/ghost hover to --panel2 (.tree
+    // button:hover); pressed/open sit on --panel3. State colors
+    // apply instantly — no color tweening anywhere.
+    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.inactive.bg_fill = palette_color(BTN_BG);
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, palette_color(FIELD_BORDER));
+    v.widgets.hovered.weak_bg_fill = palette_color(HOVER_BG);
+    v.widgets.hovered.bg_fill = palette_color(PRESSED_BG);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, palette_color(FIELD_BORDER));
+    v.widgets.active.weak_bg_fill = palette_color(PRESSED_BG);
+    v.widgets.active.bg_fill = palette_color(PRESSED_BG);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, palette_color(FIELD_BORDER));
+    v.widgets.open.weak_bg_fill = palette_color(HOVER_BG);
+    v.widgets.open.bg_fill = palette_color(PRESSED_BG);
+    v.widgets.open.bg_stroke = egui::Stroke::new(1.0, palette_color(FIELD_BORDER));
+    style.visuals = v;
+    use egui::{FontFamily, FontId, TextStyle};
+    // Type ladder (prototype): body copy 13.5px (the skin layer's
+    // body rule), controls 12.5 (.btn), small 11, page titles
+    // 17–19 (crumb 18).
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(18.0, FontFamily::Proportional),
+    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(12.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(12.0, FontFamily::Monospace),
+    );
+    style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+    style.spacing.button_padding = egui::vec2(10.0, 4.0);
+    // Product floor (§8): desktop hit targets stay ≈28–30 high.
+    style.spacing.interact_size.y = 28.0;
+    // Motion (spec §4): the family's whole character is 0.2s linear for
+    // structural animation and instant state-color changes; set the
+    // duration explicitly (the fork default is already 0.2/linear) and
+    // take figcraft's 0.4s tooltip delay.
+    style.animation_time = 0.2;
+    style.interaction.tooltip_delay = 0.4;
+    // Scroll bars float thin and quiet instead of egui's solid gray rail;
+    // the boards show no visible bar at rest.
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 10.0,
+        // The prototype's scrollbar: 10px bar, --panel3 thumb with a
+        // 3px transparent border — a ≈4px visible core, 99px radius.
+        floating_width: 4.0,
+        foreground_color: false,
+        dormant_background_opacity: 0.0,
+        dormant_handle_opacity: 0.5,
+        active_handle_opacity: 0.8,
+        // No scroll fade (user ruling 2026-11-30): the fork's
+        // default fade veils scrolled content under a 20px band
+        // of the canvas' own color at the viewport edge, which
+        // reads as a same-color cover layer swallowing the
+        // content; the prototype has no such veil — content
+        // clips cleanly at the viewport edge instead. strength
+        // 0 disables it for every ScrollArea (the fork reads
+        // only this global spacing value; there is no
+        // per-area switch).
+        fade: egui::style::ScrollFadeStyle {
+            strength: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    style.spacing.indent = 10.0;
+    // Dialog bodies take the prototype's .modal-body padding (20px).
+    style.spacing.window_margin = egui::Margin::same(20);
+    ctx.set_global_style(style);
+}

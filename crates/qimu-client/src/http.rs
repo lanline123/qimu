@@ -1,0 +1,325 @@
+//! HTTP 传输域：服务器连接记录、REST 代理与 raw_call 请求管线、宾客令牌。
+
+use super::*;
+
+
+
+// ---------------- server connections (multi-server) -----------------
+
+#[derive(Clone, PartialEq)]
+pub(super) enum ConnStatus {
+    Connected,
+    Failed,
+    LoggedOut,
+    /// Anonymous (guest) session: connected for reading the
+    /// server's public content, no identity attached.
+    Anonymous,
+}
+
+/// One saved server connection, persisted in ~/.qimu/servers.json as
+/// {name, url, username, token, anon}. The client holds several at
+/// once; one is "active" and feeds every API call (pages show the
+/// active server). An anonymous connection (anon = true) is a guest
+/// session on its server and lives next to, never instead of, a
+/// named connection for the same address. Since org-model G1 the
+/// anonymous connection carries a server-issued *guest* token in
+/// its token field; the anon flag — never token presence — is
+/// what marks the connection as identity-less.
+#[derive(Clone)]
+pub(super) struct Conn {
+    pub(super) name: String,
+    pub(super) url: String,
+    pub(super) username: String,
+    pub(super) token: Option<String>,
+    pub(super) status: ConnStatus,
+    pub(super) anon: bool,
+}
+
+pub(super) fn normalize_url(u: &str) -> String {
+    u.trim().trim_end_matches('/').to_string()
+}
+
+pub(super) fn conn_display_name(url: &str) -> String {
+    let host = url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or(url);
+    if host.is_empty() {
+        url.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+pub(super) fn fetch_server_name(url: &str) -> Result<String, String> {
+    let response = raw_call(url, None, "GET", "/health", None, true)?;
+    if response.get("status").and_then(Value::as_str) != Some("ok") {
+        return Err("服务器健康检查未通过".into());
+    }
+    response
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "服务器未返回名称，请尝试旧版本或手动填写".into())
+}
+
+pub(super) fn load_conns() -> Vec<Conn> {
+    let arr = std::fs::read_to_string(qimu_home().join("servers.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    arr.iter()
+        .filter_map(|v| {
+            let url = normalize_url(v.get("url")?.as_str()?);
+            if url.is_empty() {
+                return None;
+            }
+            let token = v
+                .get("token")
+                .and_then(|t| t.as_str())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string());
+            let anon = v.get("anon").and_then(|a| a.as_bool()).unwrap_or(false);
+            Some(Conn {
+                name: v
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| conn_display_name(&url)),
+                url,
+                username: v
+                    .get("username")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                status: if anon {
+                    ConnStatus::Anonymous // probed at startup like the rest
+                } else if token.is_some() {
+                    ConnStatus::Failed // until validated at startup
+                } else {
+                    ConnStatus::LoggedOut
+                },
+                token,
+                anon,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn save_conns(conns: &[Conn]) {
+    let arr: Vec<Value> = conns
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "url": c.url,
+                "username": c.username,
+                "token": c.token,
+                "anon": c.anon,
+            })
+        })
+        .collect();
+    let dir = qimu_home();
+    let _ = std::fs::create_dir_all(&dir);
+    // Audit2 X6: servers.json holds session tokens — it gets the
+    // same atomic write as client-settings.json next door (a bare
+    // fs::write could leave it truncated mid-crash), and a failed
+    // save is logged instead of silently swallowed.
+    if let Err(e) = craft_atomic::atomic_write(
+        &dir.join("servers.json"),
+        serde_json::to_string_pretty(&Value::Array(arr))
+            .unwrap_or_default()
+            .as_bytes(),
+    ) {
+        startup_log(&format!("save_conns failed: {e}"));
+    }
+}
+
+/// Ask a server for an anonymous guest session (org-model G1):
+/// POST /v1/auth/guest with nothing but the connection itself.
+/// Returns None on a pre-G1 server (no such endpoint) — callers
+/// fall back to the tokenless guest probe there.
+pub(super) fn issue_guest_token(url: &str) -> Option<String> {
+    raw_call(url, None, "POST", "/v1/auth/guest", None, true)
+        .ok()?
+        .get("token")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+}
+
+/// Why a REST call failed, in the one distinction the client
+/// acts on (audit issue 4): `Http` — the server answered with a
+/// status, so the box is reachable and the error is a business
+/// verdict; `Transport` — the request never landed (connect /
+/// DNS / timeout), so the box is unreachable right now. The
+/// carried string is byte-identical to the error `raw_call`
+/// has always returned.
+pub(super) enum CallFail {
+    Http(String),
+    Transport(String),
+}
+
+impl CallFail {
+    pub(super) fn into_string(self) -> String {
+        match self {
+            CallFail::Http(s) | CallFail::Transport(s) => s,
+        }
+    }
+}
+
+/// The shared REST agent for ordinary calls (audit H2): bounded
+/// connect/read timeouts, so a server that vanishes without a
+/// RST can no longer freeze the UI thread (or a worker thread)
+/// forever. The values are LAN-generous — a 5 s connect bound and
+/// a 120 s read-inactivity window leave slow servers and large
+/// import payloads room, while guaranteeing every call returns.
+pub(super) fn rest_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(std::time::Duration::from_secs(5))
+                .timeout_read(std::time::Duration::from_secs(120))
+                .build()
+        })
+        .clone()
+}
+
+/// The thumbnail fetch agent (audit H2): thumbnails are small and
+/// plentiful, so their read bound is tighter than the general
+/// REST agent's — a stalled fetch resolves as a (retryable)
+/// failure instead of pinning the card in Loading forever.
+pub(super) fn thumb_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(std::time::Duration::from_secs(5))
+                .timeout_read(std::time::Duration::from_secs(30))
+                .build()
+        })
+        .clone()
+}
+
+/// One HTTP call against an explicit server/token (App::call delegates
+/// here with the active connection). `short_timeout` is for session
+/// validation probes, where a dead server must not stall startup.
+pub(super) fn raw_call_k(
+    url: &str,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    short_timeout: bool,
+) -> Result<Value, CallFail> {
+    // Phase-1 measurement M3 (design §4.1): every REST call is
+    // timed and counted (thread-local counters feed the refresh
+    // summaries); with the perf switch off this is one flag read.
+    if !perf_enabled() {
+        return raw_call_k_impl(url, token, method, path, body, short_timeout);
+    }
+    let t = std::time::Instant::now();
+    let r = raw_call_k_impl(url, token, method, path, body, short_timeout);
+    let ms = t.elapsed().as_millis();
+    perf_rest_note(ms);
+    perf_log(&format!("rest {method} {path} {ms}ms"));
+    r
+}
+
+pub(super) fn raw_call_k_impl(
+    url: &str,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    short_timeout: bool,
+) -> Result<Value, CallFail> {
+    let full = format!("{}{}", normalize_url(url), path);
+    let mut req = if short_timeout {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_millis(1200))
+            .timeout_read(std::time::Duration::from_secs(3))
+            .build();
+        match method {
+            "GET" => agent.get(&full),
+            "PUT" => agent.put(&full),
+            "PATCH" => agent.patch(&full),
+            "DELETE" => agent.delete(&full),
+            _ => agent.post(&full),
+        }
+    } else {
+        let agent = rest_agent();
+        match method {
+            "GET" => agent.get(&full),
+            "PUT" => agent.put(&full),
+            "PATCH" => agent.patch(&full),
+            "DELETE" => agent.delete(&full),
+            _ => agent.post(&full),
+        }
+    };
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    let resp = match body {
+        Some(b) => req.send_json(b),
+        None => req.call(),
+    };
+    match resp {
+        Ok(r) => r.into_json::<Value>().map_err(|e| CallFail::Http(e.to_string())),
+        Err(ureq::Error::Status(_, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            Err(CallFail::Http(serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or(text)))
+        }
+        Err(e) => Err(CallFail::Transport(format!("请求失败: {e}"))),
+    }
+}
+
+/// The string-error shape every other caller of the REST layer
+/// (validation probes, guest issuance, server-name fetch) was
+/// written against; `raw_call_k` is the kind-carrying form and
+/// `App::call` uses it to feed the reachability latch.
+pub(super) fn raw_call(
+    url: &str,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    short_timeout: bool,
+) -> Result<Value, String> {
+    raw_call_k(url, token, method, path, body, short_timeout).map_err(CallFail::into_string)
+}
+
+/// The worker-thread twin of `App::call_work` (the thumbnail
+/// worker's precedent): local dispatch first, REST fallback via
+/// `raw_call`. The one deliberate difference is the reachability
+/// latch, which is UI-thread state — the import completion path
+/// refreshes on the UI thread and re-feeds the latch there.
+pub(super) fn work_call_thread(
+    local: &Option<std::sync::Arc<local_store::LocalStore>>,
+    server: &str,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    if let Some(local) = local {
+        if let Some(r) = local.dispatch(method, path, body.as_ref()) {
+            return r;
+        }
+    }
+    raw_call(server, token, method, path, body, false)
+}

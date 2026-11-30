@@ -98,6 +98,14 @@ impl App {
     }
 
     pub(super) fn navigate_to(&mut self, page: Page) {
+        // 本机「产品功能」关闭时（设置口径 2026-11-30），去
+        // 产品页的导航一律改落主页——分享卡等深链入口也由
+        // 此收口，本机产品数据不动。
+        let page = if page == Page::Products && !super::settings_ui::products_enabled() {
+            Page::Home
+        } else {
+            page
+        };
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         self.discard_embedded_normal();
         self.index_maintenance_return = None;
@@ -132,7 +140,6 @@ impl App {
                 self.content.scroll_intent = None;
             }
             Page::Products => {
-                self.products.source_filter = 0;
                 self.products.folder_sel = None;
                 self.products.search.clear();
                 self.products.stale = true;

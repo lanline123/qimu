@@ -241,8 +241,13 @@ impl App {
         .response
         .on_hover_text(tr("窗口"))
         .on_disabled_hover_text(tr("窗口"));
+        // The Settings entry sits in the menu row beside the
+        // 12.0 menu labels, so it takes the same explicit size —
+        // a plain button would fall back to TextStyle::Button
+        // (12.5) and read visibly larger than its neighbours
+        // (user report 2026-11-30).
         if ui
-            .button(tr("设置"))
+            .button(egui::RichText::new(tr("设置")).size(12.0))
             .on_hover_text(tr("设置"))
             .on_disabled_hover_text(tr("设置"))
             .clicked()

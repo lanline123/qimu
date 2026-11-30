@@ -1,0 +1,1815 @@
+//! 放映域：DeckCraft 控制会话（DcMode/DcControl/dc_watch）、放映编排、普通/演示者视图打开路径与讲稿同步。
+
+use super::*;
+
+
+// ================= DeckCraft handoff (present migration) ===============
+// Design: ~/workspace/qimu-present-handoff/DESIGN.md. The showroom
+// drill-down's three consumption views (play, reading, presenter)
+// run in the DeckCraft desktop app; qimu only exports the deck
+// (with notes), jumps, and takes the return. The control channel is
+// DeckCraft's documented JSON-lines protocol (docs/control-protocol.md):
+// one request object per line, one reply per line, `ok` + `result`/`error`.
+
+/// Which DeckCraft view a jump asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DcMode {
+    /// Full-screen slide show (`show.start {reading: false}`).
+    Play,
+    /// DeckCraft's editable Normal view (`ui.set {view: "normal"}`).
+    Normal,
+    /// Full-screen show + presenter window (`show.presenter {on: true}`).
+    Presenter,
+    /// DeckCraft's slide sorter (`ui.set {view: "sorter"}`).
+    Thumbnails,
+    /// DeckCraft's notes-page view (`ui.set {view: "notesPage"}`).
+    Notes,
+}
+
+impl DcMode {
+    pub(super) fn uses_editor_view(self) -> bool {
+        matches!(self, Self::Normal | Self::Thumbnails | Self::Notes)
+    }
+}
+
+/// Events the DeckCraft watcher thread reports back to the UI thread.
+pub(super) enum DcEvent {
+    /// The show was observed running and then ended. Carries the
+    /// watcher generation that observed it (audit2 E-M9: an event
+    /// already queued when a newer jump superseded its session
+    /// used to be applied to the NEW session — the poll side now
+    /// drops events whose generation is no longer current).
+    ShowEnded(u64),
+    /// The control channel is dead (instance closed or crashed).
+    Gone(u64),
+}
+
+/// The managed DeckCraft instance (one per client, never the user's
+/// own DeckCraft if they run one separately).
+pub(super) struct DcSession {
+    pub(super) child: std::process::Child,
+    pub(super) port: u16,
+    /// DeckCraft's presenter_view flag before our jump, restored on
+    /// the auto-quit return path (it is a persisted DeckCraft
+    /// preference; our jump must not leak into the user's own use).
+    pub(super) presenter_before: Option<bool>,
+    /// The disposable copy handed to DeckCraft for this jump.
+    pub(super) file: std::path::PathBuf,
+    pub(super) auto_quit: bool,
+}
+
+/// One JSON-lines control connection to a DeckCraft instance.
+pub(super) struct DcControl {
+    pub(super) reader: std::io::BufReader<std::net::TcpStream>,
+    pub(super) writer: std::net::TcpStream,
+    pub(super) next_id: u64,
+}
+
+impl DcControl {
+    pub(super) fn connect(port: u16) -> std::io::Result<DcControl> {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let stream =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(600))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(3)))?;
+        let _ = stream.set_nodelay(true);
+        let writer = stream.try_clone()?;
+        Ok(DcControl {
+            reader: std::io::BufReader::new(stream),
+            writer,
+            next_id: 0,
+        })
+    }
+
+    /// Send one request and wait for the reply with the same id.
+    /// Non-matching lines are skipped (the protocol keeps one reply
+    /// per request; nothing unsolicited is expected).
+    pub(super) fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        use std::io::{BufRead, Write};
+        self.next_id += 1;
+        let id = self.next_id;
+        let req = json!({ "id": id, "method": method, "params": params });
+        let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("控制通道写入失败：{e}"))?;
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = self
+                .reader
+                .read_line(&mut buf)
+                .map_err(|e| format!("控制通道读取失败：{e}"))?;
+            if n == 0 {
+                return Err("控制通道已断开".into());
+            }
+            let v: Value = match serde_json::from_str(&buf) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v.get("id").and_then(|x| x.as_i64()) != Some(id as i64) {
+                continue;
+            }
+            return match v.get("ok").and_then(|x| x.as_bool()) {
+                Some(true) => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                _ => Err(v
+                    .get("error")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("控制命令被拒绝")
+                    .to_string()),
+            };
+        }
+    }
+}
+
+/// Wait for a freshly launched DeckCraft to answer `ui.inspect` on
+/// its control port (bounded ~12s). Returns the connection plus the
+/// first inspect payload.
+pub(super) fn dc_wait_ready(port: u16) -> Option<(DcControl, Value)> {
+    for _ in 0..48 {
+        if let Ok(mut ctl) = DcControl::connect(port) {
+            if let Ok(v) = ctl.call("ui.inspect", json!({})) {
+                return Some((ctl, v));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    None
+}
+
+/// Watcher thread (auto-quit sessions only): polls `ui.inspect`
+/// every ~1.2s. Once a show has been seen running, its end is
+/// reported exactly once; five consecutive channel failures mean
+/// the instance is gone. The generation counter kills watchers from
+/// superseded sessions.
+pub(super) fn dc_watch(
+    port: u16,
+    gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    my_gen: u64,
+    tx: std::sync::mpsc::Sender<DcEvent>,
+) {
+    let mut ctl: Option<DcControl> = None;
+    let mut seen_showing = false;
+    let mut sent_end = false;
+    let mut errors = 0usize;
+    loop {
+        if gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            return;
+        }
+        if ctl.is_none() {
+            ctl = DcControl::connect(port).ok();
+        }
+        let res = match &mut ctl {
+            Some(c) => c.call("ui.inspect", json!({})),
+            None => Err("connect".into()),
+        };
+        match res {
+            Ok(v) => {
+                errors = 0;
+                let showing = v.get("showing").map(|s| !s.is_null()).unwrap_or(false);
+                if showing {
+                    seen_showing = true;
+                } else if seen_showing && !sent_end {
+                    sent_end = true;
+                    let _ = tx.send(DcEvent::ShowEnded(my_gen));
+                }
+            }
+            Err(_) => {
+                ctl = None;
+                errors += 1;
+                if errors >= 5 {
+                    let _ = tx.send(DcEvent::Gone(my_gen));
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+    }
+}
+
+/// Built-in presenter state (prototype playDlg, A28). One deck,
+/// flattened to (version_id, page) pairs like the showroom deck
+/// view builds them; scripts align with the flattened pages.
+pub(super) struct PresentState {
+    pub(super) title: String,
+    pub(super) pages: Vec<(String, usize)>,
+    pub(super) scripts: Vec<String>,
+    pub(super) cur: usize,
+    pub(super) speaker: bool,
+    pub(super) blackout: bool,
+    pub(super) started: std::time::Instant,
+}
+impl App {
+    /// Materialize a showroom deck for a DeckCraft jump (or for the
+    /// system-app path): the export always carries the speaker
+    /// scripts as PPTX notes (`include_notes`) — without them the
+    /// DeckCraft presenter view has an empty notes pane (the design's
+    /// §1.5 finding: the pre-handoff client never sent this flag, so
+    /// exported decks had no notes). The file is a disposable copy
+    /// under ~/.qimu/present/, named by item id + a content stamp so
+    /// a same-title re-export never reads back a stale deck; older
+    /// copies in the directory are swept (best effort — a copy still
+    /// open in DeckCraft simply fails to delete on Windows).
+    pub(super) fn export_for_present(&mut self, item_id: &str) -> Result<(std::path::PathBuf, i64), String> {
+        let v = self.call(
+            "POST",
+            &format!("/v1/showroom/{item_id}/export"),
+            Some(json!({ "kind": "personal", "include_notes": true })),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or("导出响应缺少稿件数据")?;
+        let bytes = b64d(data)?;
+        let page_count = i(&v, "page_count");
+        let dir = qimu_home().join("present");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{item_id}-{}.pptx", dc_content_stamp(&bytes)));
+        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        // Audit2 E-L4: the sweep used to delete every other copy in
+        // present/ — including the file the live DeckCraft session
+        // is showing right now (its session record names it), which
+        // an external reader re-reading by path would lose mid-show.
+        let live_file = self.dc.as_ref().map(|sess| sess.file.clone());
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p != path
+                    && live_file.as_deref() != Some(&p)
+                    && p.extension().map(|x| x == "pptx").unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        Ok((path, page_count))
+    }
+
+    /// Start an in-process hosted show (T2, DeckCraft transplant
+    /// strategy (b)) on deck bytes and make it the App's hosted
+    /// guest: from the next frame the eframe App forwards logic /
+    /// raw_input_hook / ui to it until its show ends. The display
+    /// count is NOT injected (D1 final ruling, 2026-11-24 14:24:
+    /// upstream Windows factory behavior — DeckCraft's own Windows
+    /// build never injects it either — so Presenter View opens on
+    /// a single screen too). Load damage is reported in the status
+    /// message instead of degrading silently.
+    pub(super) fn start_hosted_show(
+        &mut self,
+        title: &str,
+        bytes: &[u8],
+        mode: DcMode,
+        from: usize,
+    ) -> Result<(), String> {
+        if mode.uses_editor_view() {
+            return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
+        }
+        let show = hosted_show::HostedShow::start(title, bytes, mode, from, None)?;
+        let d = show.damage;
+        self.hosted = Some(show);
+        let mut msg = match mode {
+            DcMode::Play => format!("已开始演示：{title}"),
+            DcMode::Presenter => format!("已开始演示：{title}（演示者视图）"),
+            DcMode::Normal | DcMode::Thumbnails | DcMode::Notes => unreachable!(),
+        };
+        let mut notes = Vec::new();
+        if d.lost_slides > 0 {
+            notes.push(format!("{} 页未能读取", d.lost_slides));
+        }
+        if d.damaged_media > 0 {
+            notes.push(format!("{} 处媒体损坏", d.damaged_media));
+        }
+        if d.missing_fonts > 0 {
+            notes.push(format!("{} 个字体不可用", d.missing_fonts));
+        }
+        if d.import_warnings > 0 {
+            notes.push(format!("{} 条导入警告", d.import_warnings));
+        }
+        if !notes.is_empty() {
+            msg += &format!("（注意：{}）", notes.join("、"));
+        }
+        self.msg = msg;
+        Ok(())
+    }
+
+    /// Present a showroom item (T2). The export always carries the
+    /// speaker scripts as PPTX notes (`include_notes`, see
+    /// export_for_present) — without them the presenter view has an
+    /// empty notes pane; permission refusals arrive as export
+    /// errors, so a refused item never presents (contract §2.2,
+    /// unchanged). The primary path is the in-process hosted show
+    /// on the exported bytes; when hosting cannot start, the
+    /// external DeckCraft jump (dc_jump) remains as the fallback,
+    /// and when no DeckCraft desktop app is on this machine either,
+    /// the user is prompted to install it (ruling 2026-11-24). The
+    /// hosted failure is always surfaced, never silent.
+    pub(super) fn present_via_deckcraft(
+        &mut self,
+        item_id: &str,
+        title: &str,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        let (path, page_count) = match self.export_for_present(item_id) {
+            Ok(v) => v,
+            Err(e) => {
+                // Stays `true` on purpose (audit2 E-N2 disposition):
+                // an export refusal — no permission, takedown — is
+                // a *refused* presentation, not a failed engine.
+                // Returning false here would route a deck the user
+                // may not present into the built-in presenter and
+                // defeat the refusal (the permission-refusal
+                // discipline: gates sit at the action point).
+                self.msg = format!("演示失败：{e}");
+                return true;
+            }
+        };
+        self.open_deck_views_path(title, &path, page_count, mode, from)
+    }
+
+    /// THE unified view opener (views unification, user ruling
+    /// 2026-11-25): the bottom-bar views — 播放 / 普通视图 /
+    /// 演示者视图 — are one action, "open an index", and every
+    /// object kind resolves to deck bytes + a title and lands
+    /// here (a single page is a one-page index, a content block a
+    /// multi-page index, an index an index of blocks, a showroom
+    /// deck a published index, a history version a frozen page
+    /// sequence). The three views are only this entry's mode
+    /// parameter. `start_hosted_show` is the one show engine; the
+    /// external DeckCraft jump is the next fallback. A non-default
+    /// 设置「放映打开方式」pre-empts that order at the top of
+    /// this entry (and of its path-fed twin): the chosen engine
+    /// takes the open outright, with its own failure reporting.
+    /// When NEITHER
+    /// engine could start the show this returns false (audit2
+    /// E-N2 disposition): showroom callers then fall back to the
+    /// built-in presenter, and the doors without a fallback wired
+    /// (units, indexes) surface the reason left in `msg` — the
+    /// hosted failure is always surfaced, never silent. The
+    /// showroom path's discipline is preserved exactly: the start
+    /// page is clamped to the deck.
+    pub(super) fn open_deck_views(
+        &mut self,
+        title: &str,
+        bytes: &[u8],
+        page_count: i64,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        let from = if page_count > 0 {
+            from.min(page_count as usize - 1)
+        } else {
+            0
+        };
+        // 设置「放映打开方式」routes the open before the default
+        // engine order below runs (ruling 2026-11-25): DeckCraft
+        // jumps as the primary path, PowerPoint takes the bytes
+        // through the bridge. Both report their own failures and
+        // never fall through to here.
+        if self.present_engine == PresentEngine::DeckCraft {
+            let dir = qimu_home().join("present");
+            let path = dir.join(format!("open-{}.pptx", dc_content_stamp64(bytes)));
+            if let Err(e) =
+                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, bytes))
+            {
+                self.msg = format!("DeckCraft 打开失败：写出演示副本失败：{e}");
+                return true;
+            }
+            return self.open_via_deckcraft_primary(&path, title, mode, from);
+        }
+        if self.present_engine == PresentEngine::PowerPoint {
+            return self.open_via_powerpoint(title, bytes, mode, from);
+        }
+        let hosted_err = match self.start_hosted_show(title, bytes, mode, from) {
+            Ok(()) => return true,
+            Err(e) => e,
+        };
+        if deckcraft_app_path().is_none() {
+            self.msg = format!(
+                "进程内放映不可用（{hosted_err}），且未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试"
+            );
+            return false;
+        }
+        // The jump needs a file: materialize a disposable copy
+        // under the same present/ directory the showroom export
+        // uses (its sweep collects these too), named by the
+        // full-width content stamp so a re-open never reads back
+        // a stale deck (audit2 E-N3).
+        let dir = qimu_home().join("present");
+        let path = dir.join(format!("open-{}.pptx", dc_content_stamp64(bytes)));
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, bytes))
+        {
+            self.msg = format!("进程内放映不可用（{hosted_err}）；写出 DeckCraft 副本失败：{e}");
+            return false;
+        }
+        let jumped = self.dc_jump(&path, title, mode, from);
+        if jumped && self.msg.contains("已在 DeckCraft") {
+            self.msg = format!("进程内放映不可用（{hosted_err}），已改用 DeckCraft 打开");
+        }
+        jumped
+    }
+
+    /// The path-fed door of the unified opener: the showroom
+    /// resolver already materialized its deck (export_for_present
+    /// — the pinned export, swept and stamped there), so the jump
+    /// reuses that file instead of writing a second copy.
+    pub(super) fn open_deck_views_path(
+        &mut self,
+        title: &str,
+        path: &std::path::Path,
+        page_count: i64,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        let from = if page_count > 0 {
+            from.min(page_count as usize - 1)
+        } else {
+            0
+        };
+        // 设置「放映打开方式」routes the open first (ruling
+        // 2026-11-25), exactly as in the byte-fed door: the jump
+        // reuses this door's already-materialized export file;
+        // PowerPoint reads the bytes and re-stamps them into the
+        // cache directory inside open_via_powerpoint.
+        if self.present_engine == PresentEngine::DeckCraft {
+            return self.open_via_deckcraft_primary(path, title, mode, from);
+        }
+        if self.present_engine == PresentEngine::PowerPoint {
+            return match std::fs::read(path) {
+                Ok(bytes) => self.open_via_powerpoint(title, &bytes, mode, from),
+                Err(e) => {
+                    self.msg = format!("PowerPoint 打开失败：读取导出稿失败：{e}");
+                    true
+                }
+            };
+        }
+        let hosted_err = match std::fs::read(path) {
+            Ok(bytes) => match self.start_hosted_show(title, &bytes, mode, from) {
+                Ok(()) => return true,
+                Err(e) => e,
+            },
+            Err(e) => format!("读取导出稿失败：{e}"),
+        };
+        if deckcraft_app_path().is_none() {
+            self.msg = format!(
+                "进程内放映不可用（{hosted_err}），且未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试"
+            );
+            return false;
+        }
+        let jumped = self.dc_jump(path, title, mode, from);
+        if jumped && self.msg.contains("已在 DeckCraft") {
+            self.msg = format!("进程内放映不可用（{hosted_err}），已改用 DeckCraft 打开");
+        }
+        jumped
+    }
+
+    /// Resolve ONE content-block version — current or a clicked
+    /// history version — to deck bytes and open it in the views
+    /// (views unification, user ruling 2026-11-25). The version
+    /// named by the caller is the version opened: a history
+    /// version never falls back to the rendition's latest. The
+    /// local library assembles it from its page-reference
+    /// sequence with the DB scripts as notes
+    /// (`assemble_version_deck`); a version this library does not
+    /// hold falls back to the REST fragment, with the scripts the
+    /// detail payload already carries written back in-process —
+    /// script saves update the DB only, so a bare fragment could
+    /// otherwise present stale notes.
+    pub(super) fn present_unit_version(
+        &mut self,
+        title: &str,
+        version: &Value,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        self.present_unit_version_impl(title, version, mode, from, None)
+    }
+
+    pub(super) fn present_unit_page_version(
+        &mut self,
+        title: &str,
+        version: &Value,
+        mode: DcMode,
+        page: usize,
+    ) -> bool {
+        self.present_unit_version_impl(title, version, mode, page, Some(page))
+    }
+
+    pub(super) fn load_unit_version_deck(&mut self, version: &Value) -> Result<(Vec<u8>, i64), String> {
+        let version_id = s(version, "id");
+        let local_outcome = self
+            .local
+            .as_ref()
+            .and_then(|l| l.assemble_version_deck(&version_id));
+        match local_outcome {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => Err(e),
+            None => {
+                let resp = self
+                    .call_work(
+                        "GET",
+                        &format!("/v1/versions/{version_id}/fragment"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let data = resp
+                    .get("data_base64")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| "片段响应缺少数据".to_string())?;
+                let raw = b64d(data).map_err(|_| "片段数据损坏".to_string())?;
+                let scripts: Vec<String> = version
+                    .get("scripts")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|t| t.as_str().unwrap_or("").to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let bytes = if scripts.iter().any(|t| !t.is_empty()) {
+                    match qimu_core::pptx::Package::load(&raw) {
+                        Ok(mut pkg) => {
+                            for (slot, script) in scripts.iter().enumerate() {
+                                if !script.is_empty() {
+                                    qimu_core::pptx::set_notes_text(&mut pkg, slot, script);
+                                }
+                            }
+                            pkg.to_bytes().unwrap_or(raw)
+                        }
+                        Err(_) => raw,
+                    }
+                } else {
+                    raw
+                };
+                Ok((bytes, i(version, "page_count")))
+            }
+        }
+    }
+
+    pub(super) fn present_unit_version_impl(
+        &mut self,
+        title: &str,
+        version: &Value,
+        mode: DcMode,
+        from: usize,
+        only_page: Option<usize>,
+    ) -> bool {
+        let (mut bytes, mut page_count) = match self.load_unit_version_deck(version) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("演示失败：{e}");
+                return true;
+            }
+        };
+        if let Some(page) = only_page {
+            let pkg = match qimu_core::pptx::Package::load(&bytes) {
+                Ok(pkg) => pkg,
+                Err(e) => {
+                    self.msg = format!("演示失败：无法读取单页：{e}");
+                    return true;
+                }
+            };
+            let single = match qimu_core::pptx::split_one(&pkg, page) {
+                Ok(single) => single,
+                Err(e) => {
+                    self.msg = format!("演示失败：无法提取第 {} 页：{e}", page + 1);
+                    return true;
+                }
+            };
+            bytes = match single.to_bytes() {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.msg = format!("演示失败：无法生成单页稿件：{e}");
+                    return true;
+                }
+            };
+            page_count = 1;
+        }
+        let title = if only_page.is_some() {
+            format!("{title} · 第 {} 页", from + 1)
+        } else {
+            title.to_string()
+        };
+        self.open_deck_views(&title, &bytes, page_count, mode, from)
+    }
+
+    pub(super) fn open_embedded_unit_normal(
+        &mut self,
+        unit_id: &str,
+        title: &str,
+        version: &Value,
+        from: usize,
+        single_page: bool,
+    ) {
+        let (mut bytes, mut page_count) = match self.load_unit_version_deck(version) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("打开普通视图失败：{e}");
+                return;
+            }
+        };
+        let mut title = title.to_string();
+        let mut from = from;
+        if single_page {
+            let pkg = match qimu_core::pptx::Package::load(&bytes) {
+                Ok(pkg) => pkg,
+                Err(e) => {
+                    self.msg = format!("打开普通视图失败：无法读取单页：{e}");
+                    return;
+                }
+            };
+            let single = match qimu_core::pptx::split_one(&pkg, from) {
+                Ok(single) => single,
+                Err(e) => {
+                    self.msg = format!("打开普通视图失败：无法提取第 {} 页：{e}", from + 1);
+                    return;
+                }
+            };
+            bytes = match single.to_bytes() {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.msg = format!("打开普通视图失败：无法生成单页稿件：{e}");
+                    return;
+                }
+            };
+            title = format!("{title} · 第 {} 页", from + 1);
+            page_count = 1;
+            from = 0;
+        }
+        let from = if page_count > 0 {
+            from.min(page_count as usize - 1)
+        } else {
+            0
+        };
+        match hosted_show::EmbeddedEditor::start(&title, &bytes, from) {
+            Ok(editor) => {
+                let damage = editor.damage;
+                self.embedded_normal = Some(EmbeddedNormalState {
+                    unit_id: unit_id.to_string(),
+                    editor,
+                });
+                self.msg = format!("已打开内嵌普通视图：{title}");
+                if damage.lost_slides > 0 || damage.import_warnings > 0 {
+                    self.msg.push_str(&format!(
+                        "（{} 页读取失败，{} 条导入警告）",
+                        damage.lost_slides, damage.import_warnings
+                    ));
+                }
+            }
+            Err(e) => self.msg = format!("打开普通视图失败：{e}"),
+        }
+    }
+
+    pub(super) fn discard_embedded_normal(&mut self) {
+        if self.embedded_normal.take().is_some() {
+            if let Some(ctx) = &self.egui_ctx {
+                hosted_show::HostedShow::restore_host_ui(ctx);
+            }
+        }
+    }
+
+    pub(super) fn close_embedded_normal(&mut self) {
+        if self.embedded_normal.is_some() {
+            self.discard_embedded_normal();
+            self.msg = "已返回内容页".into();
+        }
+    }
+
+    /// Resolve one index to deck bytes and open it in the views.
+    /// The local library assembles in-process without registering an
+    /// export; an organization-side index takes the REST export path.
+    pub(super) fn present_index_id_views(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+        name: &str,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        let title = if name.is_empty() {
+            "索引".to_string()
+        } else {
+            name.to_string()
+        };
+        let local_outcome = self
+            .local
+            .as_ref()
+            .and_then(|l| l.assemble_index_deck(index_id, branch));
+        let (bytes, page_count) = match local_outcome {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                self.msg = format!("演示失败：{e}");
+                return true;
+            }
+            None => {
+                let resp = match self.call_work(
+                    "POST",
+                    &format!("/v1/indexes/{index_id}/export"),
+                    Some(json!({
+                        "branch": branch,
+                        "kind": "personal",
+                        "include_notes": true,
+                    })),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.msg = format!("演示失败：{e}");
+                        return true;
+                    }
+                };
+                let Some(data) = resp.get("data_base64").and_then(|x| x.as_str()) else {
+                    self.msg = "演示失败：导出响应缺少稿件数据".into();
+                    return true;
+                };
+                let Ok(bytes) = b64d(data) else {
+                    self.msg = "演示失败：导出数据损坏".into();
+                    return true;
+                };
+                (bytes, i(&resp, "page_count"))
+            }
+        };
+        self.open_deck_views(&title, &bytes, page_count, mode, from)
+    }
+
+    pub(super) fn open_bar_view(&mut self, ui: &mut egui::Ui, target: &BarViewTarget, mode: DcMode) {
+        match target {
+            BarViewTarget::Showroom { item, pages, from } => {
+                let (item, pages, from) = (item.clone(), pages.clone(), *from);
+                let id = s(&item, "id");
+                let title = s(&item, "title");
+                if !self.present_via_deckcraft(&id, &title, mode, from) {
+                    match mode {
+                        DcMode::Thumbnails | DcMode::Notes => {
+                            // The views are pages now (user
+                            // ruling 2026-11-30): thumbnails is
+                            // the deck page itself (#211), notes
+                            // opens the #212 page over it.
+                            self.open_showroom_deck(&item);
+                            if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
+                                st.selected_page = Some(from);
+                            }
+                            if matches!(mode, DcMode::Notes) {
+                                self.open_showroom_present();
+                            }
+                        }
+                        DcMode::Normal => self.present_showroom(&id, &title),
+                        DcMode::Play | DcMode::Presenter => {
+                            // The built-in fallback honours the
+                            // mode (2026-11-30): Presenter starts
+                            // with the speaker view on — it used
+                            // to land on the plain show, identical
+                            // to Play, and the speaker view had
+                            // to be switched on by hand inside.
+                            self.start_presentation(
+                                ui,
+                                &item,
+                                &pages,
+                                matches!(mode, DcMode::Presenter),
+                            )
+                        }
+                    }
+                }
+            }
+            BarViewTarget::Index {
+                index_id,
+                branch,
+                name,
+                from,
+            } => {
+                self.present_index_id_views(index_id, branch, name, mode, *from);
+            }
+            BarViewTarget::Unit {
+                title,
+                version,
+                from,
+                single_page,
+                ..
+            } => {
+                if *single_page {
+                    self.present_unit_page_version(title, version, mode, *from);
+                } else {
+                    self.present_unit_version(title, version, mode, *from);
+                }
+            }
+            BarViewTarget::Pages { title, pages } => {
+                let (title, pages) = (title.clone(), pages.clone());
+                match self.share_pages_bytes(&pages) {
+                    Ok(bytes) => {
+                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, 0);
+                    }
+                    Err(e) => {
+                        self.msg = format!("演示失败：{e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Present an already-local deck file (offline cached decks).
+    /// Same order as the showroom path: the in-process hosted show
+    /// on the file's bytes first, the external DeckCraft jump as
+    /// fallback. Returns false when neither could take it — the
+    /// caller then opens the file in the system app, as before T2.
+    /// A non-default 设置「放映打开方式」routes this door too
+    /// (ruling 2026-11-25) and always returns true: the chosen
+    /// engine's outcome — success or a reported failure — never
+    /// drops into the system-app fallback behind the user's back.
+    pub(super) fn present_local_via_deckcraft(&mut self, path: &std::path::Path, title: &str) -> bool {
+        if self.present_engine == PresentEngine::DeckCraft {
+            return self.open_via_deckcraft_primary(path, title, DcMode::Play, 0);
+        }
+        if self.present_engine == PresentEngine::PowerPoint {
+            return match std::fs::read(path) {
+                Ok(bytes) => self.open_via_powerpoint(title, &bytes, DcMode::Play, 0),
+                Err(e) => {
+                    self.msg = format!("PowerPoint 打开失败：读取本地稿失败：{e}");
+                    true
+                }
+            };
+        }
+        let hosted_err = match std::fs::read(path) {
+            Ok(bytes) => match self.start_hosted_show(title, &bytes, DcMode::Play, 0) {
+                Ok(()) => return true,
+                Err(e) => e,
+            },
+            Err(e) => format!("读取本地稿失败：{e}"),
+        };
+        if deckcraft_app_path().is_none() {
+            return false;
+        }
+        // Audit2 E-N2: the jump's own verdict decides — a failed
+        // jump now really reaches the caller's system-app fallback
+        // instead of being reported as a successful presentation.
+        let jumped = self.dc_jump(path, title, DcMode::Play, 0);
+        if jumped && self.msg.contains("已在 DeckCraft") {
+            self.msg = format!("进程内放映不可用（{hosted_err}），已改用 DeckCraft 打开");
+        }
+        jumped
+    }
+
+    /// Orchestrate one jump into the managed DeckCraft instance
+    /// (design §2.3): reuse the instance when its control channel
+    /// answers, otherwise launch it with `--control` on a free port;
+    /// if the channel never comes up, degrade to a plain
+    /// `deckcraft --show` launch and say so. Editor views use
+    /// `app.open` → `ui.set` → slide selection → `ui.focus`; shows
+    /// set the presenter flag, then use `show.start`. The presenter
+    /// flag is explicit because it is a persisted DeckCraft preference.
+    /// Returns true when DeckCraft actually took the show
+    /// (managed jump or the degraded plain launch); false when it
+    /// could not be started at all — the doors above use this to
+    /// hand the deck to the caller's own fallback (audit2 E-N2).
+    pub(super) fn dc_jump(&mut self, path: &std::path::Path, title: &str, mode: DcMode, from: usize) -> bool {
+        let Some(bin) = deckcraft_app_path() else {
+            self.msg = "未检测到 DeckCraft 桌面应用：播放、普通视图和演示者视图由 DeckCraft 提供，请先安装 DeckCraft 后再试".into();
+            return false;
+        };
+        // Reuse probe: a fresh connection + inspect on the managed port.
+        let mut live: Option<(DcControl, Value)> = None;
+        if let Some(sess) = &mut self.dc {
+            if let Ok(mut ctl) = DcControl::connect(sess.port) {
+                if let Ok(v) = ctl.call("ui.inspect", json!({})) {
+                    if sess.presenter_before.is_none() {
+                        sess.presenter_before = v
+                            .get("ui")
+                            // UiState is #[serde(rename_all = "camelCase")]:
+                            // the wire key is presenterView; keep the
+                            // snake_case spelling as a fallback.
+                            .and_then(|u| {
+                                u.get("presenterView").or_else(|| u.get("presenter_view"))
+                            })
+                            .and_then(|x| x.as_bool());
+                    }
+                    sess.file = path.to_path_buf();
+                    sess.auto_quit = self.dc_auto_quit;
+                    live = Some((ctl, v));
+                }
+            }
+            if live.is_none() {
+                self.dc_forget(false);
+            }
+        }
+        if live.is_none() {
+            let Some(port) = dc_free_port() else {
+                self.msg = "无法分配本地控制端口".into();
+                return false;
+            };
+            let child = match std::process::Command::new(&bin)
+                .arg("--control")
+                .arg(port.to_string())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    self.msg = format!("无法启动 DeckCraft：{e}");
+                    return false;
+                }
+            };
+            match dc_wait_ready(port) {
+                Some((ctl, v)) => {
+                    let presenter_before = v
+                        .get("ui")
+                        // UiState is #[serde(rename_all = "camelCase")]:
+                        // the wire key is presenterView; keep the
+                        // snake_case spelling as a fallback.
+                        .and_then(|u| u.get("presenterView").or_else(|| u.get("presenter_view")))
+                        .and_then(|x| x.as_bool());
+                    self.dc = Some(DcSession {
+                        child,
+                        port,
+                        presenter_before,
+                        file: path.to_path_buf(),
+                        auto_quit: self.dc_auto_quit,
+                    });
+                    live = Some((ctl, v));
+                }
+                None => {
+                    if mode.uses_editor_view() {
+                        self.msg = "DeckCraft 控制通道不可用，无法打开普通、缩略图或备注视图".into();
+                        return false;
+                    }
+                    // The channel never answered (e.g. the port was
+                    // taken and DeckCraft only logged the failed
+                    // bind): drop our instance and degrade to the
+                    // plain command-line show.
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return match std::process::Command::new(&bin)
+                        .arg("--show")
+                        .arg(path)
+                        .spawn()
+                    {
+                        Ok(_) => {
+                            self.msg = "已以降级模式在 DeckCraft 打开演示（控制通道不可用）".into();
+                            true
+                        }
+                        Err(e) => {
+                            self.msg = format!("无法启动 DeckCraft：{e}");
+                            false
+                        }
+                    };
+                }
+            }
+        }
+        let (mut ctl, _inspect) = live.unwrap();
+        let port = self.dc.as_ref().map(|s| s.port).unwrap_or(0);
+        let run = (|| -> Result<(), String> {
+            ctl.call(
+                "app.open",
+                json!({ "path": path.to_string_lossy().into_owned() }),
+            )?;
+            match mode {
+                DcMode::Play => {
+                    ctl.call(
+                        "command",
+                        json!({ "command": "show.presenter", "params": { "on": false } }),
+                    )?;
+                }
+                DcMode::Presenter => {
+                    ctl.call(
+                        "command",
+                        json!({ "command": "show.presenter", "params": { "on": true } }),
+                    )?;
+                }
+                DcMode::Normal => {
+                    ctl.call("ui.set", json!({ "view": "normal" }))?;
+                }
+                DcMode::Thumbnails => {
+                    ctl.call("ui.set", json!({ "view": "sorter" }))?;
+                }
+                DcMode::Notes => {
+                    ctl.call("ui.set", json!({ "view": "notesPage" }))?;
+                }
+            }
+            if mode.uses_editor_view() {
+                ctl.call(
+                    "command",
+                    json!({ "command": "slide.selectSlides", "params": { "indices": [from] } }),
+                )?;
+            } else {
+                ctl.call("show.start", json!({ "from": from, "reading": false }))?;
+            }
+            let _ = ctl.call("ui.focus", json!({}));
+            Ok(())
+        })();
+        let started = match run {
+            Ok(()) => {
+                self.msg = match mode {
+                    DcMode::Play => format!("已在 DeckCraft 开始演示：{title}"),
+                    DcMode::Normal => format!("已在 DeckCraft 打开普通视图：{title}"),
+                    DcMode::Presenter => format!(
+                        "已在 DeckCraft 开始演示：{title}（演示者视图需第二显示器，将在副屏打开）"
+                    ),
+                    DcMode::Thumbnails => format!("已在 DeckCraft 打开缩略视图：{title}"),
+                    DcMode::Notes => format!("已在 DeckCraft 打开备注视图：{title}"),
+                };
+                // A fresh watcher for this jump (auto-quit sessions
+                // only); bumping the generation retires any watcher
+                // from an earlier session.
+                if self.dc_auto_quit && !mode.uses_editor_view() {
+                    let gen = self
+                        .dc_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    let gen_arc = self.dc_gen.clone();
+                    let tx = self.dc_tx.clone();
+                    std::thread::spawn(move || dc_watch(port, gen_arc, gen, tx));
+                }
+                true
+            }
+            Err(e) => {
+                self.msg = format!("DeckCraft 跳转失败：{e}");
+                false
+            }
+        };
+        started
+    }
+
+    /// Drop the managed-session record (retires its watcher via the
+    /// generation counter). The DeckCraft process itself is left
+    /// alone unless `kill` is set — dropping the Child handle does
+    /// not kill it.
+    pub(super) fn dc_forget(&mut self, kill: bool) {
+        self.dc_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(mut sess) = self.dc.take() {
+            if kill {
+                let _ = sess.child.kill();
+            }
+        }
+    }
+
+    /// Drain watcher events and child-exit bookkeeping; called once
+    /// per frame from `eframe::App::ui` (next to the other channel
+    /// drains). On show end with auto-quit on, the presenter flag is
+    /// restored first, then `app.quit` closes DeckCraft gracefully —
+    /// the frame stack underneath was never touched, so the user is
+    /// back on the deck frame they left.
+    pub(super) fn dc_poll(&mut self) {
+        while let Ok(ev) = self.dc_rx.try_recv() {
+            match ev {
+                DcEvent::ShowEnded(gen) => {
+                    // Audit2 E-M9: a queued event from a superseded
+                    // session must not restore flags on, or quit,
+                    // the session that replaced it.
+                    if gen != self.dc_gen.load(std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
+                    let auto = self.dc.as_ref().map(|s| s.auto_quit).unwrap_or(false);
+                    if auto {
+                        if let Some(sess) = &self.dc {
+                            if let Ok(mut ctl) = DcControl::connect(sess.port) {
+                                if let Some(prev) = sess.presenter_before {
+                                    let _ = ctl.call(
+                                        "command",
+                                        json!({ "command": "show.presenter", "params": { "on": prev } }),
+                                    );
+                                }
+                                let _ = ctl.call("app.quit", json!({}));
+                            }
+                        }
+                        self.dc_forget(false);
+                        self.msg = "放映结束，已回到启幕".into();
+                    } else if self.dc.is_some() {
+                        self.msg = "放映已结束（DeckCraft 仍开着这份稿件）".into();
+                    }
+                }
+                DcEvent::Gone(gen) => {
+                    if gen != self.dc_gen.load(std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
+                    let dead = match &self.dc {
+                        Some(sess) => DcControl::connect(sess.port).is_err(),
+                        None => false,
+                    };
+                    if dead {
+                        self.dc_forget(false);
+                        self.msg = "演示已结束（DeckCraft 已退出）".into();
+                    }
+                }
+            }
+        }
+        let exited = match &mut self.dc {
+            Some(sess) => matches!(sess.child.try_wait(), Ok(Some(_))),
+            None => false,
+        };
+        if exited {
+            self.dc_forget(false);
+            self.msg = "演示已结束（DeckCraft 已退出）".into();
+        }
+    }
+
+    /// 用系统应用打开 (§3.17/场景 38): materialize the deck and open
+    /// it in the system presentation app. Secondary entry — the
+    /// primary presentation path jumps into DeckCraft
+    /// (present_via_deckcraft); this stays for PowerPoint/WPS, and
+    /// now shares the notes-carrying export with the jump path.
+    pub(super) fn present_showroom(&mut self, item_id: &str, title: &str) {
+        match self.export_for_present(item_id) {
+            Ok((path, _)) => match spawn_open(&path) {
+                Ok(_) => self.msg = format!("已打开演示：{title}（系统默认演示应用）"),
+                Err(e) => self.msg = format!("演示文件已生成（{}），打开失败：{e}", path.display()),
+            },
+            Err(e) => self.msg = format!("演示失败：{e}"),
+        }
+    }
+
+    /// Open the 讲稿视图 (prototype presentDlg) over the open
+    /// deck frame: a full-page stream of the deck's pages, each
+    /// page's script editable in place. The deck frame stays
+    /// beneath untouched — closing this frame restores it
+    /// exactly (drill standard: 浮层关闭回发起帧、状态恢复）.
+    /// The save base (full per-version scripts) comes from the
+    /// same payloads the deck's pages were resolved from, in the
+    /// deck loader's own order: the item itself, the offline
+    /// cache bundle, then the source index detail.
+    pub(super) fn open_showroom_present(&mut self) {
+        let (item, pages) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
+            _ => return,
+        };
+        if pages.is_empty() {
+            self.msg = "该稿件暂无可查看的页面".into();
+            return;
+        }
+        let mut scripts = version_scripts_map(&item);
+        let mut titles = showroom_page_titles(&item);
+        let uncovered = |scripts: &std::collections::HashMap<String, Vec<String>>| {
+            pages.iter().any(|p| !scripts.contains_key(&p.version_id))
+        };
+        if uncovered(&scripts) || titles.len() < pages.len() {
+            if let Some(v) = self.cached_index_detail(&s(&item, "id")) {
+                for (k, arr) in version_scripts_map(&v) {
+                    scripts.entry(k).or_insert(arr);
+                }
+                if titles.len() < pages.len() {
+                    let t = showroom_page_titles(&v);
+                    if t.len() > titles.len() {
+                        titles = t;
+                    }
+                }
+            }
+        }
+        if uncovered(&scripts) || titles.len() < pages.len() {
+            let src = s(&item, "source_index_id");
+            if !src.is_empty() {
+                if let Ok(v) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
+                    for (k, arr) in version_scripts_map(&v) {
+                        scripts.entry(k).or_insert(arr);
+                    }
+                    if titles.len() < pages.len() {
+                        let t = showroom_page_titles(&v);
+                        if t.len() > titles.len() {
+                            titles = t;
+                        }
+                    }
+                }
+            }
+        }
+        titles.resize(pages.len(), String::new());
+        let edits = pages.iter().map(|p| p.note.clone()).collect();
+        self.showroom.stack.push(SrFrame::Present(SrPresentState {
+            item,
+            pages,
+            titles,
+            scripts,
+            edits,
+            script_on: true,
+            saved_once: false,
+            closed: false,
+        }));
+    }
+
+    /// Commit one page's edited script （就地保存）: write the
+    /// page's slot into its version's full scripts array and PUT
+    /// it through the exact path the unit detail's scripts
+    /// editor uses — saving never bumps a version. A failed save
+    /// keeps the buffer text (the next focus loss retries) and
+    /// reports through the status line.
+    pub(super) fn save_present_script(&mut self, st: &mut SrPresentState, idx: usize) {
+        let Some(page) = st.pages.get(idx) else { return };
+        let new_text = st.edits.get(idx).cloned().unwrap_or_default();
+        if new_text == page.note {
+            return;
+        }
+        let (vid, slot) = (page.version_id.clone(), page.slot);
+        let Some(scripts) = st.scripts.get_mut(&vid) else {
+            return;
+        };
+        if scripts.len() <= slot {
+            scripts.resize(slot + 1, String::new());
+        }
+        scripts[slot] = new_text.clone();
+        let payload = scripts.clone();
+        match self.call_work(
+            "PUT",
+            &format!("/v1/versions/{vid}/scripts"),
+            Some(json!({ "scripts": payload })),
+        ) {
+            Ok(_) => {
+                st.pages[idx].note = new_text;
+                if !st.saved_once {
+                    st.saved_once = true;
+                    self.msg = "已就地保存这一页。".into();
+                }
+            }
+            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+        }
+    }
+
+    /// Fold a popped 讲稿视图's state back into the deck frame
+    /// beneath it, so the detail the user returns to is current
+    /// without a reload. The scripts fold back by page identity
+    /// (version + slot), not by position: the rows can be
+    /// reordered with the restored 前移/后移 buttons, so position
+    /// no longer identifies a page (with an untouched order the
+    /// identity fold is the old positional fold, page for page).
+    /// When the popped order differs from the deck's pinned
+    /// order, it also lands as the deck frame's WORKING order —
+    /// the one reorder mechanism the wall drag uses
+    /// (DeckState.reorder): the wall renders it, the detail
+    /// toolbar offers the save-as / discard bar, and leaving
+    /// the deck with it unsaved is guarded exactly like a
+    /// wall-drag reorder. A net-zero rearrangement folds no
+    /// order and leaves any earlier working order untouched.
+    pub(super) fn sync_present_notes(&mut self, pages: Vec<ShowroomPage>) {
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            for page in &pages {
+                if let Some(dp) = d
+                    .pages
+                    .iter_mut()
+                    .find(|p| p.version_id == page.version_id && p.slot == page.slot)
+                {
+                    dp.note = page.note.clone();
+                }
+            }
+            let changed = pages.len() != d.pages.len()
+                || pages
+                    .iter()
+                    .zip(d.pages.iter())
+                    .any(|(a, b)| a.version_id != b.version_id || a.slot != b.slot);
+            if changed {
+                d.reorder = Some(pages);
+                d.saved_copy = None;
+            }
+        }
+    }
+
+    /// The 讲稿视图 (prototype presentDlg): a full-page stream —
+    /// one row per page, the rendered slide on the left (1.7fr)
+    /// and its script panel on the right (1fr), the script
+    /// editable in place and committed on focus loss. The
+    /// header mirrors the prototype's: title + meta on the left,
+    /// 讲稿 toggle / 开始演示 / 导出 PPTX / 关闭预览 on the
+    /// right. 开始演示 closes this frame first (the prototype's
+    /// closePageView-then-openPlay order) and goes through the
+    /// one unified presentation path — never a second engine
+    /// entry. The slide face is the real rendered page (the
+    /// prototype's big-slide is a text mock of it); the page
+    /// title and 第 N 页 sit in a caption row under the image,
+    /// where the mock carries its foot line.
+    pub(super) fn showroom_present(&mut self, ui: &mut egui::Ui, st: &mut SrPresentState) {
+        let item = st.item.clone();
+        if crumb_bar(ui, &["稿件详情", "讲稿视图"]) == Some(0) {
+            st.closed = true;
+            return;
+        }
+        ui.add_space(8.0);
+        let mut play_act = false;
+        let mut export_act = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("预览 · 讲稿视图 · {}", s(&item, "title")))
+                        .strong()
+                        .size(18.0)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                let mut segs = vec![format!("{} 页", st.pages.len())];
+                if !s(&item, "source_index_id").is_empty() {
+                    segs.push(self.deck_commit_label(&item));
+                }
+                let by = s(&item, "submitted_by");
+                if !by.is_empty() {
+                    segs.push(format!("维护人 {by}"));
+                }
+                segs.push("预览不触发缓存".to_string());
+                ui.label(
+                    egui::RichText::new(segs.join(" · "))
+                        .size(11.5)
+                        .color(palette_color(TEXT_FAINT)),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // Right-to-left: added in reverse of the
+                // prototype's reading order （讲稿：开 · 开始演示 ·
+                // 导出 PPTX · 关闭预览）.
+                if btn_default(ui, "关闭预览").clicked() {
+                    st.closed = true;
+                }
+                if btn_default(ui, "导出 PPTX").clicked() {
+                    export_act = true;
+                }
+                if btn_primary(ui, "开始演示").clicked() {
+                    play_act = true;
+                }
+                let script_label = if st.script_on { "讲稿：开" } else { "讲稿：关" };
+                if btn_default(ui, script_label).clicked() {
+                    st.script_on = !st.script_on;
+                }
+            });
+        });
+        if export_act {
+            self.export_showroom_pptx(&item);
+        }
+        if play_act {
+            st.closed = true;
+            if !self.present_via_deckcraft(
+                &s(&item, "id"),
+                &s(&item, "title"),
+                DcMode::Play,
+                0,
+            ) {
+                let pages = st.pages.clone();
+                self.start_presentation(ui, &item, &pages, false);
+            }
+            return;
+        }
+        if st.pages.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("该稿件暂无可查看的页面").color(palette_color(TEXT_WEAK)),
+            );
+            return;
+        }
+        ui.add_space(12.0);
+        let mut save_idx: Option<usize> = None;
+        // S5 (drill-align §5): the page whose script edit Esc
+        // cancelled this frame, if any — handled after the
+        // scroll area, next to the focus-loss save it pre-empts.
+        let mut cancel_idx: Option<usize> = None;
+        // A row's 前移/后移 click is collected here and applied
+        // after the list renders (the retired in-frame notes
+        // list's note_move pattern): (from, insertion seam) in
+        // the pre-move sequence — the move buttons pass the
+        // adjacent seam, exactly as the old list did.
+        let mut page_move: Option<(usize, usize)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("showroom-present", item["id"].as_str()))
+            .show(ui, |ui| {
+                let total = st.pages.len();
+                for idx in 0..total {
+                    let (vid, slot) = (
+                        st.pages[idx].version_id.clone(),
+                        st.pages[idx].slot,
+                    );
+                    let title = st.titles.get(idx).cloned().unwrap_or_default();
+                    let editable = st.scripts.contains_key(&vid);
+                    ui.horizontal_top(|ui| {
+                        let avail = ui.available_width();
+                        let gap = 14.0;
+                        let slide_w = if st.script_on {
+                            ((avail - gap) * 1.7 / 2.7).max(200.0)
+                        } else {
+                            avail
+                        };
+                        ui.allocate_ui(
+                            egui::vec2(slide_w, slide_w * 9.0 / 16.0 + 30.0),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    self.thumb_ui(ui, &vid, slot, slide_w);
+                                    ui.horizontal(|ui| {
+                                        if !title.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(&title)
+                                                    .size(12.0)
+                                                    .color(palette_color(TEXT_WEAK)),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                // The N4 per-row
+                                                // reorder buttons,
+                                                // restored from the
+                                                // retired in-frame
+                                                // notes list (user
+                                                // ruling 2026-11-30):
+                                                // plain text buttons
+                                                // beside the page
+                                                // number, disabled by
+                                                // position (the first
+                                                // row cannot move up,
+                                                // the last cannot
+                                                // move down), never
+                                                // hidden — the old
+                                                // list's exact form.
+                                                // Added right-to-left,
+                                                // so 后移 lands
+                                                // rightmost and the
+                                                // reading order is
+                                                // 第 N 页 · 前移 · 后移.
+                                                if ui
+                                                    .add_enabled(
+                                                        idx + 1 < total,
+                                                        egui::Button::new("后移"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    page_move = Some((idx, idx + 2));
+                                                }
+                                                if ui
+                                                    .add_enabled(idx > 0, egui::Button::new("前移"))
+                                                    .clicked()
+                                                {
+                                                    page_move = Some((idx, idx - 1));
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "第 {} 页",
+                                                        idx + 1
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(palette_color(TEXT_FAINT)),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            },
+                        );
+                        if st.script_on {
+                            let note_w = (avail - gap - slide_w).max(160.0);
+                            ui.allocate_ui(egui::vec2(note_w, 140.0), |ui| {
+                                egui::Frame::NONE
+                                    .fill(palette_color(HOVER_BG))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin {
+                                        left: 14,
+                                        right: 14,
+                                        top: 12,
+                                        bottom: 12,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(note_w - 28.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "讲稿 · 第 {} 页",
+                                                idx + 1
+                                            ))
+                                            .strong()
+                                            .size(12.0)
+                                            .color(palette_color(TEXT_FAINT)),
+                                        );
+                                        ui.add_space(4.0);
+                                        if editable {
+                                            let resp = ui.add(
+                                                egui::TextEdit::multiline(
+                                                    &mut st.edits[idx],
+                                                )
+                                                .desired_width(note_w - 28.0)
+                                                .desired_rows(5)
+                                                .frame(egui::Frame::NONE)
+                                                .hint_text("暂无讲稿"),
+                                            );
+                                            // S5: Esc while this editor
+                                            // holds focus cancels the
+                                            // edit — the site-wide
+                                            // edit-surface rule (#406's
+                                            // note edit, the unit
+                                            // detail's meta edits). The
+                                            // global back key is
+                                            // focus-gated and never sees
+                                            // this Esc, so the frame
+                                            // takes it itself: surrender
+                                            // focus and let the cancel
+                                            // handling below restore
+                                            // the buffer; the focus-loss
+                                            // save the surrender sets up
+                                            // is suppressed there.
+                                            if resp.has_focus()
+                                                && ui.input(|i| {
+                                                    i.key_pressed(egui::Key::Escape)
+                                                })
+                                            {
+                                                cancel_idx = Some(idx);
+                                                resp.surrender_focus();
+                                            }
+                                            if resp.lost_focus() {
+                                                save_idx = Some(idx);
+                                            }
+                                        } else if st.pages[idx].note.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("暂无讲稿")
+                                                    .color(palette_color(TEXT_WEAK)),
+                                            );
+                                        } else {
+                                            ui.label(&st.pages[idx].note);
+                                        }
+                                    });
+                            });
+                        }
+                    });
+                    ui.add_space(16.0);
+                }
+            });
+        // S5: an Esc-cancelled edit restores its buffer from
+        // the page's saved script and never reaches the save
+        // path — Esc means the edit did not happen.
+        if let Some(idx) = cancel_idx {
+            if save_idx == Some(idx) {
+                save_idx = None;
+            }
+            if let (Some(edit), Some(page)) =
+                (st.edits.get_mut(idx), st.pages.get(idx))
+            {
+                *edit = page.note.clone();
+            }
+        }
+        if let Some(idx) = save_idx {
+            self.save_present_script(st, idx);
+        }
+        // Apply a collected reorder click AFTER any note save
+        // (the save's index addresses the pre-move order). The
+        // three parallel arrays permute together, so each page
+        // keeps its title and its edit buffer; the new order
+        // itself folds into the deck frame's working order when
+        // this page closes (see sync_present_notes) — never an
+        // immediate write to the pinned order.
+        if let Some((from, seam)) = page_move {
+            fn move_one<T>(v: &mut Vec<T>, from: usize, seam: usize) {
+                if from >= v.len() {
+                    return;
+                }
+                let x = v.remove(from);
+                let mut at = seam;
+                if at > from {
+                    at -= 1;
+                }
+                at = at.min(v.len());
+                v.insert(at, x);
+            }
+            move_one(&mut st.pages, from, seam);
+            move_one(&mut st.edits, from, seam);
+            move_one(&mut st.titles, from, seam);
+        }
+    }
+
+    /// Playback uses the same DeckCraft thumbnails as the detail page until
+    /// the DeckCraft playback view is connected.
+    pub(super) fn start_present_from_deck(&mut self, ui: &egui::Ui) {
+        let SrFrame::Deck(deck) = self.showroom.stack.top() else {
+            return;
+        };
+        let item = deck.item.clone();
+        let pages = deck.pages.clone();
+        self.start_presentation(ui, &item, &pages, false);
+    }
+
+    pub(super) fn start_presentation(
+        &mut self,
+        ui: &egui::Ui,
+        detail: &Value,
+        deck: &[ShowroomPage],
+        speaker: bool,
+    ) {
+        if deck.is_empty() {
+            self.msg = "没有可放映的页面".into();
+            return;
+        }
+        let (pages, scripts): (Vec<_>, Vec<_>) = deck
+            .iter()
+            .map(|page| ((page.version_id.clone(), page.slot), page.note.clone()))
+            .unzip();
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        self.overlays.push(Overlay::Present(PresentState {
+            title: s(detail, "title"),
+            pages,
+            scripts,
+            cur: 0,
+            speaker,
+            blackout: false,
+            started: std::time::Instant::now(),
+        }));
+    }
+
+    pub(super) fn end_present(&mut self, ui: &egui::Ui) {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+    }
+
+    pub(super) fn present_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: egui::Rect,
+        mut p: PresentState,
+    ) -> Option<Overlay> {
+        if p.pages.is_empty() {
+            self.end_present(ui);
+            return None;
+        }
+        // Navigation input: → / ↓ / Space / Enter advance, ← / ↑
+        // go back, wheel too; B toggles the blackout.
+        let (fwd, back, black) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowRight)
+                    || i.key_pressed(egui::Key::ArrowDown)
+                    || i.key_pressed(egui::Key::Space)
+                    || i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::B),
+            )
+        });
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        if fwd || wheel < -10.0 {
+            p.cur = (p.cur + 1).min(p.pages.len() - 1);
+        }
+        if back || wheel > 10.0 {
+            p.cur = p.cur.saturating_sub(1);
+        }
+        if black {
+            p.blackout = !p.blackout;
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+
+        let mut exit = false;
+        let mut toggle_speaker = false;
+        let mut toggle_black = false;
+        egui::Area::new(egui::Id::new("presenter"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                let painter = ui.painter();
+                // A28 stage black (prototype value, an intentional
+                // exception to the app token set).
+                let stage_bg = egui::Color32::from_rgb(0x0B, 0x0D, 0x0C);
+                painter.rect_filled(rect, 0.0, stage_bg);
+                let top_h = if p.speaker { 40.0 } else { 0.0 };
+                let rail_w = if p.speaker { 300.0 } else { 0.0 };
+                let stage = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x, rect.min.y + top_h),
+                    egui::pos2(rect.max.x - rail_w, rect.max.y),
+                );
+                if !p.blackout {
+                    let (vid, page) = &p.pages[p.cur];
+                    if let Some(tex) = self.thumb(vid, *page) {
+                        let ts = tex.size_vec2();
+                        if ts.x > 0.0 && ts.y > 0.0 {
+                            let scale = (stage.width() / ts.x).min(stage.height() / ts.y);
+                            let r = egui::Rect::from_center_size(stage.center(), ts * scale);
+                            painter.image(
+                                tex.id(),
+                                r,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    }
+                }
+                // Progress: a thin accent line along the bottom.
+                let frac = (p.cur + 1) as f32 / p.pages.len() as f32;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x, rect.max.y - 3.0),
+                        egui::pos2(rect.min.x + rect.width() * frac, rect.max.y),
+                    ),
+                    0.0,
+                    ACCENT,
+                );
+                if p.speaker {
+                    // Speaker top bar: title / timer / position.
+                    let secs = p.started.elapsed().as_secs();
+                    let bar_text = format!(
+                        "{}    {:02}:{:02}    {} / {}",
+                        p.title,
+                        secs / 60,
+                        secs % 60,
+                        p.cur + 1,
+                        p.pages.len()
+                    );
+                    let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+                    let g = painter.layout_no_wrap(bar_text, font, egui::Color32::from_gray(220));
+                    painter.galley(
+                        egui::pos2(rect.min.x + 16.0, rect.min.y + 12.0),
+                        g,
+                        egui::Color32::from_gray(220),
+                    );
+                    // Right rail: next page preview + this page's
+                    // speaker notes.
+                    let rail = egui::Rect::from_min_max(
+                        egui::pos2(rect.max.x - rail_w, rect.min.y + top_h),
+                        rect.max,
+                    );
+                    painter.rect_filled(rail, 0.0, egui::Color32::from_rgb(0x14, 0x17, 0x16));
+                    let mut y = rail.min.y + 14.0;
+                    let small = egui::FontId::new(11.5, egui::FontFamily::Proportional);
+                    let gray = egui::Color32::from_gray(160);
+                    let g = painter.layout_no_wrap(tr("下一页").to_string(), small.clone(), gray);
+                    painter.galley(egui::pos2(rail.min.x + 14.0, y), g, gray);
+                    y += 22.0;
+                    if p.cur + 1 < p.pages.len() {
+                        let (nvid, npage) = &p.pages[p.cur + 1];
+                        if let Some(tex) = self.thumb(nvid, *npage) {
+                            let w = rail.width() - 28.0;
+                            let h = w * tex.size_vec2().y / tex.size_vec2().x.max(1.0);
+                            let r = egui::Rect::from_min_size(
+                                egui::pos2(rail.min.x + 14.0, y),
+                                egui::vec2(w, h),
+                            );
+                            painter.image(
+                                tex.id(),
+                                r,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                            y += h + 14.0;
+                        }
+                    } else {
+                        let g = painter.layout_no_wrap(
+                            tr("（最后一页）").to_string(),
+                            small.clone(),
+                            gray,
+                        );
+                        painter.galley(egui::pos2(rail.min.x + 14.0, y), g, gray);
+                        y += 22.0;
+                    }
+                    let g = painter.layout_no_wrap(tr("讲稿").to_string(), small.clone(), gray);
+                    painter.galley(egui::pos2(rail.min.x + 14.0, y), g, gray);
+                    y += 22.0;
+                    let script = p.scripts.get(p.cur).cloned().unwrap_or_default();
+                    let body_font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
+                    let g = painter.layout(
+                        if script.is_empty() {
+                            tr("（本页无讲稿）").to_string()
+                        } else {
+                            script
+                        },
+                        body_font,
+                        egui::Color32::from_gray(225),
+                        rail.width() - 28.0,
+                    );
+                    painter.galley(
+                        egui::pos2(rail.min.x + 14.0, y),
+                        g,
+                        egui::Color32::from_gray(225),
+                    );
+                }
+                if resp.clicked() && !p.speaker {
+                    p.cur = (p.cur + 1).min(p.pages.len() - 1);
+                }
+                resp.context_menu(|ui| {
+                    if ui
+                        .button(if p.blackout {
+                            tr("黑屏 ✓")
+                        } else {
+                            tr("黑屏")
+                        })
+                        .clicked()
+                    {
+                        toggle_black = true;
+                        ui.close();
+                    }
+                    if ui
+                        .button(if p.speaker {
+                            tr("演讲者视图 ✓")
+                        } else {
+                            tr("演讲者视图")
+                        })
+                        .clicked()
+                    {
+                        toggle_speaker = true;
+                        ui.close();
+                    }
+                    if ui.button(tr("结束放映")).clicked() {
+                        exit = true;
+                        ui.close();
+                    }
+                });
+            });
+        if toggle_black {
+            p.blackout = !p.blackout;
+        }
+        if toggle_speaker {
+            p.speaker = !p.speaker;
+        }
+        if exit {
+            self.end_present(ui);
+            return None;
+        }
+        Some(Overlay::Present(p))
+    }
+
+}

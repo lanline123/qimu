@@ -1,0 +1,1319 @@
+//! 审批域：审批队列/详情、投稿记录、我的提交与草稿发布。
+
+use super::*;
+
+
+/// Approval-queue frames (prototype settings 审批 section). The
+/// detail frame owns the rejection draft: the reason text lives and
+/// dies with the frame — popping the frame abandons the draft,
+/// which is deliberate (a half-written rejection must never leak
+/// into another item's decision).
+pub(super) enum ReviewFrame {
+    Queue(ReviewQueueState),
+    Detail(ReviewDetailState),
+    /// F1: a P3 submission package's content preview. The
+    /// manifest and page renders come from the staged package
+    /// itself (GET /v1/submissions/:id/manifest + /files/:hash),
+    /// never from the submitter's source library — what the
+    /// reviewer sees is exactly what an approval would land.
+    Submission(SubmissionDetailState),
+}
+
+pub(super) struct SubmissionDetailState {
+    pub(super) sub_id: String,
+    /// The endpoint's `{submission, manifest}` payload.
+    pub(super) manifest: Option<Value>,
+    pub(super) loaded: bool,
+    pub(super) load_error: String,
+    pub(super) reject_open: bool,
+    pub(super) reject_text: String,
+}
+
+#[derive(Default)]
+pub(super) struct ReviewQueueState {
+    pub(super) tab: usize, // 0 pending | 1 processed records
+}
+
+pub(super) struct ReviewDetailState {
+    pub(super) item_id: String,
+    pub(super) reject_open: bool,
+    pub(super) reject_text: String,
+    pub(super) deck: Option<Value>, // source index detail, for the page preview
+    pub(super) deck_loaded: bool,
+}
+
+pub(super) struct ReviewState {
+    pub(super) stack: NavStack<ReviewFrame>,
+    pub(super) records: Vec<Value>,
+    pub(super) records_loaded: bool,
+    /// Cross-page deep-jump source (nav ruler 3): the showroom
+    /// review bar's reject action lands on the detail frame here;
+    /// at the queue root a back row returns to the source page.
+    pub(super) jump_source: Option<Page>,
+}
+
+impl ReviewState {
+    pub(super) fn new() -> Self {
+        Self {
+            stack: NavStack::new(ReviewFrame::Queue(ReviewQueueState::default())),
+            records: vec![],
+            records_loaded: false,
+            jump_source: None,
+        }
+    }
+}
+
+pub(crate) enum DraftPublishKind {
+    Working {
+        working_id: Option<String>,
+        rendition_id: String,
+        head_id: String,
+        head_is_draft: bool,
+        added: usize,
+    },
+    Numbered {
+        version_id: String,
+        added: usize,
+    },
+}
+
+pub(crate) struct DraftPublishState {
+    pub(super) unit_id: String,
+    pub(super) kind: DraftPublishKind,
+    pub(super) base_semver: String,
+    pub(super) bump: usize,
+    pub(super) note: String,
+    pub(super) focus: bool,
+}
+impl App {
+    /// One review decision against the server's manual approval
+    /// flow. Rejection requires a reason (server-enforced).
+    pub(super) fn review_act(&mut self, item_id: &str, state: &str, note: &str) -> bool {
+        if !self.require_org_online("审批演示厅投稿") {
+            return false;
+        }
+        if !self.need_identity("审批演示厅投稿") {
+            return false;
+        }
+        let mut body = json!({ "state": state });
+        if !note.is_empty() {
+            body["note"] = json!(note);
+        }
+        match self.call(
+            "POST",
+            &format!("/v1/showroom/{item_id}/review"),
+            Some(body),
+        ) {
+            Ok(_) => {
+                self.msg = if state == "live" {
+                    "已通过".into()
+                } else {
+                    "已驳回".into()
+                };
+                self.review.records_loaded = false;
+                self.refresh_all();
+                true
+            }
+            Err(e) => {
+                self.msg = format!("审批失败：{e}");
+                false
+            }
+        }
+    }
+
+    /// One review decision on a P3 submission. Approval runs the
+    /// server-side landing transaction — the response only comes
+    /// back once the content has actually landed (or rolled back,
+    /// leaving the submission pending with the reason recorded).
+    /// Rejection requires a reason (server-enforced, returned to
+    /// the submitter verbatim).
+    pub(super) fn review_submission_act(&mut self, sub_id: &str, state: &str, note: &str) -> bool {
+        if !self.require_org_online("审批演示厅投稿") {
+            return false;
+        }
+        if !self.need_identity("审批演示厅投稿") {
+            return false;
+        }
+        let mut body = json!({ "state": state });
+        if !note.is_empty() {
+            body["note"] = json!(note);
+        }
+        match self.call(
+            "POST",
+            &format!("/v1/submissions/{sub_id}/review"),
+            Some(body),
+        ) {
+            Ok(_) => {
+                self.msg = if state == "live" {
+                    "已通过并落地".into()
+                } else {
+                    "已驳回".into()
+                };
+                self.review.records_loaded = false;
+                self.refresh_all();
+                true
+            }
+            Err(e) => {
+                self.msg = format!("审批失败：{e}");
+                false
+            }
+        }
+    }
+
+    /// Handled records = approved + rejected items that carry a
+    /// review stamp (reviewer / time / reason).
+    pub(super) fn review_records_load(&mut self) {
+        let mut all: Vec<Value> = Vec::new();
+        for st in ["live", "rejected"] {
+            if let Ok(v) = self.call("GET", &format!("/v1/showroom?state={st}"), None) {
+                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                    all.extend(arr.iter().cloned());
+                }
+            }
+        }
+        all.retain(|x| i(x, "reviewed_ms") > 0);
+        // P3 submissions: a rejected submission produces no
+        // showroom row, so its processed record comes from the
+        // submissions table itself (landed submissions are already
+        // represented by their live showroom records above — never
+        // counted twice).
+        if self.role() == "super" {
+            for sub_state in ["rejected", "expired"] {
+                if let Ok(v) =
+                    self.call("GET", &format!("/v1/submissions?state={sub_state}"), None)
+                {
+                    if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                        for sub in arr {
+                            all.push(json!({
+                                "id": s(sub, "id"),
+                                "title": s(sub, "title"),
+                                "state": sub_state,
+                                "submitted_by": s(sub, "submitter_name"),
+                                "reviewed_by": s(sub, "reviewed_by"),
+                                "reviewed_ms": i(sub, "reviewed_ms"),
+                                "review_note": s(sub, "review_note"),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        all.sort_by_key(|x| -i(x, "reviewed_ms"));
+        self.review.records = all;
+        self.review.records_loaded = true;
+    }
+
+    /// 「我的提交」 (Settings, named users): the submitter's own
+    /// P3 submissions with their review state — pending in the
+    /// server's staging zone, landed (as organization content +
+    /// a live showroom entry), or rejected with the reviewer's
+    /// reason verbatim. A pending submission can be withdrawn
+    /// here; resubmission happens from the index detail, where it
+    /// automatically supersedes the rejected row.
+    pub(super) fn my_submissions_body(&mut self, ui: &mut egui::Ui) {
+        let subs = self.my_submissions.clone();
+        if subs.is_empty() {
+            return;
+        }
+        let mut withdraw: Option<String> = None;
+        let mut goto_showroom = false;
+        let online = self.org_online();
+        for sub in &subs {
+            let state = s(sub, "state");
+            standard_card_v(
+                ui,
+                false,
+                None,
+                false,
+                if state == "rejected" || state == "expired" {
+                    CardVariant::Rejected
+                } else {
+                    CardVariant::Normal
+                },
+                |ui| {
+                    // Fill the settings content area like the
+                    // settings_card sections do (user ruling
+                    // 2026-11-30): this body lives outside
+                    // settings_ui.rs, and without the pin its
+                    // card shrinks to the widest text row.
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(s(sub, "title"))
+                                .size(13.0)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                        match state.as_str() {
+                            "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
+                            "landed" => badge(ui, tr("已落地"), BadgeTone::Ok),
+                            "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
+                            _ => badge(ui, tr("被驳回"), BadgeTone::Bad),
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {} {} · {} {}",
+                            fmt_time(i(sub, "created_ms")),
+                            i(sub, "entry_count"),
+                            tr("个内容块"),
+                            i(sub, "page_count"),
+                            tr("页")
+                        ))
+                        .size(11.0)
+                        .color(palette_color(TEXT_FAINT)),
+                    );
+                    let note = s(sub, "note");
+                    if !note.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("{}：{}", tr("提交说明"), note))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    if state == "rejected" {
+                        let reason = s(sub, "review_note");
+                        if !reason.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}：{}",
+                                    tr("驳回理由"),
+                                    reason
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "修改后在索引详情重新提交即可（会自动关联本次驳回）",
+                            ))
+                            .size(11.5)
+                            .color(palette_color(TEXT_FAINT)),
+                        );
+                    }
+                    if state == "expired" {
+                        // The sweep stamps the explanation into
+                        // review_note; show it verbatim, then the
+                        // way back in (a fresh submission from the
+                        // index detail supersedes this row).
+                        let reason = s(sub, "review_note");
+                        if !reason.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}：{}",
+                                    tr("过期说明"),
+                                    reason
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "在索引详情重新提交即可（会自动关联本次过期）",
+                            ))
+                            .size(11.5)
+                            .color(palette_color(TEXT_FAINT)),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if state == "pending"
+                            && online
+                            && btn_danger(ui, tr("撤回")).clicked()
+                        {
+                            withdraw = Some(s(sub, "id"));
+                        }
+                        if state == "landed"
+                            && btn_default(ui, tr("去演示厅查看")).clicked()
+                        {
+                            goto_showroom = true;
+                        }
+                    });
+                },
+            );
+            ui.add_space(8.0);
+        }
+        if let Some(id) = withdraw {
+            match self.call("DELETE", &format!("/v1/submissions/{id}"), None) {
+                Ok(_) => {
+                    self.msg = "已撤回".into();
+                    self.refresh_all();
+                }
+                Err(e) => {
+                    self.msg = format!("撤回失败：{e}");
+                }
+            }
+        }
+        if goto_showroom {
+            self.page = Page::Showroom;
+            self.showroom.zone = "plaza".into();
+            self.showroom.folder = None;
+        }
+    }
+
+    /// Approval queue (Settings, super only): the GUI face of the
+    /// server's manual review flow, on a drill-down stack — Queue
+    /// frame (待审批 / 已处理记录 tabs) → Detail frame (source pages
+    /// + approve / reject-with-reason). Governance settings are a
+    /// later phase (route plan); this is the queue only.
+    pub(super) fn review_queue_body(&mut self, ui: &mut egui::Ui) {
+        if matches!(self.review.stack.top(), ReviewFrame::Detail(_)) {
+            self.review_detail_body(ui);
+            return;
+        }
+        if matches!(self.review.stack.top(), ReviewFrame::Submission(_)) {
+            self.submission_detail_body(ui);
+            return;
+        }
+        // Cross-page deep jump (nav ruler 3): this stack was entered
+        // from the showroom review bar; at its root, offer the way
+        // back to the source frame.
+        if self.review.jump_source.is_some() {
+            ui.horizontal(|ui| {
+                if text_action(ui, "‹ 返回演示厅", palette_color(ACCENT_DEEP), 13.0) {
+                    self.page = self.review.jump_source.take().unwrap_or(Page::Showroom);
+                }
+            });
+            ui.add_space(6.0);
+        }
+        let tab = match self.review.stack.top() {
+            ReviewFrame::Queue(q) => q.tab,
+            _ => 0,
+        };
+        if tab == 1 && !self.review.records_loaded {
+            self.review_records_load();
+        }
+        let mut new_tab: Option<usize> = None;
+        if let Some(t) = segmented(ui, &[tr("待审批"), tr("已处理记录")], tab, SegStyle::Soft)
+        {
+            new_tab = Some(t);
+        }
+        ui.add_space(10.0);
+        let mut open_detail: Option<(String, bool)> = None;
+        let mut approve: Option<String> = None;
+        if tab == 0 {
+            let pending = self.showroom_pending.clone();
+            let subs = self.submissions_pending.clone();
+            let mut approve_sub: Option<String> = None;
+            let mut open_sub: Option<String> = None;
+            let mut confirm_sub_reject: Option<(String, String)> = None;
+            let mut cancel_sub_reject = false;
+            let mut reject_draft = self.sub_reject.clone();
+            for sub in &subs {
+                let sid = s(sub, "id");
+                let title = s(sub, "title");
+                std_list_card(ui, false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(&title).size(13.0).color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.horizontal(|ui| {
+                                badge(ui, tr("待审"), BadgeTone::Warn);
+                                badge(ui, tr("提交包"), BadgeTone::Info);
+                            });
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            ui.vertical(|ui| {
+                                if btn_primary(ui, tr("通过")).clicked() {
+                                    approve_sub = Some(sid.clone());
+                                }
+                                if btn_danger(ui, tr("驳回…")).clicked() {
+                                    reject_draft = Some((sid.clone(), String::new()));
+                                }
+                                if btn_default(ui, tr("查看内容")).clicked() {
+                                    open_sub = Some(sid.clone());
+                                }
+                            });
+                        });
+                    });
+                    std_list_card_meta(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} · {} · {} {} · {} {}",
+                                tr("提交人"),
+                                s(sub, "submitter_name"),
+                                fmt_time(i(sub, "created_ms")),
+                                i(sub, "entry_count"),
+                                tr("个内容块"),
+                                i(sub, "page_count"),
+                                tr("页")
+                            ))
+                            .size(11.0)
+                            .color(palette_color(TEXT_FAINT)),
+                        );
+                    });
+                    let note = s(sub, "note");
+                    if !note.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("{}：{}", tr("提交说明"), note))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    if reject_draft.as_ref().map(|(rid, _)| rid) == Some(&sid) {
+                        if let Some((_, draft)) = &mut reject_draft {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(tr("驳回理由（必填，会原样回到提交人）"))
+                                    .size(11.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                            ui.text_edit_singleline(draft);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !draft.trim().is_empty(),
+                                        egui::Button::new(tr("确认驳回")),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm_sub_reject = Some((sid.clone(), draft.clone()));
+                                }
+                                if ui.button(tr("取消")).clicked() {
+                                    cancel_sub_reject = true;
+                                }
+                            });
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+            }
+            for item in &pending {
+                let iid = s(item, "id");
+                let cover_vid = self
+                    .index_covers
+                    .get(&s(item, "source_index_id"))
+                    .cloned()
+                    .unwrap_or_default();
+                let tex = if cover_vid.is_empty() {
+                    None
+                } else {
+                    self.thumb(&cover_vid, 0)
+                };
+                let title = s(item, "title");
+                let src_name = self
+                    .indexes
+                    .iter()
+                    .find(|x| s(x, "id") == s(item, "source_index_id"))
+                    .map(|x| s(x, "name"))
+                    .unwrap_or_else(|| s(item, "source_index_id"));
+                std_list_card(ui, false, |ui| {
+                    ui.horizontal(|ui| {
+                        slide_cover(ui, tex, tr("演示稿"), &title, "", 84.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(&title)
+                                    .size(13.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.horizontal(|ui| {
+                                badge(ui, tr("待审"), BadgeTone::Warn);
+                            });
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            ui.vertical(|ui| {
+                                if btn_primary(ui, tr("通过")).clicked() {
+                                    approve = Some(iid.clone());
+                                }
+                                if btn_danger(ui, tr("驳回…")).clicked() {
+                                    open_detail = Some((iid.clone(), true));
+                                }
+                                if btn_default(ui, tr("查看")).clicked() {
+                                    open_detail = Some((iid.clone(), false));
+                                }
+                            });
+                        });
+                    });
+                    std_list_card_meta(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} · {} · {} {}",
+                                tr("提交人"),
+                                s(item, "submitted_by"),
+                                fmt_time(i(item, "created_ms")),
+                                tr("来源索引"),
+                                src_name
+                            ))
+                            .size(11.0)
+                            .color(palette_color(TEXT_FAINT)),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+            }
+            if let Some(sid) = open_sub {
+                self.review.stack.push(ReviewFrame::Submission(SubmissionDetailState {
+                    sub_id: sid,
+                    manifest: None,
+                    loaded: false,
+                    load_error: String::new(),
+                    reject_open: false,
+                    reject_text: String::new(),
+                }));
+            }
+            if let Some(sid) = approve_sub {
+                self.review_submission_act(&sid, "live", "");
+            }
+            if let Some((sid, note)) = confirm_sub_reject {
+                if self.review_submission_act(&sid, "rejected", &note) {
+                    reject_draft = None;
+                }
+            }
+            if cancel_sub_reject {
+                reject_draft = None;
+            }
+            self.sub_reject = reject_draft;
+        } else {
+            let records = self.review.records.clone();
+            for item in &records {
+                let rejected = s(item, "state") == "rejected";
+                let expired = s(item, "state") == "expired";
+                standard_card_v(
+                    ui,
+                    false,
+                    None,
+                    false,
+                    if rejected || expired {
+                        CardVariant::Rejected
+                    } else {
+                        CardVariant::Normal
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(s(item, "title"))
+                                    .size(13.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            badge(
+                                ui,
+                                if expired {
+                                    tr("已过期")
+                                } else if rejected {
+                                    tr("已驳回")
+                                } else {
+                                    tr("已通过")
+                                },
+                                if rejected || expired {
+                                    BadgeTone::Bad
+                                } else {
+                                    BadgeTone::Ok
+                                },
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} · {}",
+                                tr("审批人"),
+                                s(item, "reviewed_by"),
+                                fmt_time(i(item, "reviewed_ms"))
+                            ))
+                            .size(11.0)
+                            .color(palette_color(TEXT_FAINT)),
+                        );
+                        let note = s(item, "review_note");
+                        if !note.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("{}：{}", tr("理由"), note))
+                                    .size(11.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                    },
+                );
+                ui.add_space(8.0);
+            }
+        }
+        if let Some(t) = new_tab {
+            if let ReviewFrame::Queue(q) = self.review.stack.top_mut() {
+                q.tab = t;
+            }
+        }
+        if let Some(iid) = approve {
+            self.review_act(&iid, "live", "");
+        }
+        if let Some((iid, reject)) = open_detail {
+            self.review
+                .stack
+                .push(ReviewFrame::Detail(ReviewDetailState {
+                    item_id: iid,
+                    reject_open: reject,
+                    reject_text: String::new(),
+                    deck: None,
+                    deck_loaded: false,
+                }));
+        }
+    }
+
+    pub(super) fn review_detail_body(&mut self, ui: &mut egui::Ui) {
+        let item_id = match self.review.stack.top() {
+            ReviewFrame::Detail(d) => d.item_id.clone(),
+            _ => return,
+        };
+        if self.find_showroom_item(&item_id).is_none() && !self.review.records_loaded {
+            self.review_records_load();
+        }
+        // Load the source deck once per detail frame.
+        let need_deck = match self.review.stack.top() {
+            ReviewFrame::Detail(d) => !d.deck_loaded,
+            _ => false,
+        };
+        if need_deck {
+            let src = self
+                .find_showroom_item(&item_id)
+                .map(|it| s(&it, "source_index_id"))
+                .unwrap_or_default();
+            let deck = if src.is_empty() {
+                None
+            } else {
+                self.call("GET", &format!("/v1/indexes/{src}"), None).ok()
+            };
+            if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
+                d.deck = deck;
+                d.deck_loaded = true;
+            }
+        }
+        let item = self.find_showroom_item(&item_id);
+        let (deck, reject_open) = match self.review.stack.top() {
+            ReviewFrame::Detail(d) => (d.deck.clone(), d.reject_open),
+            _ => (None, false),
+        };
+        let mut go_back = false;
+        let mut approve = false;
+        let mut open_reject = false;
+        let mut cancel_reject = false;
+        let mut confirm_reject = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let title = item
+                .as_ref()
+                .map(|it| s(it, "title"))
+                .unwrap_or_else(|| item_id.clone());
+            if let Some(d) = crumb_bar(ui, &[tr("审批队列"), &title]) {
+                if d == 0 {
+                    go_back = true;
+                }
+            }
+            ui.add_space(10.0);
+            let Some(it) = &item else {
+                ui.label(
+                    egui::RichText::new(tr("这条提交已不在队列中（可能已被处理或删除）。"))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                return;
+            };
+            let state = s(it, "state");
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(s(it, "title"))
+                            .size(14.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    match state.as_str() {
+                        "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
+                        "live" => badge(ui, tr("已通过"), BadgeTone::Ok),
+                        "rejected" => badge(ui, tr("已驳回"), BadgeTone::Bad),
+                        "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
+                        _ => {}
+                    }
+                });
+                let intro = s(it, "intro");
+                if !intro.is_empty() {
+                    ui.label(
+                        egui::RichText::new(intro)
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} · {}",
+                        tr("提交人"),
+                        s(it, "submitted_by"),
+                        fmt_time(i(it, "created_ms"))
+                    ))
+                    .size(11.0)
+                    .color(palette_color(TEXT_FAINT)),
+                );
+                if state != "pending" && i(it, "reviewed_ms") > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {} · {}",
+                            tr("审批人"),
+                            s(it, "reviewed_by"),
+                            fmt_time(i(it, "reviewed_ms"))
+                        ))
+                        .size(11.0)
+                        .color(palette_color(TEXT_FAINT)),
+                    );
+                    let note = s(it, "review_note");
+                    if !note.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("{}：{}", tr("理由"), note))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            // Source pages, resolved exactly like the deck view.
+            if let Some(deck) = &deck {
+                let resolved = deck
+                    .get("resolved_entries")
+                    .and_then(|r| r.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut pages: Vec<(String, usize, usize)> = Vec::new();
+                for re in &resolved {
+                    let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
+                    if !ver.is_object() {
+                        continue;
+                    }
+                    let vid = s(&ver, "id");
+                    let total = i(&ver, "page_count");
+                    for p in 0..total {
+                        pages.push((vid.clone(), p as usize, pages.len() + 1));
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (vid, p, n) in &pages {
+                        ui.vertical(|ui| {
+                            self.thumb_ui(ui, vid, *p, 216.0);
+                            ui.label(
+                                egui::RichText::new(format!("{} {n} {}", tr("第"), tr("页")))
+                                    .size(11.0)
+                                    .color(palette_color(TEXT_FAINT)),
+                            );
+                        });
+                    }
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new(tr("来源索引暂不可用，无法预览页面。"))
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            }
+            ui.add_space(14.0);
+            if state == "pending" {
+                ui.horizontal(|ui| {
+                    if btn_primary(ui, tr("通过")).clicked() {
+                        approve = true;
+                    }
+                    if !reject_open && btn_danger(ui, tr("驳回…")).clicked() {
+                        open_reject = true;
+                    }
+                });
+                if reject_open {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(tr("驳回理由（必填，将随结果一并记录）"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut d.reject_text)
+                                .desired_width(420.0)
+                                .desired_rows(3),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let empty = match self.review.stack.top() {
+                            ReviewFrame::Detail(d) => d.reject_text.trim().is_empty(),
+                            _ => true,
+                        };
+                        if ui
+                            .add_enabled(!empty, egui::Button::new(tr("确认驳回")))
+                            .clicked()
+                        {
+                            confirm_reject = true;
+                        }
+                        if btn_default(ui, tr("取消")).clicked() {
+                            cancel_reject = true;
+                        }
+                    });
+                }
+            }
+            ui.add_space(14.0);
+        });
+        if open_reject {
+            if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
+                d.reject_open = true;
+            }
+        }
+        if cancel_reject {
+            if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
+                d.reject_open = false;
+            }
+        }
+        if approve && self.review_act(&item_id, "live", "") {
+            self.review.stack.pop();
+        }
+        if confirm_reject {
+            let note = match self.review.stack.top() {
+                ReviewFrame::Detail(d) => d.reject_text.trim().to_string(),
+                _ => String::new(),
+            };
+            if !note.is_empty() && self.review_act(&item_id, "rejected", &note) {
+                self.review.stack.pop();
+            }
+        }
+        if go_back {
+            self.review.stack.pop();
+        }
+    }
+
+    /// F1: the submission-package preview (approval-queue detail
+    /// frame for a P3 package). Everything shown comes from the
+    /// staged package itself: the manifest from
+    /// GET /v1/submissions/:id/manifest, page renders from the
+    /// package's own fragment bytes — never from the submitter's
+    /// source library, whose current state may already have
+    /// moved on. This is the face that makes review non-blind:
+    /// approve / reject act from here exactly like the queue
+    /// cards, on the content the reviewer is looking at.
+    pub(super) fn submission_detail_body(&mut self, ui: &mut egui::Ui) {
+        let sub_id = match self.review.stack.top() {
+            ReviewFrame::Submission(d) => d.sub_id.clone(),
+            _ => return,
+        };
+        // Load the manifest once per detail frame.
+        let need = match self.review.stack.top() {
+            ReviewFrame::Submission(d) => !d.loaded,
+            _ => false,
+        };
+        if need {
+            let got = self.call(
+                "GET",
+                &format!("/v1/submissions/{sub_id}/manifest"),
+                None,
+            );
+            if let ReviewFrame::Submission(d) = self.review.stack.top_mut() {
+                match got {
+                    Ok(v) => d.manifest = Some(v),
+                    Err(e) => d.load_error = e,
+                }
+                d.loaded = true;
+            }
+        }
+        let (payload, load_error, reject_open) = match self.review.stack.top() {
+            ReviewFrame::Submission(d) => {
+                (d.manifest.clone(), d.load_error.clone(), d.reject_open)
+            }
+            _ => (None, String::new(), false),
+        };
+        let mut go_back = false;
+        let mut approve = false;
+        let mut open_reject = false;
+        let mut cancel_reject = false;
+        let mut confirm_reject = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let sub = payload
+                .as_ref()
+                .map(|p| p["submission"].clone())
+                .unwrap_or(Value::Null);
+            let title = {
+                let t = s(&sub, "title");
+                if t.is_empty() {
+                    sub_id.clone()
+                } else {
+                    t
+                }
+            };
+            if let Some(d) = crumb_bar(ui, &[tr("审批队列"), &title]) {
+                if d == 0 {
+                    go_back = true;
+                }
+            }
+            ui.add_space(10.0);
+            if !load_error.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("{}：{}", tr("读取提交包失败"), load_error))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                return;
+            }
+            let Some(payload) = &payload else {
+                ui.label(
+                    egui::RichText::new(tr("正在读取提交包…"))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                return;
+            };
+            let manifest = &payload["manifest"];
+            let state = s(&sub, "state");
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(s(&sub, "title"))
+                            .size(14.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    match state.as_str() {
+                        "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
+                        "landed" => badge(ui, tr("已落地"), BadgeTone::Ok),
+                        "rejected" => badge(ui, tr("已驳回"), BadgeTone::Bad),
+                        "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
+                        _ => {}
+                    }
+                    badge(ui, tr("提交包"), BadgeTone::Info);
+                });
+                let intro = s(&sub, "intro");
+                if !intro.is_empty() {
+                    ui.label(
+                        egui::RichText::new(intro)
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} · {} · {} {} · {} {}",
+                        tr("提交人"),
+                        s(&sub, "submitter_name"),
+                        fmt_time(i(&sub, "created_ms")),
+                        i(&sub, "entry_count"),
+                        tr("个内容块"),
+                        i(&sub, "page_count"),
+                        tr("页")
+                    ))
+                    .size(11.0)
+                    .color(palette_color(TEXT_FAINT)),
+                );
+                let note = s(&sub, "note");
+                if !note.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{}：{}", tr("提交说明"), note))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                let land_error = s(&sub, "land_error");
+                if !land_error.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{}：{}", tr("上次落地失败"), land_error))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}：{} · {} {}",
+                        tr("落地索引"),
+                        s(manifest, "index_name"),
+                        tr("可见范围"),
+                        s(manifest, "index_scope")
+                    ))
+                    .size(11.5)
+                    .color(palette_color(TEXT_WEAK)),
+                );
+            });
+            ui.add_space(12.0);
+            // The package's entries, in commit order, each with
+            // its resolved version's pages and speaker scripts —
+            // the exact set an approval lands.
+            let find_in = |arr: &Value, id: &str| -> Value {
+                arr.as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|x| s(x, "id") == id)
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            let entries = manifest["commit"]["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for (n, e) in entries.iter().enumerate() {
+                let entry = &e["entry"];
+                let unit = find_in(&manifest["units"], &s(entry, "unit_id"));
+                let rend = find_in(&manifest["renditions"], &s(entry, "rendition_id"));
+                let ver = find_in(&manifest["versions"], &s(e, "version_id"));
+                let policy = if entry["policy"].is_object() {
+                    tr("版本锁定")
+                } else {
+                    tr("跟随最新（落地钉为审核版本）")
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}. {} · {}/{} · v{} · {}",
+                        n + 1,
+                        s(&unit, "name"),
+                        s(&rend, "form"),
+                        s(&rend, "lang"),
+                        s(&ver, "semver"),
+                        policy
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                let total = i(&ver, "page_count");
+                let slots = entry["excerpt_slots"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if slots > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}：{} {}，{} {}；{}",
+                            tr("摘页条目"),
+                            tr("版本共"),
+                            total,
+                            tr("本条目选用"),
+                            slots,
+                            tr("下方为版本全部页面，落地按摘页选用")
+                        ))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                let hash = s(&ver, "fragment_hash");
+                let scripts = ver["scripts"].as_array().cloned().unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    for p in 0..total.max(0) as usize {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(216.0);
+                            self.sub_thumb_ui(ui, &sub_id, &hash, p, 216.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {} {}",
+                                    tr("第"),
+                                    p + 1,
+                                    tr("页")
+                                ))
+                                .size(11.0)
+                                .color(palette_color(TEXT_FAINT)),
+                            );
+                            let script = scripts
+                                .get(p)
+                                .and_then(|x| x.as_str())
+                                .unwrap_or_default();
+                            if !script.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(script)
+                                        .size(11.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                        });
+                    }
+                });
+                ui.add_space(12.0);
+            }
+            if state == "pending" {
+                ui.horizontal(|ui| {
+                    if btn_primary(ui, tr("通过")).clicked() {
+                        approve = true;
+                    }
+                    if !reject_open && btn_danger(ui, tr("驳回…")).clicked() {
+                        open_reject = true;
+                    }
+                });
+                if reject_open {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(tr("驳回理由（必填，会原样回到提交人）"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    if let ReviewFrame::Submission(d) = self.review.stack.top_mut() {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut d.reject_text)
+                                .desired_width(420.0)
+                                .desired_rows(3),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let empty = match self.review.stack.top() {
+                            ReviewFrame::Submission(d) => {
+                                d.reject_text.trim().is_empty()
+                            }
+                            _ => true,
+                        };
+                        if ui
+                            .add_enabled(!empty, egui::Button::new(tr("确认驳回")))
+                            .clicked()
+                        {
+                            confirm_reject = true;
+                        }
+                        if btn_default(ui, tr("取消")).clicked() {
+                            cancel_reject = true;
+                        }
+                    });
+                }
+            }
+            ui.add_space(14.0);
+        });
+        if open_reject {
+            if let ReviewFrame::Submission(d) = self.review.stack.top_mut() {
+                d.reject_open = true;
+            }
+        }
+        if cancel_reject {
+            if let ReviewFrame::Submission(d) = self.review.stack.top_mut() {
+                d.reject_open = false;
+            }
+        }
+        if approve && self.review_submission_act(&sub_id, "live", "") {
+            self.review.stack.pop();
+        }
+        if confirm_reject {
+            let note = match self.review.stack.top() {
+                ReviewFrame::Submission(d) => d.reject_text.trim().to_string(),
+                _ => String::new(),
+            };
+            if !note.is_empty() && self.review_submission_act(&sub_id, "rejected", &note) {
+                self.review.stack.pop();
+            }
+        }
+        if go_back {
+            self.review.stack.pop();
+        }
+    }
+
+    pub(super) fn draft_publish_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        mut state: DraftPublishState,
+    ) -> Option<Overlay> {
+        let mut open = true;
+        let mut confirmed = false;
+        let mut close = false;
+        let preview = qimu_core::SemVer::parse(&state.base_semver)
+            .ok()
+            .map(|base| {
+                let inc = match state.bump {
+                    0 => qimu_core::Increment::Major,
+                    1 => qimu_core::Increment::Minor,
+                    _ => qimu_core::Increment::Patch,
+                };
+                base.bumped(inc).to_string()
+            })
+            .unwrap_or_else(|| "发布时自动分配".to_string());
+        egui::Window::new("发布草稿")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(400.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("发布草稿")
+                            .strong()
+                            .size(19.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if dlg_close_x(ui) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("选择发布类型")
+                        .size(13.5)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(6.0);
+                if let Some(selected) = segmented(
+                    ui,
+                    &["大版本", "中版本", "小版本"],
+                    state.bump,
+                    SegStyle::Soft,
+                ) {
+                    state.bump = selected;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!("发布后版本：v{preview}"))
+                        .strong()
+                        .size(13.5)
+                        .color(palette_color(ACCENT_DEEP)),
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("修订说明")
+                        .size(13.5)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(6.0);
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut state.note)
+                        .hint_text("填写本次修订内容（可留空）")
+                        .desired_rows(3)
+                        .desired_width(400.0),
+                );
+                if state.focus {
+                    response.request_focus();
+                    state.focus = false;
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if btn_primary(ui, "确认发布").clicked() {
+                            confirmed = true;
+                        }
+                        if btn_weak(ui, "取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if confirmed {
+            let bump = match state.bump {
+                0 => "major",
+                1 => "minor",
+                _ => "patch",
+            };
+            let bindings = match self.content.stack.top() {
+                ContentFrame::Unit(st) if st.unit_id == state.unit_id => st.bindings.clone(),
+                _ => Vec::new(),
+            };
+            let note = state.note.trim().to_string();
+            let act = match state.kind {
+                DraftPublishKind::Working {
+                    working_id,
+                    rendition_id,
+                    head_id,
+                    head_is_draft,
+                    added,
+                } => DetailAct::PublishWorking {
+                    working_id,
+                    rendition_id,
+                    head_id,
+                    head_is_draft,
+                    note,
+                    added,
+                    bump: bump.to_string(),
+                },
+                DraftPublishKind::Numbered { version_id, added } => DetailAct::PublishDraft {
+                    version_id,
+                    note,
+                    added,
+                    semver: state.base_semver,
+                    bump: bump.to_string(),
+                },
+            };
+            self.run_detail_act(&state.unit_id, &bindings, act);
+            return None;
+        }
+        if !open || close {
+            return None;
+        }
+        Some(Overlay::DraftPublish(state))
+    }
+
+}

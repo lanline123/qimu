@@ -3881,12 +3881,12 @@ impl LocalStore {
                 // Products are working data: the local face
                 // owns the products this library holds (owner =
                 // the machine owner, plus any admin-origin rows
-                // a future dispatch pull lands here). A product
-                // this library does NOT hold may live on the
-                // organization server (shared to the signed-in
-                // user, or dispatched) — those calls fall
-                // through to REST per the P4 discipline, exactly
-                // like single-unit reads.
+                // a dispatch pull landed here through the cache
+                // route below). A product this library does NOT
+                // hold may live on the organization server
+                // (shared to the signed-in user, or dispatched)
+                // — those calls fall through to REST per the P4
+                // discipline, exactly like single-unit reads.
                 ("GET", ["v1", "products"]) => {
                     let store = self.store.lock().unwrap();
                     let mut out = Vec::new();
@@ -3964,6 +3964,51 @@ impl LocalStore {
                     let store = self.store.lock().unwrap();
                     if store.get_product(id).is_err() {
                         return Err(UNHANDLED.to_string());
+                    }
+                    store.delete_product(id)?;
+                    Ok(json!({ "ok": true }))
+                }
+                // Cache a server-dispatched product: the App
+                // fetched the full server payload (product +
+                // materials) over REST and hands it here to land
+                // as this library's local copy, ids and the
+                // admin origin preserved, so the wall and detail
+                // serve it offline. Only admin-origin snapshots
+                // may land through this route.
+                ("POST", ["v1", "products", id, "cache"]) => {
+                    let store = self.store.lock().unwrap();
+                    let product: qimu_core::store::ProductRec =
+                        serde_json::from_value(body.get("product").cloned().unwrap_or(Value::Null))
+                            .map_err(|e| format!("缓存数据损坏：{e}"))?;
+                    if product.id != *id || product.origin != "admin" {
+                        return Err("只有服务器下发的产品可以缓存到本地".into());
+                    }
+                    let materials: Vec<qimu_core::store::ProductMaterialRec> =
+                        serde_json::from_value(body.get("materials").cloned().unwrap_or(json!([])))
+                            .map_err(|e| format!("缓存数据损坏：{e}"))?;
+                    let p = store.import_product_snapshot(&product, &materials)?;
+                    Ok(json!({
+                        "product": serde_json::to_value(&p).unwrap_or(Value::Null),
+                        "materials": serde_json::to_value(
+                            store.list_product_materials(id)?,
+                        )
+                        .unwrap_or(Value::Null),
+                        "local": true,
+                    }))
+                }
+                // Uncache: drop this library's local copy of a
+                // dispatched product; the product returns to
+                // reference-only (its server row is untouched).
+                // Personal products never leave through here —
+                // deleting those is the detail page's delete.
+                ("POST", ["v1", "products", id, "uncache"]) => {
+                    let store = self.store.lock().unwrap();
+                    let p = match store.get_product(id) {
+                        Ok(p) => p,
+                        Err(_) => return Err("本地没有这份缓存".into()),
+                    };
+                    if p.origin != "admin" {
+                        return Err("个人产品没有缓存副本".into());
                     }
                     store.delete_product(id)?;
                     Ok(json!({ "ok": true }))

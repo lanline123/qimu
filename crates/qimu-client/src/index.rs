@@ -1,0 +1,3507 @@
+//! 索引域（#7/#7c）：索引状态、总览/详情、条目编排、选页与插入排序。
+
+use super::*;
+
+
+pub(super) struct IndexState {
+    /// 概览按文件夹筛选（页级：概览帧与导航树共用）。
+    pub(super) overview_folder: Option<String>,
+    pub(super) overview_controls: IndexOverviewControls,
+    pub(super) stack: NavStack<IndexFrame>,
+}
+
+impl Default for IndexState {
+    fn default() -> Self {
+        Self {
+            overview_folder: None,
+            overview_controls: IndexOverviewControls::default(),
+            stack: NavStack::new(IndexFrame::Overview(OverviewState::default())),
+        }
+    }
+}
+
+/// One frame of the index page's drill stack (design §3).
+pub(super) enum IndexFrame {
+    Overview(OverviewState),
+    Detail(IndexDetailState),
+    Create(CreateState),
+}
+
+pub(super) enum IndexDetailAction {
+    Reload,
+    ChangeBranch(String),
+    FocusCommit {
+        branch: String,
+        id: String,
+    },
+    OpenGraphTarget {
+        index: String,
+        branch: String,
+        commit: Option<String>,
+    },
+    OpenUnit(String, usize),
+    Export(&'static str),
+    Commit(Vec<Value>, &'static str),
+    Insert(usize),
+    /// 重选页面 (prototype #idxRePickBtn, restored as a real
+    /// feature by user ruling 2026-11-27): re-pick the pages of
+    /// the one selected entry through the insert pick channel
+    /// with replace semantics.
+    RePick(usize),
+    SwitchVersion(usize, String, String, bool),
+}
+
+/// 概览帧状态：卡片墙的选择（与页面墙同一套共用选择模型，
+/// 用户 2026-11-30 裁定全站卡片墙统一）与每组展开的历史开关。
+#[derive(Default)]
+pub(super) struct OverviewState {
+    /// The range anchor / single selection, as before.
+    pub(super) selected: Option<String>,
+    /// Ctrl/⌘-click multi-selection, in click order. The
+    /// effective set is `multi` when non-empty, else the
+    /// anchor as a one-index set (see `targets`).
+    pub(super) multi: Vec<String>,
+    /// Full card rects and section header rows of the
+    /// current frame's grid render, rebuilt by every
+    /// index_overview render: the blank-click hit test
+    /// reads them — a press on any of these is content,
+    /// never background (the content wall's wall_blank_hit
+    /// shape).
+    pub(super) card_rects: Vec<egui::Rect>,
+    pub(super) graphs: Option<Result<IndexGraphs, String>>,
+    pub(super) hist_open: std::collections::HashSet<String>,
+}
+
+impl OverviewState {
+    /// The effective selection the deck bar acts on: the
+    /// multi set when non-empty, else the anchor as a
+    /// one-element set.
+    pub(super) fn targets(&self) -> Vec<String> {
+        if !self.multi.is_empty() {
+            self.multi.clone()
+        } else if let Some(id) = &self.selected {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// One card click under the shared selection model.
+    pub(super) fn select_click(&mut self, order: &[String], id: &str, mods: egui::Modifiers) {
+        apply_wall_select(&mut self.selected, &mut self.multi, order, id, mods);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexDetailView {
+    Wall,
+    Commits,
+    Versions,
+    Exports,
+    Lineage,
+}
+
+/// Which backbar field the in-place editor is open on
+/// (name / note double-click editing, user ruling
+/// 2026-11-27 — the folder flow's treatment, applied to the
+/// index header).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdxEditKind {
+    Name,
+    Note,
+}
+
+/// 索引详情帧状态：一个打开的索引的全部工作状态，随帧销毁。
+pub(super) struct IndexDetailState {
+    pub(super) index_id: String,
+    pub(super) detail: Value,
+    pub(super) branch: String,
+    pub(super) commits: Option<Value>,
+    pub(super) exports: Option<Value>,
+    pub(super) lineage: Option<Result<IndexGraph, String>>,
+    pub(super) more_action: Option<IndexMoreAction>,
+    pub(super) view: IndexDetailView,
+    pub(super) selected_commit: Option<String>,
+    /// Entry-wall remove confirmation (prototype .del-pop
+    /// inrow, drill re-audit N2): the entry position whose
+    /// inline 删除 confirmation is armed. The card's × only
+    /// arms it; the removal commits from the pop's 确认删除.
+    pub(super) confirm_remove_entry: Option<usize>,
+    /// Entry-wall selection (user ruling 2026-11-27): the SAME
+    /// model as the content wall — `entry_anchor` is the range
+    /// anchor every plain/Ctrl click moves, `entry_sel` is the
+    /// Ctrl-click multi set in click order, a plain click
+    /// clears the set, a Shift+click replaces it with the
+    /// anchor-to-target range, and a blank click clears both.
+    /// The deck bar's count / delete / cut / copy act on the
+    /// effective set (the multi set when non-empty, else the
+    /// anchor as a one-entry set), and 重选页面 enables on an
+    /// effective set of exactly one.
+    pub(super) entry_anchor: Option<usize>,
+    pub(super) entry_sel: Vec<usize>,
+    /// Long-press drag state for entry reorder (client-wide
+    /// card drag convention: 400 ms hold arms, insertion seam,
+    /// Esc cancels). `entry_press` is the un-armed candidate;
+    /// `entry_drag` the armed moving set (sorted positions);
+    /// `entry_drop` the insertion index in original indexing;
+    /// `entry_suppress_click` keeps the release that ends a
+    /// drag from also landing as a click selection.
+    pub(super) entry_press: Option<EntryPress>,
+    pub(super) entry_drag: Option<Vec<usize>>,
+    pub(super) entry_drop: usize,
+    pub(super) entry_suppress_click: bool,
+    /// Backbar in-place edit (name / note), mirroring the
+    /// folder flow's flow_edit: double-click opens, Enter /
+    /// focus loss commits, Esc cancels.
+    pub(super) idx_edit: Option<(IdxEditKind, String)>,
+    pub(super) idx_edit_focus: bool,
+    /// rendition_id -> versions, semver desc（打开时预取）。
+    pub(super) unit_versions: std::collections::HashMap<String, Vec<Value>>,
+    pub(super) tag_name: String,
+    pub(super) focus_tag: bool,
+    pub(super) merge_from: String,
+    pub(super) focus_merge: bool,
+    pub(super) merge_preview: Option<Value>,
+    pub(super) merge_resolutions: std::collections::HashMap<String, String>,
+    pub(super) include_notes: bool,
+    /// Set by in-frame close actions; the dispatcher pops.
+    pub(super) closed: bool,
+}
+
+impl IndexDetailState {
+    pub(super) fn new(index_id: &str, branch: String) -> Self {
+        Self {
+            index_id: index_id.to_string(),
+            detail: json!({}),
+            branch,
+            commits: None,
+            exports: None,
+            lineage: None,
+            more_action: None,
+            view: IndexDetailView::Wall,
+            selected_commit: None,
+            confirm_remove_entry: None,
+            entry_anchor: None,
+            entry_sel: Vec::new(),
+            entry_press: None,
+            entry_drag: None,
+            entry_drop: 0,
+            entry_suppress_click: false,
+            idx_edit: None,
+            idx_edit_focus: false,
+            unit_versions: Default::default(),
+            tag_name: String::new(),
+            focus_tag: false,
+            merge_from: String::new(),
+            focus_merge: false,
+            merge_preview: None,
+            merge_resolutions: Default::default(),
+            include_notes: true,
+            closed: false,
+        }
+    }
+
+    /// Number of entries the loaded detail currently resolves.
+    pub(super) fn entry_count(&self) -> usize {
+        self.detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0)
+    }
+
+    /// The effective entry selection the deck bar acts on, in
+    /// wall (ascending) order: the Ctrl-click multi set when
+    /// non-empty, else the anchor as a one-entry set — the
+    /// content wall's exact target rule. Stale positions (past
+    /// a reload that shrank the wall) are dropped.
+    pub(super) fn entry_targets(&self) -> Vec<usize> {
+        let n = self.entry_count();
+        let mut out: Vec<usize> = if !self.entry_sel.is_empty() {
+            self.entry_sel.clone()
+        } else if let Some(a) = self.entry_anchor {
+            vec![a]
+        } else {
+            Vec::new()
+        };
+        out.retain(|p| *p < n);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether the card at `pos` renders in the selected state:
+    /// the anchor card and every multi-set card show it (the
+    /// content wall's ring rule).
+    pub(super) fn entry_is_selected(&self, pos: usize) -> bool {
+        self.entry_anchor == Some(pos) || self.entry_sel.contains(&pos)
+    }
+}
+
+/// 新建索引帧状态（整页单帧呈现）。表单随帧销毁（旧实现跨次
+/// 保留 new_name/new_group 的泄漏在此收敛，见 REPORT §3.5）。
+#[derive(Clone)]
+pub(super) struct CreateState {
+    pub(super) new_name: String,
+    pub(super) new_group: String,
+    /// Home folder captured when the create flow was entered:
+    /// Some(id) when a real folder was selected in the index
+    /// sidebar (an explicit choice, which wins); None = the
+    /// default home, 未分类 (the create call sends folder_id
+    /// None and the index lands folder-less).
+    pub(super) folder: Option<String>,
+    /// Index visibility scope API value (`company` | `parent_org` |
+    /// `dept_sub` | `dept` | `private`), aligned with prototype/spec §5.6.
+    pub(super) scope: String,
+    /// Filter text for narrowing the content block pick list.
+    pub(super) unit_filter: String,
+    /// unit_id, rendition_id, checked
+    pub(super) pick: Vec<(String, String, bool)>,
+    /// Set by 取消/创建成功；the dispatcher pops.
+    pub(super) closed: bool,
+    /// 创建成功后要打开的新索引 id（分发器在弹帧后执行）。
+    pub(super) open_after: Option<String>,
+}
+
+impl Default for CreateState {
+    fn default() -> Self {
+        Self {
+            new_name: String::new(),
+            new_group: String::new(),
+            folder: None,
+            scope: "company".into(),
+            unit_filter: String::new(),
+            pick: Vec::new(),
+            closed: false,
+            open_after: None,
+        }
+    }
+}
+
+/// Temporary index-initiated modes hosted on the content page (§3.10):
+/// picking an entry's pages, or inserting a new entry, both start from
+/// the index detail and return there — confirm writes one index commit,
+/// cancel writes nothing.
+#[derive(Clone)]
+pub(super) enum PickState {
+    Pages {
+        index_name: String,
+        entry_pos: usize,
+        unit_id: String,
+        unit_name: String,
+        version_id: String,
+        sel: Vec<bool>,
+    },
+    Insert {
+        index_name: String,
+        at: usize,
+        selected: Vec<InsertPick>,
+        /// 重选页面 replace mode (user ruling 2026-11-27):
+        /// Some(pos) = the confirm REPLACES the entry at pos
+        /// instead of inserting beside it; None = plain insert.
+        replace: Option<usize>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InsertPick {
+    pub(super) unit_id: String,
+    pub(super) rendition_id: String,
+    pub(super) version_id: String,
+}
+
+#[derive(Clone)]
+pub(super) struct InsertOrderCard {
+    pub(super) id: u64,
+    pub(super) pick: InsertPick,
+}
+
+#[derive(Clone)]
+pub(super) struct InsertOrderPress {
+    pub(super) id: u64,
+    pub(super) pos: usize,
+    pub(super) title: String,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
+}
+
+#[derive(Clone)]
+pub(super) struct InsertOrderState {
+    pub(super) cards: Vec<InsertOrderCard>,
+    pub(super) press: Option<InsertOrderPress>,
+    pub(super) drag: Option<u64>,
+    pub(super) drop: usize,
+}
+
+impl InsertOrderState {
+    pub(super) fn new(picks: Vec<InsertPick>) -> Self {
+        let cards: Vec<InsertOrderCard> = picks
+            .into_iter()
+            .enumerate()
+            .map(|(id, pick)| InsertOrderCard {
+                id: id as u64,
+                pick,
+            })
+            .collect();
+        Self {
+            cards,
+            press: None,
+            drag: None,
+            drop: 0,
+        }
+    }
+
+    pub(super) fn move_card(&mut self, dragged: u64, before: usize) {
+        let Some(from) = self.cards.iter().position(|card| card.id == dragged) else {
+            return;
+        };
+        let card = self.cards.remove(from);
+        let to = if from < before { before - 1 } else { before };
+        self.cards.insert(to.min(self.cards.len()), card);
+    }
+
+    pub(super) fn picks(&self) -> Vec<InsertPick> {
+        self.cards.iter().map(|card| card.pick.clone()).collect()
+    }
+}
+
+pub(super) fn toggle_insert_pick(selected: &mut Vec<InsertPick>, pick: InsertPick) {
+    if selected.iter().any(|item| item.unit_id == pick.unit_id) {
+        selected.retain(|item| item.unit_id != pick.unit_id);
+    } else {
+        selected.push(pick);
+    }
+}
+impl App {
+    pub(super) fn open_index_detail(&mut self, index_id: &str) {
+        // The branch carries over from the previously open index,
+        // as it did when branch was a page-level field.
+        let branch = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.branch.clone(),
+            _ => String::new(),
+        };
+        self.open_index_detail_as(index_id, branch);
+    }
+
+    /// Open from the overview wall goes through here with branch
+    /// "main": the old overview double-click reset the branch
+    /// selector before opening.
+    pub(super) fn open_index_detail_as(&mut self, index_id: &str, branch: String) {
+        // Load first; only drill in on success (the old behavior on
+        // a failed load was to stay on the overview).
+        let mut st = IndexDetailState::new(index_id, branch);
+        let b = if st.branch.is_empty() {
+            "main".to_string()
+        } else {
+            st.branch.clone()
+        };
+        match self.call_work(
+            "GET",
+            &format!("/v1/indexes/{index_id}?branch={}", query_component(&b)),
+            None,
+        ) {
+            Ok(v) => st.detail = v,
+            Err(e) => {
+                self.msg = format!("打开索引失败：{e}");
+                return;
+            }
+        }
+        let idx = st.detail.get("index").cloned().unwrap_or(json!({}));
+        self.remember_index_tags(index_id, &st.detail);
+        self.index.stack.pop_to(0);
+        self.index.stack.push(IndexFrame::Detail(st));
+        self.load_index_related(index_id);
+        self.note_recent("index", index_id, &s(&idx, "name"), "");
+    }
+
+    pub(super) fn remember_index_tags(&mut self, id: &str, detail: &Value) {
+        let tags = detail["tags"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        self.index_search_tags
+            .insert(id.into(), tags.iter().map(|tag| s(tag, "name")).collect());
+        let latest = tags
+            .iter()
+            .filter(|tag| tag["branch"] == "main")
+            .filter_map(|tag| tag["name"].as_str())
+            .max_by_key(|name| semver_key(name));
+        if let Some(name) = latest {
+            self.index_tags.insert(id.into(), name.into());
+        } else {
+            self.index_tags.remove(id);
+        }
+    }
+
+    pub(super) fn load_index_detail(&mut self) {
+        let (id, branch) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (
+                d.index_id.clone(),
+                if d.branch.is_empty() {
+                    "main".to_string()
+                } else {
+                    d.branch.clone()
+                },
+            ),
+            _ => return,
+        };
+        match self.call_work(
+            "GET",
+            &format!("/v1/indexes/{id}?branch={}", query_component(&branch)),
+            None,
+        ) {
+            Ok(v) => {
+                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
+                    overview.graphs = None;
+                }
+                self.remember_index_tags(&id, &v);
+                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                    d.detail = v;
+                }
+            }
+            Err(e) => self.msg = format!("打开索引失败：{e}"),
+        }
+        self.load_index_related(&id);
+    }
+
+    pub(super) fn change_index_branch(&mut self, branch: String) {
+        let IndexFrame::Detail(st) = self.index.stack.top() else {
+            return;
+        };
+        let id = st.index_id.clone();
+        match self.call_work(
+            "GET",
+            &format!("/v1/indexes/{id}?branch={}", query_component(&branch)),
+            None,
+        ) {
+            Ok(detail) => {
+                if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                    st.branch = branch;
+                    st.detail = detail;
+                    st.selected_commit = None;
+                    st.merge_preview = None;
+                    st.merge_resolutions.clear();
+                }
+                self.load_index_related(&id);
+            }
+            Err(e) => self.msg = format!("切换分支失败：{e}"),
+        }
+    }
+
+    /// Attachments, per-rendition version prefetch, commits and
+    /// exports for the open index (split out of load_index_detail
+    /// so open_index_detail can load the detail before drilling in).
+    pub(super) fn load_index_related(&mut self, id: &str) {
+        let branch = match self.index.stack.top() {
+            IndexFrame::Detail(d) if d.branch.is_empty() => "main".to_string(),
+            IndexFrame::Detail(d) => d.branch.clone(),
+            _ => "main".to_string(),
+        };
+        self.load_attachments(id);
+        // prefetch version history per rendition for the quick-switch strips
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.detail.clone(),
+            _ => Value::Null,
+        };
+        let mut seen_units: Vec<String> = Vec::new();
+        if let Some(arr) = detail.get("resolved_entries").and_then(|r| r.as_array()) {
+            for re in arr {
+                if let Some(e) = re.get("entry") {
+                    let uid = s(e, "unit_id");
+                    if !uid.is_empty() && !seen_units.contains(&uid) {
+                        seen_units.push(uid);
+                    }
+                }
+            }
+        }
+        let mut unit_versions: std::collections::HashMap<String, Vec<Value>> = Default::default();
+        for uid in seen_units {
+            if let Ok(u) = self.call_work("GET", &format!("/v1/units/{uid}"), None) {
+                if let Some(rends) = u.get("renditions").and_then(|r| r.as_array()) {
+                    for r in rends {
+                        let rid = r.get("rendition").map(|x| s(x, "id")).unwrap_or_default();
+                        let mut vs: Vec<Value> = r
+                            .get("versions")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|v| {
+                                let st = s(v, "status");
+                                st.is_empty() || st == "normal"
+                            })
+                            .collect();
+                        vs.sort_by(|a, b| {
+                            semver_key(&s(b, "semver")).cmp(&semver_key(&s(a, "semver")))
+                        });
+                        unit_versions.insert(rid, vs);
+                    }
+                }
+            }
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.unit_versions = unit_versions;
+        }
+        let commits = self
+            .call_work(
+                "GET",
+                &format!(
+                    "/v1/indexes/{id}/commits?branch={}",
+                    query_component(&branch)
+                ),
+                None,
+            )
+            .ok();
+        let exports = self
+            .call_work("GET", &format!("/v1/exports?index_id={id}"), None)
+            .ok();
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.commits = commits;
+            d.exports = exports;
+            d.lineage = None;
+        }
+    }
+
+    pub(super) fn commit_entries(&mut self, entries: Vec<Value>, message: &str) {
+        let (id, branch) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (
+                d.index_id.clone(),
+                if d.branch.is_empty() {
+                    "main".to_string()
+                } else {
+                    d.branch.clone()
+                },
+            ),
+            _ => return,
+        };
+        let r = self.call_work(
+            "POST",
+            &format!("/v1/indexes/{id}/commits"),
+            Some(json!({ "branch": branch, "message": message, "entries": entries })),
+        );
+        match r {
+            Ok(_) => {
+                self.msg = "已提交".into();
+                self.load_index_detail();
+            }
+            Err(e) => self.msg = format!("提交失败：{e}"),
+        }
+    }
+
+    pub(super) fn current_entries(&self) -> Vec<Value> {
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => &d.detail,
+            _ => return Vec::new(),
+        };
+        detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|re| re.get("entry").cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn current_index_name(&self) -> String {
+        let id = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.index_id.clone(),
+            _ => String::new(),
+        };
+        self.indexes
+            .iter()
+            .find(|x| s(x, "id") == id)
+            .map(|x| s(x, "name"))
+            .unwrap_or_default()
+    }
+
+    /// 选页 on an index entry: jump to the content page in pick mode,
+    /// with the entry's block opened (§3.10 scenario 44). The
+    /// entry's version policy travels into the opened detail
+    /// (audit R1): the #101 header's policy segment describes
+    /// THIS entry's hold on the block, so entering through a
+    /// different entry of the same block re-reads that entry's
+    /// policy — the states never bleed into each other.
+    pub(super) fn start_pick_pages(&mut self, pos: usize, re: &Value, sel: Vec<bool>) {
+        let entry = re.get("entry").cloned().unwrap_or(json!({}));
+        let resolved = re.get("resolved").cloned().unwrap_or(Value::Null);
+        let policy = entry_policy_view(&entry, &resolved);
+        let unit_id = s(&entry, "unit_id");
+        self.pick = Some(PickState::Pages {
+            index_name: self.current_index_name(),
+            entry_pos: pos,
+            unit_id: unit_id.clone(),
+            unit_name: re
+                .get("unit_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            version_id: s(&resolved, "id"),
+            sel,
+        });
+        if let Some(item) = self
+            .units
+            .iter()
+            .find(|u| s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == unit_id)
+        {
+            let unit = item.get("unit").cloned().unwrap_or(json!({}));
+            let fid = s(&unit, "folder_id");
+            self.content.folder_filter = if fid.is_empty() { None } else { Some(fid) };
+        }
+        self.page = Page::Content;
+        self.open_unit_detail(&unit_id);
+        // Stamp the entry policy onto the freshly opened frame
+        // (open_unit_detail may have refused — a lazy wrapper or
+        // a mid-import page — in which case there is no frame to
+        // stamp and nothing to show).
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id == unit_id {
+                st.entry_policy = Some(policy);
+            }
+        }
+    }
+
+    /// The context bar shown on the content page while a pick mode
+    /// (pages / insert) is active.
+    pub(super) fn pick_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(pick) = self.pick.clone() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut insert = false;
+        let mut order = false;
+        let mut cancel = false;
+        egui::Frame::NONE
+            .fill(palette_color(CHIP_BLUE_BG))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    match &pick {
+                        PickState::Pages { index_name, unit_name, .. } => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "为索引「{index_name}」选页 · {unit_name}"
+                                ))
+                                .strong()
+                                .size(13.0),
+                            );
+                        }
+                        PickState::Insert {
+                            index_name,
+                            at,
+                            selected,
+                            replace,
+                        } => {
+                            ui.label(
+                                egui::RichText::new(match replace {
+                                    Some(pos) => format!(
+                                        "为索引「{index_name}」重选页面 · 已选 {} 项 · 将替换第 {} 条",
+                                        selected.len(),
+                                        pos + 1
+                                    ),
+                                    None => format!(
+                                        "为索引「{index_name}」插入条目 · 已选 {} 项 · 插入到第 {at} 条之后",
+                                        selected.len()
+                                    ),
+                                })
+                                .strong()
+                                .size(13.0),
+                            );
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        match &pick {
+                            PickState::Pages { sel, .. } => {
+                                if ui
+                                    .add_enabled(
+                                        sel.iter().any(|b| *b),
+                                        egui::Button::new(
+                                            egui::RichText::new("确认选页")
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm = true;
+                                }
+                            }
+                            PickState::Insert {
+                                selected, replace, ..
+                            } => {
+                                let enabled = !selected.is_empty();
+                                if ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(
+                                            egui::RichText::new(if replace.is_some() {
+                                                "确认替换"
+                                            } else {
+                                                "插入"
+                                            })
+                                            .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    insert = true;
+                                }
+                                if ui.add_enabled(enabled, egui::Button::new("调整顺序")).clicked() {
+                                    order = true;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
+        if cancel {
+            self.cancel_pick();
+        } else if insert {
+            self.confirm_insert_pick();
+        } else if order {
+            self.open_insert_order();
+        } else if confirm {
+            self.confirm_pick_pages();
+        }
+    }
+
+    /// Page entity ids of a version, in reference order, from the
+    /// data the client already holds: the open unit detail's
+    /// version lists first, then the index detail's. Empty when
+    /// the version is not loaded anywhere.
+    pub(super) fn version_page_ids(&self, version_id: &str) -> Vec<String> {
+        fn ids_of(versions: &[Value], version_id: &str) -> Option<Vec<String>> {
+            let v = versions.iter().find(|v| s(v, "id") == version_id)?;
+            let pages = v.get("pages")?.as_array()?;
+            Some(
+                pages
+                    .iter()
+                    .map(|p| p.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string())
+                    .collect(),
+            )
+        }
+        if let ContentFrame::Unit(st) = self.content.stack.top() {
+            if let Some(rends) = st.detail.get("renditions").and_then(|r| r.as_array()) {
+                for r in rends {
+                    if let Some(vs) = r.get("versions").and_then(|v| v.as_array()) {
+                        if let Some(ids) = ids_of(vs, version_id) {
+                            return ids;
+                        }
+                    }
+                }
+            }
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top() {
+            for vs in d.unit_versions.values() {
+                if let Some(ids) = ids_of(vs, version_id) {
+                    return ids;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub(super) fn cancel_pick(&mut self) {
+        self.pick = None;
+        self.close_unit_detail();
+        self.page = Page::Index;
+    }
+
+    pub(super) fn confirm_pick_pages(&mut self) {
+        let Some(PickState::Pages {
+            entry_pos,
+            sel,
+            version_id,
+            ..
+        }) = self.pick.clone()
+        else {
+            return;
+        };
+        let chosen: Vec<usize> = sel
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b)
+            .map(|(n, _)| n)
+            .collect();
+        if chosen.is_empty() {
+            self.msg = "至少选一页".into();
+            return;
+        }
+        let mut es = self.current_entries();
+        if entry_pos >= es.len() {
+            self.msg = "条目已变化，请重新选页".into();
+            self.pick = None;
+            return;
+        }
+        if chosen.len() == sel.len() {
+            es[entry_pos]["excerpt_slots"] = Value::Null;
+        } else {
+            // Excerpts address pages by entity id (the version's
+            // reference sequence), so a later insert/delete in the
+            // block can no longer shift what the excerpt means.
+            let page_ids = self.version_page_ids(&version_id);
+            if page_ids.len() == sel.len() && page_ids.iter().all(|id| !id.is_empty()) {
+                es[entry_pos]["excerpt_slots"] = json!(chosen
+                    .iter()
+                    .map(|n| page_ids[*n].clone())
+                    .collect::<Vec<_>>());
+            } else {
+                es[entry_pos]["excerpt_slots"] =
+                    json!(chosen.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+            }
+        }
+        self.pick = None;
+        self.close_unit_detail();
+        self.page = Page::Index;
+        self.commit_entries(es, "摘录选页");
+    }
+
+    pub(super) fn insert_pick_for_item(&self, item: &Value) -> Option<InsertPick> {
+        let unit = item.get("unit").cloned().unwrap_or(json!({}));
+        let unit_id = s(&unit, "id");
+        if unit_id.is_empty() || self.lazy_unit_page.contains_key(&unit_id) {
+            return None;
+        }
+        let rendition = item
+            .get("renditions")
+            .and_then(|r| r.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|r| r.get("latest").map(|l| l.is_object()).unwrap_or(false))
+            })?;
+        let rendition_id = s(&rendition.get("rendition").cloned().unwrap_or(json!({})), "id");
+        let version_id = s(&rendition.get("latest").cloned().unwrap_or(json!({})), "id");
+        (!unit_id.is_empty() && !rendition_id.is_empty() && !version_id.is_empty())
+            .then_some(InsertPick {
+                unit_id,
+                rendition_id,
+                version_id,
+            })
+    }
+
+    pub(super) fn insert_pick_selected(&self, unit_id: &str) -> bool {
+        matches!(
+            &self.pick,
+            Some(PickState::Insert { selected, .. })
+                if selected.iter().any(|pick| pick.unit_id == unit_id)
+        )
+    }
+
+    pub(super) fn toggle_insert_pick_item(&mut self, item: &Value) {
+        if !matches!(self.pick, Some(PickState::Insert { .. })) {
+            return;
+        }
+        let Some(pick) = self.insert_pick_for_item(item) else {
+            self.msg = "该内容块暂无可用版本".into();
+            return;
+        };
+        if let Some(PickState::Insert { selected, .. }) = &mut self.pick {
+            toggle_insert_pick(selected, pick);
+        }
+    }
+
+    pub(super) fn open_insert_order(&mut self) {
+        let Some(PickState::Insert { selected, .. }) = &self.pick else {
+            return;
+        };
+        if selected.is_empty() {
+            self.msg = "请先选择要插入的内容块".into();
+            return;
+        }
+        self.overlays
+            .push(Overlay::InsertOrder(InsertOrderState::new(selected.clone())));
+    }
+
+    pub(super) fn confirm_insert_pick(&mut self) {
+        let Some(PickState::Insert {
+            at,
+            selected,
+            replace,
+            index_name: _,
+        }) = self.pick.clone()
+        else {
+            return;
+        };
+        if selected.is_empty() {
+            self.msg = "请先选择要插入的内容块".into();
+            return;
+        }
+        let mut es = self.current_entries();
+        // 重选页面 (replace mode): the picked entries take the
+        // place of the entry at `replace` — removed first, then
+        // inserted at the same position in pick order. The
+        // cancel path never reaches here, so a cancelled re-pick
+        // leaves the entry untouched.
+        let (mut at, message) = match replace {
+            Some(pos) => {
+                if pos >= es.len() {
+                    self.pick = None;
+                    self.page = Page::Index;
+                    self.msg = "原条目已不存在，无法重选页面".into();
+                    return;
+                }
+                es.remove(pos);
+                (pos, "重选页面")
+            }
+            None => (at.min(es.len()), "插入条目"),
+        };
+        for pick in selected {
+            es.insert(
+                at,
+                json!({
+                    "unit_id": pick.unit_id,
+                    "rendition_id": pick.rendition_id,
+                    "policy": "follow_latest",
+                    "locked_semver": Value::Null,
+                    "excerpt_slots": Value::Null,
+                }),
+            );
+            at += 1;
+        }
+        self.pick = None;
+        self.page = Page::Index;
+        self.commit_entries(es, message);
+    }
+
+    /// The open index detail's effective entry selection, for
+    /// the deck bar (count / delete / cut / copy light on it).
+    pub(super) fn idx_entry_targets(&self) -> Vec<usize> {
+        match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.entry_targets(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Deck-bar / Delete-key removal of the index detail's
+    /// selected entries: the entries leave the index through a
+    /// commit; the content blocks themselves are untouched —
+    /// entry removal is not a trash operation (the prototype's
+    /// delete-entry semantics, and the five-kind ruling's
+    /// index-entry face).
+    pub(super) fn idx_remove_selected_entries(&mut self) {
+        let positions = self.idx_entry_targets();
+        if positions.is_empty() {
+            return;
+        }
+        let mut es = self.current_entries();
+        let mut sorted = positions;
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        for p in sorted {
+            if p < es.len() {
+                es.remove(p);
+            }
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.entry_anchor = None;
+            d.entry_sel.clear();
+            d.confirm_remove_entry = None;
+        }
+        self.commit_entries(es, "删除条目");
+    }
+
+    /// Copy / cut index entries through the PPT clipboard
+    /// channel (user ruling 2026-11-27 — the existing channel,
+    /// not a new one): the fragment is assembled from each
+    /// selected entry's RESOLVED version, restricted to its
+    /// excerpt pages when the entry carries excerpt_slots,
+    /// through the same split + assemble machinery
+    /// clip_bytes_from_units uses. A cut additionally removes
+    /// the entries from the source index once the clipboard
+    /// holds their pages; the content blocks stay in the
+    /// library. Returns full success, like clip_copy_units.
+    pub(super) fn clip_copy_entries(&mut self, positions: &[usize], cut: bool) -> bool {
+        let what = if cut { "剪切条目" } else { "复制条目" };
+        if !self.need_identity_local(what) {
+            return false;
+        }
+        if positions.is_empty() {
+            self.say("先选中条目");
+            return false;
+        }
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.detail.clone(),
+            _ => return false,
+        };
+        let resolved = detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
+        for &pos in positions {
+            let Some(row) = resolved.get(pos) else {
+                self.say("选中的条目已不存在");
+                return false;
+            };
+            let entry = row.get("entry").cloned().unwrap_or(json!({}));
+            let ver = row.get("resolved").cloned().unwrap_or(Value::Null);
+            let name = row
+                .get("unit_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if !ver.is_object() {
+                self.say(format!("条目「{name}」没有可用版本，无法{what}"));
+                return false;
+            }
+            let vid = s(&ver, "id");
+            let frag = match self.version_fragment_bytes(&vid) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.say(format!("{what}失败：{e}"));
+                    return false;
+                }
+            };
+            let effective = match entry.get("excerpt_slots").and_then(|x| x.as_array()) {
+                Some(slots) if !slots.is_empty() => {
+                    let pages = excerpt_positions_json(&ver, slots);
+                    match self.clip_pick_pages(&frag, &pages) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.say(format!("{what}失败：{e}"));
+                            return false;
+                        }
+                    }
+                }
+                _ => frag,
+            };
+            let pkg = match qimu_core::pptx::Package::load(&effective) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.say(format!("{what}失败：{e}"));
+                    return false;
+                }
+            };
+            match qimu_core::pptx::split(&pkg) {
+                Ok(parts) => singles.extend(parts),
+                Err(e) => {
+                    self.say(format!("{what}失败：{e}"));
+                    return false;
+                }
+            }
+        }
+        if singles.is_empty() {
+            self.say("没有可复制的页面");
+            return false;
+        }
+        let bytes = match qimu_core::assemble::assemble(&singles)
+            .and_then(|p| p.to_bytes().map_err(|e| e.to_string()))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                self.say(format!("{what}失败：{e}"));
+                return false;
+            }
+        };
+        let label = if positions.len() == 1 {
+            resolved
+                .get(positions[0])
+                .and_then(|r| r.get("unit_name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            format!("{} 个条目", positions.len())
+        };
+        if !self.clip_store(&bytes, &label, true) {
+            return false;
+        }
+        if !cut {
+            return true;
+        }
+        let mut es = self.current_entries();
+        let mut sorted = positions.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        for p in sorted {
+            if p < es.len() {
+                es.remove(p);
+            }
+        }
+        self.commit_entries(es, "剪切条目");
+        true
+    }
+
+    /// Paste into the open index detail: publish the clipboard
+    /// fragment as content block(s) (clip_paste's own split /
+    /// group shapes and page naming), then append entries for
+    /// the new blocks to the current index through
+    /// commit_entries — the landing confirm_insert_pick uses.
+    /// Like the insert confirm, this records no undo entry:
+    /// entry commits carry their own history in the index's
+    /// commit graph.
+    pub(super) fn clip_paste_into_index(&mut self, split_into_blocks: bool) {
+        let Some(bytes) = self.clip_source_bytes() else {
+            return;
+        };
+        let source = self
+            .ppt_clip
+            .as_ref()
+            .map(|m| s(m, "source"))
+            .unwrap_or_default();
+        let mut created: Vec<String> = Vec::new();
+        if split_into_blocks {
+            let pkg = match qimu_core::pptx::Package::load(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.msg = format!("粘贴失败：{e}");
+                    return;
+                }
+            };
+            let singles = match qimu_core::pptx::split(&pkg) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.msg = format!("粘贴失败：{e}");
+                    return;
+                }
+            };
+            let total = singles.len();
+            let mut failed = 0usize;
+            for (idx, one) in singles.iter().enumerate() {
+                let name = clip_page_name(one, idx);
+                let Ok(b) = one.to_bytes() else {
+                    failed += 1;
+                    continue;
+                };
+                match self.publish_bytes_as_unit(&b, &name, "剪贴板逐页成块") {
+                    Some(nid) => created.push(nid),
+                    None => failed += 1,
+                }
+            }
+            if created.is_empty() {
+                self.say(format!("粘贴失败：{total} 页均未能成块"));
+                return;
+            }
+            if failed > 0 {
+                self.say(format!(
+                    "粘贴未全部完成：{failed} 页成块失败，其余页继续入索引"
+                ));
+            }
+        } else {
+            let name = if source.is_empty() {
+                "剪贴板内容块".to_string()
+            } else {
+                source.clone()
+            };
+            match self.publish_bytes_as_unit(&bytes, &name, "剪贴板整组成块") {
+                Some(nid) => created.push(nid),
+                None => return,
+            }
+        }
+        // Resolve the new blocks' list items into entries (the
+        // same derivation the insert pick uses).
+        let list = match self.call_work("GET", "/v1/units", None) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("粘贴失败：{e}");
+                return;
+            }
+        };
+        let items = list
+            .get("units")
+            .and_then(|u| u.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut es = self.current_entries();
+        let mut inserted = 0usize;
+        for uid in &created {
+            let Some(item) = items.iter().find(|it| {
+                it.get("unit")
+                    .map(|u| s(u, "id") == *uid)
+                    .unwrap_or(false)
+            }) else {
+                continue;
+            };
+            if let Some(pick) = self.insert_pick_for_item(item) {
+                es.push(json!({
+                    "unit_id": pick.unit_id,
+                    "rendition_id": pick.rendition_id,
+                    "policy": "follow_latest",
+                    "locked_semver": Value::Null,
+                    "excerpt_slots": Value::Null,
+                }));
+                inserted += 1;
+            }
+        }
+        if inserted == 0 {
+            self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+            return;
+        }
+        self.commit_entries(es, "粘贴条目");
+    }
+
+    pub(super) fn ix_nav_body(&mut self, ui: &mut egui::Ui) {
+        // 目录 header row, same pattern as the other folder-tree
+        // sidebars (user ruling 2026-11-24).
+        self.sr_folder_header(ui, "index");
+        let (in_detail, mut selected) = match self.index.stack.top() {
+            IndexFrame::Detail(detail) => {
+                let folder = self.index_folder_of(&detail.index_id);
+                // A folder-less index's home is 未分类: keep the
+                // Some("") sentinel so the tree highlights the
+                // 未分类 node rather than 全部.
+                (true, Some(folder))
+            }
+            _ => (false, self.index.overview_folder.clone()),
+        };
+        let previous = selected.clone();
+        self.folder_tree(ui, &mut selected, true, "index");
+        if in_detail && selected != previous {
+            self.index.stack.pop_to(0);
+        }
+        if !in_detail || selected != previous {
+            self.index.overview_folder = selected;
+        }
+    }
+
+}
+
+
+impl App {
+    /// Switch one index entry to a specific version: picking the latest
+    /// restores follow-latest; a historical pick locks the entry.
+    pub(super) fn switch_entry_version(
+        &mut self,
+        pos: usize,
+        version_id: &str,
+        semver: &str,
+        is_latest: bool,
+    ) {
+        let mut es = self.current_entries();
+        if pos >= es.len() {
+            return;
+        }
+        if is_latest {
+            es[pos]["policy"] = json!("follow_latest");
+            es[pos]["locked_semver"] = Value::Null;
+        } else {
+            es[pos]["policy"] = json!({ "locked": { "version_id": version_id } });
+            es[pos]["locked_semver"] = json!(semver);
+        }
+        self.commit_entries(es, "切换版本");
+    }
+
+    /// Export the open index to a user-chosen file. kind: personal|company
+    /// (§3.14 — the server resolves or blocks on personal placeholders).
+    pub(super) fn export_index_file(&mut self, index: &Value, kind: &str) {
+        let (id, branch, include_notes) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (d.index_id.clone(), d.branch.clone(), d.include_notes),
+            _ => return,
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.pptx", s(index, "name")))
+            .save_file()
+        else {
+            return;
+        };
+        let r = self.call_work(
+            "POST",
+            &format!("/v1/indexes/{id}/export"),
+            Some(json!({
+                "branch": branch,
+                "kind": kind,
+                "include_notes": include_notes,
+            })),
+        );
+        match r {
+            Ok(v) => {
+                if let Some(data) = v.get("data_base64").and_then(|x| x.as_str()) {
+                    if let Ok(bytes) = b64d(data) {
+                        // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
+                        self.msg = match std::fs::write(&path, bytes) {
+                            Ok(()) => format!(
+                                "已导出 {} 页（{}）",
+                                v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
+                                if kind == "company" {
+                                    "公用版"
+                                } else {
+                                    "个人版"
+                                }
+                            ),
+                            Err(e) => format!("导出失败：{e}"),
+                        };
+                        self.load_index_detail();
+                    }
+                }
+            }
+            Err(e) => self.msg = format!("导出失败：{e}"),
+        }
+    }
+
+    pub(super) fn insert_order_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: egui::Rect,
+        mut state: InsertOrderState,
+    ) -> Option<Overlay> {
+        let mut open = true;
+        let mut confirmed = false;
+        let mut close = false;
+        let width = (screen.width() - 64.0).clamp(560.0, 1120.0);
+        egui::Window::new("调整顺序")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(width - 112.0);
+                        ui.label(
+                            egui::RichText::new("调整顺序")
+                                .strong()
+                                .size(19.0)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} 项", state.cards.len()))
+                                .small()
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                        if dlg_close_x(ui) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+
+                let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new();
+                egui::ScrollArea::vertical()
+                    .id_salt("insert-order-cards")
+                    .max_height((screen.height() - 190.0).max(220.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if state.cards.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    egui::RichText::new("还没有卡片，可返回选择内容块。")
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            });
+                            return;
+                        }
+
+                        let gap = 14.0;
+                        let min_card_w = 210.0;
+                        let cols = ((ui.available_width() + gap) / (min_card_w + gap))
+                            .floor()
+                            .clamp(1.0, 5.0) as usize;
+                        let card_w = ((ui.available_width() - gap * (cols - 1) as f32)
+                            / cols as f32)
+                            .max(120.0);
+                        let mut pos = 0;
+                        for row in state.cards.chunks(cols) {
+                            ui.horizontal_top(|ui| {
+                                for (col, card) in row.iter().enumerate() {
+                                    let card_pos = pos;
+                                    pos += 1;
+                                    let item = self.units.iter().find(|item| {
+                                        s(
+                                            &item.get("unit").cloned().unwrap_or(json!({})),
+                                            "id",
+                                        ) == card.pick.unit_id
+                                    });
+                                    let unit = item
+                                        .map(|item| item.get("unit").cloned().unwrap_or(json!({})))
+                                        .unwrap_or(json!({}));
+                                    let title = s(&unit, "name");
+                                    let title = if title.is_empty() {
+                                        card.pick.unit_id.clone()
+                                    } else {
+                                        title
+                                    };
+                                    let maintainer = s(&unit, "maintainer");
+                                    let latest = item
+                                        .and_then(|item| item.get("renditions"))
+                                        .and_then(|r| r.as_array())
+                                        .and_then(|arr| {
+                                            arr.iter().find(|r| {
+                                                s(
+                                                    &r.get("rendition")
+                                                        .cloned()
+                                                        .unwrap_or(json!({})),
+                                                    "id",
+                                                ) == card.pick.rendition_id
+                                            })
+                                        })
+                                        .and_then(|r| r.get("latest"))
+                                        .cloned()
+                                        .unwrap_or(json!({}));
+                                    let variant = self.card_mine(&maintainer);
+                                    let outer = self.std_card(
+                                        ui,
+                                        StdCard {
+                                            width: card_w,
+                                            min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
+                                            title: &title,
+                                            cover: &card.pick.version_id,
+                                            selected: true,
+                                            scope: None,
+                                            variant,
+                                        },
+                                        |_, ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                if latest.is_object() {
+                                                    chip(
+                                                        ui,
+                                                        &format!("v{}", s(&latest, "semver")),
+                                                        palette_color(ACCENT_DEEP),
+                                                        CHIP_BLUE_BG,
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} 页",
+                                                            i(&latest, "page_count")
+                                                        ))
+                                                        .small()
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        egui::RichText::new("暂无版本")
+                                                            .small()
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                    );
+                                                }
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        chip(
+                                                            ui,
+                                                            &format!("第 {} 项", card_pos + 1),
+                                                            palette_color(CHIP_GREEN_FG),
+                                                            CHIP_GREEN_BG,
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        },
+                                    );
+                                    let rect = outer.response.rect;
+                                    card_rects.push((card_pos, rect));
+                                    if state.drag == Some(card.id) {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            6.0,
+                                            palette_color(APP_BG).gamma_multiply(0.55),
+                                        );
+                                    }
+                                    if col + 1 < row.len() {
+                                        ui.add_space(gap);
+                                    }
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+
+                        let now = ui.input(|i| i.time);
+                        let primary_down = ui.input(|i| i.pointer.primary_down());
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            state.drag = None;
+                            state.press = None;
+                        }
+                        if let Some(dragged) = state.drag {
+                            if primary_down {
+                                if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
+                                    state.drop = card_rects
+                                        .iter()
+                                        .map(|(pos, rect)| {
+                                            (
+                                                rect.center().distance_sq(pointer),
+                                                *pos + usize::from(pointer.x > rect.center().x),
+                                            )
+                                        })
+                                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                                        .map(|(_, target)| target)
+                                        .unwrap_or(state.cards.len());
+                                }
+                                let seam = if state.drop < card_rects.len() {
+                                    Some((card_rects[state.drop].1.left() - gap * 0.5, card_rects[state.drop].1))
+                                } else {
+                                    card_rects.last().map(|(_, rect)| (rect.right() + gap * 0.5, *rect))
+                                };
+                                if let Some((x, rect)) = seam {
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(x, rect.top() + 3.0),
+                                            egui::pos2(x, rect.bottom() - 3.0),
+                                        ],
+                                        egui::Stroke::new(2.0, palette_color(ACCENT)),
+                                    );
+                                }
+                                if let Some(press) = &state.press {
+                                    if let Some(pointer) = ui.input(|i| {
+                                        i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                                    }) {
+                                        let clip = ui.clip_rect();
+                                        let mut top_left = pointer - press.grab;
+                                        top_left.x = top_left.x.clamp(
+                                            clip.left(),
+                                            (clip.right() - press.size.x).max(clip.left()),
+                                        );
+                                        top_left.y = top_left.y.clamp(
+                                            clip.top(),
+                                            (clip.bottom() - press.size.y).max(clip.top()),
+                                        );
+                                        let ghost =
+                                            egui::Rect::from_min_size(top_left, press.size);
+                                        paint_drag_ghost(ui, ghost, &press.title, 1);
+                                    }
+                                }
+                            } else {
+                                state.move_card(dragged, state.drop);
+                                state.drag = None;
+                                state.press = None;
+                            }
+                        } else {
+                            let mut cancel = false;
+                            let mut arm = None;
+                            if let Some(press) = &mut state.press {
+                                match press.gate.update(ui.ctx()) {
+                                    LongPressStep::Keep => {}
+                                    LongPressStep::Cancel => cancel = true,
+                                    LongPressStep::Arm => arm = Some((press.id, press.pos)),
+                                }
+                            }
+                            if cancel {
+                                state.press = None;
+                            }
+                            if let Some((id, drop)) = arm {
+                                state.drop = drop;
+                                state.drag = Some(id);
+                            }
+                            if state.press.is_none() && ui.input(|i| i.pointer.primary_pressed()) {
+                                if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                                    if let Some((pos, rect)) = card_rects
+                                        .iter()
+                                        .find(|(_, rect)| rect.contains(origin))
+                                        .copied()
+                                    {
+                                        let card = &state.cards[pos];
+                                        let item = self.units.iter().find(|item| {
+                                            s(
+                                                &item.get("unit").cloned().unwrap_or(json!({})),
+                                                "id",
+                                            ) == card.pick.unit_id
+                                        });
+                                        let unit = item
+                                            .map(|item| item.get("unit").cloned().unwrap_or(json!({})))
+                                            .unwrap_or(json!({}));
+                                        let title = s(&unit, "name");
+                                        let title = if title.is_empty() {
+                                            card.pick.unit_id.clone()
+                                        } else {
+                                            title
+                                        };
+                                        state.press = Some(InsertOrderPress {
+                                            id: card.id,
+                                            pos,
+                                            title,
+                                            gate: LongPressGate::start(now, origin),
+                                            grab: origin - rect.min,
+                                            size: rect.size(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("确定")
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(ACCENT)
+                            .corner_radius(6)
+                            .min_size(egui::vec2(76.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                    if btn_weak(ui, "取消").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if confirmed {
+            if let Some(PickState::Insert { selected, .. }) = &mut self.pick {
+                *selected = state.picks();
+            }
+            None
+        } else if open && !close {
+            Some(Overlay::InsertOrder(state))
+        } else {
+            None
+        }
+    }
+
+    /// 新建索引 (the index page's pill button, also its toolbar
+    /// slot): enter the create flow with the pick list primed from
+    /// every unit's renditions.
+    pub(super) fn act_new_index(&mut self) {
+        if !self.need_identity_local("新建索引") {
+            return;
+        }
+        // Capture the sidebar folder BEFORE entering the page:
+        // entering a board resets its selection to 全部 (user
+        // ruling 2026-11-24), but a create started from inside a
+        // folder keeps that folder as the new index's home.
+        let entry_folder = self.index.overview_folder.clone();
+        if self.page != Page::Index {
+            self.navigate_to(Page::Index);
+        }
+        if matches!(self.index.stack.top(), IndexFrame::Create(_)) {
+            return;
+        }
+        let mut pick: Vec<(String, String, bool)> = Vec::new();
+        for item in &self.units {
+            let unit = item.get("unit").cloned().unwrap_or(json!({}));
+            if let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) {
+                for r in rends {
+                    let rend = r.get("rendition").cloned().unwrap_or(json!({}));
+                    pick.push((s(&unit, "id"), s(&rend, "id"), false));
+                }
+            }
+        }
+        // The create form's group defaults to the first group (the
+        // old page-level new_group defaulting, now per-frame).
+        let new_group = self
+            .groups
+            .first()
+            .map(|g| s(g, "id"))
+            .unwrap_or_default();
+        // Folder context, captured at entry: a real folder selected
+        // in the index sidebar is an explicit choice and becomes
+        // the new index's home; 全部 / 未分类 (None / Some(""))
+        // fall through to None — the default home, 未分类.
+        let folder = entry_folder.filter(|f| !f.is_empty());
+        self.index.stack.push(IndexFrame::Create(CreateState {
+            new_group,
+            folder,
+            pick,
+            ..Default::default()
+        }));
+    }
+
+    /// Index content for the overview, detail, or create frame.
+    pub(super) fn ix_main_body(&mut self, ui: &mut egui::Ui) {
+        // Frame-state take-out, same pattern as the content page:
+        // a placeholder overview frame sits in the taken frame's
+        // place meanwhile and is never rendered.
+        let mut frame = self
+            .index
+            .stack
+            .replace_top(IndexFrame::Overview(OverviewState::default()));
+        // #406 above the index detail (user ruling 2026-11-30):
+        // a Light pushed by an entry card's thumbnail
+        // double-click renders INSTEAD of the detail body —
+        // the exact pattern ct_main_body uses above the unit
+        // frame. The detail frame goes back on the stack
+        // while light_ui runs; the overlay hands itself back
+        // when it stays open.
+        if matches!(frame, IndexFrame::Detail(_)) {
+            if let Some(light_pos) = self
+                .overlays
+                .iter()
+                .rposition(|o| matches!(o, Overlay::Light(_)))
+            {
+                let modal_above = light_pos + 1 < self.overlays.len();
+                self.index.stack.replace_top(frame);
+                if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                    let next = ui
+                        .add_enabled_ui(!modal_above, |ui| self.light_ui(ui, light))
+                        .inner;
+                    if let Some(back) = next {
+                        let at = light_pos.min(self.overlays.len());
+                        self.overlays.insert(at, back);
+                    }
+                }
+                return;
+            }
+        }
+        let mut outcome: Option<Option<String>> = None;
+        let mut action = None;
+        body_frame()
+            .inner_margin(egui::Margin {
+                left: PAGE_PAD_L as i8,
+                right: 22,
+                top: 12,
+                bottom: 0,
+            })
+            .show(ui, |ui| match &mut frame {
+                IndexFrame::Create(st) => {
+                    self.index_create(ui, st);
+                    if st.closed {
+                        outcome = Some(st.open_after.clone());
+                    }
+                }
+                IndexFrame::Detail(st) => {
+                    // No in-body crumb row on this page (audit
+                    // 2026-11-27 against the rendered prototype:
+                    // its #7 editor body starts at the backbar;
+                    // the only crumb-like text is the shell
+                    // chrome's static path label). Return runs
+                    // through the deck bar's back button.
+                    if !st.closed {
+                        self.index_detail(ui, st, &mut action);
+                        self.index_more_dialog(ui.ctx(), st, &mut action);
+                    }
+                    if st.closed {
+                        outcome = Some(None);
+                    }
+                }
+                IndexFrame::Overview(ov) => {
+                    if let Some(id) = self.index_overview(ui, ov, &mut action) {
+                        outcome = Some(Some(id));
+                    }
+                }
+            });
+
+        // Put the frame back before dispatching actions that read or reload it.
+        self.index.stack.replace_top(frame);
+        match outcome {
+            Some(open_after) => {
+                self.index.stack.pop();
+                if let Some(id) = open_after {
+                    self.open_index_detail_as(&id, "main".into());
+                }
+            }
+            None => match action {
+                Some(IndexDetailAction::Reload) => self.load_index_detail(),
+                Some(IndexDetailAction::ChangeBranch(branch)) => self.change_index_branch(branch),
+                Some(IndexDetailAction::FocusCommit { branch, id }) => {
+                    let branch_changed = matches!(
+                        self.index.stack.top(),
+                        IndexFrame::Detail(st) if st.branch != branch
+                    );
+                    if branch_changed {
+                        self.change_index_branch(branch.clone());
+                    }
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        if st.branch == branch {
+                            st.view = IndexDetailView::Commits;
+                            st.selected_commit = Some(id);
+                        }
+                    }
+                }
+                Some(IndexDetailAction::OpenGraphTarget {
+                    index,
+                    branch,
+                    commit,
+                }) => {
+                    self.open_index_detail_as(&index, branch.clone());
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        if st.index_id == index && st.branch == branch {
+                            st.view = if commit.is_some() {
+                                IndexDetailView::Commits
+                            } else {
+                                IndexDetailView::Lineage
+                            };
+                            st.selected_commit = commit;
+                        }
+                    }
+                }
+                Some(IndexDetailAction::OpenUnit(unit_id, entry_pos)) => {
+                    let (ret, unit_name, policy) = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => {
+                            let re = st
+                                .detail
+                                .get("resolved_entries")
+                                .and_then(|rows| rows.as_array())
+                                .and_then(|rows| rows.get(entry_pos));
+                            (
+                                Some(IndexMaintenanceReturn {
+                                    index_id: st.index_id.clone(),
+                                    branch: st.branch.clone(),
+                                    entry_pos,
+                                }),
+                                re.and_then(|re| re.get("unit_name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                re.map(|re| {
+                                    entry_policy_view(&re["entry"], &re["resolved"])
+                                }),
+                            )
+                        }
+                        _ => (None, String::new(), None),
+                    };
+                    self.close_unit_detail();
+                    self.index_maintenance_return = ret;
+                    self.open_unit_detail(&unit_id);
+                    let opened = matches!(
+                        self.content.stack.top(),
+                        ContentFrame::Unit(st) if st.unit_id == unit_id
+                    );
+                    if opened {
+                        if let (Some(policy), ContentFrame::Unit(st)) =
+                            (policy, self.content.stack.top_mut())
+                        {
+                            st.entry_policy = Some(policy);
+                        }
+                        self.page = Page::Content;
+                        if unit_name.is_empty() {
+                            self.msg = "已到内容页维护".into();
+                        } else {
+                            self.msg = format!("已到内容页维护「{unit_name}」");
+                        }
+                    } else {
+                        self.index_maintenance_return = None;
+                    }
+                }
+                Some(IndexDetailAction::Export(kind)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top() {
+                        let index = st.detail.get("index").cloned().unwrap_or_default();
+                        self.export_index_file(&index, kind);
+                    }
+                }
+                Some(IndexDetailAction::Commit(entries, message)) => {
+                    self.commit_entries(entries, message);
+                }
+                Some(IndexDetailAction::Insert(at)) => {
+                    self.pick = Some(PickState::Insert {
+                        index_name: self.current_index_name(),
+                        at,
+                        selected: Vec::new(),
+                        replace: None,
+                    });
+                    self.close_unit_detail();
+                    self.page = Page::Content;
+                }
+                Some(IndexDetailAction::RePick(pos)) => {
+                    self.pick = Some(PickState::Insert {
+                        index_name: self.current_index_name(),
+                        at: pos,
+                        selected: Vec::new(),
+                        replace: Some(pos),
+                    });
+                    self.close_unit_detail();
+                    self.page = Page::Content;
+                }
+                Some(IndexDetailAction::SwitchVersion(pos, id, semver, is_latest)) => {
+                    self.switch_entry_version(pos, &id, &semver, is_latest);
+                }
+                None => {}
+            },
+        }
+    }
+
+    /// Render a single index overview card and handle selection / double-click open.
+    pub(super) fn render_index_overview_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ov: &mut OverviewState,
+        x: &Value,
+        card_w: f32,
+        card_h: f32,
+        order: &[String],
+        my_name: &str,
+    ) -> Option<String> {
+        let mut open = None;
+        let xid = s(x, "id");
+        let selected = ov.selected.as_deref() == Some(xid.as_str())
+            || ov.multi.contains(&xid);
+        let scope = IndexScope::of(x);
+        let scope_color = scope.color();
+        let title = s(x, "name");
+        let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
+        let is_history = s(x, "lifecycle") == "history";
+        let resp = self.std_card(
+            ui,
+            StdCard {
+                width: card_w,
+                min_height: card_h,
+                title: &title,
+                cover: &cover,
+                selected,
+                scope: Some(scope_color),
+                variant: if !my_name.is_empty() && s(x, "maintainer") == my_name {
+                    CardVariant::Mine
+                } else {
+                    CardVariant::Normal
+                },
+            },
+            |app, ui| {
+                card_tag_row(ui, None, |ui| {
+                    if let Some(tag) = app.index_tags.get(&xid) {
+                        chip(
+                            ui,
+                            &format!("V{tag}"),
+                            palette_color(ACCENT_DEEP),
+                            CHIP_BLUE_BG,
+                        );
+                    }
+                    let home = s(x, "folder_id");
+                    let is_main = !home.is_empty()
+                        && app.folders.iter().any(|f| {
+                            s(f, "id") == home && s(f, "main_index_id") == xid
+                        });
+                    if is_main {
+                        chip(
+                            ui,
+                            "主索引",
+                            palette_color(ACCENT_DEEP),
+                            CHIP_BLUE_BG,
+                        );
+                    }
+                    match s(x, "lifecycle").as_str() {
+                        "history" => chip(
+                            ui,
+                            "历史",
+                            palette_color(TEXT_WEAK),
+                            palette_color(CHIP_GRAY_BG),
+                        ),
+                        "void" => chip(
+                            ui,
+                            "已作废",
+                            palette_color(ROSE),
+                            ROSE_SOFT_BG,
+                        ),
+                        _ => {}
+                    }
+                    let meta = format!(
+                        "{} · {}",
+                        scope.label(),
+                        s(x, "maintainer")
+                    );
+                    ui.label(
+                        egui::RichText::new(meta)
+                            .size(10.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                });
+            },
+        );
+        let rect = resp.response.rect;
+        ov.card_rects.push(rect);
+        if is_history {
+            ui.painter().rect_filled(
+                rect,
+                6.0,
+                palette_color(PANEL_BG).gamma_multiply(0.35),
+            );
+        }
+        let click = ui
+            .interact(
+                rect,
+                ui.scope_id().with(("idx_card", &xid)),
+                egui::Sense::click(),
+            )
+            .on_hover_text(format!(
+                "双击打开编辑 · {} · {} · {}",
+                s(x, "maintainer"),
+                scope.label(),
+                fmt_time(i(x, "created_ms"))
+            ));
+        let stroke = if !selected && (click.hovered() || click.has_focus()) {
+            Some(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+        } else {
+            None
+        };
+        if let Some(stroke) = stroke {
+            ui.painter().rect_stroke(
+                rect,
+                6.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        if click.double_clicked() {
+            open = Some(xid);
+        } else if click.clicked() {
+            // The shared selection model (the content
+            // wall's semantics): plain = fresh single,
+            // Ctrl/⌘ toggles, Shift ranges over the grid's
+            // display order.
+            let mods = ui.input(|i| i.modifiers);
+            ov.select_click(order, &xid, mods);
+        }
+        open
+    }
+
+    /// Index overview: folder-grouped standard cards + inline per-folder
+    /// history toggle + separated bottom `我的未公开` sink (spec §§5.5-5.6).
+    /// No title bar tops this page (user ruling 2026-11-30:
+    /// the page_title_bar that carried the overview title,
+    /// folder scope and in-scope count was removed; the
+    /// standard part itself stays for #7c's backbar).
+    pub(super) fn index_overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        ov: &mut OverviewState,
+        action: &mut Option<IndexDetailAction>,
+    ) -> Option<String> {
+        // Per-frame content rects for the blank-click hit
+        // test: the card renderer and the section headers
+        // push theirs below.
+        ov.card_rects.clear();
+        let filter = self.index.overview_folder.clone();
+        // No leading spacers (top-height unification, user
+        // ruling 2026-11-28): the overview's first section head
+        // follows the frame top directly — the two add_spaces
+        // that stood here ate the ix frame's tightened 12pt
+        // top and then some.
+        if self.deep_source == Some(Page::Home) {
+            ui.horizontal(|ui| {
+                if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
+                    self.deep_source = None;
+                    self.page = Page::Home;
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if self.index.overview_controls.relationships {
+            let items: Vec<Value> = self
+                .indexes
+                .iter()
+                .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
+                .filter(|x| self.index.overview_controls.matches(x))
+                .cloned()
+                .collect();
+            if items.is_empty() {
+                ov.selected = None;
+                ov.multi.clear();
+                ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
+                return None;
+            }
+            self.index_overview_relationships(ui, ov, &items, action);
+            return None;
+        }
+        let scoped_items: Vec<Value> = self
+            .indexes
+            .iter()
+            .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
+            .filter(|x| self.index.overview_controls.matches_scope(x))
+            .cloned()
+            .collect();
+        let my_name = self
+            .user
+            .as_ref()
+            .map(|u| s(u, "display_name"))
+            .unwrap_or_default();
+        let (sections, unpub) = index_controls::partition_overview_indexes(
+            &scoped_items,
+            &self.folders,
+            &self.index.overview_controls,
+            &ov.hist_open,
+            &my_name,
+        );
+        if sections.is_empty() && unpub.is_empty() {
+            ov.selected = None;
+            ov.multi.clear();
+            ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
+            return None;
+        }
+        let active_only = self.index.overview_controls.is_active_only();
+        // Display order for Shift+click ranges: the
+        // sections' cards in render order, then the
+        // unpublished sink's.
+        let order: Vec<String> = sections
+            .iter()
+            .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
+            .chain(unpub.iter().map(|x| s(x, "id")))
+            .collect();
+        let mut open = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+            let avail = ui.available_width();
+            // Column count follows the #211 standard (user
+            // ruling 2026-11-30: the #6 and #7 card widths take
+            // #211 as the standard): the divisor is
+            // showroom_columns' 280 minimum plus the 12 gap, so
+            // the count is the #211 count, and with the ring
+            // back-out below the PAINTED minimum is 280 -- the
+            // width a #211 tile allocates outright.
+            let per_row = ((avail + 12.0) / 292.0).floor().max(1.0);
+            let per_row_n = (per_row as usize).max(1);
+            // A painted wall card is its content width plus
+            // the flush frame's 2×1.5 stroke ring (egui
+            // Frame::widget_rect), so the content width backs
+            // the ring out in full: per_row painted cards plus
+            // the 12px gaps between them then total avail, and
+            // the grid's right edge lands on the content
+            // box's right edge (user ruling 2026-11-30).
+            let card_w = ((avail + 12.0) / per_row - 15.0).floor().max(3.0);
+            let cover_h = card_w * 9.0 / 16.0;
+            let card_h = cover_h + CARD_BODY_H;
+            for (idx_sec, sec) in sections.into_iter().enumerate() {
+                if idx_sec > 0 {
+                    ui.add_space(6.0);
+                }
+                let sec_hdr = ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&sec.label)
+                            .strong()
+                            .size(13.5)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("· {} 份", sec.active_count))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    if active_only && sec.history_count > 0 {
+                        let expanded = ov.hist_open.contains(&sec.key);
+                        let label = if expanded {
+                            format!("历史（{}）· 收起", sec.history_count)
+                        } else {
+                            format!("历史（{}）", sec.history_count)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(11.5)
+                                        .color(palette_color(if expanded {
+                                            ACCENT_DEEP
+                                        } else {
+                                            TEXT_WEAK
+                                        })),
+                                )
+                                .fill(if expanded {
+                                    CHIP_BLUE_BG
+                                } else {
+                                    palette_color(CHIP_GRAY_BG)
+                                })
+                                .corner_radius(4),
+                            )
+                            .clicked()
+                        {
+                            if expanded {
+                                ov.hist_open.remove(&sec.key);
+                            } else {
+                                ov.hist_open.insert(sec.key.clone());
+                            }
+                        }
+                    }
+                });
+                ov.card_rects.push(sec_hdr.response.rect);
+                for row in sec.cards.chunks(per_row_n) {
+                    ui.horizontal_top(|ui| {
+                        for x in row {
+                            if let Some(hit) = self.render_index_overview_card(
+                                ui,
+                                ov,
+                                x,
+                                card_w,
+                                card_h,
+                                &order,
+                                &my_name,
+                            ) {
+                                open = Some(hit);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+            }
+            if !unpub.is_empty() {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(palette_color(CHIP_GRAY_BG))
+                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        let unpub_hdr = ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("我的未公开")
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("· {} 份（仅自己可见）", unpub.len()))
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        });
+                        ov.card_rects.push(unpub_hdr.response.rect);
+                        ui.add_space(6.0);
+                        // This frame's content width is narrower
+                        // than the scroll area's by the frame's
+                        // own footprint (12+12 margins + 2×1.0
+                        // stroke ring — ui.available_width()
+                        // here already reflects it): size its
+                        // grid from THIS width, with the same
+                        // ring back-out as the outer grid, so the
+                        // frame's painted right edge lands on
+                        // the title bar's line too.
+                        let inner_avail = ui.available_width();
+                        let inner_card_w =
+                            ((inner_avail + 12.0) / per_row - 15.0)
+                                .floor()
+                                .max(3.0);
+                        let inner_card_h = inner_card_w * 9.0 / 16.0 + CARD_BODY_H;
+                        for row in unpub.chunks(per_row_n) {
+                            ui.horizontal_top(|ui| {
+                                for x in row {
+                                    if let Some(hit) = self.render_index_overview_card(
+                                        ui,
+                                        ov,
+                                        x,
+                                        inner_card_w,
+                                        inner_card_h,
+                                        &order,
+                                        &my_name,
+                                    ) {
+                                        open = Some(hit);
+                                    }
+                                }
+                            });
+                        }
+                    });
+            }
+            // Blank click clears the selection (the
+            // shared wall model).
+            if blank_click_clear(ui, &ov.card_rects) {
+                ov.selected = None;
+                ov.multi.clear();
+            }
+        });
+        open
+    }
+
+    pub(super) fn index_create(&mut self, ui: &mut egui::Ui, st: &mut CreateState) {
+        let selected_count = st.pick.iter().filter(|(_, _, on)| *on).count();
+        ui.horizontal(|ui| {
+            ui.heading("新建索引 · 选内容");
+            ui.label(
+                egui::RichText::new(format!("已选 {selected_count} 个内容块"))
+                    .size(12.5)
+                    .color(palette_color(if selected_count > 0 {
+                        ACCENT_DEEP
+                    } else {
+                        TEXT_WEAK
+                    })),
+            );
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("名称");
+            ui.add(
+                egui::TextEdit::singleline(&mut st.new_name)
+                    .hint_text("输入索引名称")
+                    .desired_width(180.0),
+            );
+            ui.label("内容组");
+            egui::ComboBox::from_id_salt("new_index_group")
+                .selected_text(self.group_name(&st.new_group.clone()))
+                .show_ui(ui, |ui| {
+                    for g in self.groups.clone() {
+                        ui.selectable_value(&mut st.new_group, s(&g, "id"), s(&g, "name"));
+                    }
+                });
+            ui.label("归属目录");
+            let folder_label = st
+                .folder
+                .as_deref()
+                .map(|fid| {
+                    let p = index_controls::resolve_folder_path(&self.folders, fid);
+                    if p.is_empty() {
+                        "未分类".into()
+                    } else {
+                        p
+                    }
+                })
+                .unwrap_or_else(|| "未分类".into());
+            egui::ComboBox::from_id_salt("new_index_folder")
+                .selected_text(folder_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut st.folder, None, "未分类");
+                    for f in self
+                        .folders
+                        .iter()
+                        .filter(|f| s(*f, "scope") == "index")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    {
+                        let fid = s(&f, "id");
+                        let label = index_controls::resolve_folder_path(&self.folders, &fid);
+                        ui.selectable_value(&mut st.folder, Some(fid), label);
+                    }
+                });
+            ui.label("公开范围");
+            let current_scope = index_controls::IndexScope::from_api(&st.scope);
+            egui::ComboBox::from_id_salt("new_index_scope")
+                .selected_text(current_scope.label())
+                .show_ui(ui, |ui| {
+                    for sc in index_controls::IndexScope::ALL {
+                        let api = sc.api_str().to_string();
+                        ui.selectable_value(&mut st.scope, api, sc.label());
+                    }
+                });
+            if ui
+                .add_enabled(
+                    selected_count > 0 && !st.new_name.trim().is_empty(),
+                    egui::Button::new("创建索引"),
+                )
+                .clicked()
+            {
+                let entries: Vec<Value> = st.pick
+                    .iter()
+                    .filter(|(_, _, on)| *on)
+                    .map(|(u, r, _)| json!({ "unit_id": u, "rendition_id": r, "policy": "follow_latest", "locked_semver": Value::Null, "excerpt_slots": Value::Null }))
+                    .collect();
+                if entries.is_empty() {
+                    self.msg = "至少选一个内容块".into();
+                } else {
+                    let r = self.call_work(
+                        "POST",
+                        "/v1/indexes",
+                        Some(json!({
+                            "name": st.new_name.trim(),
+                            "group_id": st.new_group,
+                            "folder_id": st.folder,
+                            "scope": st.scope,
+                            "entries": entries,
+                        })),
+                    );
+                    match r {
+                        Ok(v) => {
+                            st.open_after = Some(s(&v, "id"));
+                            st.closed = true;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.msg = format!("创建失败：{e}"),
+                    }
+                }
+            }
+            if ui.button("取消").clicked() {
+                st.closed = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.unit_filter)
+                    .hint_text("筛选内容块名称 / 形态 / 语言")
+                    .desired_width(240.0),
+            );
+            if !st.unit_filter.is_empty() && ui.small_button("清除").clicked() {
+                st.unit_filter.clear();
+            }
+        });
+        ui.separator();
+        let needle = st.unit_filter.trim().to_lowercase();
+        let mut pick = st.pick.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for item in self.units.clone() {
+                let unit = item.get("unit").cloned().unwrap_or(json!({}));
+                let uname = s(&unit, "name");
+                let gname = self.group_name(&s(&unit, "group_id"));
+                if let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) {
+                    for r in rends {
+                        let rend = r.get("rendition").cloned().unwrap_or(json!({}));
+                        let form = s(&rend, "form");
+                        let lang = s(&rend, "lang");
+                        if !needle.is_empty() {
+                            let hay = format!("{uname} {gname} {form} {lang}").to_lowercase();
+                            if !hay.contains(&needle) {
+                                continue;
+                            }
+                        }
+                        if let Some(slot) = pick
+                            .iter_mut()
+                            .find(|(u, rr, _)| u == &s(&unit, "id") && rr == &s(&rend, "id"))
+                        {
+                            let pages = r
+                                .get("latest")
+                                .and_then(|v| v.get("page_count"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let row_label = if pages > 0 {
+                                format!("{uname} · {gname} · {form} · {lang} · {pages} 页")
+                            } else {
+                                format!("{uname} · {gname} · {form} · {lang}")
+                            };
+                            ui.checkbox(&mut slot.2, row_label);
+                        }
+                    }
+                }
+            }
+        });
+        st.pick = pick;
+    }
+
+    pub(super) fn index_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut IndexDetailState,
+        action: &mut Option<IndexDetailAction>,
+    ) {
+        let detail = st.detail.clone();
+        let index = detail.get("index").cloned().unwrap_or(json!({}));
+        let resolved = detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // (The folder-coordinate / scope / branch-fork precompute
+        // that used to sit here served only the coordbar and
+        // lineagebar below; both bars were removed in the
+        // 2026-11-27 prototype-render audit — their prototype
+        // renderers are dead code that never paints.)
+
+        // ── 1. idx-backbar：索引名称 + 备注 | flex:1 | 5标签切换 ──────────
+        // 对应原型 HTML line 1729–1733，backbar 里不放分支/发布控件，这些在全局工具栏
+        let mut edit_commit = false;
+        let mut edit_cancel = false;
+        page_title_bar(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // 索引名称 + 备注（双击就地编辑，用户口径
+                    // 2026-11-27，与页面文件夹流的 flow_edit 同
+                    // 一套：双击进入、Enter/失焦提交、Esc 取消、
+                    // 文字垂直居中）。备注跟在名称右侧小字显示，
+                    // 空备注显示浅色「添加备注」作双击靶。
+                    if matches!(st.idx_edit, Some((IdxEditKind::Name, _))) {
+                        let (c, x) = self.idx_edit_field(ui, st);
+                        edit_commit = c;
+                        edit_cancel = x;
+                    } else {
+                        // Hand-painted name (2026-11-30 fix ①): a
+                        // Label's box is already centred in the
+                        // bar, but the glyph ink rides high inside
+                        // it (baseline placed by ascent), so the
+                        // name read as shifted up. The galley is
+                        // laid out through the Label's own job
+                        // path — the strong face survives
+                        // verbatim — allocated the full 28px row
+                        // height, and painted centred in it,
+                        // shifted down by TITLE_NAME_INK_DY so
+                        // the ink centre meets the bar centre.
+                        // Declared difference from the Label: the
+                        // text no longer wraps (chip()'s
+                        // no-wrap measure); an over-long name
+                        // overflows instead of growing the bar.
+                        let name = s(&index, "name");
+                        let mut job = std::sync::Arc::unwrap_or_clone(
+                            egui::WidgetText::from(
+                                egui::RichText::new(&name)
+                                    .strong()
+                                    .size(14.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                            )
+                            .into_layout_job(
+                                ui.style(),
+                                egui::FontSelection::Default,
+                                ui.text_valign(),
+                            ),
+                        );
+                        job.wrap.max_width = f32::INFINITY;
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(galley.size().x, 28.0),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                rect.min.x,
+                                rect.center().y - galley.size().y / 2.0
+                                    + TITLE_NAME_INK_DY,
+                            ),
+                            galley,
+                            palette_color(TEXT_MAIN),
+                        );
+                        if resp.double_clicked() {
+                            st.idx_edit = Some((IdxEditKind::Name, name));
+                            st.idx_edit_focus = true;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    if matches!(st.idx_edit, Some((IdxEditKind::Note, _))) {
+                        let (c, x) = self.idx_edit_field(ui, st);
+                        edit_commit = c;
+                        edit_cancel = x;
+                    } else {
+                        let note = s(&index, "note");
+                        let (txt, col) = if note.is_empty() {
+                            ("添加备注", TEXT_FAINT)
+                        } else {
+                            (note.as_str(), TEXT_WEAK)
+                        };
+                        // Bottom-aligned slot (2026-11-30 fix ③,
+                        // option A): the name stays centred; the
+                        // note alone is pinned to the bar's inner
+                        // bottom — a 28px slot laid out
+                        // Align::BOTTOM (the #101 unit head's
+                        // construction), so the note's bottom
+                        // edge rides on the title bar's bottom
+                        // edge. The slot is exactly the label's
+                        // measured width, so the row's horizontal
+                        // spacing is unchanged. (The note's edit
+                        // state needs no slot: its field is 28px
+                        // tall after fix ② and fills the row.)
+                        let note_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                txt.to_string(),
+                                egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                                palette_color(col),
+                            )
+                            .size()
+                            .x;
+                        let mut note_dbl = false;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(note_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::BOTTOM),
+                            |ui| {
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(txt)
+                                            .size(12.5)
+                                            .color(palette_color(col)),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                note_dbl = resp.double_clicked();
+                            },
+                        );
+                        if note_dbl {
+                            st.idx_edit =
+                                Some((IdxEditKind::Note, s(&index, "note")));
+                            st.idx_edit_focus = true;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    // flex:1 — 把右边的标签推到最右
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // 「重选页面」（原型 #idxRePickBtn，渲染于
+                        // 标签行之后 = 本簇最右）：仅在恰好选中
+                        // 一个条目时启用（原型 updateBarAvail：
+                        // idxSelEntry >= 0），点击经
+                        // PickState::Insert 的 replace 通道为该
+                        // 条目重选页面（confirm_insert_pick 替换
+                        // 语义，取消则原样不变）。禁用态保留
+                        // 按钮与名称（悬停口径由固定栏统一处理）。
+                        let repick = match st.entry_targets().as_slice() {
+                            [pos] => Some(*pos),
+                            _ => None,
+                        };
+                        if ui
+                            .add_enabled(
+                                repick.is_some(),
+                                egui::Button::new(
+                                    egui::RichText::new("重选页面").size(12.5),
+                                )
+                                .corner_radius(5)
+                                .min_size(egui::vec2(0.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(pos) = repick {
+                                *action = Some(IndexDetailAction::RePick(pos));
+                                return;
+                            }
+                        }
+                        // 5 标签切换（inline，不另起一行）
+                        // 注意：这里只渲染标签按钮行，不调用 index_detail_tabs
+                        // 以便与 backbar 在同一行内水平排列
+                        let tabs = [
+                            (IndexDetailView::Wall,     "条目图墙"),
+                            (IndexDetailView::Commits,  "提交图"),
+                            (IndexDetailView::Versions, "历史版本"),
+                            (IndexDetailView::Exports,  "导出记录"),
+                            (IndexDetailView::Lineage,  "派生关系"),
+                        ];
+                        // 右→左渲染，所以逆序
+                        for (view, label) in tabs.iter().rev() {
+                            let active = st.view == *view;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(*label)
+                                    .size(12.5)
+                                    .color(if active {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        palette_color(TEXT_WEAK)
+                                    }),
+                            )
+                            .fill(if active { ACCENT } else { egui::Color32::TRANSPARENT })
+                            .corner_radius(5)
+                            .min_size(egui::vec2(0.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                st.view = *view;
+                            }
+                        }
+                    });
+                });
+            });
+        if edit_cancel {
+            st.idx_edit = None;
+        }
+        if edit_commit && self.idx_edit_commit(st) {
+            *action = Some(IndexDetailAction::Reload);
+        }
+        // (The backbar's trailing spacers are merged into the
+        // single add_space(10) below — top-height unification,
+        // user ruling 2026-11-28.)
+
+        // (Removed 2026-11-27, prototype-render audit: the
+        // coordbar, the lineagebar and the secondary action bar
+        // that used to sit between the backbar and the wall have
+        // no counterpart in the rendered prototype — the
+        // prototype's renderIdxCoord / renderIdxLineage are dead
+        // code whose target elements are never created, and its
+        // editor body carries no export / branch row. Exports
+        // live in the deck bar and the exports tab; branch
+        // creation lives in the commit detail. st.include_notes
+        // stays — the export path still consumes it.)
+
+        // ── 5. 标签页内容区（标签按钮已内联在 backbar 中，这里只渲染内容）───────────────
+        ui.add_space(10.0);
+        if st.view != IndexDetailView::Wall {
+            self.index_history_view(ui, st, action);
+            return;
+        }
+        // entry tile wall: horizontal cards, one per row
+        let entries: Vec<Value> = resolved
+            .iter()
+            .filter_map(|row| row.get("entry").cloned())
+            .collect();
+        if let Some(p) = st.confirm_remove_entry {
+            if p >= entries.len() {
+                st.confirm_remove_entry = None;
+            }
+        }
+        let insert_bar =
+            |ui: &mut egui::Ui, at: usize, action: &mut Option<IndexDetailAction>| -> egui::Rect {
+                let width = ui.available_width();
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+                paint_insert_affordance(ui, rect, resp.hovered());
+                if resp.clicked() {
+                    *action = Some(IndexDetailAction::Insert(at));
+                }
+                resp.on_hover_text("插入条目");
+                rect
+            };
+        // Card rects of this frame (display order) and every
+        // content rect (cards + insert bars): the drag and
+        // blank-click resolution after the loop reads them, the
+        // way the content wall reads its card rects.
+        let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut insert_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut content_rects: Vec<egui::Rect> = Vec::new();
+        // The entry cards' right edge rides on the same line
+        // as the title bar's (user ruling 2026-11-30): the bar
+        // is laid out against THIS ui's width, so the card
+        // width derives from that same width — not from the
+        // scroll area's interior — and the formula subtracts
+        // the card frame's whole horizontal footprint (24 of
+        // inner margins + the 2×1.5 stroke ring egui's Frame
+        // paints around the content rect), so the PAINTED
+        // card, not just its content, lands exactly on the
+        // content box's right edge.
+        let body_w = ui.available_width();
+        egui::ScrollArea::vertical().id_salt(&st.index_id).show(ui, |ui| {
+            let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
+            let column_gap = 16.0;
+            let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);
+            // 用户 2026-11-30 真机反馈：卡内内容改占满内宽（原先钉死在
+            // columns_width 并居中，宽屏时左右各空出上百 px），故不再
+            // 计算 columns_width，set_min_width/set_width 直接用
+            // card_inner_width。
+            let thumb_gap = ui.spacing().item_spacing.x;
+            let first_insert = insert_bar(ui, 0, action);
+            insert_rects.push((0, first_insert));
+            content_rects.push(first_insert);
+            for (pos, re) in resolved.iter().enumerate() {
+                let entry = re.get("entry").cloned().unwrap_or(json!({}));
+                let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
+                let locked = entry
+                    .get("policy")
+                    .map(|p| p.get("locked").is_some())
+                    .unwrap_or(false);
+                let eff_pages = index_controls::entry_effective_pages(&entry, &ver);
+                let rid = s(&entry, "rendition_id");
+                let versions = st.unit_versions.get(&rid).cloned().unwrap_or_default();
+                let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+                let frame_resp = card_frame_square()
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 9,
+                        bottom: 9,
+                    })
+                    .show(ui, |ui| {
+                    // 用户 2026-11-30：内容占满卡内宽，左缩略图贴左内缘。
+                    ui.set_min_width(card_inner_width);
+                    ui.set_min_height(220.0);
+                    ui.vertical_centered(|ui| {
+                    ui.set_width(card_inner_width);
+                    ui.horizontal(|ui| {
+                        // LEFT — the current version's page
+                        // tiles wrap inside the cover column, as in
+                        // the prototype, instead of being squeezed
+                        // into one unreadable row.
+                        ui.vertical(|ui| {
+                            ui.set_width(cover_width);
+                            if ver.is_object() {
+                                let vid = s(&ver, "id");
+                                let total = i(&ver, "page_count").max(0) as usize;
+                                let n = total.clamp(1, 8);
+                                let columns = if n == 1 {
+                                    1
+                                } else {
+                                    ((cover_width + thumb_gap) / 190.0)
+                                        .floor()
+                                        .max(1.0) as usize
+                                };
+                                let tile_w = if columns == 1 {
+                                    cover_width
+                                } else {
+                                    (cover_width - thumb_gap * (columns - 1) as f32)
+                                        / columns as f32
+                                };
+                                for row in (0..n).step_by(columns) {
+                                    if row > 0 {
+                                        ui.add_space(thumb_gap);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        for page in row..(row + columns).min(n) {
+                                            // User ruling 2026-11-30: a
+                                            // left tile double-click opens
+                                            // #406 at that page of the
+                                            // resolved version. The tile
+                                            // rect joins blocked_rects so
+                                            // the card-level click does
+                                            // not also fire; a single
+                                            // click gains no behavior.
+                                            let tile_resp = self.thumb_response(
+                                                ui, &vid, page, tile_w, false,
+                                            );
+                                            blocked_rects.push(tile_resp.rect);
+                                            if tile_resp.double_clicked() {
+                                                self.overlays.retain(|o| {
+                                                    !matches!(o, Overlay::Light(_))
+                                                });
+                                                self.overlays.push(Overlay::Light(
+                                                    LightState {
+                                                        unit_id: s(&entry, "unit_id"),
+                                                        version: ver.clone(),
+                                                        slot: page,
+                                                        bindings: Vec::new(),
+                                                        targets: Vec::new(),
+                                                        target_index: 0,
+                                                        note_edit: None,
+                                                        note_edit_focus: false,
+                                                        note_mine: false,
+                                                        my_note: None,
+                                                        my_note_key: None,
+                                                        variants: None,
+                                                        variants_for: None,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }
+                            } else {
+                                ui.label("无版本");
+                            }
+                        });
+                        ui.add_space(column_gap);
+                        ui.vertical(|ui| {
+                            // 用户 2026-11-30：右列吃满剩余宽度，右缘贴卡
+                            // 右内缘，与左侧同为 12px，左右对称。
+                            ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
+                            // 用户裁定 2026-11-30：保持最新按钮只写
+                            // 「保持最新」四字，不再拼接最新版本号
+                            // （版本号只出现在左侧版本锁定标签上）。
+                            let follow_label = "保持最新".to_string();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                chip(
+                                    ui,
+                                    &format!("{}", pos + 1),
+                                    palette_color(ACCENT_DEEP),
+                                    CHIP_BLUE_BG,
+                                );
+                                let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                                ui.add_sized(
+                                    [title_w, 20.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            re.get("unit_name")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or(""),
+                                        )
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette_color(TEXT_MAIN)),
+                                    )
+                                    .truncate(),
+                                );
+                                if locked {
+                                    // 用户裁定 2026-11-30：版本锁定标签
+                                    // 带上锁定的版本号。版本号口径同
+                                    // entry_policy_view：条目存的
+                                    // locked_semver 优先，解析到的版本
+                                    // （锁定条目即锁定版）兜底；两者皆空
+                                    // 时只写「版本锁定」，不留空尾巴。
+                                    let lock_semver = entry
+                                        .get("locked_semver")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|v| !v.is_empty())
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| s(&ver, "semver"));
+                                    let lock_label = if lock_semver.is_empty() {
+                                        "版本锁定".to_string()
+                                    } else {
+                                        format!("版本锁定 v{lock_semver}")
+                                    };
+                                    chip(
+                                        ui,
+                                        &lock_label,
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                } else {
+                                    chip(
+                                        ui,
+                                        "跟随最新",
+                                        palette_color(CHIP_GREEN_FG),
+                                        CHIP_GREEN_BG,
+                                    );
+                                }
+                                if eff_pages > 0 {
+                                    chip(
+                                        ui,
+                                        &format!("{eff_pages} 页"),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let delete_resp = ui
+                                            .button(
+                                                egui::RichText::new("删除")
+                                                    .size(11.5)
+                                                    .color(palette_color(ROSE)),
+                                            )
+                                            .on_hover_text("从这个索引移除这个条目（内容块保留）");
+                                        blocked_rects.push(delete_resp.rect);
+                                        if delete_resp.clicked() {
+                                            st.confirm_remove_entry = Some(pos);
+                                        }
+                                        let uid = s(&entry, "unit_id");
+                                        let maint_resp = ui
+                                            .add_enabled(
+                                                !uid.is_empty(),
+                                                egui::Button::new(
+                                                    egui::RichText::new("页面维护").size(11.5),
+                                                ),
+                                            )
+                                            .on_hover_text("跳到内容页编辑这个内容块");
+                                        blocked_rects.push(maint_resp.rect);
+                                        if maint_resp.clicked() {
+                                            *action = Some(IndexDetailAction::OpenUnit(uid, pos));
+                                            return;
+                                        }
+                                        if locked {
+                                            let follow_resp = ui.button(
+                                                egui::RichText::new(&follow_label).size(11.5),
+                                            );
+                                            blocked_rects.push(follow_resp.rect);
+                                            if follow_resp.clicked() {
+                                                let mut es = entries.clone();
+                                                es[pos]["policy"] = json!("follow_latest");
+                                                es[pos]["locked_semver"] = Value::Null;
+                                                *action =
+                                                    Some(IndexDetailAction::Commit(es, "保持最新"));
+                                                return;
+                                            }
+                                        } else {
+                                            let follow_resp = ui.add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(&follow_label)
+                                                        .size(11.5)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(ACCENT)
+                                                .corner_radius(5),
+                                            );
+                                            blocked_rects.push(follow_resp.rect);
+                                        }
+                                        let version_resp = ui
+                                            .button(
+                                                egui::RichText::new("更换版本")
+                                                    .size(11.5)
+                                                    .color(palette_color(ACCENT_DEEP)),
+                                            )
+                                            .on_hover_text("打开版本管理，切换这个条目引用的版本");
+                                        blocked_rects.push(version_resp.rect);
+                                        if version_resp.clicked() {
+                                            self.overlays.push(Overlay::AllVersions {
+                                                entry_pos: pos,
+                                                index_id: st.index_id.clone(),
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(slots) =
+                                    entry.get("excerpt_slots").and_then(|x| x.as_array())
+                                {
+                                    chip(
+                                        ui,
+                                        &format!("摘录 {} 页", slots.len()),
+                                        palette_color(ACCENT_DEEP),
+                                        CHIP_BLUE_BG,
+                                    );
+                                }
+                                if re.get("substituted").and_then(|x| x.as_bool()) == Some(true) {
+                                    chip(ui, "原版已删 · 已替代", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                }
+                            });
+                            if st.confirm_remove_entry == Some(pos) {
+                                ui.add_space(4.0);
+                                let entry_name = re
+                                    .get("unit_name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("");
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "删除条目「{entry_name}」？"
+                                    ))
+                                    .strong()
+                                    .size(12.5),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "只从这个索引里移除这一个条目，内容库里的内容块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。",
+                                    )
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                                );
+                                ui.horizontal(|ui| {
+                                    let cancel_resp = btn_weak(ui, "取消");
+                                    blocked_rects.push(cancel_resp.rect);
+                                    if cancel_resp.clicked() {
+                                        st.confirm_remove_entry = None;
+                                    }
+                                    let confirm_resp = btn_danger(ui, "确认删除");
+                                    blocked_rects.push(confirm_resp.rect);
+                                    if confirm_resp.clicked() {
+                                        let mut es = entries.clone();
+                                        es.remove(pos);
+                                        *action = Some(IndexDetailAction::Commit(
+                                            es,
+                                            "删除条目",
+                                        ));
+                                        st.confirm_remove_entry = None;
+                                        return;
+                                    }
+                                });
+                            }
+                            // Version quick strip (prototype
+                            // .entry-quick): one small card per
+                            // version of the entry's line, new
+                            // to old — thumbnail + version
+                            // number; the current one carries
+                            // the accent frame; overflow goes
+                            // to the 更多 version manager.
+                            if !versions.is_empty() {
+                                let cur_id = if ver.is_object() {
+                                    s(&ver, "id")
+                                } else {
+                                    String::new()
+                                };
+                                let latest_id = s(&versions[0], "id");
+                                // 用户 2026-11-30：速览缩略图再放大到
+                                // 160（此前 118），每格占位 168（160+8 间距）。
+                                let max_quick = ((ui.available_width() + 8.0) / 168.0)
+                                    .floor()
+                                    .clamp(1.0, 6.0) as usize;
+                                let shown = max_quick.min(versions.len());
+                                ui.horizontal_wrapped(|ui| {
+                                    for v in versions.iter().take(shown) {
+                                        let vid = s(v, "id");
+                                        let is_cur = vid == cur_id;
+                                        ui.vertical(|ui| {
+                                            let thumb_resp =
+                                                // 用户 2026-11-30：速览缩略图 118 -> 160。
+                                                self.thumb_response(ui, &vid, 0, 160.0, is_cur);
+                                            blocked_rects.push(thumb_resp.rect);
+                                            // User ruling 2026-11-30: a
+                                            // double-click previews this
+                                            // version in #406 and does NOT
+                                            // switch (egui reports
+                                            // double_clicked and clicked in
+                                            // the same frame — the branch
+                                            // order is the arbitration); a
+                                            // single click keeps switching.
+                                            if thumb_resp.double_clicked() {
+                                                self.overlays.retain(|o| {
+                                                    !matches!(o, Overlay::Light(_))
+                                                });
+                                                self.overlays.push(Overlay::Light(
+                                                    LightState {
+                                                        unit_id: s(&entry, "unit_id"),
+                                                        version: v.clone(),
+                                                        slot: 0,
+                                                        bindings: Vec::new(),
+                                                        targets: Vec::new(),
+                                                        target_index: 0,
+                                                        note_edit: None,
+                                                        note_edit_focus: false,
+                                                        note_mine: false,
+                                                        my_note: None,
+                                                        my_note_key: None,
+                                                        variants: None,
+                                                        variants_for: None,
+                                                    },
+                                                ));
+                                            } else if thumb_resp.clicked() {
+                                                let is_latest = vid == latest_id;
+                                                *action = Some(IndexDetailAction::SwitchVersion(
+                                                    pos, vid, s(v, "semver"), is_latest,
+                                                ));
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "v{}",
+                                                    s(v, "semver")
+                                                ))
+                                                .size(10.5)
+                                                .color(palette_color(if is_cur {
+                                                    ACCENT_DEEP
+                                                } else {
+                                                    TEXT_WEAK
+                                                })),
+                                            );
+                                        });
+                                    }
+                                    if shown < versions.len() {
+                                        let more_resp = ui.button(format!(
+                                            "更多 · +{}",
+                                            versions.len() - shown
+                                        ));
+                                        blocked_rects.push(more_resp.rect);
+                                        if more_resp.clicked() {
+                                            self.overlays.push(Overlay::AllVersions {
+                                                entry_pos: pos,
+                                                index_id: st.index_id.clone(),
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    });
+                });
+                let card_rect = frame_resp.response.rect;
+                card_rects.push((pos, card_rect));
+                content_rects.push(card_rect);
+                if st
+                    .entry_drag
+                    .as_ref()
+                    .is_some_and(|moving| moving.contains(&pos))
+                {
+                    ui.painter().rect_filled(
+                        card_rect,
+                        6.0,
+                        palette_color(APP_BG).gamma_multiply(0.55),
+                    );
+                }
+                // Selected state: accent frame, 1.5px, color
+                // only — no outer ring, no geometry change
+                // (border ruling 2026-11-27).
+                if st.entry_is_selected(pos) {
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        6.0,
+                        egui::Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                // Click selection — the content wall's exact
+                // semantics (2026-11-26 ruling): plain click =
+                // fresh single selection (multi cleared, anchor
+                // moves), Ctrl/⌘ toggles in the multi set,
+                // Shift selects the anchor-to-target range
+                // (Ctrl+Shift appends it), anchor stays on
+                // Shift. A release that ends an armed drag is
+                // suppressed — the drag already spoke for it.
+                let interact_pos = ui.input(|i| i.pointer.interact_pos());
+                let over_child = interact_pos
+                    .is_some_and(|p| blocked_rects.iter().any(|rect| rect.contains(p)));
+                if !over_child {
+                    let resp = ui.interact(
+                        card_rect,
+                        ui.scope_id().with(("idx_entry", pos)),
+                        egui::Sense::click(),
+                    );
+                    if resp.clicked() && !st.entry_suppress_click {
+                        let mods = ui.input(|i| i.modifiers);
+                        let multi_key = mods.command || mods.ctrl;
+                        if mods.shift {
+                            match st.entry_anchor.filter(|a| *a < entries.len()) {
+                                Some(anchor) => {
+                                    let (lo, hi) = if anchor <= pos {
+                                        (anchor, pos)
+                                    } else {
+                                        (pos, anchor)
+                                    };
+                                    if multi_key {
+                                        for p in lo..=hi {
+                                            if !st.entry_sel.contains(&p) {
+                                                st.entry_sel.push(p);
+                                            }
+                                        }
+                                    } else {
+                                        st.entry_sel = (lo..=hi).collect();
+                                    }
+                                }
+                                None => {
+                                    st.entry_sel.clear();
+                                    st.entry_anchor = Some(pos);
+                                }
+                            }
+                        } else if multi_key {
+                            if let Some(ix) = st.entry_sel.iter().position(|p| *p == pos) {
+                                st.entry_sel.remove(ix);
+                            } else {
+                                st.entry_sel.push(pos);
+                            }
+                            st.entry_anchor = Some(pos);
+                        } else {
+                            st.entry_sel.clear();
+                            st.entry_anchor = Some(pos);
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                let next_insert = insert_bar(ui, pos + 1, action);
+                insert_rects.push((pos + 1, next_insert));
+                content_rects.push(next_insert);
+                ui.add_space(4.0);
+            }
+            // ── Drag (long-press) + blank-click resolution ──
+            // Same gate numbers as the card drag on the content
+            // wall: a press arms after 400 ms held within a
+            // 10 pt tolerance; earlier movement past the
+            // tolerance reads as a scroll and drops the
+            // candidate. Esc cancels an armed drag.
+            let now = ui.input(|i| i.time);
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                st.entry_drag = None;
+                st.entry_press = None;
+            }
+            // Blank click (press + release inside the viewport,
+            // neither on any card or insert bar, ≤ 6 pt of
+            // travel, no drag armed): clear anchor + multi
+            // together (2026-11-26 ruling).
+            if ui.input(|i| i.pointer.primary_released())
+                && st.entry_drag.is_none()
+                && !st.entry_suppress_click
+            {
+                let origin = ui.input(|i| i.pointer.press_origin());
+                let release = ui.input(|i| i.pointer.interact_pos());
+                if let (Some(o), Some(r)) = (origin, release) {
+                    let viewport = ui.clip_rect();
+                    let on_content = content_rects.iter().any(|rect| rect.contains(o))
+                        || content_rects.iter().any(|rect| rect.contains(r));
+                    if viewport.contains(o)
+                        && viewport.contains(r)
+                        && !on_content
+                        && o.distance(r) <= 6.0
+                    {
+                        st.entry_anchor = None;
+                        st.entry_sel.clear();
+                    }
+                }
+            }
+            if let Some(moving) = st.entry_drag.clone() {
+                if primary_down {
+                    if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                        let mut target = entries.len();
+                        for (cp, rect) in &card_rects {
+                            if p.y < rect.center().y {
+                                target = *cp;
+                                break;
+                            }
+                        }
+                        st.entry_drop = target;
+                    }
+                    // The active seam is the insert affordance
+                    // itself, so dragging and clicking share one
+                    // exact insertion line.
+                    if let Some((_, rect)) = insert_rects
+                        .iter()
+                        .find(|(at, _)| *at == st.entry_drop)
+                    {
+                        paint_insert_affordance(ui, *rect, true);
+                    }
+                    if let Some(press) = &st.entry_press {
+                        if press.gate.armed {
+                            if let Some(pos) = ui.input(|i| {
+                                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                            }) {
+                                let clip = ui.clip_rect();
+                                let mut top_left = pos - press.grab;
+                                top_left.x = top_left.x.clamp(
+                                    clip.left(),
+                                    (clip.right() - press.size.x).max(clip.left()),
+                                );
+                                top_left.y = top_left.y.clamp(
+                                    clip.top(),
+                                    (clip.bottom() - press.size.y).max(clip.top()),
+                                );
+                                let ghost =
+                                    egui::Rect::from_min_size(top_left, press.size);
+                                paint_drag_ghost(ui, ghost, &press.title, moving.len());
+                            }
+                        }
+                    }
+                } else {
+                    // Release: commit the reorder (prototype
+                    // drop semantics: the moving block lands at
+                    // the seam; a commit records it).
+                    st.entry_drag = None;
+                    st.entry_press = None;
+                    let target = st.entry_drop.min(entries.len());
+                    let removed: Vec<Value> = moving
+                        .iter()
+                        .filter_map(|p| entries.get(*p).cloned())
+                        .collect();
+                    if !removed.is_empty() {
+                        let rest: Vec<Value> = entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(ix, _)| !moving.contains(ix))
+                            .map(|(_, e)| e.clone())
+                            .collect();
+                        let below = moving.iter().filter(|p| **p < target).count();
+                        let insert_at = target.saturating_sub(below).min(rest.len());
+                        let mut es = rest;
+                        for (off, e) in removed.iter().enumerate() {
+                            es.insert(insert_at + off, e.clone());
+                        }
+                        if es != entries {
+                            if removed.len() == 1 {
+                                st.entry_anchor = Some(insert_at);
+                                st.entry_sel.clear();
+                            } else {
+                                st.entry_sel =
+                                    (insert_at..insert_at + removed.len()).collect();
+                                st.entry_anchor = Some(insert_at);
+                            }
+                            *action =
+                                Some(IndexDetailAction::Commit(es, "排序变更"));
+                        }
+                    }
+                }
+            } else {
+                let mut cancel = false;
+                let mut arm = None;
+                if let Some(press) = &mut st.entry_press {
+                    match press.gate.update(ui.ctx()) {
+                        LongPressStep::Keep => {}
+                        LongPressStep::Cancel => cancel = true,
+                        LongPressStep::Arm => arm = Some(press.pos),
+                    }
+                }
+                if cancel {
+                    st.entry_press = None;
+                }
+                if let Some(press_pos) = arm {
+                    let targets = st.entry_targets();
+                    let moving = if targets.len() > 1 && targets.contains(&press_pos) {
+                        targets
+                    } else {
+                        vec![press_pos]
+                    };
+                    st.entry_drop = press_pos;
+                    st.entry_drag = Some(moving);
+                    st.entry_suppress_click = true;
+                }
+                if st.entry_press.is_none() && ui.input(|i| i.pointer.primary_pressed()) {
+                    if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                        if let Some((cp, rect)) = card_rects
+                            .iter()
+                            .find(|(_, r)| r.contains(origin))
+                            .copied()
+                        {
+                            let title = resolved
+                                .get(cp)
+                                .and_then(|r| r.get("unit_name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            st.entry_press = Some(EntryPress {
+                                pos: cp,
+                                title,
+                                gate: LongPressGate::start(now, origin),
+                                grab: origin - rect.min,
+                                size: rect.size(),
+                            });
+                        }
+                    }
+                }
+            }
+            if !primary_down && st.entry_drag.is_none() {
+                st.entry_suppress_click = false;
+            }
+        });
+    }
+
+    pub(super) fn index_merge_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut IndexDetailState,
+        action: &mut Option<IndexDetailAction>,
+    ) {
+        let resolved = st.detail["resolved_entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("分支合并").strong().size(16.0));
+        ui.horizontal(|ui| {
+            ui.label("来源分支");
+            let source = ui.text_edit_singleline(&mut st.merge_from);
+            if std::mem::take(&mut st.focus_merge) {
+                source.scroll_to_me(Some(egui::Align::Center));
+                source.request_focus();
+            }
+            if ui
+                .add_enabled(!st.merge_from.is_empty(), egui::Button::new("预览合并"))
+                .clicked()
+            {
+                let id = st.index_id.clone();
+                let into = st.branch.clone();
+                let from = st.merge_from.clone();
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/indexes/{id}/merge/preview"),
+                    Some(json!({ "from": from, "into": into })),
+                ) {
+                    Ok(v) => {
+                        st.merge_preview = Some(v);
+                        st.merge_resolutions.clear();
+                    }
+                    Err(e) => self.msg = format!("合并预览失败：{e}"),
+                }
+            }
+        });
+        if let Some(preview) = st.merge_preview.clone() {
+            let conflicts = preview
+                .get("conflicts")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut names: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for re in &resolved {
+                if let Some(en) = re.get("entry") {
+                    names.insert(
+                        s(en, "unit_id"),
+                        re.get("unit_name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                }
+            }
+            if conflicts.is_empty() {
+                ui.label(
+                    egui::RichText::new("无冲突，可自动合并").color(palette_color(CHIP_GREEN_FG)),
+                );
+            } else {
+                ui.label(format!("{} 个条目冲突，逐条裁决：", conflicts.len()));
+                for c in &conflicts {
+                    let key = s(c, "key");
+                    let uname = names
+                        .get(&s(c, "unit_id"))
+                        .cloned()
+                        .unwrap_or_else(|| "条目".to_string());
+                    let ours = c.get("ours").cloned().unwrap_or(Value::Null);
+                    let theirs = c.get("theirs").cloned().unwrap_or(Value::Null);
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{}：本分支「{}」 / 对方「{}」",
+                            uname,
+                            entry_label(&ours),
+                            entry_label(&theirs)
+                        ));
+                        let cur = st.merge_resolutions.get(&key).cloned();
+                        if ui
+                            .selectable_label(cur.as_deref() == Some("ours"), "用本分支")
+                            .clicked()
+                        {
+                            st.merge_resolutions.insert(key.clone(), "ours".to_string());
+                        }
+                        if ui
+                            .selectable_label(cur.as_deref() == Some("theirs"), "用对方")
+                            .clicked()
+                        {
+                            st.merge_resolutions
+                                .insert(key.clone(), "theirs".to_string());
+                        }
+                    });
+                }
+            }
+            let unresolved = conflicts
+                .iter()
+                .filter(|c| !st.merge_resolutions.contains_key(&s(c, "key")))
+                .count();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(unresolved == 0, egui::Button::new("执行合并"))
+                    .clicked()
+                {
+                    let id = st.index_id.clone();
+                    let resolutions: serde_json::Map<String, Value> = st
+                        .merge_resolutions
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!(v)))
+                        .collect();
+                    let r = self.call_work(
+                        "POST",
+                        &format!("/v1/indexes/{id}/merge"),
+                        Some(json!({
+                            "from": st.merge_from,
+                            "into": st.branch,
+                            "resolutions": resolutions,
+                        })),
+                    );
+                    match r {
+                        Ok(_) => {
+                            self.msg = "合并完成".into();
+                            st.merge_preview = None;
+                            *action = Some(IndexDetailAction::Reload);
+                        }
+                        Err(e) => self.msg = format!("合并失败：{e}"),
+                    }
+                }
+                if unresolved > 0 {
+                    ui.label(format!("还剩 {unresolved} 条未裁决"));
+                }
+            });
+        }
+    }
+
+}
