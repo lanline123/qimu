@@ -366,14 +366,6 @@ impl App {
                         vec!["演示厅".into(), title, "讲稿视图".into()],
                     )
                 }
-                SrFrame::Preview(st) => {
-                    let title = s(&st.item, "title");
-                    PageIdentity::new(
-                        Some("406"),
-                        format!("演示厅 · {title} · 大图预览"),
-                        vec!["演示厅".into(), title, "大图预览".into()],
-                    )
-                }
                 SrFrame::Deck(st) => {
                     let title = s(&st.item, "title");
                     PageIdentity::new(

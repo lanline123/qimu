@@ -2380,7 +2380,12 @@ impl App {
                 // pushes its own lights from any home page
                 // (overview / walls included): without this
                 // arm the stack would drop them unrendered.
-                || self.seq_thumbs_here())
+                || self.seq_thumbs_here()
+                // The showroom deck's light (#406 convergence,
+                // user ruling 2026-12-01): kept only while its
+                // own deck frame is on top — the same match
+                // the showroom host renders by.
+                || (self.page == Page::Showroom && self.deck_light_matches(&light)))
             .then_some(Overlay::Light(light)),
             Overlay::Present(p) => self.present_ui(ui, screen, p),
             Overlay::InsertOrder(state) => self.insert_order_ui(ui, screen, state),

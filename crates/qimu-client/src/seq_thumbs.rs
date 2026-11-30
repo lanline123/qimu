@@ -483,12 +483,16 @@ impl App {
             // The #7c entry cards' Light construction,
             // verbatim: the version payload rides whole, no
             // bindings / targets ride along.
+            let pages = light_pages_of(&version);
             self.overlays
                 .retain(|o| !matches!(o, Overlay::Light(_)));
             self.overlays.push(Overlay::Light(LightState {
                 unit_id,
                 version,
                 slot,
+                pages,
+                index: slot,
+                ctx: LightCtx::Plain,
                 bindings: Vec::new(),
                 targets: Vec::new(),
                 target_index: 0,

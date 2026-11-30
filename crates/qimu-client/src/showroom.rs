@@ -107,7 +107,6 @@ impl ShowroomState {
 pub(super) enum SrFrame {
     Wall,
     Deck(DeckState),
-    Preview(SrPreviewState),
     Present(SrPresentState),
     Normal(SrNormalState),
 }
@@ -223,6 +222,13 @@ pub(super) struct DeckState {
     /// (seeded at open, folded back on close, scoped to the
     /// deck's opening — never persisted to disk).
     pub(super) normal_notes_h: f32,
+    /// A single-page preview open chosen on the page wall
+    /// (a card double-click): the dispatcher opens the #406
+    /// light at this sequence position once the render is
+    /// done (the page_request pattern — the frame is taken
+    /// out of the stack while it renders, so the open must
+    /// wait). Since the 2026-12-01 convergence the target
+    /// is the content-side light, not a frame of this stack.
     pub(super) preview_request: Option<usize>,
     /// Set by the detail breadcrumb; the dispatcher pops the frame.
     pub(super) closed: bool,
@@ -317,14 +323,6 @@ pub(super) struct SrNormalState {
     /// target page over the deck frame it restores.
     pub(super) switch_to: Option<DeckView>,
 }
-
-pub(super) struct SrPreviewState {
-    pub(super) item: Value,
-    pub(super) pages: Vec<ShowroomPage>,
-    pub(super) selected_page: usize,
-    pub(super) closed: bool,
-}
-
 
 /// The deck's view pages (user ruling 2026-11-30: a page
 /// number belongs to the view, not to the object — every
@@ -573,6 +571,23 @@ pub(super) fn version_scripts_map(deck: &Value) -> std::collections::HashMap<Str
             .unwrap_or_default();
         scripts.resize(total, String::new());
         map.insert(version_id, scripts);
+    }
+    map
+}
+
+/// Full version payloads per resolved version id — the
+/// scripts map's sibling: the #406 convergence's deck light
+/// needs the whole version (page_count, pages, scripts),
+/// not just its scripts.
+pub(super) fn version_value_map(detail: &Value) -> std::collections::HashMap<String, Value> {
+    let mut map = std::collections::HashMap::new();
+    for entry in detail["resolved_entries"].as_array().into_iter().flatten() {
+        let version = &entry["resolved"];
+        let version_id = s(version, "id");
+        if version_id.is_empty() || map.contains_key(&version_id) {
+            continue;
+        }
+        map.insert(version_id, version.clone());
     }
     map
 }
@@ -2044,7 +2059,7 @@ impl App {
     pub(super) fn showroom_detail_toolbar(&mut self, ui: &mut egui::Ui) {
         let (item, reorder_changed, saved_copy) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => (st.item.clone(), deck_reorder_changed(st), st.saved_copy.clone()),
-            SrFrame::Wall | SrFrame::Preview(_) | SrFrame::Present(_) | SrFrame::Normal(_) => return,
+            SrFrame::Wall | SrFrame::Present(_) | SrFrame::Normal(_) => return,
         };
         let item_id = s(&item, "id");
         let in_library = self
@@ -2869,150 +2884,82 @@ impl App {
             .on_hover_text("单击选定，双击预览")
     }
 
-    pub(super) fn showroom_preview(&mut self, ui: &mut egui::Ui, st: &mut SrPreviewState) {
-        if st.pages.is_empty() {
-            ui.label(egui::RichText::new("该稿件暂无可查看的页面").color(palette_color(TEXT_WEAK)));
+    /// Open the deck's single-page preview as the ONE #406
+    /// (user ruling 2026-12-01: the content-side light is
+    /// the only #406; the showroom Preview frame retired).
+    /// The deck's display pages (the working order while a
+    /// reorder is in flight) become the light's sequence,
+    /// and each page's full version payload is resolved with
+    /// the same three-level discipline the show-opening
+    /// path uses: the item's own resolved rows first, the
+    /// cached source index next, a live fetch of the source
+    /// index last. A page no level resolves keeps a minimal
+    /// placeholder payload — the stage still renders it by
+    /// (version id, slot) and its note shows the flattened
+    /// text read-only: the #212 uncovered rule, not a gap.
+    pub(super) fn open_deck_light(&mut self, index: usize) {
+        let SrFrame::Deck(deck) = self.showroom.stack.top() else {
+            return;
+        };
+        let item = deck.item.clone();
+        let pages = deck_display_pages(deck);
+        if pages.is_empty() {
+            self.msg = "该稿件暂无可查看的页面".to_string();
             return;
         }
-        let last = st.pages.len() - 1;
-        st.selected_page = st.selected_page.min(last);
-        let mut index = st.selected_page;
-        // S2 (drill-align §5): paging keys and boundaries match
-        // #406 — ←/→ plus PgUp/PgDn, wrapping at both ends (the
-        // preview used to know only ←/→ and clamp at the ends).
-        // Inert while a widget wants the keyboard, the same
-        // gate light_ui uses.
-        if !ui.ctx().egui_wants_keyboard_input() && st.pages.len() > 1 {
-            let prev = ui.input(|inp| {
-                inp.key_pressed(egui::Key::ArrowLeft) || inp.key_pressed(egui::Key::PageUp)
-            });
-            let next = ui.input(|inp| {
-                inp.key_pressed(egui::Key::ArrowRight) || inp.key_pressed(egui::Key::PageDown)
-            });
-            if prev {
-                index = if index == 0 { last } else { index - 1 };
-            } else if next {
-                index = (index + 1) % st.pages.len();
-            }
-        }
-        // S3 (drill-align §5): a title row — the deck's name
-        // plus the current page's position, the #406 eyebrow's
-        // simplified form (this frame used to open straight
-        // into the paging buttons, the deck's name nowhere).
-        ui.horizontal(|ui| {
-            let title = s(&st.item, "title");
-            ui.label(
-                egui::RichText::new(if title.is_empty() {
-                    "演示稿".to_string()
-                } else {
-                    title
-                })
-                .strong()
-                .size(18.0)
-                .color(palette_color(TEXT_MAIN)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "第 {} 页 / 共 {} 页",
-                        index + 1,
-                        st.pages.len()
-                    ))
-                    .size(12.0)
-                    .color(palette_color(TEXT_FAINT)),
-                );
-            });
-        });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("上一页").clicked() {
-                index = if index == 0 { last } else { index - 1 };
-            }
-            if ui.button("下一页").clicked() {
-                index = (index + 1) % st.pages.len();
-            }
-            ui.label(format!("{} / {}", index + 1, st.pages.len()));
-            if ui.small_button("导出本页 PDF").clicked() {
-                self.export_showroom_pdf(&st.item, "slides", Some(index));
-            }
-            if btn_default(ui, "返回稿件详情").clicked() {
-                st.closed = true;
-            }
-        });
-        st.selected_page = index;
-        let page = &st.pages[index];
-        ui.add_space(10.0);
-        let width = ui
-            .available_width()
-            .min(ui.available_height().max(240.0) * 16.0 / 9.0 * 0.8);
-        let mut present_act = false;
-        egui::ScrollArea::vertical()
-            .id_salt("showroom-page-preview")
-            .show(ui, |ui| {
-                // S4 (drill-align §5): double-clicking the stage
-                // presents from this page — the #406 rule. The
-                // click sense rides an interact over the exact
-                // rect stage_ui is about to fill (stage_ui hands
-                // back no response of its own and allocates the
-                // same rect thumb_ui did). The stage image is
-                // the full-resolution stage render (user report
-                // 2026-11-30, same fix as the normal view's
-                // stage): this preview is a large view too.
-                let stage_rect = egui::Rect::from_min_size(
-                    ui.cursor().min,
-                    egui::vec2(width, width * 9.0 / 16.0),
-                );
-                self.stage_ui(
-                    ui,
-                    &page.version_id,
-                    page.slot,
-                    egui::vec2(width, width * 9.0 / 16.0),
-                );
-                let stage_resp = ui.interact(
-                    stage_rect,
-                    egui::Id::new("showroom-preview-stage"),
-                    egui::Sense::click(),
-                );
-                if stage_resp
-                    .on_hover_text("真实页面预览 · ←/→ 翻页 · 双击进入放映")
-                    .double_clicked()
-                {
-                    present_act = true;
+        let mut values = version_value_map(&item);
+        let uncovered = |values: &std::collections::HashMap<String, Value>| {
+            pages.iter().any(|p| !values.contains_key(&p.version_id))
+        };
+        if uncovered(&values) {
+            if let Some(cached) = self.cached_index_detail(&s(&item, "id")) {
+                for (vid, v) in version_value_map(&cached) {
+                    values.entry(vid).or_insert(v);
                 }
-                if !page.note.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("讲稿").strong());
-                    ui.label(&page.note);
+            }
+        }
+        if uncovered(&values) {
+            let src = s(&item, "source_index_id");
+            if !src.is_empty() {
+                if let Ok(fresh) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
+                    for (vid, v) in version_value_map(&fresh) {
+                        values.entry(vid).or_insert(v);
+                    }
                 }
-            });
-        if present_act {
-            // The deck bar's Showroom Play door, verbatim:
-            // the managed DeckCraft jump from this page first,
-            // the in-process presentation as its fallback.
-            let id = s(&st.item, "id");
-            let title = s(&st.item, "title");
-            if !self.present_via_deckcraft(&id, &title, DcMode::Play, index) {
-                self.start_presentation(ui, &st.item, &st.pages, false);
             }
         }
-    }
-
-    /// Drill-align S1 (user ruling 2026-11-30): fold the
-    /// single-page preview's current page into the deck frame
-    /// it returns to — the #406 rule, where paging the light
-    /// writes the parent frame's selected_page as it goes.
-    /// Preview keeps its own copy while it is open, so the
-    /// fold happens here, once, at pop time; both pop paths
-    /// (the preview's own 返回稿件详情 via the dispatcher, and
-    /// the deck bar's back in shell.rs) call this right after
-    /// popping, when the deck frame is the new top.
-    pub(super) fn fold_preview_page_into_deck(&mut self, page: usize) {
-        if let SrFrame::Deck(deck) = self.showroom.stack.top_mut() {
-            let n = deck_display_pages(deck).len();
-            if n > 0 {
-                deck.selected_page = Some(page.min(n - 1));
-            }
-        }
+        let light_pages: Vec<LightPage> = pages
+            .iter()
+            .map(|p| LightPage {
+                version: values
+                    .get(&p.version_id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "id": p.version_id })),
+                slot: p.slot,
+                note: p.note.clone(),
+            })
+            .collect();
+        self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+        let mut light = LightState {
+            unit_id: String::new(),
+            version: Value::Null,
+            slot: 0,
+            pages: light_pages,
+            index: 0,
+            ctx: LightCtx::Deck { item },
+            bindings: Vec::new(),
+            targets: Vec::new(),
+            target_index: 0,
+            note_edit: None,
+            note_edit_focus: false,
+            note_mine: false,
+            my_note: None,
+            my_note_key: None,
+            variants: None,
+            variants_for: None,
+        };
+        light.sync_to(index);
+        self.overlays.push(Overlay::Light(light));
     }
 
     /// Drill-align S6 (user ruling 2026-11-30): leaving the
@@ -4203,6 +4150,32 @@ impl App {
             self.showroom_wall(ui);
             return;
         }
+        // #406 (user ruling 2026-12-01): the deck's
+        // single-page preview is the content-side light,
+        // hosted here the way the content / index bodies
+        // host theirs. The deck frame stays on the stack
+        // beneath the whole time, so closing the light lands
+        // on the deck exactly as it was left — its selected
+        // page kept live by the light's paging write-back,
+        // no close-time fold.
+        if matches!(self.showroom.stack.top(), SrFrame::Deck(_)) {
+            let light_pos = self.overlays.iter().rposition(|o| {
+                matches!(o, Overlay::Light(l) if self.deck_light_matches(l))
+            });
+            if let Some(light_pos) = light_pos {
+                let modal_above = light_pos + 1 < self.overlays.len();
+                if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                    let next = ui
+                        .add_enabled_ui(!modal_above, |ui| self.light_ui(ui, light))
+                        .inner;
+                    if let Some(back) = next {
+                        let at = light_pos.min(self.overlays.len());
+                        self.overlays.insert(at, back);
+                    }
+                }
+                return;
+            }
+        }
         // The 普通视图 page sits on top of the deck frame the
         // same way: on close its reading position folds back
         // into the deck frame it restores, and a switch chosen
@@ -4252,34 +4225,15 @@ impl App {
             }
             return;
         }
-        if matches!(self.showroom.stack.top(), SrFrame::Preview(_)) {
-            if let SrFrame::Preview(mut preview) =
-                self.showroom.stack.replace_top(SrFrame::Wall)
-            {
-                self.showroom_preview(ui, &mut preview);
-                if preview.closed {
-                    self.showroom.stack.pop();
-                    // S1: the deck frame is the new top — fold
-                    // the page the preview ended on into it.
-                    self.fold_preview_page_into_deck(preview.selected_page);
-                } else {
-                    self.showroom.stack.replace_top(SrFrame::Preview(preview));
-                }
-            }
-            return;
-        }
         if let SrFrame::Deck(mut deck) = self.showroom.stack.replace_top(SrFrame::Wall) {
             self.showroom_deck(ui, &mut deck);
             if let Some(index) = deck.preview_request.take() {
-                let pages = deck_display_pages(&deck);
-                let item = deck.item.clone();
+                // #406 convergence (user ruling 2026-12-01):
+                // the deck frame goes back first, then the
+                // content-side light opens over it at the
+                // requested page.
                 self.showroom.stack.replace_top(SrFrame::Deck(deck));
-                self.showroom.stack.push(SrFrame::Preview(SrPreviewState {
-                    item,
-                    pages,
-                    selected_page: index,
-                    closed: false,
-                }));
+                self.open_deck_light(index);
             } else if let Some(page) = deck.page_request.take() {
                 // A view-page switch from the title-row segctl:
                 // the deck frame goes back first, then the

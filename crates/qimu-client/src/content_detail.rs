@@ -69,11 +69,67 @@ pub(super) struct BindPanelState {
     pub lang: String,
 }
 
+/// One page of the light's sequence (#406 convergence,
+/// user ruling 2026-12-01: one #406, the content-side form):
+/// the page's own version payload plus its slot in it. The
+/// version rides whole so the note editor's full-array save
+/// and the stage render read exactly what the unit-side
+/// light reads today; a page whose version payload could
+/// not be resolved carries a minimal `{id}` placeholder —
+/// the stage still renders by (id, slot) and the note falls
+/// back to `note`, read-only (the #212 uncovered rule).
+#[derive(Clone)]
+pub(super) struct LightPage {
+    pub version: Value,
+    pub slot: usize,
+    /// The note text captured when the sequence was built:
+    /// the display fallback for pages whose version carries
+    /// no full scripts array (deck pages resolved from a
+    /// payload that kept only the flattened note).
+    pub note: String,
+}
+
+/// Where the light was opened from. Unit: the #101 detail's
+/// own frame (bindings / targets / editor door live). Plain:
+/// an index-side face (#7c cards, the sequence thumbnails
+/// view) — the version rides whole, no bind panel. Deck: a
+/// showroom deck's page sequence — the deck frame stays
+/// beneath, paging writes its selected page back live, and
+/// the stage's present door speaks for the whole deck.
+#[derive(Clone)]
+pub(super) enum LightCtx {
+    Unit,
+    Plain,
+    Deck { item: Value },
+}
+
+/// The page sequence of a single version, in slot order —
+/// the Unit / Plain construction: every page of the version,
+/// each carrying the version payload and its own note.
+pub(super) fn light_pages_of(version: &Value) -> Vec<LightPage> {
+    let total = i(version, "page_count").max(0) as usize;
+    (0..total)
+        .map(|slot| LightPage {
+            version: version.clone(),
+            slot,
+            note: page_note(version, slot),
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 pub(super) struct LightState {
     pub unit_id: String,
     pub version: Value,
     pub slot: usize,
+    /// The page sequence this light pages through, and the
+    /// current page's position in it. `version` / `slot`
+    /// above are the current page's own pair, re-synced from
+    /// `pages[index]` on every page change (sync_light_page),
+    /// so every existing reader of the pair keeps working.
+    pub pages: Vec<LightPage>,
+    pub index: usize,
+    pub ctx: LightCtx,
     pub bindings: Vec<Value>,
     pub targets: Vec<UnitVersion>,
     pub target_index: usize,
@@ -112,6 +168,29 @@ pub(super) struct LightState {
     /// reloads (page and version switches reuse this same
     /// LightState). A restore clears it to force a reload.
     pub variants_for: Option<String>,
+}
+
+impl LightState {
+    /// The current page of the sequence, if any.
+    pub(super) fn cur_page(&self) -> Option<&LightPage> {
+        self.pages.get(self.index)
+    }
+
+    /// Move the current page to `index` (clamped) and re-sync
+    /// the `version` / `slot` pair from it. Returns the new
+    /// index. Every page change in light_ui goes through
+    /// here, so the pair can never drift from the sequence.
+    pub(super) fn sync_to(&mut self, index: usize) -> usize {
+        if self.pages.is_empty() {
+            self.index = 0;
+            return 0;
+        }
+        self.index = index.min(self.pages.len() - 1);
+        let page = &self.pages[self.index];
+        self.version = page.version.clone();
+        self.slot = page.slot;
+        self.index
+    }
 }
 
 /// One rendition of the detail payload, governance fields
@@ -801,6 +880,9 @@ impl App {
             unit_id,
             version: version.clone(),
             slot,
+            pages: light_pages_of(version),
+            index: slot,
+            ctx: LightCtx::Unit,
             bindings,
             targets,
             target_index: 0,
@@ -849,7 +931,22 @@ impl App {
             Some(json!({ "scripts": scripts.clone() })),
         ) {
             Ok(_) => {
-                light.version["scripts"] = Value::Array(scripts);
+                light.version["scripts"] = Value::Array(scripts.clone());
+                // Propagate into the sequence: the same
+                // version can appear at several positions of
+                // a deck's page order, and those pages hold
+                // their own clones — without this they would
+                // keep showing (and re-saving) the old array.
+                for page in &mut light.pages {
+                    if s(&page.version, "id") == vid {
+                        page.version["scripts"] = Value::Array(scripts.clone());
+                        page.note = scripts
+                            .get(page.slot)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                }
                 light.note_edit = None;
             }
             Err(e) => self.msg = format!("讲稿保存失败：{e}"),
@@ -1263,6 +1360,46 @@ impl App {
             Some(new_text)
         };
         light.note_edit = None;
+    }
+
+    /// Close the Deck-context light ahead of a deck view-page
+    /// switch: the switch opens its page over the deck frame,
+    /// and the light may not stay floating above it (the
+    /// #406 convergence disposition). An editor still open
+    /// on the light commits first, through the same dispatch
+    /// light_ui's focus loss uses — a close never eats an
+    /// unsaved script (the #212 close discipline). No-op
+    /// when no Deck light is open.
+    pub(super) fn close_deck_light(&mut self) {
+        let Some(pos) = self.overlays.iter().rposition(|o| {
+            matches!(o, Overlay::Light(l) if matches!(l.ctx, LightCtx::Deck { .. }))
+        }) else {
+            return;
+        };
+        if let Overlay::Light(mut light) = self.overlays.remove(pos) {
+            if light.note_edit.is_some() {
+                if self.org_attached() && light.note_mine {
+                    self.save_my_note(&mut light);
+                } else {
+                    self.save_light_note(&mut light);
+                }
+            }
+        }
+    }
+
+    /// Whether this light is the Deck-context light of the
+    /// deck frame currently on top of the showroom stack —
+    /// the gate both the showroom host (showroom_body) and
+    /// the overlay stack's keep condition read, so a light
+    /// whose deck is gone is never rendered or kept.
+    pub(super) fn deck_light_matches(&self, light: &LightState) -> bool {
+        let LightCtx::Deck { item } = &light.ctx else {
+            return false;
+        };
+        match self.showroom.stack.top() {
+            SrFrame::Deck(d) => s(&d.item, "id") == s(item, "id"),
+            _ => false,
+        }
     }
 
     pub(crate) fn run_detail_act(&mut self, unit_id: &str, bindings: &[Value], act: DetailAct) {
@@ -5130,32 +5267,49 @@ impl App {
             light.target_index = light.target_index.min(light.targets.len() - 1);
         }
 
-        // Keyboard page navigation (←/→, PageUp/PageDown) matching #406 slide flips.
+        // Keyboard page navigation (←/→, PageUp/PageDown)
+        // matching #406 slide flips: it walks the light's
+        // page sequence (a single version's pages for the
+        // Unit / Plain contexts, the deck's flattened order
+        // for Deck), wrapping at both ends, and writes the
+        // landing page back into the parent frame live — the
+        // unit frame's selected page, or the deck frame's
+        // (the convergence's form of the old preview's
+        // close-time fold: the write happens as you flip, so
+        // closing needs no fold at all).
         if !ui.ctx().egui_wants_keyboard_input() {
-            let page_count = i(&light.version, "page_count").max(0) as usize;
-            if page_count > 1 {
+            let total = light.pages.len();
+            if total > 1 {
                 let prev = ui.input(|inp| {
                     inp.key_pressed(egui::Key::ArrowLeft) || inp.key_pressed(egui::Key::PageUp)
                 });
                 let next = ui.input(|inp| {
                     inp.key_pressed(egui::Key::ArrowRight) || inp.key_pressed(egui::Key::PageDown)
                 });
-                if prev {
-                    light.slot = if light.slot == 0 {
-                        page_count - 1
+                let landed = if prev {
+                    Some(if light.index == 0 {
+                        total - 1
                     } else {
-                        light.slot - 1
-                    };
+                        light.index - 1
+                    })
+                } else if next {
+                    Some((light.index + 1) % total)
+                } else {
+                    None
+                };
+                if let Some(index) = landed {
+                    light.sync_to(index);
                     if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                         if st.unit_id == light.unit_id {
                             st.selected_page = Some(light.slot);
                         }
                     }
-                } else if next {
-                    light.slot = (light.slot + 1) % page_count;
-                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        if st.unit_id == light.unit_id {
-                            st.selected_page = Some(light.slot);
+                    if let LightCtx::Deck { item } = &light.ctx {
+                        let item_id = s(item, "id");
+                        if let SrFrame::Deck(deck) = self.showroom.stack.top_mut() {
+                            if s(&deck.item, "id") == item_id {
+                                deck.selected_page = Some(light.index);
+                            }
                         }
                     }
                 }
@@ -5246,18 +5400,26 @@ impl App {
                 (String::new(), "zh".to_string(), String::new(), None)
             };
 
+        // The eyebrow's position counts the sequence the
+        // user is actually paging: a version's own pages for
+        // Unit / Plain (the same numbers as before), the
+        // deck's flattened order for Deck.
+        let (pos, total) = match &light.ctx {
+            LightCtx::Deck { .. } => (light.index + 1, light.pages.len().max(1)),
+            _ => (light.slot + 1, page_count),
+        };
         let eyebrow = if cur_lang != "zh" {
             format!(
                 "{} · {} / {} · {}",
                 unit_name,
-                light.slot + 1,
-                page_count,
+                pos,
+                total,
                 cur_lang.to_uppercase()
             )
         } else if unit_name.is_empty() {
-            format!("{} / {}", light.slot + 1, page_count)
+            format!("{} / {}", pos, total)
         } else {
-            format!("{} · {} / {}", unit_name, light.slot + 1, page_count)
+            format!("{} · {} / {}", unit_name, pos, total)
         };
 
         let mut launch_present = false;
@@ -5283,11 +5445,12 @@ impl App {
                 let stage_px = (stage_width * ui.ctx().pixels_per_point())
                     .round()
                     .max(1280.0) as u32;
-                if light.slot + 1 < page_count {
-                    let _ = self.stage_slide(&ver_id, light.slot + 1, stage_px);
+                if let Some(next) = light.pages.get(light.index + 1) {
+                    let _ = self.stage_slide(&s(&next.version, "id"), next.slot, stage_px);
                 }
-                if light.slot > 0 {
-                    let _ = self.stage_slide(&ver_id, light.slot - 1, stage_px);
+                if light.index > 0 {
+                    let prev = &light.pages[light.index - 1];
+                    let _ = self.stage_slide(&s(&prev.version, "id"), prev.slot, stage_px);
                 }
 
                 egui::ScrollArea::vertical()
@@ -5352,7 +5515,19 @@ impl App {
                                     light.my_note_key = Some((note_vid, light.slot));
                                 }
                                 let mut commit_note = false;
-                                let note = page_note(&light.version, light.slot);
+                                let mut note = page_note(&light.version, light.slot);
+                                if note.is_empty() {
+                                    // A page whose version payload
+                                    // carries no full scripts array
+                                    // (a deck page resolved to a
+                                    // placeholder) still shows the
+                                    // note its sequence was built
+                                    // with — read-only, the #212
+                                    // uncovered disposition.
+                                    if let Some(page) = light.cur_page() {
+                                        note = page.note.clone();
+                                    }
+                                }
                                 // #406 note inline edit (user
                                 // ruling 2026-11-30): when the
                                 // version carries its FULL
@@ -5811,6 +5986,13 @@ impl App {
                             // ---- Right: .lb-side (fixed 300px, direct on APP_BG) ----
                             ui.vertical(|ui| {
                                 ui.set_width(side_width);
+                                if matches!(light.ctx, LightCtx::Deck { .. }) {
+                                    // A deck page has no language-bind
+                                    // panel: the column stays empty
+                                    // rather than claiming 暂无其他语言版本
+                                    // for a face that never had variants.
+                                    return;
+                                }
                                 if light.targets.is_empty() {
                                     ui.label(
                                         egui::RichText::new("暂无其他语言版本")
@@ -6057,7 +6239,48 @@ impl App {
             return None;
         }
         if launch_present {
-            self.present_unit_version(&unit_name, &light.version, DcMode::Play, light.slot);
+            match &light.ctx {
+                // The stage's present door speaks for the
+                // whole deck from the current page — the same
+                // landing the retired preview's stage
+                // double-click had: DeckCraft first, the
+                // built-in show as the fallback, fed the very
+                // sequence this light is paging.
+                LightCtx::Deck { item } => {
+                    let item = item.clone();
+                    let pages: Vec<ShowroomPage> = light
+                        .pages
+                        .iter()
+                        .map(|page| {
+                            let mut note = page_note(&page.version, page.slot);
+                            if note.is_empty() {
+                                note = page.note.clone();
+                            }
+                            ShowroomPage {
+                                version_id: s(&page.version, "id"),
+                                slot: page.slot,
+                                note,
+                            }
+                        })
+                        .collect();
+                    if !self.present_via_deckcraft(
+                        &s(&item, "id"),
+                        &s(&item, "title"),
+                        DcMode::Play,
+                        light.index,
+                    ) {
+                        self.start_presentation(ui, &item, &pages, false);
+                    }
+                }
+                _ => {
+                    self.present_unit_version(
+                        &unit_name,
+                        &light.version,
+                        DcMode::Play,
+                        light.slot,
+                    );
+                }
+            }
         }
         Some(Overlay::Light(light))
     }
@@ -6067,6 +6290,13 @@ impl App {
             return;
         };
         let light = light_ref.clone();
+        // The editor door belongs to the Unit context only:
+        // a Plain / Deck light's version does not belong to
+        // the unit frame underneath, and pairing them would
+        // edit the wrong object.
+        if !matches!(light.ctx, LightCtx::Unit) {
+            return;
+        }
         let unit = match self.content.stack.top() {
             ContentFrame::Unit(st) => st.detail["unit"].clone(),
             _ => return,

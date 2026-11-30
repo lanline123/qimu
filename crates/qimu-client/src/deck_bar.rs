@@ -27,9 +27,8 @@ impl App {
     /// thumbnails / #216 normal / #212 notes — and switching
     /// views is changing pages). Returns true when a deck
     /// view page was on top and the switch is underway; false
-    /// when no deck chain is open (a single-page Preview or
-    /// the wall), leaving the caller to the unified view
-    /// opener. A switch that must first close the current
+    /// when no deck chain is open (the wall), leaving the
+    /// caller to the unified view opener. A switch that must first close the current
     /// view frame parks its target in deck_page_pending: the
     /// frame's close folds its state back into the deck
     /// frame in showroom_body, which then opens the parked
@@ -50,6 +49,11 @@ impl App {
         }
         match self.showroom.stack.top() {
             SrFrame::Deck(_) => {
+                // The #406 light may be open over the deck:
+                // close it first (its open note edit commits
+                // inside the close), so the target page never
+                // opens under a floating preview.
+                self.close_deck_light();
                 match page {
                     DeckView::Normal => self.open_showroom_normal(),
                     DeckView::Notes => self.open_showroom_present(),
@@ -415,9 +419,10 @@ impl App {
         // page on top of the deck chain (user ruling 2026-11-30:
         // the views are pages) — the deck frame is the
         // thumbnails page, the Normal / Present frames on top
-        // of it are the 普通视图 (#216) / 讲稿 (#212) pages, and
-        // the single-page Preview reads as the thumbnails page
-        // it drills from.
+        // of it are the 普通视图 (#216) / 讲稿 (#212) pages. The
+        // single-page preview is an overlay (the #406 light),
+        // not a frame: the snapshot reads the deck frame
+        // beneath it, whose selected page the light keeps live.
         let (item, pages, from, view, cached) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => {
                 let cache_key = format!("sr_{}", s(&st.item, "id"));
@@ -458,20 +463,6 @@ impl App {
                     Some(st.pages.clone()),
                     0,
                     DeckView::Notes,
-                    cached,
-                )
-            }
-            SrFrame::Preview(st) => {
-                let cache_key = format!("sr_{}", s(&st.item, "id"));
-                let cached = self
-                    .cache_entries
-                    .iter()
-                    .any(|e| s(e, "key") == cache_key);
-                (
-                    Some(st.item.clone()),
-                    Some(st.pages.clone()),
-                    st.selected_page,
-                    DeckView::Thumbnails,
                     cached,
                 )
             }
@@ -1056,11 +1047,14 @@ impl App {
         }
         // sdThumbs selected: the snapshot's view defaults to
         // DeckView::Thumbnails on every non-Deck frame (the
-        // Preview arm and the catch-all arm both fill it in),
-        // so the bare comparison lit this button almost
-        // everywhere. It counts as triggered only on an open
-        // deck actually showing thumbnails; the Preview frame
-        // is the single-page large view, not thumbnails.
+        // catch-all arm fills it in), so the bare comparison
+        // lit this button almost everywhere. It counts as
+        // triggered only on an open deck actually showing
+        // thumbnails. The #406 light is an overlay over that
+        // page, not a page of its own: with the light open
+        // the deck beneath still shows thumbnails, and
+        // clicking the button closes the light back to it
+        // (deck_chain_switch's close-first).
         if ChromeIcons
             .tool(
                 ui,
@@ -2056,7 +2050,17 @@ impl App {
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Present(_) => Some("关闭当前整页视图"),
                 SrFrame::Normal(_) => Some("返回稿件详情"),
-                SrFrame::Preview(_) => Some("返回稿件详情"),
+                // While the deck's #406 light is open, sdClose
+                // closes the light, not the frame (deckbar_back
+                // is Light-first on this page too) — the label
+                // says so, exactly as the Index arm words it.
+                SrFrame::Deck(_)
+                    if self.overlays.iter().any(|o| {
+                        matches!(o, Overlay::Light(l) if matches!(l.ctx, LightCtx::Deck { .. }))
+                    }) =>
+                {
+                    Some("关闭当前整页视图")
+                }
                 SrFrame::Deck(_) => Some("关闭条目详情"),
                 SrFrame::Wall => Some("回主页"),
             },
@@ -2139,7 +2143,12 @@ impl App {
                 {
                     // A Light above a wall-homed sequence
                     // thumbnails view (#211): first level,
-                    // the Content/Index arms' order.
+                    // the Content/Index arms' order. The
+                    // deck's #406 light lands here too: the
+                    // light goes, the deck frame beneath
+                    // stays — its selected page was kept
+                    // live by the light's paging, so no
+                    // close-time fold remains.
                     self.overlays.remove(pos);
                 } else if self.close_seq_thumbs() {
                     // The sequence thumbnails view folds
@@ -2179,17 +2188,6 @@ impl App {
                         self.showroom.stack.pop();
                         self.sync_normal_back(sel, rail_w, notes_h, &pages);
                     }
-                } else if matches!(self.showroom.stack.top(), SrFrame::Preview(_)) {
-                    // S1 (drill-align §5): the same fold the
-                    // dispatcher's close path performs — the
-                    // page the preview was showing becomes the
-                    // deck frame's selected page.
-                    let page = match self.showroom.stack.top() {
-                        SrFrame::Preview(pv) => pv.selected_page,
-                        _ => 0,
-                    };
-                    self.showroom.stack.pop();
-                    self.fold_preview_page_into_deck(page);
                 } else if matches!(self.showroom.stack.top(), SrFrame::Deck(_)) {
                     // S6 (drill-align §5): an unsaved working
                     // reorder asks before the frame drops —
@@ -2780,25 +2778,6 @@ impl App {
                         }]
                     }
                 }
-                SrFrame::Preview(pv) => {
-                    // Same shape as the Present arm above: the
-                    // 大图预览 sheet sits on top of the deck
-                    // frame and carries that deck's item, so the
-                    // target is the deck itself. (Cleanup in
-                    // deckbar_delete_selection collapses the stack
-                    // to the wall, so the buried deck frame never
-                    // resurfaces.)
-                    let id = s(&pv.item, "id");
-                    if id.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![DelTarget {
-                            kind: "showroom",
-                            id,
-                            label: s(&pv.item, "title"),
-                        }]
-                    }
-                }
                 SrFrame::Normal(pv) => {
                     // Same shape as the Present arm above: the
                     // 普通视图 page sits on top of the deck
@@ -3109,7 +3088,7 @@ impl App {
                     }
                 }
                 "showroom" => {
-                    // The 讲稿视图 sheet or the 大图预览 sheet
+                    // The 讲稿视图 sheet or the 普通视图 page
                     // may top the stack with the deck frame
                     // buried beneath it: if the sheet's deck is
                     // the deleted one, collapse the stack to the
@@ -3121,13 +3100,23 @@ impl App {
                     // deckbar_back.)
                     let sheet_is_target = match self.showroom.stack.top() {
                         SrFrame::Present(pv) => s(&pv.item, "id") == t.id,
-                        SrFrame::Preview(pv) => s(&pv.item, "id") == t.id,
                         SrFrame::Normal(pv) => s(&pv.item, "id") == t.id,
                         _ => false,
                     };
                     if sheet_is_target {
                         self.showroom.stack.pop_to(0);
                     }
+                    // The deck's #406 light is an overlay, not
+                    // a sheet: if it belongs to the deleted
+                    // deck, it goes with it — it must not
+                    // resurface floating over the wall.
+                    self.overlays.retain(|o| match o {
+                        Overlay::Light(l) => match &l.ctx {
+                            LightCtx::Deck { item } => s(item, "id") != t.id,
+                            _ => true,
+                        },
+                        _ => true,
+                    });
                     if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
                         if s(&st.item, "id") == t.id {
                             st.closed = true;
