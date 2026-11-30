@@ -3,7 +3,7 @@
 use super::*;
 
 impl Page {
-    const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Home,
         Self::Showroom,
         Self::Products,

@@ -1090,6 +1090,11 @@ impl App {
                 ShareMode::Department => "dept",
                 ShareMode::Group => "group",
                 ShareMode::Link => unreachable!(),
+                // Same as Link: the 局域网 form returned in
+                // its own submit branch above — its offer is
+                // registered locally (lan_share.rs) and never
+                // reaches this server POST.
+                ShareMode::Lan => unreachable!(),
             };
             match self.call(
                 "POST",
