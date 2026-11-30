@@ -1,0 +1,2266 @@
+//! Content-library storage, split out of `store.rs` along its
+//! section banners (structure audit 2026-12-01): units and
+//! versions, publish governance, version tags, page bindings
+//! and search. Every item is an `impl Store` block; the move
+//! is byte-equivalent and no call site changes.
+
+use crate::auth::{new_id, now_ms};
+use crate::pptx::Package;
+use crate::semver::SemVer;
+use crate::store::*;
+use crate::text::{slide_desc, slide_full_text, slide_title};
+use rusqlite::{params, OptionalExtension};
+use std::collections::HashSet;
+
+// ==================== content library ====================
+
+impl Store {
+    fn row_to_unit(r: &rusqlite::Row) -> rusqlite::Result<UnitRec> {
+        Ok(UnitRec {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            folder_id: r.get(2)?,
+            group_id: r.get(3)?,
+            maintainer: r.get(4)?,
+            lead_lang: r.get(5)?,
+            description: r.get(6)?,
+            current_revision: r.get(7)?,
+            created_ms: r.get(8)?,
+            sort: r.get(9)?,
+        })
+    }
+
+    /// Home-scope gate for new entities (sidebar isolation as a
+    /// data constraint, not just client discipline — unified
+    /// content model, user ruling 2026-11-25): a content unit may
+    /// only be created under a content-scope folder, an index
+    /// only under an index-scope folder. No folder at all (None
+    /// or empty) is the virtual 未分类 home and always legal. A
+    /// folder id that does not exist, or whose scope belongs to
+    /// another surface's tree, is refused with a plain error
+    /// instead of landing as-is. Every creation path funnels
+    /// through here: the REST handlers, the client's local
+    /// dispatch, import, and internal derivations all call
+    /// create_unit / create_index.
+    pub(crate) fn check_home_folder(
+        &self,
+        folder_id: Option<&str>,
+        want_scope: &str,
+        what: &str,
+    ) -> SResult<()> {
+        let Some(fid) = folder_id.filter(|f| !f.is_empty()) else {
+            return Ok(());
+        };
+        let folder = self.list_folders()?.into_iter().find(|f| f.id == fid);
+        match folder {
+            None => Err("目标文件夹不存在".into()),
+            Some(f) if f.scope == want_scope => Ok(()),
+            Some(f) => {
+                let area = match f.scope.as_str() {
+                    "showroom" => "演示·公共",
+                    "library" => "演示·我的",
+                    "inbox" => "演示·分享",
+                    "content" => "页面",
+                    "index" => "索引",
+                    _ => "其他",
+                };
+                Err(format!(
+                    "{what}不能建在这个文件夹下：该文件夹属于「{area}」目录"
+                ))
+            }
+        }
+    }
+
+    pub fn create_unit(
+        &self,
+        name: &str,
+        folder_id: Option<&str>,
+        group_id: &str,
+        maintainer: &str,
+        lead_lang: &str,
+        description: &str,
+    ) -> SResult<UnitRec> {
+        self.check_home_folder(folder_id, "content", "内容块")?;
+        let id = new_id("unt");
+        // New units land at the end of the wall order (the
+        // folders' create does the same with its sort column).
+        let sort: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort),0)+1 FROM units", [], |r| {
+                r.get(0)
+            })
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO units(id, name, folder_id, group_id, maintainer, lead_lang, description, current_revision, created_ms, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9)",
+                params![id, name, folder_id, group_id, maintainer, lead_lang, description, now_ms(), sort],
+            )
+            .map_err(db_err)?;
+        self.get_unit(&id)
+    }
+
+    pub fn get_unit(&self, id: &str) -> SResult<UnitRec> {
+        self.conn
+            .query_row(
+                "SELECT id, name, folder_id, group_id, maintainer, lead_lang, description, current_revision, created_ms, sort FROM units WHERE id=?1",
+                params![id],
+                Self::row_to_unit,
+            )
+            .map_err(db_err)
+    }
+
+    pub fn list_units(&self, visible: Option<&HashSet<String>>) -> SResult<Vec<UnitRec>> {
+        let all = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, name, folder_id, group_id, maintainer, lead_lang, description, current_revision, created_ms, sort FROM units ORDER BY sort, name")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], Self::row_to_unit)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        };
+        let trashed = self.trashed_ids("unit")?;
+        let all: Vec<UnitRec> = all
+            .into_iter()
+            .filter(|u| !trashed.contains(&u.id))
+            .collect();
+        Ok(match visible {
+            None => all,
+            Some(set) => all
+                .into_iter()
+                .filter(|u| set.contains(&u.group_id))
+                .collect(),
+        })
+    }
+
+    /// The units embedded in `unit_id` — the #101 「内嵌内容块」
+    /// zone's data (D4). The data model keeps no block→block
+    /// relation table: embedding exists only as page-entity
+    /// containment. A version's page sequence is a list of
+    /// content-addressed page entities shared by every block, so
+    /// unit V is embedded in unit U exactly when V's lead
+    /// rendition's latest version's page sequence occurs as a
+    /// contiguous run inside U's lead rendition's latest version's
+    /// page sequence — which is precisely what 组合为内容块 and
+    /// paste-as-block produce (the combined block's pages ARE the
+    /// source blocks' pages, in order). The containment must be
+    /// strict (a verbatim copy is not an embedding) and the child
+    /// must hold at least one page. Children are ordered by where
+    /// their first page lands in the parent's sequence, then by
+    /// name. `visible` filters candidates exactly like
+    /// `list_units` (trashed units never appear). Each child's own
+    /// embedded units ride along as `grandchildren` (one level —
+    /// the zone only counts them). Cost is bounded: one
+    /// `list_units` plus ONE join query fetching every unit's lead
+    /// latest page sequence — no per-unit query fan-out, however
+    /// many units the library holds. `limit` caps the child list.
+    pub fn embedded_children(
+        &self,
+        unit_id: &str,
+        visible: Option<&HashSet<String>>,
+        limit: usize,
+    ) -> SResult<Vec<EmbeddedChild>> {
+        let units = self.list_units(visible)?;
+        if !units.iter().any(|u| u.id == unit_id) {
+            return Ok(Vec::new());
+        }
+        // Every unit's lead rendition's latest version's page
+        // sequence, in one query. Lead rendition = first by
+        // (form, lang) — renditions are UNIQUE(unit_id, form,
+        // lang), so this is the same row `list_renditions` puts
+        // first; latest version = first by the `list_versions`
+        // ordering among non-recalled rows, as `latest_version`.
+        let seqs: std::collections::HashMap<String, Vec<String>> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT u.id, v.pages_json FROM units u \
+                     JOIN renditions r ON r.unit_id = u.id AND r.id = (\
+                       SELECT r2.id FROM renditions r2 WHERE r2.unit_id = u.id \
+                       ORDER BY r2.form, r2.lang LIMIT 1) \
+                     JOIN versions v ON v.rendition_id = r.id AND v.id = (\
+                       SELECT v2.id FROM versions v2 WHERE v2.rendition_id = r.id \
+                       AND v2.status != 'recalled' \
+                       ORDER BY v2.major DESC, v2.minor DESC, v2.patch DESC, \
+                       v2.created_ms DESC, v2.rowid DESC LIMIT 1)",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows.into_iter()
+                .map(|(uid, pages_json)| {
+                    let pages: Vec<PageInfo> =
+                        serde_json::from_str(&pages_json).unwrap_or_default();
+                    let seq = pages
+                        .iter()
+                        .map(|p| {
+                            if p.id.is_empty() {
+                                page_id_for_fp(&p.fp)
+                            } else {
+                                p.id.clone()
+                            }
+                        })
+                        .collect();
+                    (uid, seq)
+                })
+                .collect()
+        };
+        let parent_seq = match seqs.get(unit_id) {
+            Some(s) if s.len() >= 2 => s.clone(),
+            _ => return Ok(Vec::new()),
+        };
+        // (position in parent, unit) for every strict containment.
+        let mut found: Vec<(usize, &UnitRec)> = Vec::new();
+        for u in &units {
+            if u.id == unit_id {
+                continue;
+            }
+            let Some(seq) = seqs.get(&u.id) else {
+                continue;
+            };
+            if seq.is_empty() || seq.len() >= parent_seq.len() {
+                continue;
+            }
+            if let Some(pos) = subseq_pos(&parent_seq, seq) {
+                found.push((pos, u));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        found.truncate(limit);
+        let mut out = Vec::new();
+        for (_, child) in found {
+            let child_seq = seqs.get(&child.id).cloned().unwrap_or_default();
+            let mut grands: Vec<(usize, &UnitRec)> = Vec::new();
+            if child_seq.len() >= 2 {
+                for u in &units {
+                    if u.id == child.id || u.id == unit_id {
+                        continue;
+                    }
+                    let Some(seq) = seqs.get(&u.id) else {
+                        continue;
+                    };
+                    if seq.is_empty() || seq.len() >= child_seq.len() {
+                        continue;
+                    }
+                    if let Some(pos) = subseq_pos(&child_seq, seq) {
+                        grands.push((pos, u));
+                    }
+                }
+                grands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            }
+            out.push(EmbeddedChild {
+                unit: child.clone(),
+                grandchildren: grands.into_iter().map(|(_, u)| u.clone()).collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn update_unit(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        folder_id: Option<Option<&str>>,
+        maintainer: Option<&str>,
+        description: Option<&str>,
+    ) -> SResult<UnitRec> {
+        let mut u = self.get_unit(id)?;
+        if let Some(n) = name {
+            u.name = n.into();
+        }
+        if let Some(f) = folder_id {
+            // Moving a unit is a home change like creating one
+            // (audit N3): the create-side scope gate must hold
+            // here too, or sidebar isolation is creation-time
+            // discipline only and the unit lands in another
+            // surface's tree (or a dangling folder) and vanishes
+            // from every wall.
+            self.check_home_folder(f, "content", "内容块")?;
+            u.folder_id = f.map(|s| s.to_string());
+        }
+        if let Some(m) = maintainer {
+            u.maintainer = m.into();
+        }
+        if let Some(d) = description {
+            u.description = d.into();
+        }
+        self.conn
+            .execute(
+                "UPDATE units SET name=?2, folder_id=?3, maintainer=?4, description=?5 WHERE id=?1",
+                params![u.id, u.name, u.folder_id, u.maintainer, u.description],
+            )
+            .map_err(db_err)?;
+        self.get_unit(id)
+    }
+
+    pub fn bump_unit_revision(&self, unit_id: &str) -> SResult<i64> {
+        self.conn
+            .execute(
+                "UPDATE units SET current_revision = current_revision + 1 WHERE id=?1",
+                params![unit_id],
+            )
+            .map_err(db_err)?;
+        Ok(self.get_unit(unit_id)?.current_revision)
+    }
+
+    /// Move one or more units (content-wall card drag-and-drop,
+    /// user ruling 2026-11-25): rehome the batch into
+    /// `target_folder` (None = the folder-less tail group) and
+    /// seat it in front of `before_id` there (None = last). The
+    /// batch keeps its current relative order. Persistence is
+    /// the folders' caliber, not a new one: the single global
+    /// `sort` column is renumbered over the whole library along
+    /// folder groups, which is exactly the order `list_units`
+    /// returns and the wall renders group by group, so every
+    /// folder's relative card order is preserved. The home gate
+    /// is `update_unit`'s (`check_home_folder`): the target must
+    /// be a content-scope folder, so a drag can never file a
+    /// block into another surface's tree. A `before_id` that is
+    /// inside the batch or absent from the target group seats
+    /// the batch at the group's end.
+    pub fn move_units(
+        &self,
+        ids: &[String],
+        target_folder: Option<&str>,
+        before_id: Option<&str>,
+    ) -> SResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.check_home_folder(target_folder, "content", "内容块")?;
+        let all = self.list_units(None)?;
+        let folders = self.list_folders()?;
+        // Group key of a unit: its folder's id when that folder
+        // still exists, "" for the folder-less tail group (the
+        // wall renders dangling-folder units in the tail group
+        // too, so the two share one order).
+        let key_of = |u: &UnitRec| -> String {
+            match &u.folder_id {
+                Some(fid) if folders.iter().any(|f| &f.id == fid) => fid.clone(),
+                _ => String::new(),
+            }
+        };
+        // The batch in current list (display) order.
+        let want: HashSet<&String> = ids.iter().collect();
+        let mut batch: Vec<String> = Vec::new();
+        for u in &all {
+            if want.contains(&u.id) && !batch.contains(&u.id) {
+                batch.push(u.id.clone());
+            }
+        }
+        if batch.len() != want.len() {
+            return Err("要移动的内容块不存在".into());
+        }
+        let target_key = match target_folder {
+            Some(fid) if !fid.is_empty() => fid.to_string(),
+            _ => String::new(),
+        };
+        // Per-folder groups, each in current list order.
+        let mut groups: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for u in &all {
+            groups.entry(key_of(u)).or_default().push(u.id.clone());
+        }
+        for list in groups.values_mut() {
+            list.retain(|x| !batch.contains(x));
+        }
+        let list = groups.entry(target_key.clone()).or_default();
+        let pos = before_id
+            .and_then(|b| list.iter().position(|x| x == b))
+            .unwrap_or(list.len());
+        for (off, id) in batch.iter().enumerate() {
+            list.insert(pos + off, id.clone());
+        }
+        // Renumber along the groups: folders in folder-list
+        // order, the tail group last. Only intra-group order is
+        // visible (the wall groups by folder), and this walk
+        // preserves every group's relative order.
+        let mut order: Vec<String> = Vec::new();
+        for f in &folders {
+            if let Some(list) = groups.get(&f.id) {
+                order.extend(list.iter().cloned());
+            }
+        }
+        if let Some(list) = groups.get("") {
+            order.extend(list.iter().cloned());
+        }
+        for (key, list) in &groups {
+            if !key.is_empty() && !folders.iter().any(|f| &f.id == key) {
+                order.extend(list.iter().cloned());
+            }
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let new_home: Option<&str> = if target_key.is_empty() {
+            None
+        } else {
+            Some(target_key.as_str())
+        };
+        for id in &batch {
+            tx.execute(
+                "UPDATE units SET folder_id=?2 WHERE id=?1",
+                params![id, new_home],
+            )
+            .map_err(db_err)?;
+        }
+        for (idx, uid) in order.iter().enumerate() {
+            tx.execute(
+                "UPDATE units SET sort=?2 WHERE id=?1",
+                params![uid, (idx + 1) as i64],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn get_or_create_rendition(
+        &self,
+        unit_id: &str,
+        form: &str,
+        lang: &str,
+    ) -> SResult<RenditionRec> {
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT id, unit_id, form, lang FROM renditions WHERE unit_id=?1 AND form=?2 AND lang=?3",
+                params![unit_id, form, lang],
+                |r| {
+                    Ok(RenditionRec {
+                        id: r.get(0)?,
+                        unit_id: r.get(1)?,
+                        form: r.get(2)?,
+                        lang: r.get(3)?,
+                    })
+                },
+            )
+            .ok();
+        if let Some(r) = existing {
+            return Ok(r);
+        }
+        let id = new_id("rnd");
+        self.conn
+            .execute(
+                "INSERT INTO renditions(id, unit_id, form, lang) VALUES(?1,?2,?3,?4)",
+                params![id, unit_id, form, lang],
+            )
+            .map_err(db_err)?;
+        Ok(RenditionRec {
+            id,
+            unit_id: unit_id.into(),
+            form: form.into(),
+            lang: lang.into(),
+        })
+    }
+
+    pub fn get_rendition(&self, id: &str) -> SResult<RenditionRec> {
+        self.conn
+            .query_row(
+                "SELECT id, unit_id, form, lang FROM renditions WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(RenditionRec {
+                        id: r.get(0)?,
+                        unit_id: r.get(1)?,
+                        form: r.get(2)?,
+                        lang: r.get(3)?,
+                    })
+                },
+            )
+            .map_err(db_err)
+    }
+
+    pub fn list_renditions(&self, unit_id: &str) -> SResult<Vec<RenditionRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, unit_id, form, lang FROM renditions WHERE unit_id=?1 ORDER BY form, lang")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![unit_id], |r| {
+                Ok(RenditionRec {
+                    id: r.get(0)?,
+                    unit_id: r.get(1)?,
+                    form: r.get(2)?,
+                    lang: r.get(3)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    fn row_to_version(r: &rusqlite::Row) -> rusqlite::Result<VersionRec> {
+        let pages_json: String = r.get(9)?;
+        let scripts_json: String = r.get(11)?;
+        Ok(VersionRec {
+            id: r.get(0)?,
+            rendition_id: r.get(1)?,
+            semver: r.get(2)?,
+            basis_revision: r.get(3)?,
+            author: r.get(4)?,
+            note: r.get(5)?,
+            created_ms: r.get(6)?,
+            fragment_hash: r.get(7)?,
+            page_count: r.get(8)?,
+            pages: serde_json::from_str(&pages_json).unwrap_or_default(),
+            status: r.get(10)?,
+            scripts: serde_json::from_str(&scripts_json).unwrap_or_default(),
+            line_pos: r.get(12)?,
+            pub_reason: r.get(13)?,
+            pub_by: r.get(14)?,
+            pub_at: r.get(15)?,
+        })
+    }
+
+    const VERSION_COLS: &'static str = "id, rendition_id, semver, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, scripts_json, line_pos, pub_reason, pub_by, pub_at";
+
+    /// Insert a version from a fragment PPTX: computes per-page fingerprints,
+    /// titles and searchable text from the fragment itself.
+    pub fn insert_version(
+        &self,
+        rendition_id: &str,
+        semver: SemVer,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        fragment: &[u8],
+        status: &str,
+    ) -> SResult<VersionRec> {
+        self.insert_version_with_scripts(
+            rendition_id,
+            semver,
+            basis_revision,
+            author,
+            note,
+            fragment,
+            status,
+            None,
+        )
+    }
+
+    pub fn insert_version_with_scripts(
+        &self,
+        rendition_id: &str,
+        semver: SemVer,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        fragment: &[u8],
+        status: &str,
+        scripts_override: Option<&[String]>,
+    ) -> SResult<VersionRec> {
+        self.check_semver_free(rendition_id, semver, None)?;
+        let pkg = Package::load(fragment)?;
+        let slide_refs = crate::pptx::slides(&pkg)?;
+        let mut pages = Vec::new();
+        let mut texts = Vec::new();
+        let mut scripts = Vec::new();
+        for s in &slide_refs {
+            let xml = pkg.get_text(&s.part)?;
+            pages.push(PageInfo {
+                id: String::new(),
+                fp: s.fingerprint.clone(),
+                title: slide_title(&xml),
+                desc: slide_desc(&xml),
+            });
+            texts.push(slide_full_text(&xml));
+            scripts.push(crate::text::notes_text(&pkg, &s.part));
+        }
+        if let Some(override_notes) = scripts_override {
+            if override_notes.len() != pages.len() {
+                return Err("讲稿数量与页面数量不匹配".into());
+            }
+            scripts = override_notes.to_vec();
+        }
+        // Page entity-ization: split the fragment and register
+        // every page as an independent entity; the version stores
+        // the ordered page-reference sequence (pages_json carries
+        // each page's entity id). Unchanged pages re-register to
+        // their existing entities, so editing one page of a version
+        // mints exactly one new page entity and leaves every other
+        // reference untouched. If the split disagrees with the
+        // slide listing (exotic package), the version degrades to
+        // id-less pages, which read through the fragment fallback.
+        // Registration failures are no longer swallowed whole
+        // (audit N8): a version whose pages all failed to
+        // register would carry an id-less reference sequence,
+        // and id-addressed excerpts over it (notably a landed
+        // version's) silently resolve to nothing. A published
+        // (normal) version in that state is refused outright;
+        // partial failure keeps the version — reads fall back
+        // to the fragment — but is reported on stderr.
+        let mut entity_failures = 0usize;
+        match crate::pptx::split(&pkg) {
+            Ok(singles) if singles.len() == pages.len() => {
+                for (i, page) in pages.iter_mut().enumerate() {
+                    match singles[i]
+                        .to_bytes()
+                        .and_then(|b| self.register_page(&page.fp, &page.title, &page.desc, &b))
+                    {
+                        Ok(rec) => page.id = rec.id,
+                        Err(_) => entity_failures += 1,
+                    }
+                }
+            }
+            _ => entity_failures = pages.len(),
+        }
+        if entity_failures > 0 {
+            eprintln!(
+                "insert_version: {entity_failures}/{} pages failed entity registration (rendition {rendition_id})",
+                pages.len()
+            );
+            if entity_failures == pages.len() && status == "normal" {
+                return Err("页面实体登记全部失败，已发布的版本未写入".into());
+            }
+        }
+        let hash = self.file_put(fragment)?;
+        let id = new_id("ver");
+        let line_pos = self.birth_line_pos(rendition_id)?;
+        self.conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                params![
+                    id,
+                    rendition_id,
+                    semver.to_string(),
+                    semver_part(semver.major),
+                    semver_part(semver.minor),
+                    semver_part(semver.patch),
+                    basis_revision,
+                    author,
+                    note,
+                    now_ms(),
+                    hash,
+                    pages.len() as i64,
+                    serde_json::to_string(&pages).unwrap_or_default(),
+                    texts.join("\n"),
+                    status,
+                    serde_json::to_string(&scripts).unwrap_or_default(),
+                    line_pos
+                ],
+            )
+            .map_err(db_err)?;
+        self.get_version(&id)
+    }
+
+    /// Insert a version directly from a page-reference sequence:
+    /// `pages` already carry their page entity ids, and the caller
+    /// supplies the per-page searchable texts and speaker scripts
+    /// aligned with them. Unlike `insert_version_with_scripts`
+    /// this performs NO package work at all — no load, no split,
+    /// no fingerprinting — because the staged import (line ⑤) has
+    /// already registered every page as an entity in its single
+    /// pass over the source; the version's structure IS this
+    /// reference sequence. `fragment` is the version's
+    /// materialized fragment bytes (for a one-page version, the
+    /// page's own single-page package; for a grouped version, the
+    /// one assembly of the member singles) — the byte-exact chains
+    /// downstream (submission staging verifies SHA-256 against
+    /// `fragment_hash`) require it to exist, so a caller must
+    /// supply it: `None` is refused at birth (audit N8, below).
+    /// The one legitimate byte-less birth — a lazy-import wrapper
+    /// whose page has not been split yet — goes through
+    /// `insert_pending_version_from_pages`, never through here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_version_from_pages(
+        &self,
+        rendition_id: &str,
+        semver: SemVer,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        status: &str,
+        pages: &[PageInfo],
+        texts: &[String],
+        scripts: &[String],
+        fragment: Option<&[u8]>,
+    ) -> SResult<VersionRec> {
+        // N8 (chain line): a None fragment used to land as
+        // fragment_hash = "" and only failed much later, far
+        // from the cause — at submission-package build, where
+        // the byte chain reads the hash back and finds nothing.
+        // Fail here, at the version's birth, with the cause
+        // named: every caller of THIS entry has the bytes, and a
+        // caller with nothing byte-facing must not create
+        // byte-chained versions.
+        let hash = match fragment {
+            Some(bytes) => self.file_put(bytes)?,
+            None => {
+                return Err(
+                    "建版本缺少片段字节：无字节的版本会让投稿组包在远处失败，请传入片段"
+                        .into(),
+                )
+            }
+        };
+        self.insert_version_from_pages_hashed(
+            rendition_id,
+            semver,
+            basis_revision,
+            author,
+            note,
+            status,
+            pages,
+            texts,
+            scripts,
+            hash,
+        )
+    }
+
+    /// Insert a NOT-YET-MATERIALIZED version from a page-reference
+    /// sequence: the lazy import's wrapper birth. The page has
+    /// not been split at open time — splitting it eagerly would
+    /// defeat the lazy open — so the version is born with an
+    /// empty `fragment_hash` and is owed exactly one future
+    /// write: when the page's split lands, `lazy_split_page`
+    /// registers the page entity and points this version at the
+    /// entity's stored package via `set_version_fragment_hash`,
+    /// after which the wrapper is indistinguishable from a
+    /// staged import's stage-1 version.
+    ///
+    /// This does NOT reopen the hole audit N8 closed. The N8
+    /// guard on `insert_version_from_pages` stands untouched for
+    /// every byte-facing caller; this entry is reachable only
+    /// from `lazy_open`, and the version it creates lives inside
+    /// a durable `pending_imports` record that tracks the debt
+    /// until the split pays it. The byte chains are guarded at
+    /// their own doors in the meantime: `version_fragment_bytes`
+    /// and `version_page_packages_legacy` refuse an empty-hash
+    /// version with the cause named, at the point of use, instead
+    /// of failing far away on a missing content-addressed file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_pending_version_from_pages(
+        &self,
+        rendition_id: &str,
+        semver: SemVer,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        status: &str,
+        pages: &[PageInfo],
+        texts: &[String],
+        scripts: &[String],
+    ) -> SResult<VersionRec> {
+        self.insert_version_from_pages_hashed(
+            rendition_id,
+            semver,
+            basis_revision,
+            author,
+            note,
+            status,
+            pages,
+            texts,
+            scripts,
+            String::new(),
+        )
+    }
+
+    /// The shared insert body behind `insert_version_from_pages`
+    /// and `insert_pending_version_from_pages`: the reference
+    /// sequence checks and the row write, with the fragment hash
+    /// already decided by the entry point.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_version_from_pages_hashed(
+        &self,
+        rendition_id: &str,
+        semver: SemVer,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        status: &str,
+        pages: &[PageInfo],
+        texts: &[String],
+        scripts: &[String],
+        hash: String,
+    ) -> SResult<VersionRec> {
+        if scripts.len() != pages.len() {
+            return Err("讲稿数量与页面数量不匹配".into());
+        }
+        if texts.len() != pages.len() {
+            return Err("页面文本数量与页面数量不匹配".into());
+        }
+        // This API's whole contract is the reference sequence:
+        // a page without an entity id is not a reference
+        // (audit N8) — refuse instead of storing a sequence
+        // excerpt resolution will silently read as empty.
+        if pages.iter().any(|p| p.id.is_empty()) {
+            return Err("页引用缺少实体 id，版本未写入".into());
+        }
+        self.check_semver_free(rendition_id, semver, None)?;
+        let id = new_id("ver");
+        let line_pos = self.birth_line_pos(rendition_id)?;
+        self.conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                params![
+                    id,
+                    rendition_id,
+                    semver.to_string(),
+                    semver_part(semver.major),
+                    semver_part(semver.minor),
+                    semver_part(semver.patch),
+                    basis_revision,
+                    author,
+                    note,
+                    now_ms(),
+                    hash,
+                    pages.len() as i64,
+                    serde_json::to_string(&pages).unwrap_or_default(),
+                    texts.join("\n"),
+                    status,
+                    serde_json::to_string(&scripts).unwrap_or_default(),
+                    line_pos
+                ],
+            )
+            .map_err(db_err)?;
+        self.get_version(&id)
+    }
+
+    /// Replace a version's per-page scripts. Editing scripts never bumps
+    /// the version or the content revision (§3.16).
+    pub fn set_version_scripts(&self, version_id: &str, scripts: &[String]) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE versions SET scripts_json=?2 WHERE id=?1",
+                params![
+                    version_id,
+                    serde_json::to_string(scripts).unwrap_or_default()
+                ],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+
+    /// Rewrite a DRAFT version's page order in place (the #101
+    /// draft wall's drag reorder, user ruling 2026-11-25). The
+    /// draft is the working copy, so — like `set_version_scripts`
+    /// — the edit lands on the version row itself and never bumps
+    /// a version; published (normal / recalled) versions are
+    /// immutable history and are refused at this door.
+    /// `page_ids` must be exactly the draft's current page
+    /// references in the new order (same multiset; duplicates
+    /// matched by occurrence). Pages and their aligned scripts
+    /// move together, and the stored fragment is rebuilt from
+    /// the page packages in the new order through the birth
+    /// path's own `pptx::reassemble`, so fragment-order
+    /// consumers (fragment download, the page editor's base
+    /// package, legacy id-less thumbs) can never diverge from
+    /// the reference sequence. Bindings keep addressing the same
+    /// pages: their page-id columns already name them, and their
+    /// slot columns are rewritten through the same permutation
+    /// (a missing mark's to_slot = -1 addresses no page and
+    /// stays). An identity order is a no-op success — no write.
+    pub fn reorder_draft_pages(
+        &self,
+        version_id: &str,
+        page_ids: &[String],
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        // Numbered drafts and the unnumbered working draft are
+        // both editable working copies; published / recalled /
+        // rejected versions are closed history.
+        if ver.status != "draft" && ver.status != "working" {
+            return Err("只有草稿版本可以调整页序".into());
+        }
+        let cur: Vec<String> = ver.pages.iter().map(|p| p.id.clone()).collect();
+        if cur.iter().any(|id| id.is_empty()) {
+            return Err("该草稿的页面尚未实体化，无法调整页序".into());
+        }
+        if page_ids.len() != cur.len() {
+            return Err("页序与草稿页面不一致，请刷新后重试".into());
+        }
+        // perm[new_pos] = old_pos, occurrence-stable so a page
+        // referenced twice keeps its two slots distinguishable.
+        let mut used = vec![false; cur.len()];
+        let mut perm: Vec<usize> = Vec::with_capacity(cur.len());
+        for id in page_ids {
+            match cur.iter().enumerate().find(|(i, c)| !used[*i] && *c == id) {
+                Some((i, _)) => {
+                    used[i] = true;
+                    perm.push(i);
+                }
+                None => return Err("页序与草稿页面不一致，请刷新后重试".into()),
+            }
+        }
+        if perm.iter().enumerate().all(|(new, old)| new == *old) {
+            return Ok(ver);
+        }
+        // Rebuild the fragment in the new order BEFORE touching
+        // the row: any failure here leaves the draft untouched.
+        let singles = self.version_page_packages(&ver)?;
+        if singles.len() != cur.len() {
+            return Err("草稿页面组包数量不一致，无法调整页序".into());
+        }
+        let ordered: Vec<Package> = perm.iter().map(|&old| singles[old].clone()).collect();
+        let frag = crate::pptx::reassemble(&ordered)?;
+        let hash = self.file_put(&frag.to_bytes()?)?;
+        let pages: Vec<PageInfo> = perm.iter().map(|&old| ver.pages[old].clone()).collect();
+        let scripts: Vec<String> = perm
+            .iter()
+            .map(|&old| ver.scripts.get(old).cloned().unwrap_or_default())
+            .collect();
+        // text_all is the pages' search concatenation: rebuild
+        // it in the new order when every page's text re-reads
+        // cleanly; a page that cannot be re-read keeps the
+        // stored concatenation (search matching is
+        // order-insensitive) rather than failing the reorder.
+        let text_all = ordered
+            .iter()
+            .map(|pkg| -> Option<String> {
+                let slide = crate::pptx::slides(pkg).ok()?.into_iter().next()?;
+                let xml = pkg.get_text(&slide.part).ok()?;
+                Some(crate::text::slide_full_text(&xml))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|texts| texts.join("\n"));
+        let pages_json = serde_json::to_string(&pages).unwrap_or_default();
+        let scripts_json = serde_json::to_string(&scripts).unwrap_or_default();
+        match text_all {
+            Some(text_all) => {
+                self.conn
+                    .execute(
+                        "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4, text_all=?5 WHERE id=?1",
+                        params![version_id, pages_json, scripts_json, hash, text_all],
+                    )
+                    .map_err(db_err)?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4 WHERE id=?1",
+                        params![version_id, pages_json, scripts_json, hash],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        // Binding slots that address this draft's pages follow
+        // the same permutation; their page-id columns already
+        // name the pages and do not change. Stale slots outside
+        // the draft's range are left as they lie.
+        let rend = self.get_rendition(&ver.rendition_id)?;
+        let mut new_pos_of = vec![0usize; perm.len()];
+        for (new, old) in perm.iter().enumerate() {
+            new_pos_of[*old] = new;
+        }
+        for b in self.list_page_bindings(&rend.unit_id)? {
+            let remap = |slot: i64, hit: bool| -> i64 {
+                if hit && slot >= 0 && (slot as usize) < new_pos_of.len() {
+                    new_pos_of[slot as usize] as i64
+                } else {
+                    slot
+                }
+            };
+            let from_slot = remap(b.from_slot, b.from_version_id == version_id);
+            let to_slot = remap(b.to_slot, b.to_version_id == version_id);
+            if from_slot != b.from_slot || to_slot != b.to_slot {
+                self.conn
+                    .execute(
+                        "UPDATE page_bindings SET from_slot=?2, to_slot=?3 WHERE id=?1",
+                        params![b.id, from_slot, to_slot],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        self.get_version(version_id)
+    }
+
+    /// Replace a draft / working version's WHOLE content in
+    /// place with a new fragment (the normal view's overwrite
+    /// save, publish governance): the row keeps its identity,
+    /// semver and status; its page sequence, scripts, search
+    /// text and fragment are rebuilt from the fragment exactly
+    /// as an insert builds them (split + page-entity
+    /// registration, unchanged pages re-registering to their
+    /// existing entities). Numbered drafts and the unnumbered
+    /// working draft are both editable working copies;
+    /// published / recalled / rejected versions are closed
+    /// history and refuse — the same posture
+    /// reorder_draft_pages takes. Everything is built BEFORE
+    /// the row is touched, so any failure leaves the draft
+    /// exactly as it was.
+    pub fn replace_draft_content(
+        &self,
+        version_id: &str,
+        fragment: &[u8],
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        if ver.status != "draft" && ver.status != "working" {
+            return Err("只有草稿版本可以覆盖内容".into());
+        }
+        let pkg = Package::load(fragment)?;
+        let slide_refs = crate::pptx::slides(&pkg)?;
+        let mut pages = Vec::new();
+        let mut texts = Vec::new();
+        let mut scripts = Vec::new();
+        for s in &slide_refs {
+            let xml = pkg.get_text(&s.part)?;
+            pages.push(PageInfo {
+                id: String::new(),
+                fp: s.fingerprint.clone(),
+                title: slide_title(&xml),
+                desc: slide_desc(&xml),
+            });
+            texts.push(slide_full_text(&xml));
+            scripts.push(crate::text::notes_text(&pkg, &s.part));
+        }
+        // Page entity-ization, the insert path's discipline:
+        // a partial registration failure keeps the draft (its
+        // id-less pages read through the fragment fallback) but
+        // is reported; total failure on a content overwrite
+        // would leave the row pointing at pages nothing can
+        // address, so it refuses before the row moves.
+        let mut entity_failures = 0usize;
+        match crate::pptx::split(&pkg) {
+            Ok(singles) if singles.len() == pages.len() => {
+                for (i, page) in pages.iter_mut().enumerate() {
+                    match singles[i]
+                        .to_bytes()
+                        .and_then(|b| self.register_page(&page.fp, &page.title, &page.desc, &b))
+                    {
+                        Ok(rec) => page.id = rec.id,
+                        Err(_) => entity_failures += 1,
+                    }
+                }
+            }
+            _ => entity_failures = pages.len(),
+        }
+        if entity_failures > 0 {
+            eprintln!(
+                "replace_draft_content: {entity_failures}/{} pages failed entity registration (version {version_id})",
+                pages.len()
+            );
+            if entity_failures == pages.len() && !pages.is_empty() {
+                return Err("页面实体登记全部失败，草稿内容未改动".into());
+            }
+        }
+        let hash = self.file_put(fragment)?;
+        let pages_json = serde_json::to_string(&pages).unwrap_or_default();
+        let scripts_json = serde_json::to_string(&scripts).unwrap_or_default();
+        let text_all = texts.join("\n");
+        self.conn
+            .execute(
+                "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4, text_all=?5, page_count=?6 WHERE id=?1",
+                params![
+                    version_id,
+                    pages_json,
+                    scripts_json,
+                    hash,
+                    text_all,
+                    pages.len() as i64
+                ],
+            )
+            .map_err(db_err)?;
+        // Binding slots that address this draft's pages follow
+        // pages that kept their entity id (occurrence-stable,
+        // the reorder remap's matching); a slot whose page
+        // vanished keeps its number, as a stale slot does
+        // there.
+        let rend = self.get_rendition(&ver.rendition_id)?;
+        let mut used = vec![false; pages.len()];
+        let mut new_pos_of: Vec<Option<usize>> = Vec::with_capacity(ver.pages.len());
+        for old in &ver.pages {
+            let hit = if old.id.is_empty() {
+                None
+            } else {
+                pages
+                    .iter()
+                    .enumerate()
+                    .find(|(i, p)| !used[*i] && p.id == old.id)
+                    .map(|(i, _)| {
+                        used[i] = true;
+                        i
+                    })
+            };
+            new_pos_of.push(hit);
+        }
+        for b in self.list_page_bindings(&rend.unit_id)? {
+            let remap = |slot: i64, hit: bool| -> i64 {
+                if hit && slot >= 0 && (slot as usize) < new_pos_of.len() {
+                    match new_pos_of[slot as usize] {
+                        Some(n) => n as i64,
+                        None => slot,
+                    }
+                } else {
+                    slot
+                }
+            };
+            let from_slot = remap(b.from_slot, b.from_version_id == version_id);
+            let to_slot = remap(b.to_slot, b.to_version_id == version_id);
+            if from_slot != b.from_slot || to_slot != b.to_slot {
+                self.conn
+                    .execute(
+                        "UPDATE page_bindings SET from_slot=?2, to_slot=?3 WHERE id=?1",
+                        params![b.id, from_slot, to_slot],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        self.get_version(version_id)
+    }
+
+    pub fn get_version(&self, id: &str) -> SResult<VersionRec> {
+        self.conn
+            .query_row(
+                &format!("SELECT {} FROM versions WHERE id=?1", Self::VERSION_COLS),
+                params![id],
+                Self::row_to_version,
+            )
+            .map_err(db_err)
+    }
+
+    /// Versions of a rendition, newest (highest semver) first.
+    /// One version number per rendition (audit L1): inserting or
+    /// renumbering onto an existing (major, minor, patch) is
+    /// refused, so "the latest" and every resolution over the
+    /// rendition stay deterministic. A best-effort unique index
+    /// (Store::open) backs this on databases that can take it.
+    fn check_semver_free(
+        &self,
+        rendition_id: &str,
+        semver: SemVer,
+        exclude_id: Option<&str>,
+    ) -> SResult<()> {
+        let clash: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id IS NOT ?5)",
+                params![
+                    rendition_id,
+                    semver_part(semver.major),
+                    semver_part(semver.minor),
+                    semver_part(semver.patch),
+                    exclude_id
+                ],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if clash {
+            return Err(format!(
+                "该形态版本已存在版本号 {semver}，不能重复使用"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn list_versions(&self, rendition_id: &str) -> SResult<Vec<VersionRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM versions WHERE rendition_id=?1 ORDER BY major DESC, minor DESC, patch DESC, created_ms DESC, rowid DESC",
+                Self::VERSION_COLS
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![rendition_id], Self::row_to_version)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        // Trashed versions hide exactly like trashed units /
+        // indexes / showroom items hide from their lists (the
+        // trash overlay): every consumer of this list — the
+        // detail history, latest_version, published resolution,
+        // import lookups — sees the version as deleted until the
+        // trash row is restored, and purge makes it permanent.
+        // Direct reads (get_version) are unaffected, which is
+        // what purge / restore / cover resolution rely on.
+        let trashed = self.trashed_ids("version")?;
+        Ok(rows
+            .into_iter()
+            .filter(|v| !trashed.contains(&v.id))
+            .collect())
+    }
+
+    /// The newest surviving version, drafts included: this is
+    /// the working-copy accessor the editing faces use (a draft
+    /// IS the latest work). Published resolution — what an
+    /// index entry, a showroom item or a guest may see — is
+    /// `resolve_entry_version`, whose follow-latest arm only
+    /// ever lands on a formally published (normal) version
+    /// (audit M2). Callers must not serve content to a
+    /// distribution face from this accessor.
+    pub fn latest_version(&self, rendition_id: &str) -> SResult<Option<VersionRec>> {
+        Ok(self.list_versions(rendition_id)?.into_iter().find(|v| {
+            // The unnumbered working draft and a not-passed
+            // version are never the working head: the draft is
+            // reached through `working_version`, and a rejected
+            // version is closed business like a recalled one.
+            v.status != "recalled" && v.status != "working" && v.status != "rejected"
+        }))
+    }
+
+    pub fn set_version_status(&self, id: &str, status: &str) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE versions SET status=?2 WHERE id=?1",
+                params![id, status],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn delete_version(&self, id: &str) -> SResult<()> {
+        // Publish-pin guard (pin audit N1): a version a live
+        // showroom item pins as its formal version is not
+        // deletable — deleting it would silently re-resolve the
+        // item onto a substitute. The caller must re-push the
+        // item or take it down first. Pins of non-live items do
+        // not block: their items are not publishing anything.
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "该版本正被演示厅条目钉为正式版，不能删除；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        // Cascade (audit L8): the version's tags and the page
+        // bindings addressed at it die with it, instead of
+        // lingering as orphans consumers trip over. (Whether a
+        // version pinned by a live showroom item may be deleted
+        // at all is the pin line's guard, applied separately.)
+        self.conn
+            .execute("DELETE FROM version_tags WHERE version_id=?1", params![id])
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        // Governance rows addressed at the version die with it
+        // too (the renumber ledger is kept — it is an audit
+        // trail, not working state).
+        self.conn
+            .execute(
+                "DELETE FROM version_lang_mounts WHERE version_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM version_use_sel WHERE version_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        let n = self
+            .conn
+            .execute("DELETE FROM versions WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn renumber_version(&self, id: &str, semver: SemVer) -> SResult<()> {
+        let cur = self.get_version(id)?;
+        self.check_semver_free(&cur.rendition_id, semver, Some(id))?;
+        let n = self
+            .conn
+            .execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
+                params![
+                    id,
+                    semver.to_string(),
+                    semver_part(semver.major),
+                    semver_part(semver.minor),
+                    semver_part(semver.patch)
+                ],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+
+    // ---------- publish governance (user ruling 2026-11-25) ----------
+    //
+    // The governance model the #101 rebuild carries: an
+    // UNNUMBERED working draft (status "working", semver '' with
+    // major/minor/patch = -1 so the rendition-semver unique index
+    // and `check_semver_free` never see it as a number), a
+    // not-passed state (status "rejected" + pub_* fields), a
+    // renumber ledger (`version_renumbers`), a per-rendition
+    // version-use marker (`version_use_sel`), explicit history
+    // language mounts (`version_lang_mounts`), and a user-arranged
+    // display order for the version line (`versions.line_pos`).
+    // Numbered drafts (status "draft") are the stock form and
+    // keep their existing publish path untouched.
+
+    /// Line position for a version born into a rendition whose
+    /// line the user has arranged by dragging history cards:
+    /// the new version takes the head (min - 1). An unarranged
+    /// line stays position-less, so the stock semver display
+    /// order is untouched until the first arrangement.
+    fn birth_line_pos(&self, rendition_id: &str) -> SResult<Option<i64>> {
+        let min: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MIN(line_pos) FROM versions WHERE rendition_id=?1 AND line_pos IS NOT NULL",
+                params![rendition_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(min.map(|m| m - 1))
+    }
+
+    /// The rendition's unnumbered working draft, if one exists.
+    pub fn working_version(&self, rendition_id: &str) -> SResult<Option<VersionRec>> {
+        Ok(self
+            .list_versions(rendition_id)?
+            .into_iter()
+            .find(|v| v.status == "working"))
+    }
+
+    /// Birth (or fetch) the rendition's unnumbered working
+    /// draft: a copy of the current head version's page
+    /// reference sequence and scripts, its fragment reassembled
+    /// from the page packages exactly the way a draft reorder
+    /// rebuilds it. Governance edits (page drags on a published
+    /// version, binds, script edits) land on this row; publish
+    /// converts it in place, so everything addressed at the row
+    /// survives numbering. Refused while a NUMBERED draft is the
+    /// head — that draft is the working copy then, and a second
+    /// working surface would fork the edit stream.
+    pub fn seed_working_draft(&self, rendition_id: &str, author: &str) -> SResult<VersionRec> {
+        if let Some(w) = self.working_version(rendition_id)? {
+            return Ok(w);
+        }
+        let src = self
+            .latest_version(rendition_id)?
+            .ok_or_else(|| "该形态尚无版本，无法建立未定号草稿".to_string())?;
+        if src.status != "normal" {
+            return Err("当前已有草稿版本，先处理草稿后再建立未定号草稿".into());
+        }
+        let singles = self.version_page_packages(&src)?;
+        if singles.len() != src.pages.len() {
+            return Err("源版本页面组包数量不一致，无法建立未定号草稿".into());
+        }
+        let frag = crate::pptx::reassemble(&singles)?;
+        let hash = self.file_put(&frag.to_bytes()?)?;
+        let text_all: String = self
+            .conn
+            .query_row(
+                "SELECT text_all FROM versions WHERE id=?1",
+                params![src.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let id = new_id("ver");
+        self.conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10)",
+                params![
+                    id,
+                    rendition_id,
+                    src.basis_revision,
+                    author,
+                    now_ms(),
+                    hash,
+                    src.pages.len() as i64,
+                    serde_json::to_string(&src.pages).unwrap_or_default(),
+                    text_all,
+                    serde_json::to_string(&src.scripts).unwrap_or_default()
+                ],
+            )
+            .map_err(db_err)?;
+        self.get_version(&id)
+    }
+
+    /// Publish the unnumbered working draft: the SAME row takes
+    /// the selected number and turns normal. An empty note takes
+    /// the prototype's default text with the count of pages the
+    /// draft added over the published head.
+    pub fn publish_working_draft(
+        &self,
+        version_id: &str,
+        note: &str,
+        author: &str,
+        bump: Option<&str>,
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        if ver.status != "working" {
+            return Err("只有未定号草稿可以这样发布".into());
+        }
+        let rend_id = ver.rendition_id.clone();
+        let versions = self.list_versions(&rend_id)?;
+        let head_normal = versions.iter().find(|v| v.status == "normal");
+        let added = match head_normal {
+            Some(h) => {
+                let hs: HashSet<&str> = h.pages.iter().map(|p| p.id.as_str()).collect();
+                ver.pages
+                    .iter()
+                    .filter(|p| !hs.contains(p.id.as_str()))
+                    .count()
+            }
+            None => ver.pages.len(),
+        };
+        let inc = match bump {
+            Some(value) => parse_increment(value)?,
+            None => crate::semver::Increment::Minor,
+        };
+        let base_sv = head_normal
+            .map(|v| v.semver.clone())
+            .or_else(|| {
+                versions
+                    .iter()
+                    .find(|v| v.status != "working")
+                    .map(|v| v.semver.clone())
+            })
+            .and_then(|s| SemVer::parse(&s).ok())
+            .unwrap_or(SemVer::new(0, 0, 0));
+        let mut cand = base_sv.bumped(inc);
+        // The candidate must be free across ALL rows of the
+        // rendition (a numbered draft may already hold it).
+        let mut guard = 0;
+        while self.check_semver_free(&rend_id, cand, None).is_err() {
+            cand = cand.bumped(inc);
+            guard += 1;
+            if guard > 10000 {
+                return Err("版本号分配失败".into());
+            }
+        }
+        let note_final = if note.trim().is_empty() {
+            format!("草稿发布为正式最新版本（新增 {} 页）", added)
+        } else {
+            note.trim().to_string()
+        };
+        let line_pos = self.birth_line_pos(&rend_id)?;
+        self.conn
+            .execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, author=?7, created_ms=?8, line_pos=?9 WHERE id=?1",
+                params![
+                    version_id,
+                    cand.to_string(),
+                    semver_part(cand.major),
+                    semver_part(cand.minor),
+                    semver_part(cand.patch),
+                    note_final,
+                    author,
+                    now_ms(),
+                    line_pos
+                ],
+            )
+            .map_err(db_err)?;
+        self.get_version(version_id)
+    }
+
+    /// Publish a numbered draft. Old callers omit `bump` and keep
+    /// the preallocated number; the #101 dialog always selects a
+    /// segment and publishes above the current normal head.
+    pub fn publish_draft(
+        &self,
+        version_id: &str,
+        note: Option<&str>,
+        author: &str,
+        bump: Option<&str>,
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        if ver.status != "draft" {
+            return Err("只有草稿版本可以发布".into());
+        }
+        let Some(bump) = bump else {
+            match note {
+                Some(n) => {
+                    self.conn
+                        .execute(
+                            "UPDATE versions SET status='normal', note=?2 WHERE id=?1",
+                            params![version_id, n],
+                        )
+                        .map_err(db_err)?;
+                }
+                None => self.set_version_status(version_id, "normal")?,
+            }
+            return self.get_version(version_id);
+        };
+        let inc = parse_increment(bump)?;
+        let rend_id = ver.rendition_id.clone();
+        let versions = self.list_versions(&rend_id)?;
+        let base = versions
+            .iter()
+            .find(|v| v.status == "normal")
+            .map(|v| v.semver.clone())
+            .unwrap_or_else(|| ver.semver.clone());
+        let mut cand = SemVer::parse(&base)
+            .map_err(|_| "当前版本编号无效".to_string())?
+            .bumped(inc);
+        let mut guard = 0;
+        while self.check_semver_free(&rend_id, cand, Some(version_id)).is_err() {
+            cand = cand.bumped(inc);
+            guard += 1;
+            if guard > 10000 {
+                return Err("版本号分配失败".into());
+            }
+        }
+        let note_final = note
+            .map(|n| n.trim().to_string())
+            .unwrap_or_else(|| ver.note.clone());
+        let line_pos = self.birth_line_pos(&rend_id)?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, line_pos=?7 WHERE id=?1",
+            params![
+                version_id,
+                cand.to_string(),
+                semver_part(cand.major),
+                semver_part(cand.minor),
+                semver_part(cand.patch),
+                note_final,
+                line_pos
+            ],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                new_id("rnm"),
+                version_id,
+                ver.semver,
+                cand.to_string(),
+                "草稿发布时选择版本类型",
+                author,
+                now_ms()
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        self.get_version(version_id)
+    }
+
+    /// 定号插入： convert the unnumbered working draft into a
+    /// numbered version slotted right after `base_version_id`
+    /// in the line (the prototype's applyHistInsert): the
+    /// inserted number is base's minor bump, and every version
+    /// displayed NEWER than base is minor-bumped in turn (from
+    /// base's neighbour toward the head, each strictly above
+    /// the last assigned), every shift leaving a renumber
+    /// record. The cascade runs over the DISPLAY order — the
+    /// line as the user arranged it — exactly like the
+    /// prototype's array. Returns the converted version and
+    /// the (from, to) shift list in assignment order.
+    pub fn insert_working_at(
+        &self,
+        version_id: &str,
+        base_version_id: &str,
+        author: &str,
+    ) -> SResult<(VersionRec, Vec<(String, String)>)> {
+        let ver = self.get_version(version_id)?;
+        if ver.status != "working" {
+            return Err("只有未定号草稿可以定号插入".into());
+        }
+        let base = self.get_version(base_version_id)?;
+        if base.rendition_id != ver.rendition_id || base.status == "working" {
+            return Err("插入基点无效".into());
+        }
+        let rend_id = ver.rendition_id.clone();
+        let line = self.version_line_order(&rend_id)?;
+        let Some(k) = line.iter().position(|v| v.id == base.id) else {
+            return Err("插入基点不在版本线内".into());
+        };
+        let base_sv = SemVer::parse(&base.semver)
+            .map_err(|_| "基点版本编号无效".to_string())?;
+        let inserted = base_sv.bumped(crate::semver::Increment::Minor);
+        let mut last = inserted;
+        let mut plan: Vec<(String, SemVer, SemVer)> = Vec::new();
+        for v in line[..k].iter().rev() {
+            let from = SemVer::parse(&v.semver)
+                .map_err(|_| "版本线编号无效".to_string())?;
+            let mut nv = from.bumped(crate::semver::Increment::Minor);
+            while nv <= last {
+                nv = nv.bumped(crate::semver::Increment::Minor);
+            }
+            plan.push((v.id.clone(), from, nv));
+            last = nv;
+        }
+        let at = now_ms();
+        // Phase 1: park every shifting version on a temporary
+        // high number so the unique index never sees two rows
+        // holding the same number mid-cascade.
+        for (idx, (vid, from, _)) in plan.iter().enumerate() {
+            let tmp_major = from.major + 1_000_000 + idx as u64;
+            self.conn
+                .execute(
+                    "UPDATE versions SET semver=?2, major=?3 WHERE id=?1",
+                    params![vid, format!("{tmp_major}.{}.{}", from.minor, from.patch), tmp_major as i64],
+                )
+                .map_err(db_err)?;
+        }
+        // Phase 2: land the final numbers, each with its record.
+        let reason = format!("插入新版 {} 于其后，编号级联顺移", inserted);
+        for (vid, from, to) in &plan {
+            self.conn
+                .execute(
+                    "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
+                    params![
+                        vid,
+                        to.to_string(),
+                        semver_part(to.major),
+                        semver_part(to.minor),
+                        semver_part(to.patch)
+                    ],
+                )
+                .map_err(db_err)?;
+            self.conn
+                .execute(
+                    "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![new_id("rnm"), vid, from.to_string(), to.to_string(), reason, author, at],
+                )
+                .map_err(db_err)?;
+        }
+        let note = format!(
+            "手动拖拽插入归位的新版（以 {} 为基 · 小版本定号）",
+            base.semver
+        );
+        self.conn
+            .execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, author=?7, created_ms=?8 WHERE id=?1",
+                params![
+                    version_id,
+                    inserted.to_string(),
+                    semver_part(inserted.major),
+                    semver_part(inserted.minor),
+                    semver_part(inserted.patch),
+                    note,
+                    author,
+                    at
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,'',?3,?4,?5,?6)",
+                params![
+                    new_id("rnm"),
+                    version_id,
+                    inserted.to_string(),
+                    format!("手动拖拽插入定号（以 {} 为基 · 小版本定号）", base.semver),
+                    author,
+                    at
+                ],
+            )
+            .map_err(db_err)?;
+        // An arranged line keeps its arrangement: the inserted
+        // version takes the slot right before its base.
+        if line.iter().any(|v| v.line_pos.is_some()) {
+            let mut ids: Vec<String> = line.iter().map(|v| v.id.clone()).collect();
+            ids.insert(k, version_id.to_string());
+            self.set_version_line_order(&rend_id, &ids)?;
+        }
+        Ok((
+            self.get_version(version_id)?,
+            plan.iter()
+                .map(|(_, f, t)| (f.to_string(), t.to_string()))
+                .collect(),
+        ))
+    }
+
+    /// The rendition's numbered versions in DISPLAY order: the
+    /// user's arranged order when any row carries a line
+    /// position, else the stock semver order. The working
+    /// draft is not part of the line (its card always leads).
+    pub fn version_line_order(&self, rendition_id: &str) -> SResult<Vec<VersionRec>> {
+        let mut versions: Vec<VersionRec> = self
+            .list_versions(rendition_id)?
+            .into_iter()
+            .filter(|v| v.status != "working")
+            .collect();
+        if versions.iter().any(|v| v.line_pos.is_some()) {
+            versions.sort_by_key(|v| v.line_pos.unwrap_or(i64::MAX));
+        }
+        Ok(versions)
+    }
+
+    /// Write a full display order for the rendition's line
+    /// (history-card drag). The id set must be exactly the
+    /// line's current numbered versions — a stale order from
+    /// an out-of-date page is refused, never half-applied.
+    pub fn set_version_line_order(
+        &self,
+        rendition_id: &str,
+        version_ids: &[String],
+    ) -> SResult<()> {
+        let current = self.version_line_order(rendition_id)?;
+        if version_ids.len() != current.len()
+            || !current.iter().all(|v| version_ids.contains(&v.id))
+        {
+            return Err("版本线顺序与当前版本不一致，请刷新后重试".into());
+        }
+        for (pos, vid) in version_ids.iter().enumerate() {
+            self.conn
+                .execute(
+                    "UPDATE versions SET line_pos=?2 WHERE id=?1 AND rendition_id=?3",
+                    params![vid, pos as i64, rendition_id],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Reorder numbered versions and reassign the existing semver
+    /// pool in descending display order. IDs and content stay put;
+    /// every changed number is recorded in the renumber ledger.
+    pub fn reorder_versions_recorded(
+        &self,
+        rendition_id: &str,
+        version_ids: &[String],
+        author: &str,
+    ) -> SResult<Vec<(String, String, String)>> {
+        let current = self.version_line_order(rendition_id)?;
+        if version_ids.len() != current.len()
+            || !current.iter().all(|v| version_ids.contains(&v.id))
+        {
+            return Err("版本线顺序与当前版本不一致，请刷新后重试".into());
+        }
+        if current
+            .iter()
+            .zip(version_ids)
+            .all(|(version, id)| version.id == *id)
+        {
+            return Ok(Vec::new());
+        }
+        let mut pool: Vec<SemVer> = current
+            .iter()
+            .map(|v| SemVer::parse(&v.semver))
+            .collect::<Result<_, _>>()?;
+        pool.sort_by(|a, b| b.cmp(a));
+        let mut plan = Vec::new();
+        for (id, to) in version_ids.iter().zip(pool) {
+            let from = current
+                .iter()
+                .find(|v| &v.id == id)
+                .map(|v| SemVer::parse(&v.semver))
+                .ok_or_else(|| "版本线编号无效".to_string())??;
+            if from != to {
+                plan.push((id.clone(), from, to));
+            }
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for (idx, (id, from, _)) in plan.iter().enumerate() {
+            let tmp_major = i64::MIN + idx as i64;
+            tx.execute(
+                "UPDATE versions SET semver=?2, major=?3 WHERE id=?1",
+                params![id, format!("{tmp_major}.{}.{}", from.minor, from.patch), tmp_major],
+            )
+            .map_err(db_err)?;
+        }
+        let at = now_ms();
+        for (id, from, to) in &plan {
+            tx.execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
+                params![
+                    id,
+                    to.to_string(),
+                    semver_part(to.major),
+                    semver_part(to.minor),
+                    semver_part(to.patch)
+                ],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    new_id("rnm"),
+                    id,
+                    from.to_string(),
+                    to.to_string(),
+                    "拖拽版本线后按位置重新编号",
+                    author,
+                    at
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for (pos, id) in version_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE versions SET line_pos=?2 WHERE id=?1 AND rendition_id=?3",
+                params![id, pos as i64, rendition_id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(plan
+            .into_iter()
+            .map(|(id, from, to)| (id, from.to_string(), to.to_string()))
+            .collect())
+    }
+
+    /// Renumber with a ledger record (the governance 改号）.
+    /// `renumber_version` itself is unchanged for its existing
+    /// callers; every governance renumber goes through here.
+    pub fn renumber_version_recorded(
+        &self,
+        id: &str,
+        semver: SemVer,
+        by: &str,
+        reason: &str,
+    ) -> SResult<()> {
+        let cur = self.get_version(id)?;
+        let from = cur.semver.clone();
+        self.renumber_version(id, semver)?;
+        self.conn
+            .execute(
+                "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![new_id("rnm"), id, from, semver.to_string(), reason, by, now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The renumber ledger of one version, oldest first.
+    pub fn list_renumbers(&self, version_id: &str) -> SResult<Vec<RenumberRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, version_id, from_semver, to_semver, reason, by, at_ms FROM version_renumbers WHERE version_id=?1 ORDER BY at_ms, rowid")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![version_id], |r| {
+                Ok(RenumberRec {
+                    id: r.get(0)?,
+                    version_id: r.get(1)?,
+                    from_semver: r.get(2)?,
+                    to_semver: r.get(3)?,
+                    reason: r.get(4)?,
+                    by: r.get(5)?,
+                    at_ms: r.get(6)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Mark a version not-passed （未通过） with its reason.
+    /// The state arrives from the review flow outside #101;
+    /// the page only renders it. A working draft has no number
+    /// to fail and is refused.
+    pub fn reject_version(&self, id: &str, reason: &str, by: &str) -> SResult<()> {
+        let ver = self.get_version(id)?;
+        if ver.status == "working" {
+            return Err("未定号草稿不能标记未通过".into());
+        }
+        let n = self
+            .conn
+            .execute(
+                "UPDATE versions SET status='rejected', pub_reason=?2, pub_by=?3, pub_at=?4 WHERE id=?1",
+                params![id, reason, by, now_ms()],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+
+    /// Undo a not-passed mark: back to normal, record cleared.
+    pub fn restore_version(&self, id: &str) -> SResult<()> {
+        let ver = self.get_version(id)?;
+        if ver.status != "rejected" {
+            return Err("只有未通过版本可以恢复".into());
+        }
+        self.conn
+            .execute(
+                "UPDATE versions SET status='normal', pub_reason='', pub_by='', pub_at=0 WHERE id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The version a rendition's line is marked as using
+    /// (USE_SEL): a display/governance marker only — entry
+    /// resolution never reads it.
+    pub fn get_use_sel(&self, unit_id: &str, rendition_id: &str) -> SResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT version_id FROM version_use_sel WHERE unit_id=?1 AND rendition_id=?2",
+                params![unit_id, rendition_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub fn set_use_sel(
+        &self,
+        unit_id: &str,
+        rendition_id: &str,
+        version_id: Option<&str>,
+    ) -> SResult<()> {
+        match version_id {
+            Some(vid) => {
+                let ver = self.get_version(vid)?;
+                if ver.rendition_id != rendition_id {
+                    return Err("选用版本不属于该形态".into());
+                }
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO version_use_sel(unit_id, rendition_id, version_id) VALUES(?1,?2,?3)",
+                        params![unit_id, rendition_id, vid],
+                    )
+                    .map_err(db_err)?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "DELETE FROM version_use_sel WHERE unit_id=?1 AND rendition_id=?2",
+                        params![unit_id, rendition_id],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit history language mounts of a unit (the
+    /// prototype's 历史_LANG): which translation hangs on
+    /// which version, where a user has cycled the state by
+    /// hand. Absence of a row means "derive it" (the client
+    /// derives from basis revisions).
+    pub fn list_lang_mounts(&self, unit_id: &str) -> SResult<Vec<LangMountRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT unit_id, version_id, lang, state FROM version_lang_mounts WHERE unit_id=?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![unit_id], |r| {
+                Ok(LangMountRec {
+                    unit_id: r.get(0)?,
+                    version_id: r.get(1)?,
+                    lang: r.get(2)?,
+                    state: r.get(3)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn set_lang_mount(
+        &self,
+        unit_id: &str,
+        version_id: &str,
+        lang: &str,
+        state: &str,
+    ) -> SResult<()> {
+        if !matches!(state, "synced" | "stale" | "missing") {
+            return Err("语言挂载状态无效".into());
+        }
+        self.get_version(version_id)?;
+        self.conn
+            .execute(
+                "INSERT INTO version_lang_mounts(unit_id, version_id, lang, state, updated_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(unit_id, version_id, lang) DO UPDATE SET state=excluded.state, updated_ms=excluded.updated_ms",
+                params![unit_id, version_id, lang, state, now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The header status badges of a unit, derived at assembly
+    /// (the prototype's real.status): the head rendition's
+    /// published freshness, multi-form availability, and
+    /// per-language staleness against the unit's current
+    /// revision. Returns (kind, text) with kind "ok" | "warn".
+    /// The prototype's 编辑中 badge has no state source in the
+    /// client (no external-editor session is tracked) and is
+    /// deliberately not fabricated here.
+    pub fn unit_status_badges(&self, unit_id: &str) -> SResult<Vec<(String, String)>> {
+        let unit = self.get_unit(unit_id)?;
+        let rends = self.list_renditions(unit_id)?;
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(head) = rends.first() {
+            if let Some(latest) = self.latest_version(&head.id)? {
+                if latest.status == "normal" {
+                    out.push(("ok".to_string(), "最新版".to_string()));
+                }
+            }
+        }
+        let mut forms: Vec<&str> = Vec::new();
+        for r in &rends {
+            if !forms.contains(&r.form.as_str()) {
+                forms.push(r.form.as_str());
+            }
+        }
+        if forms.len() > 1 {
+            out.push(("warn".to_string(), "形态可选".to_string()));
+        }
+        for (idx, r) in rends.iter().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            if let Some(latest) = self.latest_version(&r.id)? {
+                if latest.basis_revision < unit.current_revision {
+                    if r.lang == "bi" {
+                        out.push(("warn".to_string(), "双语待同步".to_string()));
+                    } else {
+                        out.push((
+                            "warn".to_string(),
+                            format!("内容过期 · {}版待更新", badge_lang_name(&r.lang)),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The governed page-reorder entry (the #101 wall drag):
+    /// a draft or working version reorders in place; a
+    /// PUBLISHED version's drag first seeds the unnumbered
+    /// working draft from it and lands the new order there —
+    /// published history is never rewritten (user ruling
+    /// 2026-11-25: drag on any version, the result is a new
+    /// version — here, the unnumbered draft awaiting its
+    /// number). Returns the version that now holds the order.
+    pub fn reorder_version_pages(
+        &self,
+        version_id: &str,
+        page_ids: &[String],
+        author: &str,
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        match ver.status.as_str() {
+            "draft" | "working" => self.reorder_draft_pages(version_id, page_ids),
+            "normal" => {
+                let w = self.seed_working_draft(&ver.rendition_id, author)?;
+                self.reorder_draft_pages(&w.id, page_ids)
+            }
+            _ => Err("该版本不可调整页序".into()),
+        }
+    }
+
+    // ---------- version tags (collaborative tagging, spec §3.6) ----------
+
+    pub fn add_version_tag(
+        &self,
+        version_id: &str,
+        dim: &str,
+        value: &str,
+        strength: &str,
+        author: &str,
+    ) -> SResult<VerTagRec> {
+        let id = new_id("vtg");
+        self.conn
+            .execute(
+                "INSERT INTO version_tags(id, version_id, dim, value, strength, author) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, version_id, dim, value, strength, author],
+            )
+            .map_err(db_err)?;
+        Ok(VerTagRec {
+            id,
+            version_id: version_id.into(),
+            dim: dim.into(),
+            value: value.into(),
+            strength: strength.into(),
+            author: author.into(),
+        })
+    }
+
+    pub fn list_version_tags(&self, version_id: &str) -> SResult<Vec<VerTagRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, version_id, dim, value, strength, author FROM version_tags WHERE version_id=?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![version_id], |r| {
+                Ok(VerTagRec {
+                    id: r.get(0)?,
+                    version_id: r.get(1)?,
+                    dim: r.get(2)?,
+                    value: r.get(3)?,
+                    strength: r.get(4)?,
+                    author: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    // ---------- page bindings (§3.12 language binding) ----------
+
+    /// Bind one page (slot) of one version of a unit to a page of another
+    /// version of the SAME unit — the per-page language correspondence.
+    /// 1-to-many is allowed in both directions. Idempotent per tuple.
+    pub fn add_page_binding(
+        &self,
+        unit_id: &str,
+        from_version_id: &str,
+        from_slot: i64,
+        to_version_id: &str,
+        to_slot: i64,
+        kind: &str,
+        author: &str,
+    ) -> SResult<PageBindingRec> {
+        // both versions must belong to renditions of this unit
+        for vid in [from_version_id, to_version_id] {
+            let v = self.get_version(vid)?;
+            let r = self.get_rendition(&v.rendition_id)?;
+            if r.unit_id != unit_id {
+                return Err("版本不属于该内容块".into());
+            }
+            // A "missing" mark (#101 bind panel: 标缺译 / 无对应页)
+            // names a target version but no target page: it is the
+            // one row allowed to carry to_slot = -1. Its to_page_id
+            // resolves to "" (page_id_at below), which the read
+            // paths treat as "no page", never as a real binding.
+            let missing_mark = kind == "missing" && to_slot == -1;
+            if from_slot < 0 || (to_slot < 0 && !missing_mark) {
+                return Err("页位不能为负".into());
+            }
+        }
+        let existing = self.list_page_bindings(unit_id)?.into_iter().find(|b| {
+            b.from_version_id == from_version_id
+                && b.from_slot == from_slot
+                && b.to_version_id == to_version_id
+                && b.to_slot == to_slot
+        });
+        if let Some(b) = existing {
+            return Ok(b);
+        }
+        // Page-id addressing: resolve both slots to the page
+        // entities they name in their (immutable) versions.
+        let page_id_at = |vid: &str, slot: i64| -> String {
+            if slot < 0 {
+                return String::new();
+            }
+            self.get_version(vid)
+                .ok()
+                .and_then(|v| v.pages.get(slot as usize).map(|p| p.id.clone()))
+                .unwrap_or_default()
+        };
+        let rec = PageBindingRec {
+            id: new_id("bnd"),
+            unit_id: unit_id.into(),
+            from_version_id: from_version_id.into(),
+            from_slot,
+            to_version_id: to_version_id.into(),
+            to_slot,
+            kind: kind.into(),
+            author: author.into(),
+            created_ms: now_ms(),
+            from_page_id: page_id_at(from_version_id, from_slot),
+            to_page_id: page_id_at(to_version_id, to_slot),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    rec.id,
+                    rec.unit_id,
+                    rec.from_version_id,
+                    rec.from_slot,
+                    rec.to_version_id,
+                    rec.to_slot,
+                    rec.kind,
+                    rec.author,
+                    rec.created_ms,
+                    rec.from_page_id,
+                    rec.to_page_id
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(rec)
+    }
+
+    pub fn list_page_bindings(&self, unit_id: &str) -> SResult<Vec<PageBindingRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id FROM page_bindings WHERE unit_id=?1 ORDER BY created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![unit_id], |r| {
+                Ok(PageBindingRec {
+                    id: r.get(0)?,
+                    unit_id: r.get(1)?,
+                    from_version_id: r.get(2)?,
+                    from_slot: r.get(3)?,
+                    to_version_id: r.get(4)?,
+                    to_slot: r.get(5)?,
+                    kind: r.get(6)?,
+                    author: r.get(7)?,
+                    created_ms: r.get(8)?,
+                    from_page_id: r.get(9)?,
+                    to_page_id: r.get(10)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn delete_page_binding(&self, unit_id: &str, binding_id: &str) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM page_bindings WHERE id=?1 AND unit_id=?2",
+                params![binding_id, unit_id],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("页绑定不存在".into());
+        }
+        Ok(())
+    }
+
+    // ---------- search ----------
+
+    /// Full-text-ish search over extracted slide text and titles; only units
+    /// in visible groups are returned (invisible content must not leak).
+    pub fn search(
+        &self,
+        q: &str,
+        visible: Option<&HashSet<String>>,
+    ) -> SResult<Vec<(UnitRec, VersionRec)>> {
+        let like = format!("%{q}%");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM versions WHERE text_all LIKE ?1 OR pages_json LIKE ?1 ORDER BY created_ms DESC LIMIT 100",
+                Self::VERSION_COLS
+            ))
+            .map_err(db_err)?;
+        let versions = stmt
+            .query_map(params![like], Self::row_to_version)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for v in versions {
+            let rend = self.get_rendition(&v.rendition_id)?;
+            let unit = self.get_unit(&rend.unit_id)?;
+            if let Some(set) = visible {
+                if !set.contains(&unit.group_id) {
+                    continue;
+                }
+            }
+            out.push((unit, v));
+        }
+        Ok(out)
+    }
+}

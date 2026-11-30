@@ -1,0 +1,1137 @@
+//! Organisation-side storage, split out of `store.rs` along its
+//! section banners (structure audit 2026-12-01): users and
+//! authentication, departments, folders and groups. Every item
+//! is an `impl Store` block; the move is byte-equivalent and no
+//! call site changes.
+
+use crate::auth::{hash_password, new_id, new_token, now_ms, verify_password};
+use crate::store::*;
+use rusqlite::{params, OptionalExtension};
+use std::collections::HashSet;
+
+impl Store {
+    // ---------- users / auth ----------
+
+    pub fn user_count(&self) -> SResult<i64> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .map_err(db_err)
+    }
+
+    pub fn create_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        password: &str,
+        dept_id: Option<&str>,
+        role: &str,
+    ) -> SResult<UserRec> {
+        // Role is an enum, never free text (audit H1): an unknown
+        // role string must not land in the table, where the
+        // negative `role == "member"` checks elsewhere would
+        // silently treat it as an administrator. The caller's own
+        // ceiling (who may mint which role) is enforced by the
+        // server handler; this is the last-line invariant.
+        if !matches!(role, "super" | "dept_admin" | "member") {
+            return Err(format!("未知角色：{role}"));
+        }
+        // Minimal password policy (audit M7): no empty or short
+        // passwords on any creation path.
+        if password.chars().count() < 8 {
+            return Err("口令至少需要 8 位".into());
+        }
+        let id = new_id("usr");
+        let hash = hash_password(password)?;
+        self.conn
+            .execute(
+                "INSERT INTO users(id, username, display_name, password_hash, dept_id, role) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, username, display_name, hash, dept_id, role],
+            )
+            .map_err(db_err)?;
+        if let Some(d) = dept_id {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO user_depts(user_id, dept_id) VALUES(?1,?2)",
+                    params![id, d],
+                )
+                .map_err(db_err)?;
+        }
+        self.user_by_id(&id)
+    }
+
+    fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<UserRec> {
+        Ok(UserRec {
+            id: r.get(0)?,
+            username: r.get(1)?,
+            display_name: r.get(2)?,
+            dept_id: r.get(3)?,
+            role: r.get(4)?,
+            disabled: r.get::<_, i64>(5)? != 0,
+            must_change_password: r.get::<_, i64>(6)? != 0,
+        })
+    }
+
+    pub fn user_by_id(&self, id: &str) -> SResult<UserRec> {
+        self.conn
+            .query_row(
+                "SELECT id, username, display_name, dept_id, role, disabled, must_change_password FROM users WHERE id=?1",
+                params![id],
+                Self::row_to_user,
+            )
+            .map_err(db_err)
+    }
+
+    pub fn user_by_username(&self, username: &str) -> SResult<UserRec> {
+        self.conn
+            .query_row(
+                "SELECT id, username, display_name, dept_id, role, disabled, must_change_password FROM users WHERE username=?1",
+                params![username],
+                Self::row_to_user,
+            )
+            .map_err(db_err)
+    }
+
+    pub fn list_users(&self) -> SResult<Vec<UserRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, username, display_name, dept_id, role, disabled, must_change_password FROM users ORDER BY username")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], Self::row_to_user)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn login(&self, username: &str, password: &str) -> SResult<(String, UserRec)> {
+        self.login_with_ip(username, password, None)
+    }
+
+    pub fn login_with_ip(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: Option<&str>,
+    ) -> SResult<(String, UserRec)> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT id, username, display_name, dept_id, role, disabled, must_change_password, password_hash FROM users WHERE username=?1",
+                params![username],
+                |r| {
+                    Ok((
+                        UserRec {
+                            id: r.get(0)?,
+                            username: r.get(1)?,
+                            display_name: r.get(2)?,
+                            dept_id: r.get(3)?,
+                            role: r.get(4)?,
+                            disabled: r.get::<_, i64>(5)? != 0,
+                            must_change_password: r.get::<_, i64>(6)? != 0,
+                        },
+                        r.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_err)?;
+        let (user, hash) = match found {
+            Some(pair) => pair,
+            None => {
+                // Timing equalization (audit M7): an unknown
+                // username runs the same Argon2 verification
+                // against a dummy hash, so it costs what a wrong
+                // password costs and cannot be enumerated by
+                // response time.
+                let _ = verify_password(password, dummy_hash());
+                return Err("用户名或密码不正确".into());
+            }
+        };
+        // Verify first, report disabled second (audit M7): the
+        // old order answered "account disabled" to any password,
+        // an oracle for which usernames exist and are disabled.
+        // Now the disabled state is revealed only to a caller who
+        // proved knowledge of the password.
+        if !verify_password(password, &hash) {
+            return Err("用户名或密码不正确".into());
+        }
+        if user.disabled {
+            return Err("账号已停用".into());
+        }
+        let token = new_token();
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms) VALUES(?1,?2,?3,'user',?4,?3)",
+                params![token, user.id, now, client_ip],
+            )
+            .map_err(db_err)?;
+        Ok((token, user))
+    }
+
+    /// Load a session row, enforcing its lifetime: an expired row
+    /// is deleted on sight and reads as absent. Guest sessions age
+    /// from issue (created_ms, 24h); named sessions age from last
+    /// activity (last_seen_ms, 30 days) and slide forward on use —
+    /// the touch is throttled so plain reads stay reads, mostly.
+    pub fn session_by_token(&self, token: &str) -> SResult<Option<SessionRec>> {
+        let row = self.conn.query_row(
+            "SELECT kind, user_id, client_ip, created_ms, last_seen_ms FROM sessions WHERE token=?1",
+            params![token],
+            |r| {
+                Ok(SessionRec {
+                    kind: r.get(0)?,
+                    user_id: r.get(1)?,
+                    client_ip: r.get(2)?,
+                    created_ms: r.get(3)?,
+                    last_seen_ms: r.get(4)?,
+                })
+            },
+        );
+        let s = match row {
+            Ok(s) => s,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(db_err(e)),
+        };
+        let now = now_ms();
+        let expired = if s.kind == "guest" {
+            now - s.created_ms > GUEST_TTL_MS
+        } else {
+            now - s.last_seen_ms > USER_IDLE_TTL_MS
+        };
+        if expired {
+            let _ = self
+                .conn
+                .execute("DELETE FROM sessions WHERE token=?1", params![token]);
+            return Ok(None);
+        }
+        if s.kind != "guest" && now - s.last_seen_ms > SESSION_TOUCH_MS {
+            let _ = self.conn.execute(
+                "UPDATE sessions SET last_seen_ms=?2 WHERE token=?1",
+                params![token, now],
+            );
+        }
+        Ok(Some(s))
+    }
+
+    pub fn user_by_token(&self, token: &str) -> SResult<UserRec> {
+        let s = self
+            .session_by_token(token)?
+            .ok_or_else(|| "未登录".to_string())?;
+        // A guest session is not a user session: its NULL user_id
+        // must not open any named-identity door.
+        let uid = s.user_id.ok_or_else(|| "未登录".to_string())?;
+        self.user_by_id(&uid)
+    }
+
+    /// Issue an anonymous guest session (org-model G1): the client
+    /// presents only the server address it connects to; the server
+    /// hands back an opaque token whose row remembers the issuing
+    /// IP and time. That row is the whole of the minimal audit
+    /// trail for anonymous reads this phase (G4 — no separate
+    /// audit table). Expired guest rows are swept opportunistically
+    /// here.
+    pub fn create_guest_session(&self, client_ip: Option<&str>) -> SResult<String> {
+        let now = now_ms();
+        let _ = self.conn.execute(
+            "DELETE FROM sessions WHERE kind='guest' AND created_ms < ?1",
+            params![now - GUEST_TTL_MS],
+        );
+        let token = new_token();
+        self.conn
+            .execute(
+                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms) VALUES(?1,NULL,?2,'guest',?3,?2)",
+                params![token, now, client_ip],
+            )
+            .map_err(db_err)?;
+        Ok(token)
+    }
+
+    /// Revoke every guest session issued to one IP (the abuse
+    /// response the guest surface is governed by; named sessions
+    /// are revoked per user — see set_user_disabled).
+    pub fn delete_guest_sessions_for_ip(&self, ip: &str) -> SResult<usize> {
+        self.conn
+            .execute(
+                "DELETE FROM sessions WHERE kind='guest' AND client_ip=?1",
+                params![ip],
+            )
+            .map_err(db_err)
+    }
+
+    /// The seeded owner of a standalone installation: the first
+    /// super-admin account (ensure_seed creates exactly one).
+    pub fn seed_owner(&self) -> SResult<UserRec> {
+        self.conn
+            .query_row(
+                "SELECT id, username, display_name, dept_id, role, disabled, must_change_password FROM users WHERE role='super' ORDER BY rowid LIMIT 1",
+                [],
+                Self::row_to_user,
+            )
+            .map_err(db_err)
+    }
+
+    /// Standalone local-server mapping (org-model standalone gap;
+    /// standalone-fix §4 option 1): a tokenless loopback request is
+    /// the machine's owner. The mapping runs through a formal
+    /// session row — an existing unexpired owner session from this
+    /// IP is reused (and slid forward by session_by_token's touch),
+    /// otherwise one is minted with the normal session insert.
+    /// Callers gate on standalone mode + loopback themselves; this
+    /// only maintains the session.
+    pub fn standalone_owner_session(&self, client_ip: Option<&str>) -> SResult<UserRec> {
+        let owner = self.seed_owner()?;
+        if owner.disabled {
+            return Err("种子所有者账号已停用".into());
+        }
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT token FROM sessions WHERE user_id=?1 AND kind='user' AND client_ip IS ?2 ORDER BY created_ms DESC LIMIT 1",
+                params![owner.id, client_ip],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(t) = existing {
+            if self.session_by_token(&t)?.is_some() {
+                return Ok(owner);
+            }
+        }
+        let token = new_token();
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms) VALUES(?1,?2,?3,'user',?4,?3)",
+                params![token, owner.id, now, client_ip],
+            )
+            .map_err(db_err)?;
+        Ok(owner)
+    }
+
+    pub fn logout(&self, token: &str) -> SResult<()> {
+        self.conn
+            .execute("DELETE FROM sessions WHERE token=?1", params![token])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Set or clear the first-login forced-change flag (audit
+    /// H6). The server sets it on the seeded super admin when the
+    /// seed password came from the built-in default.
+    pub fn set_must_change_password(&self, id: &str, flag: bool) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE users SET must_change_password=?2 WHERE id=?1",
+                params![id, flag as i64],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Change a user's password after proving the current one
+    /// (audit H6's change door). Clears the forced-change flag.
+    /// Session revocation is the caller's move (the server keeps
+    /// the calling session and drops the user's others).
+    pub fn change_password(
+        &self,
+        user_id: &str,
+        current: &str,
+        new_password: &str,
+    ) -> SResult<()> {
+        let hash: String = self
+            .conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE id=?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "用户不存在".to_string())?;
+        if !verify_password(current, &hash) {
+            return Err("当前口令不正确".into());
+        }
+        if new_password.chars().count() < 8 {
+            return Err("新口令至少需要 8 位".into());
+        }
+        if new_password == current {
+            return Err("新口令不能与当前口令相同".into());
+        }
+        let new_hash = hash_password(new_password)?;
+        self.conn
+            .execute(
+                "UPDATE users SET password_hash=?2, must_change_password=0 WHERE id=?1",
+                params![user_id, new_hash],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Drop every session of a user except one (used after a
+    /// password change: the caller's own session survives, any
+    /// session an attacker may hold does not).
+    pub fn delete_other_sessions(&self, user_id: &str, keep_token: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM sessions WHERE user_id=?1 AND token<>?2",
+                params![user_id, keep_token],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn set_user_disabled(&self, id: &str, disabled: bool) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE users SET disabled=?2 WHERE id=?1",
+                params![id, disabled as i64],
+            )
+            .map_err(db_err)?;
+        if disabled {
+            self.conn
+                .execute("DELETE FROM sessions WHERE user_id=?1", params![id])
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Reassign a user's department and/or system role (super-only).
+    pub fn update_user_org(
+        &self,
+        id: &str,
+        dept_id: Option<&str>,
+        role: &str,
+    ) -> SResult<UserRec> {
+        if !matches!(role, "super" | "dept_admin" | "member") {
+            return Err(format!("未知角色：{role}"));
+        }
+        if let Some(d) = dept_id {
+            if !self.list_departments()?.iter().any(|x| x.id == d) {
+                return Err("目标部门不存在".into());
+            }
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE users SET dept_id=?2, role=?3 WHERE id=?1",
+                params![id, dept_id, role],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err("账号不存在".into());
+        }
+        self.conn
+            .execute("DELETE FROM user_depts WHERE user_id=?1", params![id])
+            .map_err(db_err)?;
+        if let Some(d) = dept_id {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO user_depts(user_id, dept_id) VALUES(?1,?2)",
+                    params![id, d],
+                )
+                .map_err(db_err)?;
+        }
+        self.user_by_id(id)
+    }
+
+    pub fn user_dept_ids(&self, user_id: &str) -> SResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT dept_id FROM user_depts WHERE user_id=?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    // ---------- departments / folders / groups ----------
+
+    pub fn create_department(&self, name: &str, parent_id: Option<&str>) -> SResult<DeptRec> {
+        let id = new_id("dep");
+        self.conn
+            .execute(
+                "INSERT INTO departments(id, name, parent_id) VALUES(?1,?2,?3)",
+                params![id, name, parent_id],
+            )
+            .map_err(db_err)?;
+        Ok(DeptRec {
+            id,
+            name: name.into(),
+            parent_id: parent_id.map(|s| s.to_string()),
+        })
+    }
+
+    pub fn rename_department(&self, id: &str, name: &str) -> SResult<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("部门名称不能为空".into());
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE departments SET name=?2 WHERE id=?1",
+                params![id, trimmed],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err("部门不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn list_departments(&self) -> SResult<Vec<DeptRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, parent_id FROM departments ORDER BY name")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DeptRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent_id: r.get(2)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// dept id + all its ancestors (grants on an ancestor flow down to
+    /// sub-departments, spec §7).
+    pub fn dept_chain_up(&self, dept_id: &str) -> SResult<Vec<String>> {
+        let depts = self.list_departments()?;
+        let mut chain = vec![dept_id.to_string()];
+        let mut cur = dept_id.to_string();
+        loop {
+            match depts
+                .iter()
+                .find(|d| d.id == cur)
+                .and_then(|d| d.parent_id.clone())
+            {
+                Some(p) => {
+                    chain.push(p.clone());
+                    cur = p;
+                }
+                None => break,
+            }
+        }
+        Ok(chain)
+    }
+
+    pub fn create_folder(
+        &self,
+        name: &str,
+        parent_id: Option<&str>,
+        scope: &str,
+    ) -> SResult<FolderRec> {
+        let id = new_id("fld");
+        // A child folder lives in its parent's tree: with a
+        // parent, the scope is always the parent's scope, so a
+        // tree can never grow a branch into another surface's
+        // sidebar (sidebar isolation, user ruling 2026-11-24).
+        // A root folder's scope is caller-supplied, so it is
+        // validated against the five sidebar trees (audit
+        // round-2 N4): free text here would mint a folder that
+        // hangs on no tree at all. The same validation covers a
+        // child whose parent predates scoping (empty scope) and
+        // therefore falls back to the supplied value.
+        let parent_scope = match parent_id {
+            Some(pid) => self
+                .list_folders()?
+                .into_iter()
+                .find(|f| f.id == pid)
+                .map(|f| f.scope)
+                .filter(|sc| !sc.is_empty()),
+            None => None,
+        };
+        let scope = match parent_scope {
+            Some(sc) => sc,
+            None => validate_folder_scope(scope)?,
+        };
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM folders WHERE scope=?1",
+                params![scope],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO folders(id, name, parent_id, sort, scope) VALUES(?1,?2,?3,?4,?5)",
+                params![id, name, parent_id, sort, scope],
+            )
+            .map_err(db_err)?;
+        Ok(FolderRec {
+            id,
+            name: name.into(),
+            parent_id: parent_id.map(|s| s.to_string()),
+            sort,
+            main_index_id: None,
+            scope,
+            color: None,
+            note: String::new(),
+            origin: String::new(),
+        })
+    }
+
+    pub fn list_folders(&self) -> SResult<Vec<FolderRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, parent_id, sort, main_index_id, scope, color, note, origin FROM folders ORDER BY sort, name",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(FolderRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    sort: r.get(3)?,
+                    main_index_id: r.get(4)?,
+                    scope: r.get(5)?,
+                    color: r.get(6)?,
+                    note: r.get(7)?,
+                    origin: r.get(8)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// The folders of one sidebar scope, in tree order. The
+    /// folder faces (the server route and the local dispatch)
+    /// serve exactly this when a scope is asked for; the plain
+    /// list_folders stays for id-based internal lookups (trash
+    /// origins, the main-index response), where the caller's
+    /// object already fixes the row.
+    pub fn list_folders_in(&self, scope: &str) -> SResult<Vec<FolderRec>> {
+        Ok(self
+            .list_folders()?
+            .into_iter()
+            .filter(|f| f.scope == scope)
+            .collect())
+    }
+
+    /// Pull server folders down into this library (folder sync,
+    /// user ruling 2026-11-25): the user picks folders on a
+    /// server and they are copied into the local library, where
+    /// they stay for good — mixed into the same trees as local
+    /// folders, marked origin="server".
+    ///
+    /// Reconciliation is by id alone (a folder's identity is its
+    /// id; the name is just a detail on the id card): a row whose
+    /// id already exists locally is skipped untouched, so a
+    /// re-sync never duplicates a folder and never overwrites a
+    /// local rename. A new row adopts the server's id verbatim —
+    /// folder ids are `fld_` + 64 random bits minted by the same
+    /// generator on both sides, so the id space is shared and a
+    /// collision would be the same folder by construction. The
+    /// server parent_id is kept verbatim too: when the parent was
+    /// not picked it dangles for now and the trees surface the
+    /// folder at the root; when the parent is synced later the
+    /// folder re-attaches on its own. `main_index_id` is NOT
+    /// copied — it designates an index on the server, which does
+    /// not exist in this library. Rows with a scope outside the
+    /// five sidebar trees are skipped (they would hang on no
+    /// tree). Returns how many rows were inserted.
+    pub fn sync_server_folders(&self, server_folders: &[FolderRec]) -> SResult<usize> {
+        let existing: HashSet<String> = self
+            .list_folders()?
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let mut inserted = 0usize;
+        for f in server_folders {
+            if existing.contains(&f.id) || !FOLDER_SCOPES.contains(&f.scope.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO folders(id, name, parent_id, sort, scope, color, note, origin) VALUES(?1,?2,?3,?4,?5,?6,?7,'server')",
+                params![f.id, f.name, f.parent_id, f.sort, f.scope, f.color, f.note],
+            )
+            .map_err(db_err)?;
+            inserted += 1;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(inserted)
+    }
+
+    pub fn rename_folder(&self, id: &str, name: &str) -> SResult<()> {
+        let n = self
+            .conn
+            .execute("UPDATE folders SET name=?2 WHERE id=?1", params![id, name])
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("文件夹不存在".into());
+        }
+        Ok(())
+    }
+
+    /// Set (or clear, with an empty string) the folder's note
+    /// （备注）. The content page's folder-flow header edits it in
+    /// place; the sidebar tree does not surface it.
+    pub fn set_folder_note(&self, id: &str, note: &str) -> SResult<()> {
+        let n = self
+            .conn
+            .execute("UPDATE folders SET note=?2 WHERE id=?1", params![id, note])
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("文件夹不存在".into());
+        }
+        Ok(())
+    }
+
+    /// Move a folder (sidebar drag-and-drop): reparent it and/or
+    /// reorder it among its new siblings. `before_id` names the
+    /// sibling it should sit in front of (None = last among the
+    /// new siblings). Sibling order persists in the single global
+    /// `sort` column: after the move the whole tree is renumbered
+    /// along a depth-first walk, which is exactly the order
+    /// list_folders returns and the client's walk reproduces, so
+    /// every sibling group's relative order is preserved. Moving
+    /// a folder under itself or one of its own descendants is
+    /// refused (it would create a cycle). The move is confined
+    /// to the folder's own sidebar scope (sidebar isolation,
+    /// user ruling 2026-11-24): a parent or insert point from
+    /// another surface's tree is refused, and the renumber walk
+    /// touches only that scope's folders, so no other tree's
+    /// order changes.
+    pub fn move_folder(
+        &self,
+        id: &str,
+        new_parent_id: Option<&str>,
+        before_id: Option<&str>,
+    ) -> SResult<()> {
+        let all = self.list_folders()?;
+        let Some(me) = all.iter().find(|f| f.id == id) else {
+            return Err("文件夹不存在".into());
+        };
+        if let Some(p) = new_parent_id {
+            if !all.iter().any(|f| f.id == p) {
+                return Err("目标文件夹不存在".into());
+            }
+            if all.iter().find(|f| f.id == p).map(|f| f.scope.as_str())
+                != Some(me.scope.as_str())
+            {
+                return Err("不能把文件夹移动到另一棵目录树下".into());
+            }
+            // Cycle guard: walk the parent chain up from the
+            // proposed parent; meeting the folder itself means the
+            // parent is the folder or one of its descendants.
+            let mut cur = Some(p);
+            while let Some(c) = cur {
+                if c == id {
+                    return Err("不能把文件夹移动到它自己或子文件夹下".into());
+                }
+                cur = all
+                    .iter()
+                    .find(|f| f.id == c)
+                    .and_then(|f| f.parent_id.as_deref());
+            }
+        }
+        if before_id == Some(id) {
+            return Ok(()); // dropped in front of itself: no-op
+        }
+        if let Some(b) = before_id {
+            if let Some(bf) = all.iter().find(|f| f.id == b) {
+                if bf.scope != me.scope {
+                    return Err("目标位置不在同一棵目录树内".into());
+                }
+            }
+        }
+        // Sibling lists keyed by parent id ("" = root), each in
+        // current list order — this scope's folders only, so the
+        // renumber below rewrites no other tree's sort values.
+        let mut groups: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for f in all.iter().filter(|f| f.scope == me.scope) {
+            groups
+                .entry(f.parent_id.clone().unwrap_or_default())
+                .or_default()
+                .push(f.id.clone());
+        }
+        let old_key = me.parent_id.clone().unwrap_or_default();
+        if let Some(list) = groups.get_mut(&old_key) {
+            list.retain(|x| x != id);
+        }
+        let new_key = new_parent_id.unwrap_or("").to_string();
+        let list = groups.entry(new_key).or_default();
+        let pos = before_id
+            .and_then(|b| list.iter().position(|x| x == b))
+            .unwrap_or(list.len());
+        list.insert(pos, id.to_string());
+        // Depth-first renumber over the regrouped tree.
+        fn walk(
+            groups: &std::collections::HashMap<String, Vec<String>>,
+            parent: &str,
+            out: &mut Vec<String>,
+        ) {
+            if let Some(list) = groups.get(parent) {
+                for fid in list {
+                    out.push(fid.clone());
+                    walk(groups, fid, out);
+                }
+            }
+        }
+        let mut order: Vec<String> = Vec::new();
+        walk(&groups, "", &mut order);
+        // Folders unreachable from the root (broken parent chain,
+        // or a pre-isolation parent living in another scope) keep
+        // their relative order at the end.
+        for f in all.iter().filter(|f| f.scope == me.scope) {
+            if !order.contains(&f.id) {
+                order.push(f.id.clone());
+            }
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        if me.parent_id.as_deref() != new_parent_id {
+            tx.execute(
+                "UPDATE folders SET parent_id=?2 WHERE id=?1",
+                params![id, new_parent_id],
+            )
+            .map_err(db_err)?;
+        }
+        for (idx, fid) in order.iter().enumerate() {
+            tx.execute(
+                "UPDATE folders SET sort=?2 WHERE id=?1",
+                params![fid, (idx + 1) as i64],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Set (or clear, with None) the folder's sidebar color: a
+    /// "#RRGGBB" hex string from the client's preset palette.
+    pub fn set_folder_color(&self, id: &str, color: Option<&str>) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE folders SET color=?2 WHERE id=?1",
+                params![id, color],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("文件夹不存在".into());
+        }
+        Ok(())
+    }
+
+    /// Delete a folder, in the shape the user picks at delete
+    /// time (user ruling 2026-11-24 — the client always offers
+    /// both):
+    ///
+    /// - Lift: only this folder's row goes away. Its child
+    ///   folders, content units and indexes are re-homed to the
+    ///   folder's parent; for a root folder that means parent_id /
+    ///   folder_id NULL — the root level, which the index page
+    ///   presents as 未分类. Showroom items follow their source
+    ///   index automatically (the plaza homes an item by its
+    ///   index's folder), so nothing else needs to move.
+    /// - Trash: the folder's whole subtree goes. Every content
+    ///   unit and index homed in the subtree, and every showroom
+    ///   item whose source index is homed there, gets a
+    ///   trash_items row (kind / origin follow the single-item
+    ///   trash paths: origin is the home folder's name), then the
+    ///   folder rows themselves are deleted. Trashed objects keep
+    ///   their (now dangling) folder_id, exactly like the trash
+    ///   overlay treats every other field — restoring one brings
+    ///   it back folder-less, visible under 全部 / 未分类.
+    ///
+    /// `deleted_by` lands on the trash rows in Trash mode (the
+    /// server passes the caller's user id, the local store its
+    /// owner's display name — the same values the two faces'
+    /// single-item trash paths record).
+    pub fn delete_folder(
+        &self,
+        id: &str,
+        mode: FolderDeleteMode,
+        deleted_by: &str,
+    ) -> SResult<()> {
+        let all = self.list_folders()?;
+        let Some(me) = all.iter().find(|f| f.id == id) else {
+            return Err("文件夹不存在".into());
+        };
+        let parent = me.parent_id.clone();
+        match mode {
+            FolderDeleteMode::Lift => {
+                let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+                tx.execute(
+                    "UPDATE folders SET parent_id=?2 WHERE parent_id=?1",
+                    params![id, parent],
+                )
+                .map_err(db_err)?;
+                tx.execute(
+                    "UPDATE units SET folder_id=?2 WHERE folder_id=?1",
+                    params![id, parent],
+                )
+                .map_err(db_err)?;
+                tx.execute(
+                    "UPDATE indexes_tbl SET folder_id=?2 WHERE folder_id=?1",
+                    params![id, parent],
+                )
+                .map_err(db_err)?;
+                tx.execute("DELETE FROM folders WHERE id=?1", params![id])
+                    .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+            }
+            FolderDeleteMode::Trash => {
+                // The subtree: this folder plus every descendant.
+                let mut subtree: Vec<String> = vec![id.to_string()];
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for f in &all {
+                        if let Some(p) = f.parent_id.as_deref() {
+                            if subtree.iter().any(|x| x == p)
+                                && !subtree.iter().any(|x| x == &f.id)
+                            {
+                                subtree.push(f.id.clone());
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+                let folder_name = |fid: &str| -> String {
+                    all.iter()
+                        .find(|f| f.id == fid)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_default()
+                };
+                // Contents, gathered before the transaction:
+                // (kind, object_id, title, origin).
+                let mut contents: Vec<(&str, String, String, String)> = Vec::new();
+                let mut index_ids: Vec<String> = Vec::new();
+                for fid in &subtree {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM units WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let units = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (uid, name) in units {
+                        contents.push(("unit", uid, name, folder_name(fid)));
+                    }
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM indexes_tbl WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let indexes = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (xid, name) in indexes {
+                        contents.push(("index", xid.clone(), name, folder_name(fid)));
+                        index_ids.push(xid);
+                    }
+                }
+                // Showroom items are homed by their source index:
+                // the items of every trashed index go too (their
+                // origin is the index's home folder).
+                for xid in &index_ids {
+                    let origin = self
+                        .get_index(xid)
+                        .ok()
+                        .and_then(|x| x.folder_id)
+                        .map(|fid| folder_name(&fid))
+                        .unwrap_or_else(|| "演示厅".to_string());
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, title FROM showroom WHERE source_index_id=?1")
+                        .map_err(db_err)?;
+                    let items = stmt
+                        .query_map(params![xid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (sid, title) in items {
+                        contents.push(("showroom", sid, title, origin.clone()));
+                    }
+                }
+                let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+                let now = now_ms();
+                for (kind, oid, title, origin) in &contents {
+                    // INSERT OR IGNORE mirrors trash_add's
+                    // idempotence (UNIQUE(kind, object_id)): an
+                    // object already in the trash keeps its
+                    // original row.
+                    tx.execute(
+                        "INSERT OR IGNORE INTO trash_items(id, kind, object_id, title, origin, deleted_by, deleted_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                        params![new_id("trs"), kind, oid, title, origin, deleted_by, now],
+                    )
+                    .map_err(db_err)?;
+                }
+                for fid in &subtree {
+                    tx.execute("DELETE FROM folders WHERE id=?1", params![fid])
+                        .map_err(db_err)?;
+                }
+                tx.commit().map_err(db_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Designate (or clear, with None) the folder's main index. The
+    /// caller validates that the index's home folder is this folder.
+    pub fn set_folder_main_index(&self, folder_id: &str, index_id: Option<&str>) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE folders SET main_index_id=?2 WHERE id=?1",
+                params![folder_id, index_id],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("文件夹不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn create_group(&self, name: &str) -> SResult<GroupRec> {
+        let id = new_id("grp");
+        self.conn
+            .execute(
+                "INSERT INTO groups_tbl(id, name) VALUES(?1,?2)",
+                params![id, name],
+            )
+            .map_err(db_err)?;
+        Ok(GroupRec {
+            id,
+            name: name.into(),
+        })
+    }
+
+    pub fn list_groups(&self) -> SResult<Vec<GroupRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name FROM groups_tbl ORDER BY name")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(GroupRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn add_grant(
+        &self,
+        group_id: &str,
+        subject_type: &str,
+        subject_id: &str,
+        capability: &str,
+    ) -> SResult<GrantRec> {
+        let id = new_id("grt");
+        self.conn
+            .execute(
+                "INSERT INTO group_grants(id, group_id, subject_type, subject_id, capability) VALUES(?1,?2,?3,?4,?5)",
+                params![id, group_id, subject_type, subject_id, capability],
+            )
+            .map_err(db_err)?;
+        Ok(GrantRec {
+            id,
+            group_id: group_id.into(),
+            subject_type: subject_type.into(),
+            subject_id: subject_id.into(),
+            capability: capability.into(),
+        })
+    }
+
+    pub fn list_grants(&self) -> SResult<Vec<GrantRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, group_id, subject_type, subject_id, capability FROM group_grants")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(GrantRec {
+                    id: r.get(0)?,
+                    group_id: r.get(1)?,
+                    subject_type: r.get(2)?,
+                    subject_id: r.get(3)?,
+                    capability: r.get(4)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Capabilities a user holds on a group (super admin: all).
+    pub fn capabilities(&self, user: &UserRec, group_id: &str) -> SResult<HashSet<String>> {
+        if user.role == "super" {
+            return Ok(["view", "use", "publish", "manage"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect());
+        }
+        let mut dept_subjects: HashSet<String> = HashSet::new();
+        for d in self.user_dept_ids(&user.id)? {
+            for anc in self.dept_chain_up(&d)? {
+                dept_subjects.insert(anc);
+            }
+        }
+        let mut caps = HashSet::new();
+        for g in self.list_grants()? {
+            if g.group_id != group_id {
+                continue;
+            }
+            let hit = (g.subject_type == "user" && g.subject_id == user.id)
+                || (g.subject_type == "dept" && dept_subjects.contains(&g.subject_id));
+            if hit {
+                caps.insert(g.capability);
+            }
+        }
+        Ok(caps)
+    }
+
+    /// Groups the user can see at all; None = unrestricted (super admin).
+    pub fn visible_groups(&self, user: &UserRec) -> SResult<Option<HashSet<String>>> {
+        if user.role == "super" {
+            return Ok(None);
+        }
+        let mut out = HashSet::new();
+        for g in self.list_groups()? {
+            if !self.capabilities(user, &g.id)?.is_empty() {
+                out.insert(g.id);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    pub fn can_see_group(&self, user: &UserRec, group_id: &str) -> SResult<bool> {
+        match self.visible_groups(user)? {
+            None => Ok(true),
+            Some(set) => Ok(set.contains(group_id)),
+        }
+    }
+}

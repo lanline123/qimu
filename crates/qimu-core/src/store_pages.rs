@@ -1,0 +1,1051 @@
+//! Page-side storage, split out of `store.rs` along its section
+//! banners (structure audit 2026-12-01): the content-hash file
+//! store, page entities, fingerprint page merges and pending
+//! (lazy) imports. Every item is an `impl Store` block; the move
+//! is byte-equivalent and no call site changes.
+
+use crate::auth::{new_id, now_ms};
+use crate::pptx::Package;
+use crate::store::*;
+use rusqlite::{params, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+
+impl Store {
+    // ---------- file store ----------
+
+    pub fn file_put(&self, bytes: &[u8]) -> SResult<String> {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        let hash = format!("{:x}", h.finalize());
+        let path = self.file_path(&hash);
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            // Crash-safe write via craft-atomic (storytold/craft-libs,
+            // MIT OR Apache-2.0): content-addressed readers never see a
+            // partially written file.
+            craft_atomic::atomic_write(&path, bytes).map_err(|e| e.to_string())?;
+        }
+        Ok(hash)
+    }
+
+    pub fn file_get(&self, hash: &str) -> SResult<Vec<u8>> {
+        std::fs::read(self.file_path(hash)).map_err(|e| format!("file {hash}: {e}"))
+    }
+
+    pub fn file_path(&self, hash: &str) -> PathBuf {
+        let sub = if hash.len() >= 2 { &hash[..2] } else { "00" };
+        self.root
+            .join("files")
+            .join(sub)
+            .join(format!("{hash}.bin"))
+    }
+
+    // ---------- page entities ----------
+
+    /// Register a page entity from its single-page package bytes.
+    /// Identity derives from the content fingerprint: if the page
+    /// already exists, the existing record is returned and the new
+    /// bytes are NOT stored (first registration is canonical — a
+    /// same-fingerprint package is the same page). Otherwise the
+    /// package goes into the file store and the row is created.
+    pub fn register_page(
+        &self,
+        fp: &str,
+        title: &str,
+        desc: &str,
+        single: &[u8],
+    ) -> SResult<PageRec> {
+        let id = page_id_for_fp(fp);
+        if let Some(rec) = self.get_page(&id)? {
+            // Alias-followed hit (phase 2): this fingerprint
+            // was merged into a winner by hand — return the
+            // winner and never resurrect the loser row.
+            if rec.id != id {
+                return Ok(rec);
+            }
+            // The same page registered again: backfill the
+            // phase-3 text fingerprint on rows that predate
+            // the column (design §6 — an empty text_fp simply
+            // stays out of suspected pairing until then).
+            let tfp: String = self
+                .conn
+                .query_row("SELECT text_fp FROM pages WHERE id=?1", params![id], |r| {
+                    r.get(0)
+                })
+                .unwrap_or_default();
+            if tfp.is_empty() {
+                let t = page_text_fp(single);
+                if !t.is_empty() {
+                    self.conn
+                        .execute("UPDATE pages SET text_fp=?2 WHERE id=?1", params![id, t])
+                        .map_err(db_err)?;
+                }
+            }
+            return Ok(rec);
+        }
+        let hash = self.file_put(single)?;
+        let text_fp = page_text_fp(single);
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO pages(id, fp, hash, title, desc, text_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![id, fp, hash, title, desc, text_fp, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_page(&id)?
+            .ok_or_else(|| "页实体登记失败".to_string())
+    }
+
+    /// Read a page entity, following a merge alias (phase 2,
+    /// design §5.2): a merged-away page id resolves to its
+    /// winner's record, so every consumer that reads pages
+    /// through here — version page resolution above all —
+    /// sees the surviving page without knowing a merge
+    /// happened. Aliases never chain (merge re-points them),
+    /// so one hop always lands on a live row.
+    pub fn get_page(&self, id: &str) -> SResult<Option<PageRec>> {
+        if let Some(rec) = self.get_page_row(id)? {
+            return Ok(Some(rec));
+        }
+        match self.page_alias_target(id)? {
+            Some(winner) => self.get_page_row(&winner),
+            None => Ok(None),
+        }
+    }
+
+    /// The page row exactly as stored, with no alias
+    /// following: the merge machinery's own read (a loser
+    /// must still be a live row to be mergeable at all).
+    fn get_page_row(&self, id: &str) -> SResult<Option<PageRec>> {
+        self.conn
+            .query_row(
+                "SELECT id, fp, hash, title, desc FROM pages WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(PageRec {
+                        id: r.get(0)?,
+                        fp: r.get(1)?,
+                        hash: r.get(2)?,
+                        title: r.get(3)?,
+                        desc: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// The winner a merged-away page id now resolves to, if
+    /// it was merged (design §5.2's `get_page_aliased`).
+    pub fn page_alias_target(&self, id: &str) -> SResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT winner_id FROM page_aliases WHERE loser_id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// The single-page package bytes of one of a version's pages,
+    /// resolved through the page entity the version references.
+    pub fn version_page_package(&self, version: &VersionRec, pos: usize) -> SResult<Package> {
+        let info = version
+            .pages
+            .get(pos)
+            .ok_or_else(|| "页位越界".to_string())?;
+        if !info.id.is_empty() {
+            if let Some(rec) = self.get_page(&info.id)? {
+                let bytes = self.file_get(&rec.hash)?;
+                return Package::load(&bytes);
+            }
+        }
+        // Legacy fallback: a version whose pages carry no entity
+        // ids (migration could not split its fragment) still reads
+        // through its stored fragment.
+        let bytes = self.file_get(&version.fragment_hash)?;
+        let pkg = Package::load(&bytes)?;
+        let singles = crate::pptx::split(&pkg)?;
+        singles
+            .into_iter()
+            .nth(pos)
+            .ok_or_else(|| "页位越界".to_string())
+    }
+
+    /// All of a version's pages as single-page packages, in the
+    /// version's reference order — the page-level resolution every
+    /// export/assembly path consumes. Falls back to splitting the
+    /// stored fragment when any page lacks a resolvable entity.
+    pub fn version_page_packages(&self, version: &VersionRec) -> SResult<Vec<Package>> {
+        let entity_backed = !version.pages.is_empty()
+            && version
+                .pages
+                .iter()
+                .all(|p| !p.id.is_empty());
+        if entity_backed {
+            let mut out = Vec::with_capacity(version.pages.len());
+            for pos in 0..version.pages.len() {
+                match self.version_page_package(version, pos) {
+                    Ok(pkg) => out.push(pkg),
+                    Err(_) => return self.version_page_packages_legacy(version),
+                }
+            }
+            return Ok(out);
+        }
+        self.version_page_packages_legacy(version)
+    }
+
+    fn version_page_packages_legacy(&self, version: &VersionRec) -> SResult<Vec<Package>> {
+        // A lazy-import wrapper whose page has not been split
+        // yet carries no fragment (see
+        // `insert_pending_version_from_pages`): name that cause
+        // here instead of surfacing a missing-file error for the
+        // empty hash (audit N8's intent, enforced at the door).
+        if version.fragment_hash.is_empty() {
+            return Err("版本尚无片段字节（页面未拆分完成），无法组包".into());
+        }
+        let bytes = self.file_get(&version.fragment_hash)?;
+        let pkg = Package::load(&bytes)?;
+        crate::pptx::split(&pkg)
+    }
+
+    /// The version's fragment PPTX bytes. For entity-backed
+    /// versions this is the stored materialization of exactly the
+    /// fragment the version was inserted from (versions are
+    /// immutable, so the materialization cannot drift from the
+    /// reference sequence); consumers that need pages rather than
+    /// the whole fragment should prefer `version_page_packages`.
+    pub fn version_fragment_bytes(&self, version: &VersionRec) -> SResult<Vec<u8>> {
+        // The submission byte chain's door (audit N8): a
+        // not-yet-split lazy wrapper has no fragment to ship —
+        // refuse here with the cause named rather than letting
+        // an empty hash fail far away as a missing file.
+        if version.fragment_hash.is_empty() {
+            return Err("版本尚无片段字节（页面未拆分完成），无法组包".into());
+        }
+        self.file_get(&version.fragment_hash)
+    }
+
+    /// Point a version at a stored fragment after the fact. The
+    /// lazy import inserts a wrapper version with no fragment at
+    /// open time (the page is not split yet); when the page's
+    /// split lands, its version adopts the page entity's package
+    /// — the same content-addressed file `register_page` stored —
+    /// and from then on the wrapper is indistinguishable from a
+    /// staged import's stage-1 version.
+    pub fn set_version_fragment_hash(&self, version_id: &str, hash: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE versions SET fragment_hash=?2 WHERE id=?1",
+                params![version_id, hash],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    // ---------- page entity merge (fingerprint phase 2) ----------
+
+    /// Every version slot referencing this page: the scan
+    /// behind reference counting, container listing, pin
+    /// guarding and thumbnail sourcing for the merge surface.
+    /// A LIKE prefilter narrows candidates; membership is
+    /// verified on the parsed page sequence, so a page id
+    /// appearing inside another field never counts.
+    fn page_ref_slots(&self, page_id: &str) -> SResult<Vec<PageRefSlot>> {
+        let pat = format!("%\"id\":\"{page_id}\"%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT v.id, v.page_count, v.pages_json, u.id, u.name, u.group_id \
+                 FROM versions v \
+                 JOIN renditions r ON r.id = v.rendition_id \
+                 JOIN units u ON u.id = r.unit_id \
+                 WHERE v.pages_json LIKE ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![pat], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (version_id, page_count, pages_json, unit_id, unit_name, unit_group_id) =
+                row.map_err(db_err)?;
+            let pages: Vec<PageInfo> = serde_json::from_str(&pages_json).unwrap_or_default();
+            let mut first_pos: Option<usize> = None;
+            let mut occurrences: i64 = 0;
+            for (pos, p) in pages.iter().enumerate() {
+                if p.id == page_id {
+                    if first_pos.is_none() {
+                        first_pos = Some(pos);
+                    }
+                    occurrences += 1;
+                }
+            }
+            if let Some(first_pos) = first_pos {
+                out.push(PageRefSlot {
+                    version_id,
+                    page_count,
+                    first_pos,
+                    occurrences,
+                    unit_id,
+                    unit_name,
+                    unit_group_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Thumbnail source for a page from its reference slots:
+    /// a single-page version (its wrapper unit) when one
+    /// exists, else the first referencing version. The unit
+    /// rides along only in the wrapper case.
+    fn thumb_source(slots: &[PageRefSlot]) -> (String, i64, Option<String>, String) {
+        if let Some(s) = slots.iter().find(|s| s.page_count == 1) {
+            return (
+                s.version_id.clone(),
+                s.first_pos as i64,
+                Some(s.unit_id.clone()),
+                s.unit_name.clone(),
+            );
+        }
+        if let Some(s) = slots.first() {
+            return (
+                s.version_id.clone(),
+                s.first_pos as i64,
+                None,
+                String::new(),
+            );
+        }
+        (String::new(), 0, None, String::new())
+    }
+
+    /// The distinct group ids of units containing this page
+    /// (the server's capability check for page merges). The
+    /// scan runs on the id as stored in version rows — a
+    /// merged-away page's references still carry its own id
+    /// (versions are never rewritten), so resolving the
+    /// alias first would miss exactly its containers.
+    pub fn page_container_groups(&self, page_id: &str) -> SResult<Vec<String>> {
+        let slots = self.page_ref_slots(page_id)?;
+        let mut out: Vec<String> = Vec::new();
+        for s in &slots {
+            if !out.contains(&s.unit_group_id) {
+                out.push(s.unit_group_id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The live-showroom pin guard (design §5.4, same posture
+    /// as the single-page merge-in guard): the title of the
+    /// first live showroom whose pinned version references
+    /// any of these pages, if one does. Merging would
+    /// retroactively change what a published showroom plays
+    /// at that slot, so it is refused outright.
+    fn page_pinned_by(&self, page_ids: &[&str]) -> SResult<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT p.version_id, s.title FROM showroom_pins p \
+                 JOIN showroom s ON s.id = p.showroom_id WHERE s.state = 'live'",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            let (version_id, title) = row.map_err(db_err)?;
+            if let Ok(v) = self.get_version(&version_id) {
+                if v.pages.iter().any(|p| page_ids.contains(&p.id.as_str())) {
+                    return Ok(Some(title));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn page_merge_side(&self, rec: &PageRec) -> SResult<PageMergeSide> {
+        let created_ms: i64 = self
+            .conn
+            .query_row(
+                "SELECT created_ms FROM pages WHERE id=?1",
+                params![rec.id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let slots = self.page_ref_slots(&rec.id)?;
+        let ref_count: i64 = slots.iter().map(|s| s.occurrences).sum();
+        let mut containers: Vec<String> = Vec::new();
+        for s in &slots {
+            if !containers.contains(&s.unit_name) {
+                containers.push(s.unit_name.clone());
+            }
+        }
+        containers.truncate(3);
+        let (thumb_version_id, thumb_pos, unit_id, unit_name) = Self::thumb_source(&slots);
+        Ok(PageMergeSide {
+            page: rec.clone(),
+            created_ms,
+            ref_count,
+            containers,
+            thumb_version_id,
+            thumb_pos,
+            unit_id,
+            unit_name,
+        })
+    }
+
+    /// The merge confirmation's data (design §5.5). Both ids
+    /// resolve through aliases first — pointing at an
+    /// already-merged page means pointing at its winner, and
+    /// two ids resolving to the same page are refused here
+    /// with the reason the dialog would have shown.
+    pub fn page_merge_preview(&self, a_id: &str, b_id: &str) -> SResult<PageMergePreview> {
+        let a_rec = self
+            .get_page(a_id)?
+            .ok_or_else(|| "页面不存在".to_string())?;
+        let b_rec = self
+            .get_page(b_id)?
+            .ok_or_else(|| "页面不存在".to_string())?;
+        if a_rec.id == b_rec.id {
+            return Err("这两页已是同一页".into());
+        }
+        let a = self.page_merge_side(&a_rec)?;
+        let b = self.page_merge_side(&b_rec)?;
+        // Default winner (design §5.5): the more-referenced
+        // page; ties go to the earlier registration (a legacy
+        // created_ms of 0 predates the column, so it counts
+        // as earliest); a full tie keeps the first page.
+        let default_winner = if a.ref_count != b.ref_count {
+            if a.ref_count > b.ref_count {
+                a.page.id.clone()
+            } else {
+                b.page.id.clone()
+            }
+        } else if a.created_ms != b.created_ms {
+            if a.created_ms < b.created_ms {
+                a.page.id.clone()
+            } else {
+                b.page.id.clone()
+            }
+        } else {
+            a.page.id.clone()
+        };
+        let pinned_by = self.page_pinned_by(&[&a_rec.id, &b_rec.id])?;
+        Ok(PageMergePreview {
+            a,
+            b,
+            default_winner,
+            pinned_by,
+        })
+    }
+
+    /// Merge two page entities into one (design §5): the
+    /// winner keeps its id, fingerprint and package as the
+    /// canonical page; the loser is NOT deleted — its record
+    /// moves into the winner's variant list, an alias row
+    /// points its id at the winner, and every stored
+    /// reference (version page sequences above all) resolves
+    /// to the winner from now on without a single version
+    /// row being rewritten. Variants the loser itself had
+    /// collected move over with it, and aliases that pointed
+    /// at the loser are re-pointed at the winner, so aliases
+    /// never chain. One transaction.
+    pub fn merge_pages(&self, winner_id: &str, loser_id: &str, author: &str) -> SResult<PageRec> {
+        if winner_id == loser_id {
+            return Err("这两页已是同一页".into());
+        }
+        let winner = self
+            .get_page_row(winner_id)?
+            .ok_or_else(|| "主页面不存在".to_string())?;
+        let loser = self
+            .get_page_row(loser_id)?
+            .ok_or_else(|| "被并页不存在或已被合并".to_string())?;
+        if winner.fp == loser.fp {
+            return Err("这两页已是同一页".into());
+        }
+        if let Some(title) = self.page_pinned_by(&[winner_id, loser_id])? {
+            return Err(format!(
+                "该页正被演示《{title}》钉为正式版引用，请先更新该演示或将其下架"
+            ));
+        }
+        let origin = self
+            .page_ref_slots(loser_id)?
+            .first()
+            .map(|s| s.unit_name.clone())
+            .unwrap_or_default();
+        let (loser_text_fp, loser_created_ms): (String, i64) = self
+            .conn
+            .query_row(
+                "SELECT text_fp, created_ms FROM pages WHERE id=?1",
+                params![loser_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_err)?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        // The loser's own variants move under the winner, and
+        // aliases that named the loser as their winner are
+        // re-pointed — the no-chain invariant is maintained
+        // by construction, not by reader-side walking.
+        tx.execute(
+            "UPDATE page_variants SET page_id=?2 WHERE page_id=?1",
+            params![loser_id, winner_id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "UPDATE page_aliases SET winner_id=?2 WHERE winner_id=?1",
+            params![loser_id, winner_id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO page_variants(id, page_id, fp, hash, title, desc, origin, created_ms, text_fp, orig_created_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                new_id("pgv"),
+                winner_id,
+                loser.fp,
+                loser.hash,
+                loser.title,
+                loser.desc,
+                origin,
+                now_ms(),
+                loser_text_fp,
+                loser_created_ms
+            ],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO page_aliases(loser_id, winner_id, author, created_ms, note) VALUES(?1,?2,?3,?4,'')",
+            params![loser_id, winner_id, author, now_ms()],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM pages WHERE id=?1", params![loser_id])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(winner)
+    }
+
+    /// Undo a page merge (design §5.6): drop the alias row
+    /// and move the loser's variant row back into `pages`
+    /// verbatim. No version row was ever rewritten, so this
+    /// is a pure rollback with no staleness guard — it stays
+    /// available until the winner itself is merged away (the
+    /// outer merge must be undone first, which the client's
+    /// undo stack order already guarantees).
+    pub fn undo_page_merge(&self, loser_id: &str) -> SResult<PageRec> {
+        let winner_id = self
+            .page_alias_target(loser_id)?
+            .ok_or_else(|| "该页没有合并记录，无法还原".to_string())?;
+        if self.get_page_row(&winner_id)?.is_none() {
+            return Err("主页面已被合并，请先撤销外层合并".into());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, fp, hash, title, desc, text_fp, orig_created_ms \
+                 FROM page_variants WHERE page_id=?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![winner_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut found: Option<(String, String, String, String, String, String, i64)> = None;
+        for row in rows {
+            let v = row.map_err(db_err)?;
+            if page_id_for_fp(&v.1) == loser_id {
+                found = Some(v);
+                break;
+            }
+        }
+        let (variant_id, fp, hash, title, desc, text_fp, orig_created_ms) =
+            found.ok_or_else(|| "被并页的历史版本记录缺失，无法还原".to_string())?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO pages(id, fp, hash, title, desc, text_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![loser_id, fp, hash, title, desc, text_fp, orig_created_ms],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM page_variants WHERE id=?1", params![variant_id])
+            .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM page_aliases WHERE loser_id=?1",
+            params![loser_id],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        self.get_page_row(loser_id)?
+            .ok_or_else(|| "还原页面失败".to_string())
+    }
+
+    /// A page's historical variants (design §5.5's page
+    /// detail section): records merged into it, oldest
+    /// first. A merged-away id resolves to its winner first,
+    /// so the section shows the same list from either side.
+    pub fn list_page_variants(&self, page_id: &str) -> SResult<Vec<PageVariantRec>> {
+        let winner = self
+            .page_alias_target(page_id)?
+            .unwrap_or_else(|| page_id.to_string());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, fp, hash, title, desc, origin, created_ms \
+                 FROM page_variants WHERE page_id=?1 ORDER BY created_ms, id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![winner], |r| {
+                let fp: String = r.get(1)?;
+                Ok(PageVariantRec {
+                    id: r.get(0)?,
+                    page_id: winner.clone(),
+                    loser_id: page_id_for_fp(&fp),
+                    fp,
+                    hash: r.get(2)?,
+                    title: r.get(3)?,
+                    desc: r.get(4)?,
+                    origin: r.get(5)?,
+                    created_ms: r.get(6)?,
+                })
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    fn page_brief(&self, rec: &PageRec) -> SResult<PageBrief> {
+        let slots = self.page_ref_slots(&rec.id)?;
+        let (thumb_version_id, thumb_pos, unit_id, unit_name) = Self::thumb_source(&slots);
+        Ok(PageBrief {
+            page_id: rec.id.clone(),
+            title: rec.title.clone(),
+            desc: rec.desc.clone(),
+            thumb_version_id,
+            thumb_pos,
+            unit_id,
+            unit_name,
+        })
+    }
+
+    /// Suspected same-page pairs (phase 3, design §6): page
+    /// entities sharing a normalized text fingerprint with
+    /// different content fingerprints and the same slide
+    /// aspect ratio. A hint only — nothing here merges or
+    /// rewrites anything; the pair becomes one page only
+    /// through the manual merge. Pages without text (empty
+    /// text_fp) never pair, and neither do exact duplicates
+    /// (same fp is already the same entity by definition).
+    pub fn suspected_duplicate_pairs(&self) -> SResult<Vec<SuspectedPair>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.id, b.id FROM pages a JOIN pages b \
+                 ON a.text_fp = b.text_fp AND a.id < b.id \
+                 WHERE a.text_fp <> '' AND a.fp <> b.fp \
+                 ORDER BY a.id, b.id LIMIT 200",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for row in rows {
+            candidates.push(row.map_err(db_err)?);
+        }
+        let mut out = Vec::new();
+        for (x, y) in candidates {
+            let (Some(rx), Some(ry)) = (self.get_page_row(&x)?, self.get_page_row(&y)?) else {
+                continue;
+            };
+            let (Ok(bx), Ok(by)) = (self.file_get(&rx.hash), self.file_get(&ry.hash)) else {
+                continue;
+            };
+            let (Ok(px), Ok(py)) = (Package::load(&bx), Package::load(&by)) else {
+                continue;
+            };
+            let (w1, h1) = crate::pptx::slide_size(&px);
+            let (w2, h2) = crate::pptx::slide_size(&py);
+            if w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0 {
+                continue;
+            }
+            if w1 * h2 != w2 * h1 {
+                continue;
+            }
+            out.push(SuspectedPair {
+                a: self.page_brief(&rx)?,
+                b: self.page_brief(&ry)?,
+            });
+            if out.len() >= 50 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    // ---------- pending imports (lazy import) ----------
+
+    fn row_to_pending_import(r: &rusqlite::Row) -> rusqlite::Result<PendingImportRec> {
+        let sections_json: String = r.get(8)?;
+        let pages_json: String = r.get(9)?;
+        let blocks_json: String = r.get(10)?;
+        let grouped_json: String = r.get(11)?;
+        let verified: Option<i64> = r.get(12)?;
+        Ok(PendingImportRec {
+            id: r.get(0)?,
+            filename: r.get(1)?,
+            stem: r.get(2)?,
+            deck_hash: r.get(3)?,
+            folder_id: r.get(4)?,
+            group_id: r.get(5)?,
+            author: r.get(6)?,
+            slide_count: r.get::<_, i64>(7)? as usize,
+            sections: serde_json::from_str(&sections_json).unwrap_or_default(),
+            pages: serde_json::from_str(&pages_json).unwrap_or_default(),
+            blocks: if blocks_json.is_empty() {
+                None
+            } else {
+                serde_json::from_str(&blocks_json).unwrap_or_default()
+            },
+            grouped: serde_json::from_str(&grouped_json).unwrap_or_default(),
+            verified: verified.map(|v| v != 0),
+            state: r.get(13)?,
+            error: r.get(14)?,
+            created_ms: r.get(15)?,
+            index_id: r.get(16)?,
+        })
+    }
+
+    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id";
+
+    pub fn insert_pending_import(&self, rec: &PendingImportRec) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                params![
+                    rec.id,
+                    rec.filename,
+                    rec.stem,
+                    rec.deck_hash,
+                    rec.folder_id,
+                    rec.group_id,
+                    rec.author,
+                    rec.slide_count as i64,
+                    serde_json::to_string(&rec.sections).unwrap_or_default(),
+                    serde_json::to_string(&rec.pages).unwrap_or_default(),
+                    rec.blocks
+                        .as_ref()
+                        .map(|b| serde_json::to_string(b).unwrap_or_default())
+                        .unwrap_or_default(),
+                    serde_json::to_string(&rec.grouped).unwrap_or_default(),
+                    rec.verified.map(|v| v as i64),
+                    rec.state,
+                    rec.error,
+                    rec.created_ms,
+                    rec.index_id,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn get_pending_import(&self, id: &str) -> SResult<Option<PendingImportRec>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM pending_imports WHERE id=?1",
+                    Self::PENDING_IMPORT_COLS
+                ),
+                params![id],
+                Self::row_to_pending_import,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Every import still splitting (or failed mid-split),
+    /// oldest first — the resume list a starting client works
+    /// from.
+    pub fn list_pending_imports(&self) -> SResult<Vec<PendingImportRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM pending_imports ORDER BY created_ms, id",
+                Self::PENDING_IMPORT_COLS
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], Self::row_to_pending_import)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Rewrite a pending import's mutable state (per-page split
+    /// flags, folded blocks, the deck-level verdict, lifecycle).
+    pub fn update_pending_import(&self, rec: &PendingImportRec) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE pending_imports SET pages_json=?2, grouped_json=?3, verified=?4, state=?5, error=?6 WHERE id=?1",
+                params![
+                    rec.id,
+                    serde_json::to_string(&rec.pages).unwrap_or_default(),
+                    serde_json::to_string(&rec.grouped).unwrap_or_default(),
+                    rec.verified.map(|v| v as i64),
+                    rec.state,
+                    rec.error,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Record the index a completed import built for its
+    /// deck (fingerprint dedup phase 1). Written the moment
+    /// the index exists — before the pending row's own
+    /// completion handling deletes or rewrites the row — so a
+    /// crash in between cannot build a second index on
+    /// resume: the surviving row already names the first.
+    pub fn set_pending_import_index_id(&self, id: &str, index_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE pending_imports SET index_id=?2 WHERE id=?1",
+                params![id, index_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_pending_import(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute("DELETE FROM pending_imports WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The whole-deck backing of a not-yet-split wrapper version:
+    /// (deck file hash, slide index, page entity id). The client
+    /// renders such a page's thumbnail straight from the deck —
+    /// rendering is not "using" the page — while every other
+    /// consumer only ever meets the page after its split.
+    pub fn lazy_backing_for_version(
+        &self,
+        version_id: &str,
+    ) -> SResult<Option<(String, usize, String)>> {
+        for rec in self.list_pending_imports()? {
+            for p in &rec.pages {
+                if p.version_id == version_id && !p.split && !p.gone {
+                    return Ok(Some((
+                        rec.deck_hash.clone(),
+                        p.index,
+                        crate::store::page_id_for_fp(&p.fp),
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The same backing, addressed by page entity id (the
+    /// thumbnail resolver's key): (deck file hash, slide index)
+    /// for a page that is still waiting for its split.
+    pub fn lazy_backing_for_page(
+        &self,
+        page_id: &str,
+    ) -> SResult<Option<(String, usize)>> {
+        for rec in self.list_pending_imports()? {
+            for p in &rec.pages {
+                if !p.split
+                    && !p.gone
+                    && crate::store::page_id_for_fp(&p.fp) == page_id
+                {
+                    return Ok(Some((rec.deck_hash.clone(), p.index)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Page entity-ization migration (Store::open): versions
+    /// written before page entities carry PageInfo rows without
+    /// ids. For each such version, split its stored fragment,
+    /// register every page as an entity and rewrite pages_json
+    /// with the reference sequence. Idempotent — versions whose
+    /// pages all carry ids are skipped, and a version whose
+    /// fragment cannot be read or split is left untouched (its
+    /// reads keep working through the legacy fragment fallback).
+    /// Page bindings gain their page-id addressing the same way:
+    /// (version, slot) resolves to the version's page reference.
+    fn migrate_page_entities(&self) -> SResult<()> {
+        // Incremental posture (audit N6): the scan below only
+        // selects versions that still carry id-less pages, and
+        // versions whose migration already failed once are
+        // remembered by id (settings) and not retried on every
+        // launch — a single corrupt version must not tax every
+        // startup with a full fragment parse forever. Failed
+        // versions keep reading through the fragment fallback.
+        let mut failed: Vec<String> = self
+            .get_setting("page_entity_migration_failed")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let failed_before = failed.clone();
+        let pending: Vec<(String, String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, fragment_hash, pages_json FROM versions WHERE pages_json LIKE '%\"id\":\"\"%'")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        };
+        for (version_id, fragment_hash, pages_json) in &pending {
+            if failed.contains(version_id) {
+                continue;
+            }
+            let mut pages: Vec<PageInfo> =
+                serde_json::from_str(pages_json).unwrap_or_default();
+            if pages.iter().all(|p| !p.id.is_empty()) {
+                continue;
+            }
+            let Ok(bytes) = self.file_get(fragment_hash) else {
+                failed.push(version_id.clone());
+                continue;
+            };
+            let Ok(pkg) = Package::load(&bytes) else {
+                failed.push(version_id.clone());
+                continue;
+            };
+            let Ok(singles) = crate::pptx::split(&pkg) else {
+                failed.push(version_id.clone());
+                continue;
+            };
+            if singles.len() != pages.len() {
+                failed.push(version_id.clone());
+                continue;
+            }
+            let mut filled = true;
+            for (i, page) in pages.iter_mut().enumerate() {
+                if !page.id.is_empty() {
+                    continue;
+                }
+                let Ok(single_bytes) = singles[i].to_bytes() else {
+                    filled = false;
+                    break;
+                };
+                match self.register_page(&page.fp, &page.title, &page.desc, &single_bytes) {
+                    Ok(rec) => page.id = rec.id,
+                    Err(_) => {
+                        filled = false;
+                        break;
+                    }
+                }
+            }
+            if !filled {
+                failed.push(version_id.clone());
+                continue;
+            }
+            if self
+                .conn
+                .execute(
+                    "UPDATE versions SET pages_json=?2 WHERE id=?1",
+                    params![
+                        version_id,
+                        serde_json::to_string(&pages).unwrap_or_default()
+                    ],
+                )
+                .is_err()
+            {
+                failed.push(version_id.clone());
+                continue;
+            }
+        }
+        if failed != failed_before {
+            let _ = self.set_setting(
+                "page_entity_migration_failed",
+                &serde_json::to_string(&failed).unwrap_or_default(),
+            );
+        }
+        // Page bindings: fill page-id addressing from (version, slot).
+        let bindings: Vec<(String, String, i64, String, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, from_version_id, from_slot, to_version_id, to_slot FROM page_bindings WHERE from_page_id='' OR to_page_id=''",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        };
+        for (binding_id, from_vid, from_slot, to_vid, to_slot) in &bindings {
+            let page_id_at = |vid: &str, slot: i64| -> String {
+                if slot < 0 {
+                    return String::new();
+                }
+                self.get_version(vid)
+                    .ok()
+                    .and_then(|v| v.pages.get(slot as usize).map(|p| p.id.clone()))
+                    .unwrap_or_default()
+            };
+            let from_pid = page_id_at(from_vid, *from_slot);
+            let to_pid = page_id_at(to_vid, *to_slot);
+            if from_pid.is_empty() && to_pid.is_empty() {
+                continue;
+            }
+            // Best-effort like the rest of this migration: one
+            // binding's write failure must not fail the open.
+            let _ = self.conn.execute(
+                "UPDATE page_bindings SET from_page_id=?2, to_page_id=?3 WHERE id=?1",
+                params![binding_id, from_pid, to_pid],
+            );
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,2395 @@
+//! Remaining storage domains, split out of `store.rs` along
+//! its section banners (structure audit 2026-12-01): undo
+//! snapshots and restores, profiles and settings, custom
+//! groups / shares / library, and products. Every item is an
+//! `impl Store` block; the move is byte-equivalent and no
+//! call site changes.
+
+use crate::auth::{new_id, new_share_code, now_ms};
+use crate::model::IndexEntry;
+use crate::store::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
+use std::path::Path;
+
+impl Store {
+    // ---------- undo snapshots & restores (client Ctrl+Z) ----------
+    //
+    // The client's session undo stack holds pre-operation
+    // snapshots taken through these faces; the restores here are
+    // the ONLY writers that consume them. Every restore is one
+    // transaction and checks its guards before writing: a
+    // snapshot whose world has moved on (the target draft edited
+    // again, an object purged from the trash, a folder id
+    // re-created) is refused with a user-readable reason and
+    // writes nothing — an undo must never half-land.
+
+    const VERSION_SNAP_COLS: &'static str = "id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json";
+
+    fn row_to_version_snap(r: &rusqlite::Row) -> rusqlite::Result<VersionRowSnap> {
+        Ok(VersionRowSnap {
+            id: r.get(0)?,
+            rendition_id: r.get(1)?,
+            semver: r.get(2)?,
+            major: r.get(3)?,
+            minor: r.get(4)?,
+            patch: r.get(5)?,
+            basis_revision: r.get(6)?,
+            author: r.get(7)?,
+            note: r.get(8)?,
+            created_ms: r.get(9)?,
+            fragment_hash: r.get(10)?,
+            page_count: r.get(11)?,
+            pages_json: r.get(12)?,
+            text_all: r.get(13)?,
+            status: r.get(14)?,
+            scripts_json: r.get(15)?,
+        })
+    }
+
+    fn version_snap_on(conn: &Connection, id: &str) -> SResult<Option<VersionRowSnap>> {
+        conn.query_row(
+            &format!(
+                "SELECT {} FROM versions WHERE id=?1",
+                Self::VERSION_SNAP_COLS
+            ),
+            params![id],
+            Self::row_to_version_snap,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// The content fields two snapshots of one version row are
+    /// compared on: identity / provenance columns (author,
+    /// created_ms, semver) cannot change in place, so equality
+    /// of the mutable payload is what "unchanged since the
+    /// snapshot" means.
+    fn version_snap_same(a: &VersionRowSnap, b: &VersionRowSnap) -> bool {
+        a.fragment_hash == b.fragment_hash
+            && a.page_count == b.page_count
+            && a.pages_json == b.pages_json
+            && a.text_all == b.text_all
+            && a.scripts_json == b.scripts_json
+            && a.status == b.status
+    }
+
+    fn object_exists_on(conn: &Connection, kind: &str, id: &str) -> SResult<bool> {
+        let table = match kind {
+            "unit" => "units",
+            "version" => "versions",
+            "index" => "indexes_tbl",
+            "showroom" => "showroom",
+            other => return Err(format!("unknown trash kind: {other}")),
+        };
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Every unit's wall position (see UnitPosition).
+    pub fn snapshot_unit_positions(&self) -> SResult<Vec<UnitPosition>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, folder_id, sort FROM units")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(UnitPosition {
+                    id: r.get(0)?,
+                    folder_id: r.get(1)?,
+                    sort: r.get(2)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Write a unit-position snapshot back: each listed unit
+    /// regains its recorded home and seat. Units created since
+    /// the snapshot are not in it and keep their seats (their
+    /// relative order against the restored set can shift — the
+    /// snapshot predates them); units deleted since are skipped
+    /// by the UPDATE itself.
+    pub fn restore_unit_positions(&self, rows: &[UnitPosition]) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in rows {
+            tx.execute(
+                "UPDATE units SET folder_id=?2, sort=?3 WHERE id=?1",
+                params![row.id, row.folder_id, row.sort],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// One version row, verbatim (see VersionRowSnap).
+    pub fn snapshot_version_row(&self, version_id: &str) -> SResult<VersionRowSnap> {
+        Self::version_snap_on(&self.conn, version_id)?
+            .ok_or_else(|| "版本不存在".to_string())
+    }
+
+    /// The version `merge_unit_page_into` would extend for this
+    /// unit — the lead rendition's latest version — resolved by
+    /// the merge's own rule, so a pre-merge snapshot names
+    /// exactly the row the merge is about to touch.
+    pub fn snapshot_working_version(
+        &self,
+        unit_id: &str,
+    ) -> SResult<Option<VersionRowSnap>> {
+        let rends = self.list_renditions(unit_id)?;
+        let Some(rend) = rends.first() else {
+            return Ok(None);
+        };
+        let Some(ver) = self.latest_version(&rend.id)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.snapshot_version_row(&ver.id)?))
+    }
+
+    /// One version's page-id sequence, in order (redo
+    /// support): the capture a draft-reorder undo takes of the
+    /// CURRENT sequence before re-running the reorder with the
+    /// old one, so the redo entry can name the post-drag order
+    /// it must restore. Read through `get_version`, the same
+    /// parse the reorder itself validates against.
+    pub fn snapshot_version_page_ids(&self, version_id: &str) -> SResult<Vec<String>> {
+        let ver = self.get_version(version_id)?;
+        Ok(ver.pages.iter().map(|p| p.id.clone()).collect())
+    }
+
+    /// The full pre-image of one unit (see UnitSnapshot).
+    /// Versions are read raw per rendition — NOT through
+    /// list_versions, whose trash-overlay filter would drop a
+    /// trashed version the dissolve still removes (and the
+    /// resurrection must therefore bring back).
+    pub fn snapshot_unit(&self, unit_id: &str) -> SResult<UnitSnapshot> {
+        let unit = self.get_unit(unit_id)?;
+        let renditions = self.list_renditions(unit_id)?;
+        let mut versions: Vec<VersionRowSnap> = Vec::new();
+        for rend in &renditions {
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT {} FROM versions WHERE rendition_id=?1 ORDER BY created_ms, rowid",
+                    Self::VERSION_SNAP_COLS
+                ))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![rend.id], Self::row_to_version_snap)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            versions.extend(rows);
+        }
+        let mut version_tags: Vec<VerTagRec> = Vec::new();
+        for ver in &versions {
+            version_tags.extend(self.list_version_tags(&ver.id)?);
+        }
+        let bindings = self.list_page_bindings(unit_id)?;
+        let attachments = self
+            .list_attachments(unit_id)?
+            .into_iter()
+            .filter(|a| a.parent_type == "unit")
+            .collect();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, object_id, title, origin, deleted_by, deleted_ms FROM trash_items WHERE (kind='unit' AND object_id=?1) OR (kind='version' AND object_id IN (SELECT v.id FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id=?1))",
+            )
+            .map_err(db_err)?;
+        let trash_rows = stmt
+            .query_map(params![unit_id], |r| {
+                Ok(TrashRec {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    object_id: r.get(2)?,
+                    title: r.get(3)?,
+                    origin: r.get(4)?,
+                    deleted_by: r.get(5)?,
+                    deleted_ms: r.get(6)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(UnitSnapshot {
+            unit,
+            renditions,
+            versions,
+            version_tags,
+            bindings,
+            attachments,
+            trash_rows,
+        })
+    }
+
+    /// Insert a unit snapshot's rows (the resurrection half of
+    /// `undo_merge`), on a caller-provided handle inside its
+    /// transaction. Callers verify absence first; the inserts
+    /// are plain, so a colliding id fails the whole undo rather
+    /// than overwriting a live row.
+    fn insert_unit_snapshot(tx: &Connection, snap: &UnitSnapshot) -> SResult<()> {
+        let u = &snap.unit;
+        tx.execute(
+            "INSERT INTO units(id, name, folder_id, group_id, maintainer, lead_lang, description, current_revision, created_ms, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                u.id,
+                u.name,
+                u.folder_id,
+                u.group_id,
+                u.maintainer,
+                u.lead_lang,
+                u.description,
+                u.current_revision,
+                u.created_ms,
+                u.sort
+            ],
+        )
+        .map_err(db_err)?;
+        for r in &snap.renditions {
+            tx.execute(
+                "INSERT INTO renditions(id, unit_id, form, lang) VALUES(?1,?2,?3,?4)",
+                params![r.id, r.unit_id, r.form, r.lang],
+            )
+            .map_err(db_err)?;
+        }
+        for v in &snap.versions {
+            tx.execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    v.id,
+                    v.rendition_id,
+                    v.semver,
+                    v.major,
+                    v.minor,
+                    v.patch,
+                    v.basis_revision,
+                    v.author,
+                    v.note,
+                    v.created_ms,
+                    v.fragment_hash,
+                    v.page_count,
+                    v.pages_json,
+                    v.text_all,
+                    v.status,
+                    v.scripts_json
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for t in &snap.version_tags {
+            tx.execute(
+                "INSERT INTO version_tags(id, version_id, dim, value, strength, author) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![t.id, t.version_id, t.dim, t.value, t.strength, t.author],
+            )
+            .map_err(db_err)?;
+        }
+        for b in &snap.bindings {
+            tx.execute(
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    b.id,
+                    b.unit_id,
+                    b.from_version_id,
+                    b.from_slot,
+                    b.to_version_id,
+                    b.to_slot,
+                    b.kind,
+                    b.author,
+                    b.created_ms,
+                    b.from_page_id,
+                    b.to_page_id
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for a in &snap.attachments {
+            tx.execute(
+                "INSERT INTO attachments(id, parent_type, parent_id, filename, hash, size, uploader, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    a.id,
+                    a.parent_type,
+                    a.parent_id,
+                    a.filename,
+                    a.hash,
+                    a.size,
+                    a.uploader,
+                    a.created_ms
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for t in &snap.trash_rows {
+            // OR IGNORE mirrors trash_add's idempotence: a row
+            // for the same object minted after the dissolve (the
+            // object cannot have been re-trashed — it did not
+            // exist — but a same-(kind, object) row is the one
+            // collision that must never fail a resurrection).
+            tx.execute(
+                "INSERT OR IGNORE INTO trash_items(id, kind, object_id, title, origin, deleted_by, deleted_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    t.id, t.kind, t.object_id, t.title, t.origin, t.deleted_by, t.deleted_ms
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Undo a `merge_unit_page_into`: restore the target draft
+    /// to its pre-merge row and resurrect the dissolved source
+    /// unit from its snapshot. `pre` is the target's working
+    /// version before the merge (the merge's own resolution,
+    /// see snapshot_working_version); `post` is the draft the
+    /// merge returned. When pre and post are the same row the
+    /// merge extended a draft in place and the undo writes the
+    /// pre-image back; when they differ the merge born a new
+    /// draft and the undo deletes that row (the published
+    /// working version was never touched). Guards, all before
+    /// any write: the post row must still equal its snapshot
+    /// (a draft edited after the merge refuses — restoring
+    /// would silently discard that edit); a born draft must not
+    /// have gained bindings or tags; an in-place draft must not
+    /// have gained a binding onto the appended page; the source
+    /// must not have been re-created meanwhile.
+    pub fn undo_merge(
+        &self,
+        source: &UnitSnapshot,
+        pre: &VersionRowSnap,
+        post: &VersionRowSnap,
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let cur_post = Self::version_snap_on(&tx, &post.id)?.ok_or(
+            "并入生成的草稿已不存在，无法撤回并入".to_string(),
+        )?;
+        if !Self::version_snap_same(&cur_post, post) {
+            return Err(
+                "目标草稿在并入后又被修改，无法撤回并入；请先处理草稿的后续修改".into(),
+            );
+        }
+        if pre.id == post.id {
+            // In-place: bindings created after the merge that
+            // address the appended page (slots at or beyond the
+            // pre-merge page count) would dangle over a page the
+            // restore removes.
+            let dangling: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM page_bindings WHERE (from_version_id=?1 AND from_slot>=?2) OR (to_version_id=?1 AND to_slot>=?2)",
+                    params![post.id, pre.page_count],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if dangling > 0 {
+                return Err(
+                    "草稿在并入后新增了指向被并入页的页面绑定，无法撤回并入".into(),
+                );
+            }
+            let n = tx
+                .execute(
+                    "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status='draft'",
+                    params![
+                        pre.id,
+                        pre.fragment_hash,
+                        pre.page_count,
+                        pre.pages_json,
+                        pre.text_all,
+                        pre.scripts_json
+                    ],
+                )
+                .map_err(db_err)?;
+            if n == 0 {
+                return Err("目标草稿状态已变化，无法撤回并入".into());
+            }
+        } else {
+            let cur_pre = Self::version_snap_on(&tx, &pre.id)?
+                .ok_or("目标内容块的工作版本已不存在，无法撤回并入".to_string())?;
+            if !Self::version_snap_same(&cur_pre, pre) {
+                return Err("目标内容块的工作版本在并入后已变化，无法撤回并入".into());
+            }
+            let refs: i64 = tx
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                    params![post.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if refs > 0 {
+                return Err(
+                    "并入生成的草稿已被引用（页面绑定或标签），无法撤回并入".into(),
+                );
+            }
+            tx.execute("DELETE FROM versions WHERE id=?1", params![post.id])
+                .map_err(db_err)?;
+        }
+        // Resurrect the source: every id it owned must still be
+        // free — a collision means the world rebuilt something
+        // under the same identity, and overwriting it would be
+        // worse than refusing.
+        if Self::object_exists_on(&tx, "unit", &source.unit.id)? {
+            return Err("源内容块已重新存在，无法撤回并入".into());
+        }
+        for v in &source.versions {
+            if Self::object_exists_on(&tx, "version", &v.id)? {
+                return Err("源内容块的版本已重新存在，无法撤回并入".into());
+            }
+        }
+        Self::insert_unit_snapshot(&tx, source)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Whether the unit `snap` was taken of still matches the
+    /// snapshot on every field a dissolve would destroy (redo
+    /// support): the unit row's columns, the rendition set, each
+    /// version's mutable payload (the `version_snap_same`
+    /// basis), and the tag / binding / attachment / trash-row
+    /// identity sets. A hand edit that only rewrites a tag's
+    /// value in place (same id, same count) is below this
+    /// comparison's resolution — declared; every edit path the
+    /// client exposes replaces rows or changes a version
+    /// payload, both of which register.
+    pub fn unit_snapshot_intact(&self, snap: &UnitSnapshot) -> SResult<bool> {
+        let cur = match self.snapshot_unit(&snap.unit.id) {
+            Ok(c) => c,
+            Err(_) => return Ok(false),
+        };
+        let a = &snap.unit;
+        let b = &cur.unit;
+        if a.name != b.name
+            || a.folder_id != b.folder_id
+            || a.group_id != b.group_id
+            || a.maintainer != b.maintainer
+            || a.lead_lang != b.lead_lang
+            || a.description != b.description
+            || a.current_revision != b.current_revision
+            || a.created_ms != b.created_ms
+            || a.sort != b.sort
+        {
+            return Ok(false);
+        }
+        if cur.renditions.len() != snap.renditions.len()
+            || snap.renditions.iter().any(|r| {
+                !cur.renditions
+                    .iter()
+                    .any(|c| c.id == r.id && c.form == r.form && c.lang == r.lang)
+            })
+        {
+            return Ok(false);
+        }
+        if cur.versions.len() != snap.versions.len()
+            || snap.versions.iter().any(|v| {
+                !cur.versions
+                    .iter()
+                    .any(|c| c.id == v.id && Self::version_snap_same(c, v))
+            })
+        {
+            return Ok(false);
+        }
+        let ids_same = |a: &[String], b: &[String]| {
+            a.len() == b.len() && a.iter().all(|x| b.contains(x))
+        };
+        if !ids_same(
+            &snap.version_tags.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            &cur.version_tags.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+        ) || !ids_same(
+            &snap.bindings.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            &cur.bindings.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+        ) || !ids_same(
+            &snap.attachments.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            &cur.attachments.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+        ) || !ids_same(
+            &snap.trash_rows.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            &cur.trash_rows.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+        ) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Redo a `merge_unit_page_into` that `undo_merge` reversed
+    /// (Ctrl+Y): write the merge's product back — the target
+    /// draft row returns to its `post` image (in place when the
+    /// merge extended a draft, re-inserted verbatim when the
+    /// merge born it) — and dissolve the source unit again.
+    /// Guards, all before any write: the target must still sit
+    /// at its `pre` image (a draft edited after the undo
+    /// refuses — re-applying would silently discard that edit);
+    /// a born draft's id must still be free; the resurrected
+    /// source must still match its snapshot (an edit to it
+    /// after the undo refuses — dissolving would destroy it);
+    /// and the publish-pin guard the forward merge carries is
+    /// re-checked, since a version could have been pinned while
+    /// the source lived again.
+    pub fn redo_merge(
+        &self,
+        source: &UnitSnapshot,
+        pre: &VersionRowSnap,
+        post: &VersionRowSnap,
+    ) -> SResult<()> {
+        if pre.id == post.id {
+            let cur = Self::version_snap_on(&self.conn, &pre.id)?
+                .ok_or("目标草稿已不存在，无法重做并入".to_string())?;
+            if !Self::version_snap_same(&cur, pre) {
+                return Err(
+                    "目标草稿在撤回并入后又被修改，无法重做并入；请先处理草稿的后续修改"
+                        .into(),
+                );
+            }
+        } else {
+            let cur_pre = Self::version_snap_on(&self.conn, &pre.id)?
+                .ok_or("目标内容块的工作版本已不存在，无法重做并入".to_string())?;
+            if !Self::version_snap_same(&cur_pre, pre) {
+                return Err(
+                    "目标内容块的工作版本在撤回并入后已变化，无法重做并入".into(),
+                );
+            }
+            if Self::version_snap_on(&self.conn, &post.id)?.is_some() {
+                return Err("并入生成的草稿已重新存在，无法重做并入".into());
+            }
+        }
+        if !Self::object_exists_on(&self.conn, "unit", &source.unit.id)? {
+            return Err("源内容块已不存在，无法重做并入".into());
+        }
+        if !self.unit_snapshot_intact(source)? {
+            return Err(
+                "源内容块在撤回并入后已被修改，无法重做并入；重做会丢失这些修改".into(),
+            );
+        }
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
+                params![source.unit.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "该内容块的版本正被演示厅条目钉为正式版，不能重做并入；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        if pre.id == post.id {
+            let n = tx
+                .execute(
+                    "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status='draft'",
+                    params![
+                        post.id,
+                        post.fragment_hash,
+                        post.page_count,
+                        post.pages_json,
+                        post.text_all,
+                        post.scripts_json
+                    ],
+                )
+                .map_err(db_err)?;
+            if n == 0 {
+                return Err("目标草稿状态已变化，无法重做并入".into());
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    post.id,
+                    post.rendition_id,
+                    post.semver,
+                    post.major,
+                    post.minor,
+                    post.patch,
+                    post.basis_revision,
+                    post.author,
+                    post.note,
+                    post.created_ms,
+                    post.fragment_hash,
+                    post.page_count,
+                    post.pages_json,
+                    post.text_all,
+                    post.status,
+                    post.scripts_json
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        Self::delete_unit_rows(&tx, &source.unit.id)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Undo a batch of trash operations: drop the overlay rows
+    /// the operations created, so the objects reappear exactly
+    /// as they were. A row already gone with its object visible
+    /// again was restored by hand in the meantime and counts as
+    /// done; a row gone with its object ALSO gone means the
+    /// object was purged — the whole batch refuses and nothing
+    /// is restored (a partial undelete would misreport what the
+    /// undo achieved). A row replaced by a NEWER trash row for
+    /// the same object belongs to a later delete, not this one,
+    /// and refuses likewise.
+    pub fn undo_trash_restore(&self, rows: &[TrashRec]) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in rows {
+            let by_id: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM trash_items WHERE id=?1",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if by_id > 0 {
+                tx.execute("DELETE FROM trash_items WHERE id=?1", params![row.id])
+                    .map_err(db_err)?;
+                continue;
+            }
+            if !Self::object_exists_on(&tx, &row.kind, &row.object_id)? {
+                return Err(format!(
+                    "「{}」已被彻底删除，无法撤回",
+                    if row.title.is_empty() {
+                        row.object_id.clone()
+                    } else {
+                        row.title.clone()
+                    }
+                ));
+            }
+            let replaced: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM trash_items WHERE kind=?1 AND object_id=?2",
+                    params![row.kind, row.object_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if replaced > 0 {
+                return Err(format!(
+                    "「{}」已被再次移入回收站，无法撤回此前的删除",
+                    if row.title.is_empty() {
+                        row.object_id.clone()
+                    } else {
+                        row.title.clone()
+                    }
+                ));
+            }
+            // Object visible, no row: restored by hand already.
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a batch of trash operations `undo_trash_restore`
+    /// reversed (Ctrl+Y): re-apply the overlay rows for the
+    /// recorded (kind, object) pairs — fresh row ids and a
+    /// fresh deletion time, title / origin / deleted_by carried
+    /// from the rows the undo dropped — and return the new rows
+    /// (the redo's own counter-entry on the undo stack names
+    /// exactly them). Guards, all before any write, mirroring
+    /// `trash_add` and the undo's whole-batch discipline: every
+    /// object must still exist (a purged object refuses the
+    /// whole batch rather than re-trashing a subset), no object
+    /// may already sit behind the overlay (a later delete owns
+    /// its state now), and a version a live showroom item pins
+    /// refuses with `trash_add`'s own wording.
+    pub fn redo_trash_apply(&self, rows: &[TrashRec]) -> SResult<Vec<TrashRec>> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in rows {
+            let title = if row.title.is_empty() {
+                row.object_id.clone()
+            } else {
+                row.title.clone()
+            };
+            if !Self::object_exists_on(&tx, &row.kind, &row.object_id)? {
+                return Err(format!("「{title}」已被彻底删除，无法重做删除"));
+            }
+            let existing: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM trash_items WHERE kind=?1 AND object_id=?2",
+                    params![row.kind, row.object_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if existing > 0 {
+                return Err(format!(
+                    "「{title}」已被再次移入回收站，无法重做此前的删除"
+                ));
+            }
+            if row.kind == "version" {
+                let pinned_live: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
+                        params![row.object_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                if pinned_live > 0 {
+                    return Err(
+                        "该版本正被演示厅条目钉为正式版，不能删除；请先更新该条目的演示推送或将其下架"
+                            .into(),
+                    );
+                }
+            }
+        }
+        let mut fresh: Vec<TrashRec> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rec = TrashRec {
+                id: new_id("trs"),
+                kind: row.kind.clone(),
+                object_id: row.object_id.clone(),
+                title: row.title.clone(),
+                origin: row.origin.clone(),
+                deleted_by: row.deleted_by.clone(),
+                deleted_ms: now_ms(),
+            };
+            tx.execute(
+                "INSERT INTO trash_items(id, kind, object_id, title, origin, deleted_by, deleted_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    rec.id,
+                    rec.kind,
+                    rec.object_id,
+                    rec.title,
+                    rec.origin,
+                    rec.deleted_by,
+                    rec.deleted_ms
+                ],
+            )
+            .map_err(db_err)?;
+            fresh.push(rec);
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(fresh)
+    }
+
+    /// Every folder's tree position within one sidebar scope
+    /// (see FolderPosition).
+    pub fn snapshot_folder_positions(&self, scope: &str) -> SResult<Vec<FolderPosition>> {
+        Ok(self
+            .list_folders_in(scope)?
+            .into_iter()
+            .map(|f| FolderPosition {
+                id: f.id,
+                parent_id: f.parent_id,
+                sort: f.sort,
+            })
+            .collect())
+    }
+
+    /// Write a folder-position snapshot back (the inverse of a
+    /// folder move): each listed folder regains its recorded
+    /// parent and seat. Folders created since keep their rows;
+    /// folders deleted since are skipped by the UPDATE itself.
+    /// The snapshot is one consistent forest state, so writing
+    /// a subset of it back cannot mint a cycle.
+    pub fn restore_folder_positions(&self, rows: &[FolderPosition]) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in rows {
+            tx.execute(
+                "UPDATE folders SET parent_id=?2, sort=?3 WHERE id=?1",
+                params![row.id, row.parent_id, row.sort],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Whether a folder still holds anything (child folders,
+    /// units or indexes homed in it) — the create-undo guard:
+    /// un-creating a folder that has since gained content would
+    /// have to move that content somewhere, which is a different
+    /// operation than the undo of its creation.
+    pub fn folder_has_contents(&self, id: &str) -> SResult<bool> {
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id=?1) + (SELECT COUNT(*) FROM units WHERE folder_id=?1) + (SELECT COUNT(*) FROM indexes_tbl WHERE folder_id=?1)",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(n > 0)
+    }
+
+    /// One folder row, verbatim (redo support): the capture a
+    /// folder-creation undo takes before the create is reversed,
+    /// so the redo can re-insert the folder with its recorded
+    /// identity and fields instead of minting a look-alike.
+    /// None when the folder is already gone.
+    pub fn snapshot_folder_row(&self, id: &str) -> SResult<Option<FolderRec>> {
+        Ok(self.list_folders()?.into_iter().find(|f| f.id == id))
+    }
+
+    /// Re-insert one folder row (the redo of a folder creation
+    /// the undo deleted): the recorded id must still be free
+    /// and the recorded parent must still exist — a collision
+    /// or a dangling parent refuses rather than resurrecting
+    /// the folder into a different tree than the one it was
+    /// created in.
+    pub fn restore_folder_row(&self, f: &FolderRec) -> SResult<()> {
+        let exists: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE id=?1",
+                params![f.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if exists > 0 {
+            return Err("该文件夹已被重新创建，无法重做新建".into());
+        }
+        if let Some(p) = &f.parent_id {
+            let parent_exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM folders WHERE id=?1",
+                    params![p],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if parent_exists == 0 {
+                return Err("父文件夹已不存在，无法重做新建".into());
+            }
+        }
+        self.conn
+            .execute(
+                "INSERT INTO folders(id, name, parent_id, sort, main_index_id, scope, color, note, origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    f.id,
+                    f.name,
+                    f.parent_id,
+                    f.sort,
+                    f.main_index_id,
+                    f.scope,
+                    f.color,
+                    f.note,
+                    f.origin
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The pre-image of a folder delete (see
+    /// FolderDeleteSnapshot), gathered with the same walks
+    /// `delete_folder` performs — read-only, so taking the
+    /// snapshot never disturbs the delete that follows it.
+    pub fn snapshot_folder_delete(
+        &self,
+        id: &str,
+        mode: FolderDeleteMode,
+    ) -> SResult<FolderDeleteSnapshot> {
+        let all = self.list_folders()?;
+        let Some(root) = all.iter().find(|f| f.id == id) else {
+            return Err("文件夹不存在".into());
+        };
+        let root = root.clone();
+        match mode {
+            FolderDeleteMode::Lift => {
+                let lifted_children = all
+                    .iter()
+                    .filter(|f| f.parent_id.as_deref() == Some(id))
+                    .map(|f| f.id.clone())
+                    .collect();
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM units WHERE folder_id=?1")
+                    .map_err(db_err)?;
+                let lifted_units = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(stmt);
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM indexes_tbl WHERE folder_id=?1")
+                    .map_err(db_err)?;
+                let lifted_indexes = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                Ok(FolderDeleteSnapshot {
+                    trash_mode: false,
+                    root,
+                    subtree: Vec::new(),
+                    lifted_children,
+                    lifted_units,
+                    lifted_indexes,
+                    contents: Vec::new(),
+                })
+            }
+            FolderDeleteMode::Trash => {
+                // The subtree walk, delete_folder's own: this
+                // folder plus every descendant, breadth by
+                // repeated passes over the folder list.
+                let mut subtree_ids: Vec<String> = vec![id.to_string()];
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for f in &all {
+                        if let Some(p) = f.parent_id.as_deref() {
+                            if subtree_ids.iter().any(|x| x == p)
+                                && !subtree_ids.iter().any(|x| x == &f.id)
+                            {
+                                subtree_ids.push(f.id.clone());
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+                let subtree: Vec<FolderRec> = subtree_ids
+                    .iter()
+                    .skip(1)
+                    .filter_map(|fid| all.iter().find(|f| &f.id == fid).cloned())
+                    .collect();
+                let mut contents: Vec<FolderTrashContent> = Vec::new();
+                let mut index_ids: Vec<String> = Vec::new();
+                for fid in &subtree_ids {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM units WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let units = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (uid, name) in units {
+                        let had = self.trash_find("unit", &uid)?.is_some();
+                        contents.push(FolderTrashContent {
+                            kind: "unit".into(),
+                            object_id: uid,
+                            title: name,
+                            had_trash_row: had,
+                        });
+                    }
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, name FROM indexes_tbl WHERE folder_id=?1")
+                        .map_err(db_err)?;
+                    let indexes = stmt
+                        .query_map(params![fid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (xid, name) in indexes {
+                        let had = self.trash_find("index", &xid)?.is_some();
+                        contents.push(FolderTrashContent {
+                            kind: "index".into(),
+                            object_id: xid.clone(),
+                            title: name,
+                            had_trash_row: had,
+                        });
+                        index_ids.push(xid);
+                    }
+                }
+                for xid in &index_ids {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, title FROM showroom WHERE source_index_id=?1")
+                        .map_err(db_err)?;
+                    let items = stmt
+                        .query_map(params![xid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?;
+                    drop(stmt);
+                    for (sid, title) in items {
+                        let had = self.trash_find("showroom", &sid)?.is_some();
+                        contents.push(FolderTrashContent {
+                            kind: "showroom".into(),
+                            object_id: sid,
+                            title,
+                            had_trash_row: had,
+                        });
+                    }
+                }
+                Ok(FolderDeleteSnapshot {
+                    trash_mode: true,
+                    root,
+                    subtree,
+                    lifted_children: Vec::new(),
+                    lifted_units: Vec::new(),
+                    lifted_indexes: Vec::new(),
+                    contents,
+                })
+            }
+        }
+    }
+
+    /// Undo a folder delete from its pre-image: re-insert the
+    /// folder rows, then reverse the mode's content effect —
+    /// trash mode drops the trash rows the delete created (rows
+    /// an object already had stay: they are an earlier delete's,
+    /// not this one's), lift mode homes the lifted children /
+    /// units / indexes back, but only those still sitting at
+    /// the recorded lift target (one re-homed since belongs to
+    /// its newer home, and the undo leaves it there). Guards
+    /// before any write: no folder row with a recorded id may
+    /// exist again, and in trash mode every content object must
+    /// still exist — a purged object refuses the whole restore
+    /// rather than resurrecting a folder around a hole.
+    pub fn restore_folder_delete(&self, snap: &FolderDeleteSnapshot) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {
+            let exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM folders WHERE id=?1",
+                    params![f.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if exists > 0 {
+                return Err("该文件夹已被重新创建，无法撤回删除".into());
+            }
+        }
+        if snap.trash_mode {
+            for c in &snap.contents {
+                if !Self::object_exists_on(&tx, &c.kind, &c.object_id)? {
+                    return Err(format!(
+                        "「{}」已被彻底删除，无法撤回删除文件夹",
+                        if c.title.is_empty() {
+                            c.object_id.clone()
+                        } else {
+                            c.title.clone()
+                        }
+                    ));
+                }
+            }
+        }
+        for f in std::iter::once(&snap.root).chain(snap.subtree.iter()) {
+            tx.execute(
+                "INSERT INTO folders(id, name, parent_id, sort, main_index_id, scope, color, note, origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    f.id,
+                    f.name,
+                    f.parent_id,
+                    f.sort,
+                    f.main_index_id,
+                    f.scope,
+                    f.color,
+                    f.note,
+                    f.origin
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        if snap.trash_mode {
+            for c in &snap.contents {
+                if c.had_trash_row {
+                    continue;
+                }
+                // A row already gone was restored by hand in the
+                // meantime; the DELETE simply finds nothing.
+                tx.execute(
+                    "DELETE FROM trash_items WHERE kind=?1 AND object_id=?2",
+                    params![c.kind, c.object_id],
+                )
+                .map_err(db_err)?;
+            }
+        } else {
+            let lift_to = snap.root.parent_id.clone();
+            for child in &snap.lifted_children {
+                tx.execute(
+                    "UPDATE folders SET parent_id=?2 WHERE id=?1 AND parent_id IS ?3",
+                    params![child, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+            for uid in &snap.lifted_units {
+                tx.execute(
+                    "UPDATE units SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
+                    params![uid, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+            for xid in &snap.lifted_indexes {
+                tx.execute(
+                    "UPDATE indexes_tbl SET folder_id=?2 WHERE id=?1 AND folder_id IS ?3",
+                    params![xid, snap.root.id, lift_to],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a folder delete `restore_folder_delete` reversed
+    /// (Ctrl+Y): re-run the delete the snapshot describes —
+    /// same root, same mode — against the CURRENT tree, and
+    /// return the fresh pre-image the delete actually consumed
+    /// (the redo's counter-entry on the undo stack names that
+    /// one, so an undo of the redo restores what the redo
+    /// really took, including anything homed into the folder
+    /// after the original undo). The snapshot is re-taken with
+    /// `snapshot_folder_delete`'s own walk and the delete runs
+    /// through `delete_folder` itself, so the redo can never
+    /// diverge from the forward operation's semantics. The
+    /// root must still exist; a root deleted again by hand in
+    /// the meantime refuses.
+    pub fn redo_folder_delete(
+        &self,
+        snap: &FolderDeleteSnapshot,
+        deleted_by: &str,
+    ) -> SResult<FolderDeleteSnapshot> {
+        if self.snapshot_folder_row(&snap.root.id)?.is_none() {
+            return Err("文件夹已不存在，无法重做删除".into());
+        }
+        let mode = if snap.trash_mode {
+            FolderDeleteMode::Trash
+        } else {
+            FolderDeleteMode::Lift
+        };
+        let fresh = self.snapshot_folder_delete(&snap.root.id, mode)?;
+        self.delete_folder(&snap.root.id, mode, deleted_by)?;
+        Ok(fresh)
+    }
+
+    pub fn save_assembly(
+        &self,
+        user_id: &str,
+        name: &str,
+        entries: &[IndexEntry],
+    ) -> SResult<String> {
+        let id = new_id("asm");
+        self.conn
+            .execute(
+                "INSERT INTO assemblies(id, user_id, name, entries_json, created_ms) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    id,
+                    user_id,
+                    name,
+                    serde_json::to_string(entries).unwrap_or_default(),
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(id)
+    }
+
+    pub fn list_assemblies(&self, user_id: &str) -> SResult<Vec<serde_json::Value>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, entries_json, created_ms FROM assemblies WHERE user_id=?1 ORDER BY created_ms DESC")
+            .map_err(db_err)?;
+        let raw = stmt
+            .query_map(params![user_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        // The cover is resolved after the statement is dropped:
+        // it reads other tables through the same connection.
+        let rows = raw
+            .into_iter()
+            .map(|(id, name, entries_json, created_ms)| {
+                let entries = serde_json::from_str::<Vec<IndexEntry>>(&entries_json)
+                    .unwrap_or_default();
+                // Cover (three-wall card unification, user ruling
+                // 2026-11-28): the first entry's resolved version
+                // id — the client feeds it to the same thumbnail
+                // machinery every other wall's cover uses. Empty
+                // when no entry resolves.
+                let cover = entries
+                    .first()
+                    .and_then(|e| self.resolve_entry_version(e).ok().flatten())
+                    .map(|v| v.id)
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "entry_count": entries.len(),
+                    "created_ms": created_ms,
+                    "cover": cover,
+                })
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    /// Who owns an assembly (audit H3): the export door checks
+    /// ownership before resolving a single entry, so one member's
+    /// saved assembly can never be exported under another's
+    /// session. None when the assembly does not exist.
+    pub fn assembly_owner(&self, id: &str) -> SResult<Option<String>> {
+        let owner = self
+            .conn
+            .query_row(
+                "SELECT user_id FROM assemblies WHERE id=?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(owner)
+    }
+
+    pub fn assembly_entries(&self, id: &str) -> SResult<Vec<IndexEntry>> {
+        let json: String = self
+            .conn
+            .query_row(
+                "SELECT entries_json FROM assemblies WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(serde_json::from_str(&json).unwrap_or_default())
+    }
+
+    // ---------- profiles & settings ----------
+
+    // ---------- custom groups / shares / library (§3.17, §7.7) ----------
+
+    /// Is `dept_id` the department `ancestor_id` itself or one of its
+    /// descendants? (Department shares reach sub-departments and people
+    /// who join them later.)
+    pub fn dept_within(&self, dept_id: &str, ancestor_id: &str) -> SResult<bool> {
+        let mut cur = Some(dept_id.to_string());
+        for _ in 0..64 {
+            match cur {
+                None => return Ok(false),
+                Some(ref d) if d == ancestor_id => return Ok(true),
+                Some(d) => {
+                    cur = self
+                        .conn
+                        .query_row(
+                            "SELECT parent_id FROM departments WHERE id=?1",
+                            params![d],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                        .map_err(db_err)?
+                        .flatten();
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn create_custom_group(&self, owner_id: &str, name: &str) -> SResult<String> {
+        let id = new_id("cgrp");
+        self.conn
+            .execute(
+                "INSERT INTO custom_groups(id, name, owner_id, created_ms) VALUES(?1,?2,?3,?4)",
+                params![id, name, owner_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO custom_group_members(group_id, user_id) VALUES(?1,?2)",
+                params![id, owner_id],
+            )
+            .map_err(db_err)?;
+        Ok(id)
+    }
+
+    pub fn custom_group(&self, id: &str) -> SResult<Option<(String, String)>> {
+        // (name, owner_id)
+        let row = self
+            .conn
+            .query_row(
+                "SELECT name, owner_id FROM custom_groups WHERE id=?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub fn custom_group_members(&self, group_id: &str) -> SResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT user_id FROM custom_group_members WHERE group_id=?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![group_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn add_custom_group_member(&self, group_id: &str, user_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO custom_group_members(group_id, user_id) VALUES(?1,?2)",
+                params![group_id, user_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn remove_custom_group_member(&self, group_id: &str, user_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM custom_group_members WHERE group_id=?1 AND user_id=?2",
+                params![group_id, user_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Custom groups the user owns or belongs to, as JSON with members.
+    pub fn list_custom_groups_for(&self, user_id: &str) -> SResult<Vec<serde_json::Value>> {
+        let users = self.list_users()?;
+        let name_of = |uid: &str| {
+            users
+                .iter()
+                .find(|u| u.id == uid)
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| uid.to_string())
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, owner_id, created_ms FROM custom_groups ORDER BY created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for (id, name, owner_id, created_ms) in rows {
+            let members = self.custom_group_members(&id)?;
+            if owner_id != user_id && !members.iter().any(|m| m == user_id) {
+                continue;
+            }
+            out.push(serde_json::json!({
+                "id": id, "name": name, "owner_id": owner_id,
+                "owner_name": name_of(&owner_id), "created_ms": created_ms,
+                "members": members.iter().map(|m| serde_json::json!({
+                    "user_id": m, "name": name_of(m),
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        Ok(out)
+    }
+
+    // ---------------- products (product module phase 1) ----------------
+
+    fn row_to_product(r: &rusqlite::Row) -> rusqlite::Result<ProductRec> {
+        Ok(ProductRec {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            intro: r.get(2)?,
+            cover_ref: r.get(3)?,
+            origin: r.get(4)?,
+            owner_id: r.get(5)?,
+            folder_id: r.get(6)?,
+            created_ms: r.get(7)?,
+            updated_ms: r.get(8)?,
+            sort: r.get(9)?,
+            status: r.get(10)?,
+        })
+    }
+
+    pub fn create_product(
+        &self,
+        name: &str,
+        intro: &str,
+        origin: &str,
+        owner_id: &str,
+        folder_id: Option<&str>,
+    ) -> SResult<ProductRec> {
+        let id = new_id("prd");
+        let sort: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort),0)+1 FROM products", [], |r| {
+                r.get(0)
+            })
+            .map_err(db_err)?;
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort) VALUES(?1,?2,?3,'',?4,?5,?6,?7,?7,?8)",
+                params![id, name, intro, origin, owner_id, folder_id, now, sort],
+            )
+            .map_err(db_err)?;
+        self.get_product(&id)
+    }
+
+    pub fn get_product(&self, id: &str) -> SResult<ProductRec> {
+        self.conn
+            .query_row(
+                "SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status FROM products WHERE id=?1",
+                params![id],
+                Self::row_to_product,
+            )
+            .map_err(db_err)
+    }
+
+    /// Every product row in the store, wall order. Visibility
+    /// is the caller's business (owner / origin / share funnel
+    /// — see product_access); this is the raw list both faces
+    /// filter from.
+    pub fn list_products(&self) -> SResult<Vec<ProductRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status FROM products ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], Self::row_to_product)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Field patch for a product header: absent fields keep
+    /// their values; folder_id keeps the double-option
+    /// semantics (absent = keep, null = clear, string = set).
+    pub fn update_product(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        intro: Option<&str>,
+        cover_ref: Option<&str>,
+        folder_id: Option<Option<&str>>,
+    ) -> SResult<ProductRec> {
+        let cur = self.get_product(id)?;
+        self.conn
+            .execute(
+                "UPDATE products SET name=?2, intro=?3, cover_ref=?4, folder_id=?5, updated_ms=?6 WHERE id=?1",
+                params![
+                    id,
+                    name.unwrap_or(&cur.name),
+                    intro.unwrap_or(&cur.intro),
+                    cover_ref.unwrap_or(&cur.cover_ref),
+                    folder_id.unwrap_or(cur.folder_id.as_deref()),
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
+        self.get_product(id)
+    }
+
+    /// Set a product's shelf state ('on' | 'off', product
+    /// module phase 2): withdrawing a dispatched product
+    /// removes it from the dispatch catalog without deleting
+    /// the row or its materials, so re-shelving restores the
+    /// exact same catalog entry.
+    pub fn set_product_status(&self, id: &str, status: &str) -> SResult<ProductRec> {
+        self.conn
+            .execute(
+                "UPDATE products SET status=?2, updated_ms=?3 WHERE id=?1",
+                params![id, status, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product(id)
+    }
+
+    /// Land a full product snapshot under its existing id
+    /// (the dispatch-pull / cache landing): the row and its
+    /// materials are written verbatim — id, origin and owner
+    /// preserved — replacing any snapshot this store already
+    /// holds of the same product. This is how a server-side
+    /// product (a dispatched catalog entry) becomes a local
+    /// copy the library can serve offline; the server's own
+    /// row is untouched, and deleting the local copy
+    /// (delete_product) returns the product to reference-only.
+    pub fn import_product_snapshot(
+        &self,
+        product: &ProductRec,
+        materials: &[ProductMaterialRec],
+    ) -> SResult<ProductRec> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    product.id,
+                    product.name,
+                    product.intro,
+                    product.cover_ref,
+                    product.origin,
+                    product.owner_id,
+                    product.folder_id,
+                    product.created_ms,
+                    product.updated_ms,
+                    product.sort,
+                    product.status
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM product_materials WHERE product_id=?1",
+                params![product.id],
+            )
+            .map_err(db_err)?;
+        for m in materials {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        m.id,
+                        product.id,
+                        m.kind,
+                        m.title,
+                        m.ref_kind,
+                        m.ref_id,
+                        m.path,
+                        m.url,
+                        m.sort,
+                        m.created_ms
+                    ],
+                )
+                .map_err(db_err)?;
+        }
+        self.get_product(&product.id)
+    }
+
+    /// Delete a product and its materials (the materials are
+    /// the product's own rows — references they pointed at are
+    /// untouched).
+    pub fn delete_product(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM product_materials WHERE product_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM products WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn create_product_folder(
+        &self,
+        name: &str,
+        owner_id: &str,
+        origin: &str,
+    ) -> SResult<ProductFolderRec> {
+        let id = new_id("prf");
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_folders",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO product_folders(id, name, owner_id, origin, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, name, owner_id, origin, sort, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_folder(&id)
+    }
+
+    pub fn get_product_folder(&self, id: &str) -> SResult<ProductFolderRec> {
+        self.conn
+            .query_row(
+                "SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(ProductFolderRec {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        owner_id: r.get(2)?,
+                        origin: r.get(3)?,
+                        sort: r.get(4)?,
+                        created_ms: r.get(5)?,
+                    })
+                },
+            )
+            .map_err(db_err)
+    }
+
+    pub fn list_product_folders(&self) -> SResult<Vec<ProductFolderRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProductFolderRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    owner_id: r.get(2)?,
+                    origin: r.get(3)?,
+                    sort: r.get(4)?,
+                    created_ms: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Delete a product folder: member products are unfiled,
+    /// never deleted with it.
+    pub fn delete_product_folder(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE products SET folder_id=NULL WHERE folder_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM product_folders WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn add_product_material(
+        &self,
+        product_id: &str,
+        kind: &str,
+        title: &str,
+        ref_kind: &str,
+        ref_id: &str,
+        path: &str,
+        url: &str,
+    ) -> SResult<ProductMaterialRec> {
+        let id = new_id("prm");
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_materials WHERE product_id=?1",
+                params![product_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![id, product_id, kind, title, ref_kind, ref_id, path, url, sort, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE products SET updated_ms=?2 WHERE id=?1",
+                params![product_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_material(&id)
+    }
+
+    pub fn get_product_material(&self, id: &str) -> SResult<ProductMaterialRec> {
+        self.conn
+            .query_row(
+                "SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE id=?1",
+                params![id],
+                Self::row_to_product_material,
+            )
+            .map_err(db_err)
+    }
+
+    fn row_to_product_material(r: &rusqlite::Row) -> rusqlite::Result<ProductMaterialRec> {
+        Ok(ProductMaterialRec {
+            id: r.get(0)?,
+            product_id: r.get(1)?,
+            kind: r.get(2)?,
+            title: r.get(3)?,
+            ref_kind: r.get(4)?,
+            ref_id: r.get(5)?,
+            path: r.get(6)?,
+            url: r.get(7)?,
+            sort: r.get(8)?,
+            created_ms: r.get(9)?,
+        })
+    }
+
+    pub fn list_product_materials(&self, product_id: &str) -> SResult<Vec<ProductMaterialRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE product_id=?1 ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![product_id], Self::row_to_product_material)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn delete_product_material(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute("DELETE FROM product_materials WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Can this user access a product: they own it, it is a
+    /// server-dispatched (admin) catalog product, or a product
+    /// share reaches them (the share itself is the grant — the
+    /// shareext posture for unit/index). A library reference
+    /// never grants access.
+    pub fn product_access(&self, user: &UserRec, product: &ProductRec) -> SResult<bool> {
+        if user.role == "super" || product.owner_id == user.id {
+            return Ok(true);
+        }
+        if product.origin == "admin" {
+            return Ok(true);
+        }
+        self.share_reaches_user(user, "product", &product.id)
+    }
+
+    pub fn create_share(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+        title: &str,
+        from_user: &str,
+        target_kind: &str,
+        target_id: &str,
+        note: &str,
+    ) -> SResult<String> {
+        Ok(self
+            .create_share_coded(
+                item_kind,
+                item_id,
+                title,
+                from_user,
+                target_kind,
+                target_id,
+                note,
+                0,
+            )?
+            .0)
+    }
+
+    /// Create a share carrying its org share code and expiry
+    /// (share-code ruling 2026-11-30). Every server share gets
+    /// a code: 8 characters from the unambiguous alphabet in
+    /// `auth`, unique among live (unexpired) shares —
+    /// generation retries on collision, and a code freed by
+    /// expiry may be handed out again. `expires_ms` of 0
+    /// means the share never expires. Returns (id, code).
+    pub fn create_share_coded(
+        &self,
+        item_kind: &str,
+        item_id: &str,
+        title: &str,
+        from_user: &str,
+        target_kind: &str,
+        target_id: &str,
+        note: &str,
+        expires_ms: i64,
+    ) -> SResult<(String, String)> {
+        let now = now_ms();
+        let mut code = String::new();
+        for _ in 0..32 {
+            let candidate = new_share_code();
+            let clash: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM shares WHERE code=?1 AND (expires_ms=0 OR expires_ms>?2)",
+                    params![candidate, now],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if clash == 0 {
+                code = candidate;
+                break;
+            }
+        }
+        if code.is_empty() {
+            return Err("分享码生成失败，请重试".into());
+        }
+        let id = new_id("shr2");
+        self.conn
+            .execute(
+                "INSERT INTO shares(id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms, code, expires_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![id, item_kind, item_id, title, from_user, target_kind, target_id, note, now, code, expires_ms],
+            )
+            .map_err(db_err)?;
+        Ok((id, code))
+    }
+
+    /// Record that `user_id` resolved this share by its code.
+    /// A claim makes the share reach the claimer exactly as
+    /// if it had been targeted at them — the code is the
+    /// credential (share-code ruling 2026-11-30). A claim
+    /// never extends the share's life: past expiry the share
+    /// is closed to recipients and claimers alike.
+    pub fn claim_share(&self, share_id: &str, user_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO share_claims(share_id, user_id, claimed_ms) VALUES(?1,?2,?3)",
+                params![share_id, user_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn share_claimed_by(&self, share_id: &str, user_id: &str) -> SResult<bool> {
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM share_claims WHERE share_id=?1 AND user_id=?2",
+                params![share_id, user_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(n > 0)
+    }
+
+    /// Create a true-link share row (true-link ruling
+    /// 2026-11-30, DESIGN §2/§3): the package bytes already
+    /// sit in the content-addressed file store under
+    /// `file_hash`; this row is the token's metadata. Only
+    /// the token's SHA-256 is stored (`token_hash`) — the
+    /// token itself never touches the database.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_link_share(
+        &self,
+        token_hash: &str,
+        title: &str,
+        kind: &str,
+        note: &str,
+        from_user: &str,
+        file_hash: &str,
+        file_name: &str,
+        size: i64,
+        expires_ms: i64,
+    ) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO link_shares(token_hash, title, kind, note, from_user, file_hash, file_name, size, created_ms, expires_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![token_hash, title, kind, note, from_user, file_hash, file_name, size, now_ms(), expires_ms],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// One true-link share by token hash, metadata only —
+    /// the resolve face. `from_name` is resolved the way
+    /// list_shares resolves it.
+    pub fn get_link_share(&self, token_hash: &str) -> SResult<Option<serde_json::Value>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT title, kind, note, from_user, file_hash, file_name, size, created_ms, expires_ms FROM link_shares WHERE token_hash=?1",
+                params![token_hash],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(db_err)?;
+        let Some((
+            title,
+            kind,
+            note,
+            from_user,
+            file_hash,
+            file_name,
+            size,
+            created_ms,
+            expires_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let from_name = self
+            .list_users()?
+            .iter()
+            .find(|u| u.id == from_user)
+            .map(|u| u.display_name.clone())
+            .unwrap_or(from_user.clone());
+        Ok(Some(serde_json::json!({
+            "title": title,
+            "kind": kind,
+            "note": note,
+            "from_user": from_user,
+            "from_name": from_name,
+            "file_hash": file_hash,
+            "file_name": file_name,
+            "size": size,
+            "created_ms": created_ms,
+            "expires_ms": expires_ms,
+        })))
+    }
+
+    /// Delete a true-link share row (expiry sweep). The
+    /// package file stays in the content-addressed store:
+    /// it is shared by hash and its reclamation is the
+    /// file store's own concern (DESIGN §3).
+    pub fn delete_link_share(&self, token_hash: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM link_shares WHERE token_hash=?1",
+                params![token_hash],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete every expired true-link share row; returns
+    /// how many were swept. Called on link creation so the
+    /// table self-cleans without a background job.
+    pub fn sweep_expired_link_shares(&self) -> SResult<usize> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM link_shares WHERE expires_ms>0 AND expires_ms<=?1",
+                params![now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(n)
+    }
+
+    pub fn list_shares(&self) -> SResult<Vec<serde_json::Value>> {
+        let users = self.list_users()?;
+        let name_of = |uid: &str| {
+            users
+                .iter()
+                .find(|u| u.id == uid)
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| uid.to_string())
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, item_kind, item_id, title, from_user, target_kind, target_id, note, created_ms, code, expires_ms FROM shares ORDER BY created_ms DESC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "item_kind": r.get::<_, String>(1)?,
+                    "item_id": r.get::<_, String>(2)?,
+                    "title": r.get::<_, String>(3)?,
+                    "from_user": r.get::<_, String>(4)?,
+                    "from_name": name_of(&r.get::<_, String>(4)?),
+                    "target_kind": r.get::<_, String>(5)?,
+                    "target_id": r.get::<_, String>(6)?,
+                    "note": r.get::<_, String>(7)?,
+                    "created_ms": r.get::<_, i64>(8)?,
+                    "code": r.get::<_, String>(9)?,
+                    "expires_ms": r.get::<_, i64>(10)?,
+                }))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn get_showroom(&self, id: &str) -> SResult<Option<ShowroomRec>> {
+        Ok(self.list_showroom(None)?.into_iter().find(|r| r.id == id))
+    }
+
+    pub fn add_library_entry(
+        &self,
+        user_id: &str,
+        item_kind: &str,
+        item_id: &str,
+        title: &str,
+        folder: &str,
+    ) -> SResult<String> {
+        if let Some(existing) = self
+            .list_library(user_id)?
+            .iter()
+            .find(|e| e["item_id"] == item_id && e["item_kind"] == item_kind)
+        {
+            return Ok(existing["id"].as_str().unwrap_or_default().to_string());
+        }
+        let id = new_id("lib");
+        self.conn
+            .execute(
+                "INSERT INTO library_entries(id, user_id, item_kind, item_id, title, folder, added_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![id, user_id, item_kind, item_id, title, folder, now_ms()],
+            )
+            .map_err(db_err)?;
+        Ok(id)
+    }
+
+    pub fn list_library(&self, user_id: &str) -> SResult<Vec<serde_json::Value>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, item_kind, item_id, title, folder, added_ms FROM library_entries WHERE user_id=?1 ORDER BY added_ms DESC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "item_kind": r.get::<_, String>(1)?,
+                    "item_id": r.get::<_, String>(2)?,
+                    "title": r.get::<_, String>(3)?,
+                    "folder": r.get::<_, String>(4)?,
+                    "added_ms": r.get::<_, i64>(5)?,
+                }))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn remove_library_entry(&self, id: &str, user_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM library_entries WHERE id=?1 AND user_id=?2",
+                params![id, user_id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Can this user access a showroom item at item level: it is live and
+    /// (its source group is visible, or it was shared to them / their
+    /// department / one of their custom groups), or they submitted it and
+    /// still have source access. A library reference never grants access.
+    pub fn showroom_item_access(&self, user: &UserRec, item: &ShowroomRec) -> SResult<bool> {
+        if user.role == "super" {
+            return Ok(true);
+        }
+        let source_visible = match &item.source_index_id {
+            Some(id) => match self.get_index(id) {
+                Ok(index) => self.can_see_group(user, &index.group_id)?,
+                Err(_) => false,
+            },
+            None => false,
+        };
+        if item.submitted_by == user.id {
+            return Ok(item.source_index_id.is_none() || source_visible);
+        }
+        if item.state != "live" {
+            return Ok(false);
+        }
+        if source_visible {
+            return Ok(true);
+        }
+        self.share_reaches_user(user, "showroom", &item.id)
+    }
+
+    /// Does a live share of (item_kind, item_id) reach this
+    /// user — targeted at them directly, at a department they
+    /// belong to (sub-departments included), or at a custom
+    /// group they are a member of? This is the share-as-grant
+    /// scan the showroom access funnel has always run; the
+    /// unit / index funnels run it under their own kinds
+    /// (share extension, user ruling 2026-11-30). Only share
+    /// records are scanned — a library reference never grants
+    /// access.
+    pub fn share_reaches_user(
+        &self,
+        user: &UserRec,
+        item_kind: &str,
+        item_id: &str,
+    ) -> SResult<bool> {
+        let my_depts = self.user_dept_ids(&user.id)?;
+        let my_groups: Vec<String> = self
+            .list_custom_groups_for(&user.id)?
+            .iter()
+            .filter_map(|g| g["id"].as_str().map(|s| s.to_string()))
+            .collect();
+        let claimed: HashSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT share_id FROM share_claims WHERE user_id=?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![user.id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows.into_iter().collect()
+        };
+        for s in self.list_shares()? {
+            if s["item_kind"] != item_kind || s["item_id"] != item_id {
+                continue;
+            }
+            // An expired share is closed (share-code ruling
+            // 2026-11-30): it grants access to no one, not
+            // even to users who claimed it while it lived.
+            if share_expired(&s) {
+                continue;
+            }
+            if claimed.contains(s["id"].as_str().unwrap_or("")) {
+                return Ok(true);
+            }
+            match s["target_kind"].as_str() {
+                Some("user") if s["target_id"] == user.id => return Ok(true),
+                Some("group")
+                    if my_groups
+                        .iter()
+                        .any(|g| Some(g.as_str()) == s["target_id"].as_str()) =>
+                {
+                    return Ok(true)
+                }
+                Some("dept") => {
+                    if let Some(t) = s["target_id"].as_str() {
+                        for d in &my_depts {
+                            if self.dept_within(d, t)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Can this user access a content unit: its group is
+    /// visible to them, or a live share of the unit reaches
+    /// them — the share itself is the access grant, the same
+    /// caliber `showroom_item_access` applies to showroom
+    /// items.
+    pub fn unit_access(&self, user: &UserRec, unit: &UnitRec) -> SResult<bool> {
+        Ok(self.can_see_group(user, &unit.group_id)?
+            || self.share_reaches_user(user, "unit", &unit.id)?)
+    }
+
+    /// The index twin of `unit_access`.
+    pub fn index_access(&self, user: &UserRec, index: &IndexRec) -> SResult<bool> {
+        Ok(self.can_see_group(user, &index.group_id)?
+            || self.share_reaches_user(user, "index", &index.id)?)
+    }
+
+    /// Guest (anonymous) visibility of a showroom item (org-model
+    /// G2/G3): live, and carrying the org_public scope. That is the
+    /// whole of the anonymous visible set this phase (DESIGN §2.3).
+    pub fn guest_item_visible(&self, item: &ShowroomRec) -> bool {
+        item.state == "live" && scope_allows_guest(&item.scope)
+    }
+
+    /// The commit a showroom item publishes: the one pinned at
+    /// submit time, else the source index's current main head —
+    /// the same resolution export_showroom performs.
+    pub fn guest_item_commit(&self, item: &ShowroomRec) -> SResult<Option<CommitRec>> {
+        match &item.commit_id {
+            Some(cid) => Ok(self.get_commit(cid).ok()),
+            None => match &item.source_index_id {
+                Some(idx) => match self.branch_head(idx, "main")? {
+                    Some(head) => Ok(self.get_commit(&head).ok()),
+                    None => Ok(None),
+                },
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The newest live org_public item sourced from an index — the
+    /// entry point of the guest source chain for that index.
+    pub fn guest_source_item(&self, index_id: &str) -> SResult<Option<ShowroomRec>> {
+        Ok(self.list_showroom(Some("live"))?.into_iter().find(|i| {
+            i.source_index_id.as_deref() == Some(index_id) && scope_allows_guest(&i.scope)
+        }))
+    }
+
+    /// Whether a version is among the published versions of some
+    /// live org_public showroom item (org-model G2, the entry
+    /// funnel): a guest session may reach a version's resources
+    /// only through a published item's source chain, never by bare
+    /// version id — an unpublished version simply does not
+    /// resolve here.
+    pub fn guest_published_version(&self, version_id: &str) -> SResult<bool> {
+        for item in self.list_showroom(Some("live"))? {
+            if !scope_allows_guest(&item.scope) {
+                continue;
+            }
+            let Some(commit) = self.guest_item_commit(&item)? else {
+                continue;
+            };
+            // The published version set of an item is its pinned
+            // resolution: a newer block version the item does not
+            // publish is not guest-reachable through it.
+            let pin_rows = self.showroom_pin_rows(&item.id)?;
+            // Pins bound to a different commit than the item's
+            // current one are a write-side desync: the item
+            // publishes nothing through them — never guess a
+            // version set at the guest boundary.
+            if pin_rows
+                .iter()
+                .any(|(_, c)| !c.is_empty() && c != &commit.id)
+            {
+                continue;
+            }
+            let pins: Vec<String> = pin_rows.into_iter().map(|(vid, _)| vid).collect();
+            for (pos, e) in commit.entries.iter().enumerate() {
+                let pin = pins.get(pos).map(|s| s.as_str());
+                if let Some(v) = self.resolve_showroom_entry(e, pin)? {
+                    // Published means formally published: a
+                    // resolution landing on a draft (a legacy
+                    // unpinned entry following latest onto an
+                    // unreviewed draft) is not a publication and
+                    // never enters the guest-reachable set.
+                    if v.id == version_id && v.status == "normal" {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn set_profile_field(&self, user_id: &str, field: &str, value: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO profile_fields(user_id, field, value) VALUES(?1,?2,?3) ON CONFLICT(user_id, field) DO UPDATE SET value=excluded.value",
+                params![user_id, field, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn profile(&self, user_id: &str) -> SResult<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT field, value FROM profile_fields WHERE user_id=?1 ORDER BY field")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn set_company_field(&self, field: &str, value: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO company_profile(field, value) VALUES(?1,?2) ON CONFLICT(field) DO UPDATE SET value=excluded.value",
+                params![field, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn company_profile(&self) -> SResult<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT field, value FROM company_profile ORDER BY field")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn get_setting(&self, key: &str) -> SResult<Option<String>> {
+        let v: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(v)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO settings(key, value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Create a consistent snapshot backup of `qimu.db` (via `VACUUM INTO`)
+    /// plus all files in `files/` under `dest_dir`. Returns the number of
+    /// copied files from `files/`.
+    pub fn backup_to(&self, dest_dir: &Path) -> SResult<usize> {
+        std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        let dest_db = dest_dir.join("qimu.db");
+        if dest_db.exists() {
+            std::fs::remove_file(&dest_db).map_err(|e| format!("清理旧备份数据库失败：{e}"))?;
+        }
+        self.conn
+            .execute(
+                "VACUUM INTO ?1",
+                params![dest_db.to_string_lossy().as_ref()],
+            )
+            .map_err(db_err)?;
+
+        fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+            if !src.exists() {
+                return Ok(0);
+            }
+            std::fs::create_dir_all(dst)?;
+            let mut count = 0;
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                let ty = entry.file_type()?;
+                let to = dst.join(entry.file_name());
+                if ty.is_dir() {
+                    count += copy_dir_recursive(&entry.path(), &to)?;
+                } else if ty.is_file() {
+                    std::fs::copy(entry.path(), &to)?;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+
+        let files_src = self.root.join("files");
+        let files_dst = dest_dir.join("files");
+        copy_dir_recursive(&files_src, &files_dst).map_err(|e| format!("复制内容文件失败：{e}"))
+    }
+
+    /// First-run seed: super admin + one default content group + top folders.
+    pub fn ensure_seed(&self, admin_password: &str) -> SResult<()> {
+        if self.user_count()? > 0 {
+            return Ok(());
+        }
+        let admin = self.create_user("admin", "超级管理员", admin_password, None, "super")?;
+        let _ = admin;
+        let g = self.create_group("公司介绍")?;
+        self.create_group("技术")?;
+        self.create_folder("公司介绍", None, "index")?;
+        self.create_folder("公司技术", None, "index")?;
+        self.create_folder("公司案例", None, "index")?;
+        self.set_setting(
+            "languages",
+            &serde_json::json!(["中文", "英语", "日语"]).to_string(),
+        )?;
+        let _ = g;
+        Ok(())
+    }
+}
