@@ -215,6 +215,7 @@ impl App {
     /// copies in the directory are swept (best effort — a copy still
     /// open in DeckCraft simply fails to delete on Windows).
     pub(super) fn export_for_present(&mut self, item_id: &str) -> Result<(std::path::PathBuf, i64), String> {
+        let t0 = std::time::Instant::now();
         // Local-first (the discipline export_showroom_pptx and the
         // unit/index present paths already follow): a deck that
         // lives in the local library is assembled in-process, with
@@ -272,7 +273,53 @@ impl App {
                 }
             }
         }
+        crate::perf_log(&format!(
+            "show.byte export_for_present item={} deck_bytes={} ms={}",
+            item_id,
+            bytes.len(),
+            t0.elapsed().as_millis()
+        ));
         Ok((path, page_count))
+    }
+
+    /// The status line of a started hosted show, shared by
+    /// the byte road (`start_hosted_show`) and the direct
+    /// road (`start_hosted_show_direct`) so both report the
+    /// start — and any load damage — in identical words.
+    fn show_start_message(
+        mode: DcMode,
+        title: &str,
+        moved: bool,
+        d: &hosted_show::DamageNote,
+    ) -> String {
+        let mut msg = match mode {
+            DcMode::Play => format!("已开始演示：{title}"),
+            DcMode::Presenter => {
+                if moved {
+                    format!("已开始演示：{title}（演示者视图，观众画面已移至第二块屏幕）")
+                } else {
+                    format!("已开始演示：{title}（演示者视图）")
+                }
+            }
+            DcMode::Normal | DcMode::Thumbnails | DcMode::Notes => unreachable!(),
+        };
+        let mut notes = Vec::new();
+        if d.lost_slides > 0 {
+            notes.push(format!("{} 页未能读取", d.lost_slides));
+        }
+        if d.damaged_media > 0 {
+            notes.push(format!("{} 处媒体损坏", d.damaged_media));
+        }
+        if d.missing_fonts > 0 {
+            notes.push(format!("{} 个字体不可用", d.missing_fonts));
+        }
+        if d.import_warnings > 0 {
+            notes.push(format!("{} 条导入警告", d.import_warnings));
+        }
+        if !notes.is_empty() {
+            msg += &format!("（注意：{}）", notes.join("、"));
+        }
+        msg
     }
 
     /// Start an in-process hosted show (T2, DeckCraft transplant
@@ -305,7 +352,63 @@ impl App {
         // back immediately (the restore on show end lives in
         // App::ui's hosted-end branch).
         let moved = matches!(mode, DcMode::Presenter) && self.presenter_move_main_window();
+        let t0 = std::time::Instant::now();
         let show = match hosted_show::HostedShow::start(title, bytes, mode, from, None) {
+            Ok(show) => show,
+            Err(e) => {
+                if moved {
+                    self.presenter_restore_main_window();
+                }
+                return Err(e);
+            }
+        };
+        crate::perf_log(&format!(
+            "show.byte title={} deck_bytes={} load_ms={}",
+            title,
+            bytes.len(),
+            t0.elapsed().as_millis()
+        ));
+        let d = show.damage;
+        self.hosted = Some(show);
+        self.msg = Self::show_start_message(mode, title, moved, &d);
+        Ok(())
+    }
+
+    /// The direct road's hosted start (direct_show.rs; user
+    /// ruling 2026-12-01 — the internal path drops PPTX
+    /// entirely): build the deck's model from its page
+    /// entities in the resident store and adopt it into a
+    /// fresh guest. No assembled bytes, no file, no base64,
+    /// no whole-deck parse anywhere on this path. The
+    /// presenter dual-screen move （方案甲） and its
+    /// rollback, and the start message, are the byte
+    /// road's own, shared verbatim.
+    pub(super) fn start_hosted_show_direct(
+        &mut self,
+        title: &str,
+        spec: &crate::direct_show::ShowDeckSpec,
+        mode: DcMode,
+        from: usize,
+    ) -> Result<(), String> {
+        if mode.uses_editor_view() {
+            return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
+        }
+        let from = if spec.page_count() > 0 {
+            from.min(spec.page_count() - 1)
+        } else {
+            0
+        };
+        let t0 = std::time::Instant::now();
+        let (doc, build_damage) = self.show_models.build(spec)?;
+        let moved = matches!(mode, DcMode::Presenter) && self.presenter_move_main_window();
+        let show = match hosted_show::HostedShow::start_direct(
+            title,
+            doc,
+            build_damage,
+            mode,
+            from,
+            None,
+        ) {
             Ok(show) => show,
             Err(e) => {
                 if moved {
@@ -316,35 +419,79 @@ impl App {
         };
         let d = show.damage;
         self.hosted = Some(show);
-        let mut msg = match mode {
-            DcMode::Play => format!("已开始演示：{title}"),
-            DcMode::Presenter => {
-                if moved {
-                    format!("已开始演示：{title}（演示者视图，观众画面已移至第二块屏幕）")
-                } else {
-                    format!("已开始演示：{title}（演示者视图）")
-                }
-            }
-            DcMode::Normal | DcMode::Thumbnails | DcMode::Notes => unreachable!(),
-        };
-        let mut notes = Vec::new();
-        if d.lost_slides > 0 {
-            notes.push(format!("{} 页未能读取", d.lost_slides));
-        }
-        if d.damaged_media > 0 {
-            notes.push(format!("{} 处媒体损坏", d.damaged_media));
-        }
-        if d.missing_fonts > 0 {
-            notes.push(format!("{} 个字体不可用", d.missing_fonts));
-        }
-        if d.import_warnings > 0 {
-            notes.push(format!("{} 条导入警告", d.import_warnings));
-        }
-        if !notes.is_empty() {
-            msg += &format!("（注意：{}）", notes.join("、"));
-        }
-        self.msg = msg;
+        self.msg = Self::show_start_message(mode, title, moved, &d);
+        crate::perf_log(&format!(
+            "show.direct title={} pages={} total_ms={}",
+            title,
+            spec.page_count(),
+            t0.elapsed().as_millis()
+        ));
         Ok(())
+    }
+
+    /// Try the direct road for a resolved spec; the doors
+    /// call this before their byte road. True = the show
+    /// started (the door is done). False = run the byte
+    /// road exactly as before. The gates, in order: the
+    /// direct switch (default OFF until the render-diff
+    /// gate passes — see direct_show.rs), the default
+    /// engine (a chosen DeckCraft / PowerPoint engine
+    /// takes the open outright and needs real bytes), and
+    /// a non-editor mode. A build or start failure is NOT
+    /// a refusal: it is counted, logged, and the byte road
+    /// runs — whole-deck fallback, never a mix.
+    pub(super) fn try_direct_show(
+        &mut self,
+        title: &str,
+        spec: &crate::direct_show::ShowDeckSpec,
+        mode: DcMode,
+        from: usize,
+    ) -> bool {
+        if !crate::direct_show::direct_show_enabled()
+            || self.present_engine != PresentEngine::Builtin
+            || mode.uses_editor_view()
+        {
+            return false;
+        }
+        match self.start_hosted_show_direct(title, spec, mode, from) {
+            Ok(()) => true,
+            Err(e) => {
+                self.show_models.stats.fallbacks += 1;
+                eprintln!("[qimu] 直构放映失败，回退字节路：{e}");
+                crate::perf_log(&format!(
+                    "show.fallback title={} pages={} err={e}",
+                    title,
+                    spec.page_count()
+                ));
+                false
+            }
+        }
+    }
+
+    /// Compose a direct spec for a multi-select page
+    /// sequence (the Pages door): every selected page
+    /// resolved to its entity, carrying the note the
+    /// selection resolved for it — the composition
+    /// `share_pages_bytes` assembles, stopped at the
+    /// model. `None` when any page has no entity to
+    /// resolve to: the byte road may still serve it from
+    /// stored fragments or the REST fallback.
+    pub(super) fn pages_deck_spec(
+        &self,
+        pages: &[ShowroomPage],
+    ) -> Option<crate::direct_show::ShowDeckSpec> {
+        let local = self.local.as_ref()?;
+        let mut spec_pages = Vec::with_capacity(pages.len());
+        let mut scripts = Vec::with_capacity(pages.len());
+        for page in pages {
+            spec_pages.push(local.page_spec_at(&page.version_id, page.slot)?);
+            scripts.push(page.note.clone());
+        }
+        Some(crate::direct_show::ShowDeckSpec {
+            pages: spec_pages,
+            scripts,
+            personalize: None,
+        })
     }
 
     /// 方案甲： move the client's main window to a display other
@@ -430,6 +577,22 @@ impl App {
         mode: DcMode,
         from: usize,
     ) -> bool {
+        // The direct road first (when its switch is on): a
+        // local item resolves to its page entities and opens
+        // with no export at all — no assembled file, no
+        // re-parse. A spec resolution error is NOT surfaced
+        // here: export_for_present below reproduces it on
+        // the byte road, server fallback included, exactly
+        // as before this road existed.
+        let spec = self
+            .local
+            .as_ref()
+            .and_then(|l| l.showroom_deck_spec(item_id, true));
+        if let Some(Ok(spec)) = spec {
+            if self.try_direct_show(title, &spec, mode, from) {
+                return true;
+            }
+        }
         let (path, page_count) = match self.export_for_present(item_id) {
             Ok(v) => v,
             Err(e) => {
@@ -675,6 +838,39 @@ impl App {
         from: usize,
         only_page: Option<usize>,
     ) -> bool {
+        // The direct road first (when its switch is on): a
+        // version this library holds resolves to its page
+        // entities — the whole version, or the single page
+        // reduced from the same spec. A resolution error is
+        // the byte road's own refusal, surfaced identically;
+        // an out-of-range single page falls through to the
+        // byte road, whose split produces the canonical
+        // error.
+        let version_id = s(version, "id");
+        let spec = self
+            .local
+            .as_ref()
+            .and_then(|l| l.version_deck_spec(&version_id));
+        match spec {
+            Some(Ok(spec)) => {
+                let attempt = match only_page {
+                    Some(page) => spec.single_page(page).map(|single| {
+                        (single, format!("{title} · 第 {} 页", from + 1), 0)
+                    }),
+                    None => Some((spec, title.to_string(), from)),
+                };
+                if let Some((spec, title_d, from_d)) = attempt {
+                    if self.try_direct_show(&title_d, &spec, mode, from_d) {
+                        return true;
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                self.msg = format!("演示失败：{e}");
+                return true;
+            }
+            None => {}
+        }
         let (mut bytes, mut page_count) = match self.load_unit_version_deck(version) {
             Ok(v) => v,
             Err(e) => {
@@ -935,6 +1131,26 @@ impl App {
         } else {
             name.to_string()
         };
+        // The direct road first (when its switch is on): a
+        // local index resolves to its page entities and
+        // opens with no assembly. The refusal verdicts are
+        // the byte road's own, surfaced identically.
+        let spec = self
+            .local
+            .as_ref()
+            .and_then(|l| l.index_deck_spec(index_id, branch));
+        match spec {
+            Some(Ok(spec)) => {
+                if self.try_direct_show(&title, &spec, mode, from) {
+                    return true;
+                }
+            }
+            Some(Err(e)) => {
+                self.msg = format!("演示失败：{e}");
+                return true;
+            }
+            None => {}
+        }
         let local_outcome = self
             .local
             .as_ref()
@@ -1078,6 +1294,16 @@ impl App {
                     // 2026-11-30).
                     self.open_pages_thumbs(&title, &pages);
                     return;
+                }
+                // The direct road composes the same
+                // temporary index from the pages' entities
+                // (when its switch is on): each selected
+                // page with the note the selection resolved
+                // for it, no assembly.
+                if let Some(spec) = self.pages_deck_spec(&pages) {
+                    if self.try_direct_show(&title, &spec, mode, 0) {
+                        return;
+                    }
                 }
                 match self.share_pages_bytes(&pages) {
                     Ok(bytes) => {

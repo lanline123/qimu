@@ -5096,6 +5096,7 @@ dependencies = [
  "craft-update",
  "deckcraft-engine",
  "deckcraft-fonts",
+ "deckcraft-format",
  "deckcraft-media",
  "deckcraft-model",
  "deckcraft-pdf",

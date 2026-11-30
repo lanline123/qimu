@@ -1978,6 +1978,7 @@ impl LocalStore {
             Some(id) => id.clone(),
             None => return None,
         };
+        let t0 = std::time::Instant::now();
         let run = || -> Result<(Vec<u8>, i64), String> {
             let commit = match &item.commit_id {
                 Some(cid) => store.get_commit(cid)?,
@@ -2094,7 +2095,13 @@ impl LocalStore {
             let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
             Ok((deck, page_count))
         };
-        Some(run())
+        let out = run();
+        crate::perf_log(&format!(
+            "show.byte assemble_showroom item={} ms={}",
+            item_id,
+            t0.elapsed().as_millis()
+        ));
+        Some(out)
     }
 
     /// Assemble ONE content-block version's deck from this library
@@ -2122,6 +2129,7 @@ impl LocalStore {
             Ok(v) => v,
             Err(_) => return None,
         };
+        let t0 = std::time::Instant::now();
         let run = || -> Result<(Vec<u8>, i64), String> {
             let singles = store.version_page_packages(&version)?;
             if singles.is_empty() {
@@ -2137,7 +2145,13 @@ impl LocalStore {
             let deck = assembled.to_bytes()?;
             Ok((deck, page_count))
         };
-        Some(run())
+        let out = run();
+        crate::perf_log(&format!(
+            "show.byte assemble_version version={} ms={}",
+            version_id,
+            t0.elapsed().as_millis()
+        ));
+        Some(out)
     }
 
     /// Assemble one local index's deck for the bottom-bar views
@@ -2158,6 +2172,7 @@ impl LocalStore {
         if store.get_index(index_id).is_err() {
             return None;
         }
+        let t0 = std::time::Instant::now();
         let run = || -> Result<(Vec<u8>, i64), String> {
             let head = store
                 .branch_head(index_id, branch)?
@@ -2179,7 +2194,160 @@ impl LocalStore {
             )?;
             Ok((deck, page_count))
         };
-        Some(run())
+        let out = run();
+        crate::perf_log(&format!(
+            "show.byte assemble_index index={} ms={}",
+            index_id,
+            t0.elapsed().as_millis()
+        ));
+        Some(out)
+    }
+
+    // -------------------------------------------------------------
+    // Direct-construction specs (direct_show.rs): the same
+    // resolutions as the assemble_* methods above, stopped one
+    // step earlier — page entities instead of an assembled
+    // deck. A door that resolves a spec can open the show
+    // without ever building PPTX bytes; a door that resolves
+    // None (or whose spec build fails) runs the assemble path
+    // above, byte for byte as before. Resolution failures the
+    // two roads share (a missing commit, an unresolvable
+    // entry, the personalize verdict) carry the same Err
+    // strings here, so a refused show refuses identically on
+    // either road.
+    // -------------------------------------------------------------
+
+    /// The showroom item's deck as a direct spec: publish
+    /// pins, excerpt positions and the personal binding,
+    /// exactly as `assemble_showroom_deck` resolves them,
+    /// minus the assembly, the notes writes and the manifest
+    /// (a show is not an export). Per-page scripts ride only
+    /// when `include_notes`, as there. `None` when the item
+    /// or its source index is not local — and also when any
+    /// chosen page cannot be resolved to its page entity:
+    /// the byte road's legacy fragment fallback may still
+    /// serve those, and the direct road never mixes.
+    pub fn showroom_deck_spec(
+        &self,
+        item_id: &str,
+        include_notes: bool,
+    ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
+        let store = self.store.lock().unwrap();
+        let item = match store.get_showroom(item_id) {
+            Ok(Some(it)) => it,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let idx_id = item.source_index_id.clone()?;
+        let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
+            let commit = match &item.commit_id {
+                Some(cid) => store.get_commit(cid)?,
+                None => {
+                    let head = store
+                        .branch_head(&idx_id, "main")?
+                        .ok_or_else(|| "来源索引尚无提交".to_string())?;
+                    store.get_commit(&head)?
+                }
+            };
+            let entries = store.pinned_commit_entries(&item, &commit)?;
+            let mut spec = entries_deck_spec(&store, &self.owner, &entries)?;
+            if !include_notes {
+                if let Some(spec) = &mut spec {
+                    spec.scripts.iter_mut().for_each(|s| s.clear());
+                }
+            }
+            Ok(spec)
+        };
+        match run() {
+            Ok(spec) => spec.map(Ok),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// One content-block version's deck as a direct spec:
+    /// the version's page sequence with its DB scripts, no
+    /// personalization — `assemble_version_deck`'s
+    /// resolution, minus the assembly. `None` when the
+    /// version is not in this library, has no page
+    /// references at all, or any page cannot be resolved
+    /// to its entity (the byte road's fragment fallback
+    /// may still serve those).
+    pub fn version_deck_spec(
+        &self,
+        version_id: &str,
+    ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
+        let store = self.store.lock().unwrap();
+        let version = match store.get_version(version_id) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        if version.pages.is_empty() {
+            return None;
+        }
+        let chosen: Vec<usize> = (0..version.pages.len()).collect();
+        let resolved = spec_pages_for(&store, &version, &chosen)?;
+        let mut pages = Vec::with_capacity(resolved.len());
+        for (page, _pkg) in resolved {
+            pages.push(page);
+        }
+        let scripts: Vec<String> = (0..pages.len())
+            .map(|i| version.scripts.get(i).cloned().unwrap_or_default())
+            .collect();
+        Some(Ok(crate::direct_show::ShowDeckSpec {
+            pages,
+            scripts,
+            personalize: None,
+        }))
+    }
+
+    /// One local index's deck as a direct spec: the branch
+    /// head commit's entries resolved exactly as
+    /// `assemble_index_deck` resolves them through
+    /// `build_deck_local` (kind "personal", notes
+    /// included), minus the assembly and the manifest.
+    /// `None` when the index is not in this library or any
+    /// page cannot be resolved to its entity.
+    pub fn index_deck_spec(
+        &self,
+        index_id: &str,
+        branch: &str,
+    ) -> Option<Result<crate::direct_show::ShowDeckSpec, String>> {
+        let store = self.store.lock().unwrap();
+        if store.get_index(index_id).is_err() {
+            return None;
+        }
+        let run = || -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
+            let head = store
+                .branch_head(index_id, branch)?
+                .ok_or_else(|| "分支尚无提交".to_string())?;
+            let commit = store.get_commit(&head)?;
+            entries_deck_spec(&store, &self.owner, &commit.entries)
+        };
+        match run() {
+            Ok(spec) => spec.map(Ok),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// One page of one version as a direct spec page (the
+    /// multi-select temporary-index door composes these):
+    /// the page entity at `slot`. The script is NOT taken
+    /// from the version — the caller supplies the note it
+    /// resolved for that page, exactly as
+    /// `share_pages_bytes` writes the caller's note.
+    /// `None` when the page cannot be resolved to its
+    /// entity.
+    pub fn page_spec_at(
+        &self,
+        version_id: &str,
+        slot: usize,
+    ) -> Option<crate::direct_show::SpecPage> {
+        let store = self.store.lock().unwrap();
+        let version = store.get_version(version_id).ok()?;
+        let (page, _pkg) = spec_pages_for(&store, &version, &[slot])?
+            .into_iter()
+            .next()?;
+        Some(page)
     }
 
     /// Build the P3 submission package for one local index at the
@@ -4164,6 +4332,154 @@ fn b64_field(body: &Value, key: &str) -> Result<Vec<u8>, String> {
 /// like the server's: company tokens always, the exporter's
 /// profile for a personal export, personal fields scrubbed for a
 /// company export, and a valueless placeholder blocks the export.
+/// Resolve chosen page positions of `version` to direct
+/// spec pages, each with the single-page package it was
+/// resolved from (the caller needs the packages for the
+/// personalize token scan). `None` — never an error — when
+/// ANY chosen page cannot be resolved to its page entity:
+/// an empty entity id, no page row for the id, the
+/// per-page package read failing, or its bytes not
+/// serializing. Those are exactly the cases where the
+/// byte road's `version_page_packages` serves the stored
+/// fragment instead (whole-version or per-page legacy),
+/// and the direct road's discipline is to step aside for
+/// the whole deck rather than mix roads per page.
+fn spec_pages_for(
+    store: &Store,
+    version: &qimu_core::store::VersionRec,
+    chosen: &[usize],
+) -> Option<Vec<(crate::direct_show::SpecPage, Package)>> {
+    let mut out = Vec::with_capacity(chosen.len());
+    for &pos in chosen {
+        let info = version.pages.get(pos)?;
+        if info.id.is_empty() {
+            return None;
+        }
+        match store.get_page(&info.id) {
+            Ok(Some(_)) => {}
+            _ => return None,
+        }
+        let pkg = store.version_page_package(version, pos).ok()?;
+        let bytes = pkg.to_bytes().ok()?;
+        out.push((
+            crate::direct_show::SpecPage {
+                page_id: info.id.clone(),
+                fp: info.fp.clone(),
+                package: bytes,
+            },
+            pkg,
+        ));
+    }
+    Some(out)
+}
+
+/// The "personal" binding's substitution values for
+/// `owner`, built exactly as the deck builders build
+/// them: company profile fields mapped to their
+/// `company_*` tokens (non-empty values only), then
+/// `name`, then the owner's own profile entries
+/// (non-empty only).
+fn personal_values(
+    store: &Store,
+    owner: &UserRec,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in store.company_profile()? {
+        let token = match k.as_str() {
+            "phone" => "company_phone",
+            "website" => "company_website",
+            "address" => "company_address",
+            "gongzhonghao" => "company_gongzhonghao",
+            _ => continue,
+        };
+        if !v.is_empty() {
+            values.insert(token.to_string(), v);
+        }
+    }
+    values.insert("name".to_string(), owner.display_name.clone());
+    for (k, v) in store.profile(&owner.id)? {
+        if !v.is_empty() {
+            values.insert(k, v);
+        }
+    }
+    Ok(values)
+}
+
+/// The personalize refusal verdict over a set of page
+/// packages, identical to running `substitute` on their
+/// assembly: assembly keeps every fragment's slide parts
+/// verbatim, so the assembled deck's token set is the
+/// union over the packages, and the missing set (tokens
+/// with no value, sorted and deduped as `substitute`
+/// returns it) is this.
+fn missing_placeholders(
+    pkgs: &[Package],
+    values: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for pkg in pkgs {
+        for tok in qimu_core::personalize::find_tokens(pkg) {
+            if !values.contains_key(&tok) && !missing.contains(&tok) {
+                missing.push(tok);
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    missing
+}
+
+/// Resolve commit entries to a direct spec, mirroring the
+/// entry loop the deck builders run: per entry the
+/// resolved version's chosen pages (excerpt positions or
+/// all), each carrying its DB script, then the personal
+/// binding's refusal verdict over the whole sequence.
+/// `Ok(None)` = some page has no entity to resolve to —
+/// the byte road may still serve the deck from stored
+/// fragments, so the direct road steps aside whole-deck.
+fn entries_deck_spec(
+    store: &Store,
+    owner: &UserRec,
+    entries: &[qimu_core::model::IndexEntry],
+) -> Result<Option<crate::direct_show::ShowDeckSpec>, String> {
+    let mut pages: Vec<crate::direct_show::SpecPage> = Vec::new();
+    let mut scripts: Vec<String> = Vec::new();
+    let mut pkgs: Vec<Package> = Vec::new();
+    for e in entries {
+        let version = store
+            .resolve_entry_version(e)?
+            .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
+        let chosen: Vec<usize> = match &e.excerpt_slots {
+            Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
+            None => (0..version.pages.len()).collect(),
+        };
+        let Some(resolved) = spec_pages_for(store, &version, &chosen) else {
+            return Ok(None);
+        };
+        for (pos, (page, pkg)) in chosen.iter().zip(resolved) {
+            scripts.push(version.scripts.get(*pos).cloned().unwrap_or_default());
+            pages.push(page);
+            pkgs.push(pkg);
+        }
+    }
+    if pages.is_empty() {
+        return Err("没有可导出的页面".into());
+    }
+    let values = personal_values(store, owner)?;
+    let missing = missing_placeholders(&pkgs, &values);
+    if !missing.is_empty() {
+        return Err(format!(
+            "导出已拦截：以下占位字段没有值（请先在设置里补全资料）：{}",
+            missing.join("、")
+        ));
+    }
+    Ok(Some(crate::direct_show::ShowDeckSpec {
+        pages,
+        scripts,
+        personalize: Some(values),
+    }))
+}
+
 fn build_deck_local(
     store: &Store,
     exporter: &UserRec,

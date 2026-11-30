@@ -13,6 +13,7 @@ mod community;
 mod content;
 mod content_detail;
 mod deck_bar;
+mod direct_show;
 mod drag;
 mod ext_open;
 mod folders;
@@ -785,6 +786,15 @@ struct App {
     /// dropped on the first frame its show has ended, and qimu's
     /// fonts/visuals are restored (hosted_show::restore_host_ui).
     hosted: Option<hosted_show::HostedShow>,
+    /// The direct show road's resident model store
+    /// (direct_show.rs): page models by content fingerprint
+    /// (L1) and whole decks by content key (L2), held for
+    /// the process's life so a repeat show re-adopts the
+    /// same model — the same slide and media-byte Arcs —
+    /// instead of re-importing. The hosted guest itself
+    /// stays fresh per show (hosted_show rule 1); only the
+    /// model is resident.
+    show_models: direct_show::ShowModelStore,
     /// The native window handle captured at startup (eframe's
     /// CreationContext), kept for the presenter dual-screen move
     /// （方案甲， ruling 2026-11-30): enumerating monitors and
@@ -1078,6 +1088,7 @@ impl App {
             folder_del_undo: None,
             plaza_item_folders: load_plaza_item_folders(),
             hosted: None,
+            show_models: direct_show::ShowModelStore::new(),
             winit_window: cc.winit_window().cloned(),
             presenter_moved_from: None,
             embedded_normal: None,

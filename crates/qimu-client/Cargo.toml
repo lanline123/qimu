@@ -91,6 +91,7 @@ deckcraft-render = { path = "../../vendor/deckcraft/crates/render" }
 deckcraft-engine = { path = "../../vendor/deckcraft/crates/engine" }
 deckcraft-pptx   = { path = "../../vendor/deckcraft/crates/pptx" }
 deckcraft-fonts  = { path = "../../vendor/deckcraft/crates/fonts" }
+deckcraft-format = { path = "../../vendor/deckcraft/crates/format" }
 deckcraft-text   = { path = "../../vendor/deckcraft/crates/text" }
 # - T1 (PDF export in-process): pdf. deckcraft_pdf::export() is
 #   where the qimu-skin CJK text-layer fix lives; calling it

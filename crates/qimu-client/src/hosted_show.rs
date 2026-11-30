@@ -76,17 +76,29 @@ impl DamageNote {
     }
 }
 
-fn load_slide_app(
-    name: &str,
-    bytes: &[u8],
+/// The guest shell itself: services (audio out unless
+/// `QIMU_NO_AUDIO`, the caller's display-count wiring) and
+/// a fresh `SlideApp` over a fresh session. Shared by the
+/// byte road (`load_slide_app`) and the direct road
+/// (`HostedShow::start_direct`) so both guests run under
+/// exactly the same hosting rules (module doc, rules 1–4).
+fn slide_app_shell(
     displays: Option<Box<dyn FnMut() -> Option<usize>>>,
-) -> Result<(SlideApp, DamageNote), String> {
+) -> SlideApp {
     let mut services = Services::default();
     services.displays = displays;
     services.audio_out = std::env::var_os("QIMU_NO_AUDIO")
         .is_none()
         .then(|| Box::new(crate::hosted_audio::CpalOut::default()) as Box<dyn deckcraft_media::AudioOut>);
-    let mut app = SlideApp::new(Session::new(), services);
+    SlideApp::new(Session::new(), services)
+}
+
+fn load_slide_app(
+    name: &str,
+    bytes: &[u8],
+    displays: Option<Box<dyn FnMut() -> Option<usize>>>,
+) -> Result<(SlideApp, DamageNote), String> {
+    let mut app = slide_app_shell(displays);
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     let opened = app
         .session
@@ -135,6 +147,63 @@ impl HostedShow {
         // `UiState::default()` has `presenter_view: true`, so set the
         // flag explicitly per mode — the same discipline dc_jump
         // applies to the persisted flag over the control protocol.
+        app.ui.presenter_view = matches!(mode, crate::DcMode::Presenter);
+        app.start_show(from, false);
+        if app.show.is_none() {
+            return Err("DeckCraft did not start a show (no active document)".into());
+        }
+        Ok(HostedShow { app, damage })
+    }
+
+    /// The direct road's start (direct_show.rs): adopt an
+    /// already-built document model into a fresh guest —
+    /// `add_opened` with no path bound, the same memory-only
+    /// discipline as `file.openBytes` (hosting rule 3) — and
+    /// start the show. No bytes cross: nothing was assembled,
+    /// written, base64-encoded or parsed to get here. The
+    /// guest itself is still fresh per show (rule 1): what
+    /// is resident across shows is the MODEL (the caller's
+    /// `ShowModelStore`), not the show state — `start_show`
+    /// rebuilds that state either way, and the renderer's
+    /// decode cache is process-global, keyed on the media
+    /// byte Arcs the shared model preserves.
+    ///
+    /// The damage note is assembled from the build's own
+    /// accounting plus the font check `add_opened` runs at
+    /// adoption — the same four numbers the byte road's
+    /// open result reports.
+    pub fn start_direct(
+        name: &str,
+        doc: std::sync::Arc<deckcraft_model::Presentation>,
+        build_damage: crate::direct_show::BuildDamage,
+        mode: crate::DcMode,
+        from: usize,
+        displays: Option<Box<dyn FnMut() -> Option<usize>>>,
+    ) -> Result<Self, String> {
+        if matches!(
+            mode,
+            crate::DcMode::Normal | crate::DcMode::Thumbnails | crate::DcMode::Notes
+        ) {
+            return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
+        }
+        let mut app = slide_app_shell(displays);
+        let idx = deckcraft_engine::cmd::file::add_opened(
+            &mut app.session,
+            name,
+            None,
+            (*doc).clone(),
+        );
+        let missing_fonts = app
+            .session
+            .documents()
+            .get(idx)
+            .map_or(0, |d| d.missing_fonts.len());
+        let damage = DamageNote {
+            lost_slides: build_damage.lost_slides,
+            damaged_media: 0,
+            missing_fonts,
+            import_warnings: build_damage.import_warnings,
+        };
         app.ui.presenter_view = matches!(mode, crate::DcMode::Presenter);
         app.start_show(from, false);
         if app.show.is_none() {
