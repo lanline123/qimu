@@ -256,7 +256,7 @@ impl App {
     /// and opening here never touches the stack beyond
     /// closing a 普通视图 frame over that same deck (its
     /// fold-back lands before the notes read the deck).
-    fn open_notes_view(&mut self, _ui: &mut egui::Ui, target: &BarViewTarget) {
+    pub(super) fn open_notes_view(&mut self, _ui: &mut egui::Ui, target: &BarViewTarget) {
         match target {
             BarViewTarget::Showroom { item, pages, .. } => {
                 let (item, pages) = (item.clone(), pages.clone());
