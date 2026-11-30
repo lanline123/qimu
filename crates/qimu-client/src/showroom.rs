@@ -107,7 +107,6 @@ impl ShowroomState {
 pub(super) enum SrFrame {
     Wall,
     Deck(DeckState),
-    Normal(SrNormalState),
 }
 
 /// 讲稿视图（原型 presentDlg，整页 sheetpage）：一整页页面流——
@@ -322,12 +321,14 @@ pub(super) struct DeckState {
     pub(super) jump_to: Option<Value>,
 }
 
-/// 普通视图帧（用户裁定 2026-11-30「页码按视图定」：普通视图是
-/// 演示稿自己的一个页 #216，不是 #211 页内的一档）：压在 deck
-/// 详情帧之上——左缩略图栏（宽可拖）+ 单页大图 + 该页讲稿
-/// （原型 deckNormalHtml 的形态）。关闭即弹栈回 #211，读到
-/// 的页与栏宽回写详情帧（sync_normal_back，与 #212 关闭时
-/// 回写讲稿同理）。
+/// 普通视图状态（用户裁定 2026-11-30「页码按视图定」：普通视图是
+/// 演示稿自己的一个页 #216，不是 #211 页内的一档）：左缩略图栏
+/// （宽可拖）+ 单页大图 + 该页讲稿（原型 deckNormalHtml 的
+/// 形态）。视图槽位四期（2026-12-01 存活定义）起住普通槽
+/// （ViewSlots.normal），不再是压在 deck 详情帧之上的栈帧：
+/// 槽位跨页存活、只在 home 页出画，关闭时读到的页与栏宽
+/// 回写宿主详情帧（sync_normal_back，与 #212 关闭时回写
+/// 讲稿同理）——宿主帧还在时。
 ///
 /// 可编辑口径（用户真机报告 2026-11-30：本页原为只读，用户
 /// 指出左侧应可编辑）：左栏瓦片走 #211 页墙同一套长按拖序，
@@ -336,6 +337,12 @@ pub(super) struct DeckState {
 /// 框形态），失焦经全量 scripts 数组就地保存不升版。
 pub(super) struct SrNormalState {
     pub(super) item: Value,
+    /// The page this view was opened from (view slots
+    /// phase 4): the slot renders only while this page is
+    /// the current page — the seq_thumbs home discipline.
+    /// Showroom for a deck's own view, Index for an index's,
+    /// the opening page for a temporary sequence's.
+    pub(super) home: Page,
     pub(super) pages: Vec<ShowroomPage>,
     pub(super) selected_page: usize,
     pub(super) rail_w: f32,
@@ -373,18 +380,24 @@ pub(super) struct SrNormalState {
     /// the dispatcher pops this frame first, then opens the
     /// target page over the deck frame it restores.
     pub(super) switch_to: Option<DeckView>,
+    /// Whether the rail drag has moved the working order
+    /// away from the order this view opened with (set by
+    /// normal_move_page). The close-out folds a changed
+    /// order into the host deck frame when that frame is
+    /// still there; when it is gone, this flag is what the
+    /// close prompt reads (user ruling 2026-12-01 00:31:
+    /// prompt at close — no silent drop, no new save
+    /// channel).
+    pub(super) order_changed: bool,
 }
 
 /// The deck's view pages (user ruling 2026-11-30: a page
 /// number belongs to the view, not to the object — every
 /// place that opens the same view lands on the same page
 /// number). Thumbnails is the deck frame itself (#211),
-/// Normal its own page (#216, SrFrame::Normal), Notes the
-/// 讲稿视图 page (#212, the notes view slot since the
-/// view-slots phase 2). The enum names
-/// the pages for switch requests and the deck bar's
-/// snapshot; it is no longer a mode stored on the deck
-/// frame.
+/// Normal its own page (#216, the normal view slot since
+/// phase 4), Notes the 讲稿视图 page (#212, the notes view
+/// slot since the view-slots phase 2). The enum names
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeckView {
     Thumbnails,
@@ -571,6 +584,9 @@ pub(super) fn normal_move_page(st: &mut SrNormalState, from: usize, target_inser
         at -= 1;
     }
     at = at.min(st.pages.len());
+    if at != from {
+        st.order_changed = true;
+    }
     st.pages.insert(at, page);
     st.selected_page = at;
 }
@@ -1740,16 +1756,32 @@ impl App {
         }
     }
 
-    /// Open the 普通视图 page (#216) over the open deck
-    /// frame: the prototype's normal view (left thumbnail
-    /// rail + one large page + its script), read-only. The
-    /// deck frame stays beneath untouched — closing this
-    /// page restores it exactly, with the reading position
+    /// Open the 普通视图 page (#216) for the deck frame on
+    /// top of the showroom stack: the prototype's normal
+    /// view (left thumbnail rail + one large page + its
+    /// script). Since view-slots phase 4 the view lives in
+    /// the normal slot, not in a frame over the deck — the
+    /// deck frame stays beneath untouched, and closing the
+    /// slot restores it exactly, with the reading position
     /// folded back (sync_normal_back). The pages are the
     /// deck's display pages, the same snapshot the single-
     /// page preview opens from, so the page the user was
     /// looking at on the wall is the page this opens on.
+    /// Chain-internal callers (the deck page's own switch,
+    /// the parked pending switch) land here; the bar's
+    /// entry is open_view (view_slots.rs).
     pub(super) fn open_showroom_normal(&mut self) {
+        if let Some(st) = self.build_deck_normal() {
+            self.install_normal_slot(st);
+        }
+    }
+
+    /// Build the #216 payload from the deck frame on top
+    /// of the showroom stack, WITHOUT touching the normal
+    /// slot (the slot discipline: prepare the new view
+    /// fully before the old one closes — a failed build
+    /// leaves the open view exactly as it was).
+    pub(super) fn build_deck_normal(&mut self) -> Option<SrNormalState> {
         let (item, pages, selected, rail_w, notes_h) = match self.showroom.stack.top() {
             SrFrame::Deck(d) => (
                 d.item.clone(),
@@ -1758,11 +1790,11 @@ impl App {
                 d.normal_rail_w,
                 d.normal_notes_h,
             ),
-            _ => return,
+            _ => return None,
         };
         if pages.is_empty() {
             self.msg = "该稿件暂无可查看的页面".into();
-            return;
+            return None;
         }
         // The note save base, built with the 讲稿视图's own
         // fallback chain (build_deck_notes): the item
@@ -1791,8 +1823,9 @@ impl App {
             }
         }
         let selected_page = selected.min(pages.len() - 1);
-        self.showroom.stack.push(SrFrame::Normal(SrNormalState {
+        Some(SrNormalState {
             item,
+            home: Page::Showroom,
             pages,
             selected_page,
             rail_w,
@@ -1806,7 +1839,241 @@ impl App {
             page_drag: None,
             closed: false,
             switch_to: None,
-        }));
+            order_changed: false,
+        })
+    }
+
+    /// Build the #216 payload for an index target (view
+    /// slots phase 4: the index chain's normal view is this
+    /// same page, opened on the index's flattened page
+    /// sequence — the hosted shell's refusal / external
+    /// jump it used to land on is retired). The detail
+    /// payload is the open detail frame's own when it
+    /// already shows this index on this branch, else the
+    /// detail's own GET (build_index_thumbs' resolution,
+    /// verbatim). Builds WITHOUT touching the slot.
+    pub(super) fn build_index_normal(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+        name: &str,
+        from: usize,
+    ) -> Option<SrNormalState> {
+        let branch = if branch.is_empty() {
+            "main".to_string()
+        } else {
+            branch.to_string()
+        };
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d)
+                if d.index_id == index_id
+                    && (if d.branch.is_empty() {
+                        "main".to_string()
+                    } else {
+                        d.branch.clone()
+                    }) == branch =>
+            {
+                d.detail.clone()
+            }
+            _ => match self.call_work(
+                "GET",
+                &format!(
+                    "/v1/indexes/{index_id}?branch={}",
+                    query_component(&branch)
+                ),
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.msg = format!("打开索引失败：{e}");
+                    return None;
+                }
+            },
+        };
+        let pages = showroom_pages(&detail);
+        if pages.is_empty() {
+            self.msg = "该索引暂无可查看的页面".into();
+            return None;
+        }
+        let mut title = s(&detail["index"], "name");
+        if title.is_empty() {
+            title = name.to_string();
+        }
+        if title.is_empty() {
+            title = "索引".to_string();
+        }
+        // The note save base: the detail payload's resolved
+        // entries carry every pinned version's full scripts
+        // array (version_scripts_map eats this shape — the
+        // #212 constructor's base). A version left uncovered
+        // stays read-only in the notes box, the state's own
+        // discipline.
+        let scripts = version_scripts_map(&detail);
+        let selected_page = from.min(pages.len() - 1);
+        Some(SrNormalState {
+            item: json!({ "id": index_id, "title": title }),
+            home: Page::Index,
+            pages,
+            selected_page,
+            rail_w: 150.0,
+            notes_h: 132.0,
+            scripts,
+            note_edit: None,
+            note_edit_page: 0,
+            note_edit_focus: false,
+            saved_once: false,
+            page_press: None,
+            page_drag: None,
+            closed: false,
+            switch_to: None,
+            order_changed: false,
+        })
+    }
+
+    /// Build the #216 payload for a multi-select temporary
+    /// sequence (a Pages target): the flattened pages ARE
+    /// the selection, taken over as the target resolution
+    /// built them. The note save base can only cover what
+    /// an open index detail carries (the #7c multi-entry
+    /// case); a wall sequence's pages stay read-only in
+    /// the notes box — a temporary sequence has no single
+    /// save base, and inventing one is not this phase's
+    /// call. Builds WITHOUT touching the slot.
+    pub(super) fn build_pages_normal(
+        &mut self,
+        title: &str,
+        pages: &[ShowroomPage],
+        from: usize,
+    ) -> Option<SrNormalState> {
+        if pages.is_empty() {
+            self.msg = "所选内容暂无可查看的页面".into();
+            return None;
+        }
+        let scripts = match self.index.stack.top() {
+            IndexFrame::Detail(d) => version_scripts_map(&d.detail),
+            _ => std::collections::HashMap::new(),
+        };
+        let selected_page = from.min(pages.len() - 1);
+        Some(SrNormalState {
+            item: json!({ "id": "", "title": title }),
+            home: self.page,
+            pages: pages.to_vec(),
+            selected_page,
+            rail_w: 150.0,
+            notes_h: 132.0,
+            scripts,
+            note_edit: None,
+            note_edit_page: 0,
+            note_edit_focus: false,
+            saved_once: false,
+            page_press: None,
+            page_drag: None,
+            closed: false,
+            switch_to: None,
+            order_changed: false,
+        })
+    }
+
+    /// Install a fully built normal payload into the slot:
+    /// the old view, if any, closes first with its full
+    /// close-out (install_normal_slot is the one replace
+    /// point — open-new-closes-old, user ruling
+    /// 2026-12-01).
+    pub(super) fn install_normal_slot(&mut self, st: SrNormalState) {
+        if let Some(old) = self.view_slots.normal.take() {
+            self.close_out_normal(old);
+        }
+        self.view_slots.normal = Some(st);
+    }
+
+    /// Close out a normal view state (explicit close and
+    /// open-new-closes-old share this one body): an open
+    /// note editor commits first through the standing
+    /// scripts path (a failed commit keeps its words in
+    /// the message line, exactly as the frame close did);
+    /// the reading position, the rail / notes geometry,
+    /// the saved notes and a changed working order fold
+    /// back into the host deck frame when that frame is
+    /// still on the showroom stack under its own identity.
+    /// When the host is gone, a changed working order has
+    /// nowhere to fold — the close prompts instead of
+    /// dropping it silently (user ruling 2026-12-01
+    /// 00:31: prompt at close, no new save channel).
+    pub(super) fn close_out_normal(&mut self, mut st: SrNormalState) {
+        let note_failed = if st.note_edit.is_some() {
+            self.commit_normal_note(&mut st);
+            st.note_edit.is_some()
+        } else {
+            false
+        };
+        let host_here = st.home == Page::Showroom
+            && matches!(self.showroom.stack.top(), SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id"));
+        if host_here {
+            let (sel, rail_w, notes_h, pages) = (
+                st.selected_page,
+                st.rail_w,
+                st.notes_h,
+                std::mem::take(&mut st.pages),
+            );
+            self.sync_normal_back(sel, rail_w, notes_h, &pages);
+        } else if st.order_changed && !note_failed {
+            self.msg = format!(
+                "「{}」在普通视图中调整过的页序未保存（宿主稿件已关闭）",
+                s(&st.item, "title")
+            );
+        }
+    }
+
+    /// Explicitly close the normal slot (the bottom bar's
+    /// back / Esc on its home page): the close-out above,
+    /// nothing else.
+    pub(super) fn close_normal_slot(&mut self) {
+        if let Some(st) = self.view_slots.normal.take() {
+            self.close_out_normal(st);
+        }
+    }
+
+    /// The normal slot's body: covers its home page's body
+    /// while open (the workspace dispatch checks
+    /// normal_here first, the seq_thumbs pattern). A Light
+    /// above it renders instead of the view, the
+    /// seq_thumbs_body hosting verbatim. The state rides
+    /// out of the slot for the render and back in after;
+    /// a close or a view switch chosen inside the render
+    /// lands through the same close-out the frame close
+    /// used, and a switch to the notes page opens it over
+    /// the deck frame the close-out just restored.
+    pub(super) fn normal_slot_body(&mut self, ui: &mut egui::Ui) {
+        if let Some(light_pos) = self
+            .overlays
+            .iter()
+            .rposition(|o| matches!(o, Overlay::Light(_)))
+        {
+            let modal_above = light_pos + 1 < self.overlays.len();
+            if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                let next = ui
+                    .add_enabled_ui(!modal_above, |ui| self.light_ui(ui, light))
+                    .inner;
+                if let Some(back) = next {
+                    let at = light_pos.min(self.overlays.len());
+                    self.overlays.insert(at, back);
+                }
+            }
+            return;
+        }
+        let Some(mut st) = self.view_slots.normal.take() else {
+            return;
+        };
+        self.showroom_normal(ui, &mut st);
+        let switch = st.switch_to.take();
+        if st.closed || switch.is_some() {
+            self.close_out_normal(st);
+            if switch == Some(DeckView::Notes) {
+                self.open_showroom_present();
+            }
+        } else {
+            self.view_slots.normal = Some(st);
+        }
     }
 
     /// Commit the 普通视图 page's open note editor （就地保存）:
@@ -2109,9 +2376,15 @@ impl App {
     }
 
     pub(super) fn showroom_detail_toolbar(&mut self, ui: &mut egui::Ui) {
+        // The normal slot covers the deck frame beneath it
+        // (view slots phase 4): while #216 is up, the detail
+        // toolbar belongs to the view, not to the deck.
+        if self.normal_here() {
+            return;
+        }
         let (item, reorder_changed, saved_copy) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => (st.item.clone(), deck_reorder_changed(st), st.saved_copy.clone()),
-            SrFrame::Wall | SrFrame::Normal(_) => return,
+            SrFrame::Wall => return,
         };
         let item_id = s(&item, "id");
         let in_library = self
@@ -2510,7 +2783,19 @@ impl App {
         // other page (user ruling 2026-11-30). The row is the
         // std_title (cards.rs, user ruling 2026-12-01); this
         // page has no right-side element of its own.
-        self.std_title(ui, &mut st.item, |_app, _ui| {});
+        if st.home == Page::Showroom {
+            self.std_title(ui, &mut st.item, |_app, _ui| {});
+        } else {
+            // Non-deck hosts (an index's view, a temporary
+            // sequence's): the title is the host's name, not
+            // a deck's — the std_title's deck rename channel
+            // does not apply to it, so the row renders the
+            // same std_title text without the rename editor
+            // (the host's name is renamed on its own page).
+            ui.horizontal(|ui| {
+                ui.label(std_title_text(&s(&st.item, "title")));
+            });
+        }
         // B segment (title row -> body row) = 20, composed
         // the #211 way (user ruling 2026-11-30): item_spacing
         // 5 + this add_space(15), trailing item_spacing zeroed.
@@ -4236,37 +4521,10 @@ impl App {
                 return;
             }
         }
-        // The 普通视图 page sits on top of the deck frame the
-        // same way: on close its reading position folds back
-        // into the deck frame it restores, and a switch chosen
-        // inside it （讲稿） opens over that frame right away.
-        if matches!(self.showroom.stack.top(), SrFrame::Normal(_)) {
-            if let SrFrame::Normal(mut nv) =
-                self.showroom.stack.replace_top(SrFrame::Wall)
-            {
-                self.showroom_normal(ui, &mut nv);
-                let switch = nv.switch_to.take();
-                if nv.closed || switch.is_some() {
-                    if nv.note_edit.is_some() {
-                        self.commit_normal_note(&mut nv);
-                    }
-                    let (sel, rail_w, notes_h, pages) = (
-                        nv.selected_page,
-                        nv.rail_w,
-                        nv.notes_h,
-                        nv.pages.clone(),
-                    );
-                    self.showroom.stack.pop();
-                    self.sync_normal_back(sel, rail_w, notes_h, &pages);
-                    if switch == Some(DeckView::Notes) {
-                        self.open_deck_notes();
-                    }
-                } else {
-                    self.showroom.stack.replace_top(SrFrame::Normal(nv));
-                }
-            }
-            return;
-        }
+        // (The 普通视图 is the normal slot now, not a frame
+        // over the deck — view slots phase 4. The workspace
+        // dispatch renders the slot over this page, so this
+        // body never runs under it.)
         // The 讲稿视图 is not a frame any more (view slots,
         // phase 2): the notes slot renders in workspace_ui
         // over whatever frame is current, and the deck frame

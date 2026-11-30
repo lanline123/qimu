@@ -814,7 +814,6 @@ struct App {
     /// in effect, restored when the hosted show ends (or when a
     /// Presenter start fails after moving).
     presenter_moved_from: Option<(i32, i32)>,
-    embedded_normal: Option<UnitNormalState>,
     /// The five views' App-level slots (view-slots
     /// definition, user ruling 2026-12-01: one instance per
     /// view kind site-wide; opening a new one closes the
@@ -829,9 +828,10 @@ struct App {
     /// slot is live — the in-process hosted show session
     /// (the old App::hosted field collected into it; while
     /// it runs, the eframe App forwards logic / raw_input /
-    /// ui to the guest and qimu's own UI is not drawn). The
-    /// remaining slots collect their payloads in their own
-    /// phases (see view_slots.rs).
+    /// ui to the guest and qimu's own UI is not drawn). Phase
+    /// 4: the normal (#216) and unit slots are live too - the
+    /// old SrFrame::Normal frame and the embedded_normal
+    /// field are retired into them (see view_slots.rs).
     view_slots: view_slots::ViewSlots,
     index_maintenance_return: Option<IndexMaintenanceReturn>,
     /// Toast state (the framework has no status bar): the message
@@ -1111,7 +1111,6 @@ impl App {
             show_models: direct_show::ShowModelStore::new(),
             winit_window: cc.winit_window().cloned(),
             presenter_moved_from: None,
-            embedded_normal: None,
             view_slots: view_slots::ViewSlots::new(),
             index_maintenance_return: None,
             login_open: false,
@@ -1648,7 +1647,7 @@ impl eframe::App for App {
         if let Some(h) = &mut self.view_slots.show {
             h.logic(ctx);
         }
-        if let Some(editor) = &mut self.embedded_normal {
+        if let Some(editor) = &mut self.view_slots.unit {
             editor.core.logic(ctx);
         }
     }
@@ -1659,7 +1658,7 @@ impl eframe::App for App {
         if let Some(h) = &mut self.view_slots.show {
             h.raw_input_hook(ctx, raw);
         }
-        if let Some(editor) = &mut self.embedded_normal {
+        if let Some(editor) = &mut self.view_slots.unit {
             editor.core.raw_input_hook(ctx, raw);
         }
     }

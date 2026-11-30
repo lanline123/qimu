@@ -16,11 +16,19 @@
 
 use super::*;
 
-/// One open unit normal view. Carried in `App::embedded_normal`
-/// (the field keeps its name: the shell badge, the deck bar's
-/// activation scope and the detail body's render all key on it
-/// exactly as they did for the embedded editor).
+/// One open unit normal view. Carried in the unit view
+/// slot (`App::view_slots.unit`, view slots phase 4 — the
+/// App::embedded_normal field it used to live in is
+/// retired): the shell badge, the deck bar's activation
+/// scope and the slot body's render all key on the slot
+/// exactly as they did on the field.
 pub(super) struct UnitNormalState {
+    /// The page this view was opened from (view slots
+    /// phase 4): the slot renders only while this page is
+    /// the current page — the seq_thumbs home discipline.
+    /// A separate slot from the normal view's (ruling
+    /// 2026-12-01 00:29): neither view closes the other.
+    pub(super) home: Page,
     pub(super) unit_id: String,
     pub(super) title: String,
     /// The version the view opened on — and, after a save, the
@@ -90,9 +98,10 @@ pub(super) struct UnitNormalState {
     pub(super) close_confirm: bool,
     pub(super) close_after_save: bool,
     /// Set by the confirm strip （放弃 / 保存并关闭）: the
-    /// render host (content.rs) drops the state right after
-    /// putting it back — the view cannot drop itself mid-
-    /// render, since the host holds it outside `self` then.
+    /// render host (the unit slot body below) drops the
+    /// state right after putting it back — the view cannot
+    /// drop itself mid-render, since the host holds it
+    /// outside `self` then.
     pub(super) close_request: bool,
 }
 
@@ -465,8 +474,72 @@ impl App {
         resp
     }
 
-    /// The view itself, rendered by the unit detail body in
-    /// place of the version wall while it is open (content.rs).
+    /// The unit slot's body: covers its home page's body
+    /// while open (the workspace dispatch checks unit_here
+    /// first, the seq_thumbs pattern). A Light above it
+    /// renders instead of the view, the seq_thumbs_body
+    /// hosting verbatim. The render hosting is the #101
+    /// detail body's own (the panel frame, the full-size
+    /// child Ui), moved here with the slot — the view no
+    /// longer renders inside #101, so an opening from any
+    /// entry (#7c single entry included) lands on a body
+    /// that actually draws it: the embedded_normal orphan
+    /// (state set, rendered only inside the detail) is
+    /// retired with the field.
+    pub(super) fn unit_slot_body(&mut self, ui: &mut egui::Ui) {
+        if let Some(light_pos) = self
+            .overlays
+            .iter()
+            .rposition(|o| matches!(o, Overlay::Light(_)))
+        {
+            let modal_above = light_pos + 1 < self.overlays.len();
+            if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                let next = ui
+                    .add_enabled_ui(!modal_above, |ui| self.light_ui(ui, light))
+                    .inner;
+                if let Some(back) = next {
+                    let at = light_pos.min(self.overlays.len());
+                    self.overlays.insert(at, back);
+                }
+            }
+            return;
+        }
+        let Some(mut state) = self.view_slots.unit.take() else {
+            return;
+        };
+        page_side_frame().show(ui, |ui| {
+            egui::Frame::new()
+                .fill(palette_color(PANEL_BG))
+                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                .corner_radius(8)
+                .show(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), ui.available_height()),
+                        egui::Sense::hover(),
+                    );
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    self.unit_normal_ui(&mut child, &mut state);
+                });
+        });
+        self.view_slots.unit = Some(state);
+        // The view asked to close from inside its own
+        // render (the unsaved-edits strip's 放弃 /
+        // save-and-close): it cannot drop itself while the
+        // host holds it outside `self`, so the drop lands
+        // here, right after the put-back.
+        if self
+            .view_slots
+            .unit
+            .as_ref()
+            .is_some_and(|st| st.close_request)
+        {
+            self.discard_embedded_normal();
+            self.msg = "已返回内容页".into();
+        }
+    }
+
+    /// The view itself, rendered by the unit slot body
+    /// while its slot is open on its home page.
     /// Layout (DESIGN §2): title row, save row, pane switcher,
     /// then the body — the embedded detail pane docked right,
     /// the #216 rail + splitter at the left, the stage and the

@@ -1024,7 +1024,7 @@ impl App {
     /// governance state is not touched.
     pub(super) fn open_unit_deck_view(&mut self, view: UnitDeckView) {
         self.commit_top_unit_notes();
-        if self.embedded_normal.is_some() {
+        if self.view_slots.unit.is_some() {
             // The converged normal view's edits are real
             // (user ruling 2026-11-30): a view switch must
             // not silently drop them the way it folded the
@@ -1033,7 +1033,8 @@ impl App {
             // for the strip; a clean one folds away as
             // before.
             let dirty = self
-                .embedded_normal
+                .view_slots
+                .unit
                 .as_ref()
                 .is_some_and(|st| st.view_dirty());
             if dirty {
@@ -6929,8 +6930,9 @@ mod tests {
 /// the hosted show refuses editor views and the embedded
 /// editor's only embeddable entry is hardcoded to the
 /// Normal layout (see qimu-101views/DIAGNOSIS.md). Normal
-/// has no variant here: it is App::embedded_normal, an
-/// editor session layered over the Detail face.
+/// has no variant here: it is the unit view slot
+/// (App::view_slots.unit, view slots phase 4), a view
+/// covering the page body over the Detail face.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum UnitDeckView {
     Detail,
@@ -7022,11 +7024,12 @@ pub(super) struct UnitState {
     /// Which of the block's deck views the detail body
     /// shows: the detail face itself, or the native 缩略
     /// (#211) / 备注 (#212) view of the bar version. 普通视图
-    /// (#216) is NOT one of these — it is the embedded
-    /// editor (App::embedded_normal) rendered in this same
-    /// body slot. Switching views never touches the
-    /// detail's governance state (selection, drag, publish
-    /// form all keep their values underneath).
+    /// (#216) is NOT one of these — it is the unit view
+    /// slot (App::view_slots.unit, view slots phase 4)
+    /// covering the page body. Switching views never
+    /// touches the detail's governance state (selection,
+    /// drag, publish form all keep their values
+    /// underneath).
     pub(super) deck_view: UnitDeckView,
     pub(super) scripts_for: Option<String>, // version id whose 讲稿 is being edited
     pub(super) scripts_edit: Vec<String>,

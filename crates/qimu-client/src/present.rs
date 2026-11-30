@@ -1060,7 +1060,7 @@ impl App {
     ) {
         // Replacing an open view that holds unsaved edits is
         // a silent drop — refuse and let its guard speak.
-        if self.embedded_normal.is_some() && self.normal_view_blocks_navigation() {
+        if self.view_slots.unit.is_some() && self.normal_view_blocks_navigation() {
             return;
         }
         let (mut bytes, mut page_count) = match self.load_unit_version_deck(version) {
@@ -1145,7 +1145,8 @@ impl App {
                 titles.resize(count, String::new());
                 scripts.resize(count, String::new());
                 let status = s(version, "status");
-                self.embedded_normal = Some(UnitNormalState {
+                self.view_slots.unit = Some(UnitNormalState {
+                    home: self.page,
                     unit_id: unit_id.to_string(),
                     title: title.clone(),
                     version_id: s(version, "id"),
@@ -1193,7 +1194,7 @@ impl App {
     }
 
     pub(super) fn discard_embedded_normal(&mut self) {
-        if self.embedded_normal.take().is_some() {
+        if self.view_slots.unit.take().is_some() {
             if let Some(ctx) = &self.egui_ctx {
                 hosted_show::HostedShow::restore_host_ui(ctx);
             }
@@ -1210,7 +1211,7 @@ impl App {
     /// what the embedded editor did until this convergence.
     /// A clean view closes exactly as before.
     pub(super) fn close_embedded_normal(&mut self) {
-        let guard = match &mut self.embedded_normal {
+        let guard = match &mut self.view_slots.unit {
             None => return,
             Some(st) => {
                 if st.note_edit.is_some() {
@@ -1246,7 +1247,8 @@ impl App {
     /// guard speak. A clean view never blocks.
     pub(super) fn normal_view_blocks_navigation(&mut self) -> bool {
         let busy = self
-            .embedded_normal
+            .view_slots
+            .unit
             .as_ref()
             .is_some_and(|st| st.view_dirty() || st.note_edit.is_some());
         if busy {
@@ -2411,39 +2413,6 @@ impl App {
         }
     }
 
-    /// Close a 普通视图 frame over deck `item_id` the way
-    /// the showroom dispatcher closes it (its open note
-    /// commits, its reading position folds back into the
-    /// deck frame), so a 备注 opened over the same deck
-    /// reads the deck the normal view left behind — the
-    /// chain switch's parking move, done synchronously now
-    /// that the notes view is a slot rather than a frame
-    /// stacked over the normal one. A normal frame over a
-    /// DIFFERENT deck (or none) is left exactly as it is.
-    pub(super) fn close_normal_frame_for_notes(&mut self, item_id: &str) {
-        let over_this = match self.showroom.stack.top() {
-            SrFrame::Normal(nv) => s(&nv.item, "id") == item_id,
-            _ => false,
-        };
-        if !over_this {
-            return;
-        }
-        if let SrFrame::Normal(mut nv) =
-            self.showroom.stack.replace_top(SrFrame::Wall)
-        {
-            if nv.note_edit.is_some() {
-                self.commit_normal_note(&mut nv);
-            }
-            let (sel, rail_w, notes_h, pages) = (
-                nv.selected_page,
-                nv.rail_w,
-                nv.notes_h,
-                nv.pages.clone(),
-            );
-            self.showroom.stack.pop();
-            self.sync_normal_back(sel, rail_w, notes_h, &pages);
-        }
-    }
 
     /// The 备注视图 body: replaces the home page's body
     /// while the view is open (the workspace dispatch checks

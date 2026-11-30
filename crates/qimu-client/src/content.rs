@@ -3117,7 +3117,7 @@ impl App {
 
     pub(super) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if self.embedded_normal.is_some() {
+            if self.view_slots.unit.is_some() {
                 self.close_embedded_normal();
             } else if st.deck_view != UnitDeckView::Detail {
                 // Esc folds a native deck view (缩略 / 备注)
@@ -3151,44 +3151,11 @@ impl App {
         // returns end the detail exactly as the old bare
         // returns did.
         page_side_frame().show(ui, |ui| {
-
-            if self
-                .embedded_normal
-                .as_ref()
-                .is_some_and(|state| state.unit_id == st.unit_id)
-            {
-                let Some(mut state) = self.embedded_normal.take() else {
-                    return;
-                };
-                egui::Frame::new()
-                    .fill(palette_color(PANEL_BG))
-                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                    .corner_radius(8)
-                    .show(ui, |ui| {
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), ui.available_height()),
-                            egui::Sense::hover(),
-                        );
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                        self.unit_normal_ui(&mut child, &mut state);
-                    });
-                self.embedded_normal = Some(state);
-                // The view asked to close from inside its own
-                // render (the unsaved-edits strip's 放弃 /
-                // save-and-close): it cannot drop itself while
-                // the host holds it outside `self`, so the drop
-                // lands here, right after the put-back.
-                if self
-                    .embedded_normal
-                    .as_ref()
-                    .is_some_and(|st| st.close_request)
-                {
-                    self.discard_embedded_normal();
-                    self.msg = "已返回内容页".into();
-                }
-                return;
-            }
-
+            // (The content block's view is the unit slot now,
+            // not a state this body renders — view slots
+            // phase 4. The workspace dispatch renders the
+            // slot over this page, so this body never runs
+            // under it.)
             egui::ScrollArea::vertical().show(ui, |ui| {
                 // pick-pages mode: the entry's currently resolved version,
                 // page by page with checkboxes (initial state = the entry's

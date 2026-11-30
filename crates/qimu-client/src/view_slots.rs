@@ -39,6 +39,13 @@
 //! （present_local_via_deckcraft）的引擎分支本期一并划
 //! 除。设置字段与设置页保留，划界结果见三期报告。
 //!
+//! 四期（普通 / 内容块）：普通槽与内容块槽已迁入——#216
+//! 的载荷 SrNormalState 自演示厅栈帧收编（SrFrame::Normal
+//! 退役），内容块视图的载荷 UnitNormalState 自
+//! App::embedded_normal 收编（字段已删），两槽各带 home
+//! 作用域、互不关闭。至此五类视图全部入槽，open_view 五
+//! 臂全走槽位路径。
+//!
 //! 永不外跳（用户裁定 2026-12-01 00:43）：五视图不走任何
 //! 外部打开路径，「放映打开方式」设置对五视图按钮的作用
 //! 域作废。open_view 骨架自身不读该设置、不直调外部打开
@@ -79,9 +86,9 @@ pub(super) enum ViewKind {
 /// replaces that kind's slot — prepare the new payload
 /// first, then close the old and open the new.
 pub(super) struct ViewSlots {
-    /// 普通视图 #216 — payload migrates off the showroom
-    /// stack in phase 4 (SrNormalState plus its home
-    /// context); empty until then.
+    /// 普通视图 #216 — live since phase 4: the
+    /// SrNormalState payload off the retired
+    /// SrFrame::Normal, carrying its home page.
     pub(super) normal: Option<SrNormalState>,
     /// 缩略视图 #211 — live since phase 1: the native
     /// sequence thumbnails state, constructors and renderer
@@ -91,9 +98,11 @@ pub(super) struct ViewSlots {
     /// notes state (SrPresentState with its home scope and
     /// host), constructors and renderer in present.rs.
     pub(super) notes: Option<SrPresentState>,
-    /// 内容块视图 — payload migrates from
-    /// App::embedded_normal in its own phase
-    /// (UnitNormalState); empty until then.
+    /// 内容块视图 — live since phase 4: the
+    /// UnitNormalState payload off the retired
+    /// App::embedded_normal field, carrying its home page.
+    /// A separate slot from Normal (ruling 2026-12-01
+    /// 00:29): neither view closes the other.
     pub(super) unit: Option<UnitNormalState>,
     /// 放映 — live since phase 3: the in-process hosted
     /// show session (hosted_show::HostedShow, the old
@@ -121,20 +130,18 @@ impl ViewSlots {
 impl App {
     /// The one view-opening entry (view slots, phase 1):
     /// every bar view button migrates to this entry kind by
-    /// kind, phase by phase. The thumbnails and notes kinds
-    /// run the slot discipline today (open_thumbnails_view /
-    /// open_notes_view); the other kinds still route through
-    /// the standing unified opener (open_bar_view) with
-    /// their mode — their slots stay empty until their
-    /// phases land, and each phase replaces one of these
-    /// arms with its slot path.
+    /// kind, phase by phase. All five kinds run their
+    /// slot paths today - thumbnails (phase 1), notes
+    /// (phase 2), show (phase 3), normal and the unit view
+    /// (phase 4) - each arm below is its slot entry.
     pub(super) fn open_view(&mut self, ui: &mut egui::Ui, kind: ViewKind, target: &BarViewTarget) {
         match kind {
             ViewKind::Thumbnails => self.open_thumbnails_view(ui, target),
-            // Transitional routing (slots not yet migrated):
-            // the normal view's bar route, which the unit
-            // view's own bar entry also rides today.
-            ViewKind::Normal | ViewKind::UnitView => self.open_bar_view(ui, target, DcMode::Normal),
+            // Phase 4: the normal view and the content
+            // block's view run their slot paths (a unit
+            // target reroutes between the two inside).
+            ViewKind::Normal => self.open_normal_view(target),
+            ViewKind::UnitView => self.open_unit_view(target),
             ViewKind::Notes => self.open_notes_view(ui, target),
             // The show slot's entry (phase 3): open_view's
             // Show face is Play; the bar's Presenter button
@@ -260,7 +267,13 @@ impl App {
         match target {
             BarViewTarget::Showroom { item, pages, .. } => {
                 let (item, pages) = (item.clone(), pages.clone());
-                self.close_normal_frame_for_notes(&s(&item, "id"));
+                // Chain exclusivity with the normal slot
+                // (view slots phase 4): the notes page opens
+                // over the deck, so an open #216 closes
+                // first, with its full close-out.
+                if self.normal_here() {
+                    self.close_normal_slot();
+                }
                 if let Some(st) = self.build_deck_notes(&item, &pages) {
                     self.install_notes_slot(st);
                 }
@@ -328,14 +341,15 @@ impl App {
                     // a chain left open on the showroom stack
                     // no longer swallows clicks from other
                     // pages).
+                    // The normal view is a slot now (phase
+                    // 4): "switch to thumbnails" on the deck
+                    // closes the slot with its close-out.
+                    if self.normal_here() {
+                        self.close_normal_slot();
+                        return;
+                    }
                     match self.showroom.stack.top() {
                         SrFrame::Deck(_) => return,
-                        SrFrame::Normal(_) => {
-                            if let SrFrame::Normal(st) = self.showroom.stack.top_mut() {
-                                st.closed = true;
-                            }
-                            return;
-                        }
                         _ => {}
                     }
                 }
@@ -372,6 +386,141 @@ impl App {
                 let st = self.build_unit_thumbs(unit_id, title, version, *single_page, *from);
                 self.view_slots.thumbnails = Some(st);
             }
+        }
+    }
+
+    /// Whether the normal view (#216) is up on the current
+    /// page: the slot holds a payload whose home is this
+    /// page (the seq_thumbs home discipline). The bottom
+    /// bar's lit state, the back key and the page identity
+    /// all read this one predicate.
+    pub(super) fn normal_here(&self) -> bool {
+        self.view_slots
+            .normal
+            .as_ref()
+            .is_some_and(|st| st.home == self.page)
+    }
+
+    /// Whether the content block's view is up on the
+    /// current page (the unit slot's home discipline).
+    pub(super) fn unit_here(&self) -> bool {
+        self.view_slots
+            .unit
+            .as_ref()
+            .is_some_and(|st| st.home == self.page)
+    }
+
+    /// Open the normal view (#216) for a bar target — the
+    /// phase-4 slot path. Every target kind lands in the
+    /// one normal slot (a unit target is the unit view's,
+    /// rerouted below). The deck route opens natively over
+    /// its deck frame; the index and sequence routes build
+    /// their payloads to completion BEFORE the slot is
+    /// touched, then replace it (open-new-closes-old, the
+    /// close carrying the #216 close-out and its order
+    /// prompt). No route here is hosted and none jumps
+    /// externally (ruling 2026-12-01 00:43) — the hosted
+    /// attempt the unified opener used to make first, and
+    /// its refusal message, are retired with this path.
+    fn open_normal_view(&mut self, target: &BarViewTarget) {
+        match target {
+            BarViewTarget::Showroom { item, from, .. } => {
+                let item_id = s(item, "id");
+                if self.page == Page::Showroom {
+                    // A notes view open over the deck
+                    // closes first (the chain's standing
+                    // interop, in slot form): its close
+                    // settles the open editor and folds the
+                    // saved scripts into the deck frame
+                    // synchronously, so the normal view
+                    // opens over the restored deck in the
+                    // same call - no parking, the frame-era
+                    // fold-back wait is gone.
+                    if self.notes_here()
+                        && self.view_slots.notes.as_ref().is_some_and(|st| {
+                            st.host == NotesHost::Deck && s(&st.item, "id") == item_id
+                        })
+                    {
+                        self.close_notes_view();
+                    }
+                    // The same deck's view is already the
+                    // slot's: the click re-reads at the
+                    // target position instead of rebuilding
+                    // (the old frame never stacked twice
+                    // either).
+                    if self.normal_here()
+                        && self
+                            .view_slots
+                            .normal
+                            .as_ref()
+                            .is_some_and(|st| s(&st.item, "id") == item_id)
+                    {
+                        if let Some(st) = &mut self.view_slots.normal {
+                            let last = st.pages.len().saturating_sub(1);
+                            st.selected_page = (*from).min(last);
+                        }
+                        return;
+                    }
+                }
+                self.close_deck_light();
+                // The deck must be the stack top for the
+                // payload build: navigate to it when the
+                // chain is elsewhere (the wall route).
+                let on_deck = matches!(self.showroom.stack.top(),
+                    SrFrame::Deck(d) if s(&d.item, "id") == item_id);
+                if !on_deck {
+                    self.open_showroom_deck(item);
+                }
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    d.selected_page = Some(*from);
+                }
+                if let Some(st) = self.build_deck_normal() {
+                    self.install_normal_slot(st);
+                }
+            }
+            BarViewTarget::Index {
+                index_id,
+                branch,
+                name,
+                from,
+            } => {
+                if let Some(st) = self.build_index_normal(index_id, branch, name, *from) {
+                    self.install_normal_slot(st);
+                }
+            }
+            BarViewTarget::Pages { title, pages } => {
+                if let Some(st) = self.build_pages_normal(title, pages, 0) {
+                    self.install_normal_slot(st);
+                }
+            }
+            BarViewTarget::Unit { .. } => self.open_unit_view(target),
+        }
+    }
+
+    /// Open the content block's view for a bar target —
+    /// the phase-4 unit slot path. A unit target builds
+    /// the view into its own slot (present.rs'
+    /// constructor, repointed at the slot): from any entry
+    /// (#101, a #7c single entry, the pages wall) the view
+    /// lands in the slot and renders on its home page —
+    /// the embedded_normal orphan (state set, rendered
+    /// only inside #101) is retired with the field. The
+    /// slot is the unit view's own: opening it never
+    /// touches the normal slot, and the normal view never
+    /// touches this one (ruling 2026-12-01 00:29). Any
+    /// other target kind is the normal view's; reroute.
+    fn open_unit_view(&mut self, target: &BarViewTarget) {
+        match target {
+            BarViewTarget::Unit {
+                unit_id,
+                title,
+                version,
+                from,
+                single_page,
+            } => {
+                self.open_embedded_unit_normal(unit_id, title, version, *from, *single_page);
+            }
+            _ => self.open_normal_view(target),
         }
     }
 }

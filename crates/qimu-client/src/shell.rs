@@ -105,6 +105,20 @@ impl App {
                         self.notes_body(ui);
                         return;
                     }
+                    // The normal view (#216) and the content
+                    // block's view cover their home page's
+                    // body the same way (view slots phase 4)
+                    // — two separate slots (ruling 2026-12-01
+                    // 00:29), each checked on its own home
+                    // scope; neither covers the other's page.
+                    if self.normal_here() {
+                        self.normal_slot_body(ui);
+                        return;
+                    }
+                    if self.unit_here() {
+                        self.unit_slot_body(ui);
+                        return;
+                    }
                     match self.page {
                         Page::Home => self.page_home(ui),
                         Page::Showroom => self.sr_main_body(ui),
@@ -163,7 +177,6 @@ impl App {
             return;
         }
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
-        self.discard_embedded_normal();
         // View slots are NOT torn down here (view-slots
         // definition, user ruling 2026-12-01): an open view
         // survives page switches — it simply does not render
@@ -398,6 +411,47 @@ impl App {
                 );
             }
         }
+        // The normal view is the #216 page wherever it
+        // opens (view slots phase 4: the slot carries its
+        // home, the badge reads the slot's identity — the
+        // thumbnails block's discipline, one block per view
+        // kind).
+        if let Some(st) = &self.view_slots.normal {
+            if st.home == self.page {
+                let home_label = match st.home {
+                    Page::Index => "索引",
+                    Page::Content => "页面",
+                    Page::Showroom => "演示厅",
+                    _ => "页面",
+                };
+                let title = s(&st.item, "title");
+                return PageIdentity::new(
+                    Some("216"),
+                    format!("{home_label} · {title} · 普通视图"),
+                    vec![home_label.into(), title, "普通视图".into()],
+                );
+            }
+        }
+        // The content block's view on an index home (a #7c
+        // single entry's opening): the same view identity
+        // the Content arm below gives it on its own page —
+        // the values are HEAD's standing ones, read off the
+        // slot now (see this phase's report: the 216 /
+        // 普通视图 naming for the unit view predates the
+        // slot and is flagged, not renumbered here). A
+        // Content home is claimed by the Content arm, which
+        // also keys the view to the open block's frame.
+        if self.page == Page::Index {
+            if let Some(st) = &self.view_slots.unit {
+                if st.home == Page::Index {
+                    return PageIdentity::new(
+                        Some("216"),
+                        format!("索引 · {} · 普通视图", st.title),
+                        vec!["索引".into(), st.title.clone(), "普通视图".into()],
+                    );
+                }
+            }
+        }
         match self.page {
             Page::Home => PageIdentity::new(Some("1"), "主页".into(), vec!["主页".into()]),
             Page::Showroom => match self.showroom.stack.top() {
@@ -407,14 +461,6 @@ impl App {
                         Some("211"),
                         format!("演示厅 · {title} · 详情页"),
                         vec!["演示厅".to_string(), title, "稿件详情".to_string()],
-                    )
-                }
-                SrFrame::Normal(st) => {
-                    let title = s(&st.item, "title");
-                    PageIdentity::new(
-                        Some("216"),
-                        format!("演示厅 · {title} · 普通视图"),
-                        vec!["演示厅".into(), title, "普通视图".into()],
                     )
                 }
                 SrFrame::Wall => {
@@ -472,7 +518,8 @@ impl App {
                     // this and keeps its priority (a #406
                     // light over a view still reads 406).
                     let view_label = if self
-                        .embedded_normal
+                        .view_slots
+                        .unit
                         .as_ref()
                         .is_some_and(|state| state.unit_id == top.unit_id)
                     {
