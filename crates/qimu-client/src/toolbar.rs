@@ -16,9 +16,18 @@ impl App {
         // tabs land 4/4 and the 26px tool slots and search box
         // 5/5 by construction, whatever the row layout's own
         // centering makes of the full bar height. The separator
-        // line at the end of this panel compensates by the same
-        // inset: it closes the bar's outer edge, not the inset
-        // content band's.
+        // line at the end of this panel closes the content
+        // band's bottom edge (r.max.y - 0.5, the pre-inset rule):
+        // the 4px margin band below it carries the bar fill,
+        // whose value equals the canvas (HEADER_BG == APP_BG),
+        // so the line reads as the bar's bottom border, exactly
+        // the prototype's border-bottom. Do NOT push the line
+        // down into the margin band to the panel's outer edge:
+        // the +INSET compensation tried on 2026-11-30 made it
+        // vanish on real machines (a panel-edge stroke is
+        // covered by the panels shown after this one — the
+        // fork's panel code warns of exactly this), and the
+        // toolbar/content divider was lost until this fix.
         const TOOL_ROW_V_INSET: i8 = 4;
         egui::Panel::top("tool_row")
             .exact_size(36.0)
@@ -130,7 +139,7 @@ impl App {
                 let r = ui.max_rect();
                 ui.painter().hline(
                     r.x_range(),
-                    r.max.y + TOOL_ROW_V_INSET as f32 - 0.5,
+                    r.max.y - 0.5,
                     egui::Stroke::new(1.0, palette_color(SEPARATOR)),
                 );
             });

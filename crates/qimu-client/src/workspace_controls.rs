@@ -551,6 +551,18 @@ impl App {
             self.navigate_to(Page::Messages);
         }
 
+        // Language switch (rebuilt 2026-11-30, user ruling:
+        // a new style, not the old one shrunk). The old
+        // control stood 26px tall in the 32px menu row —
+        // 3px of air top and bottom, the tallest control in
+        // the row, reading as glued to the row's edges. The
+        // rebuild keeps the prototype's .seg-pills skeleton
+        // (bordered tray, two segments, 2px gap) at 20px
+        // total — 62.5% of the row, 6px of air on each
+        // side — and takes the fixed-bar three-state
+        // colours: the current language is an ACCENT fill
+        // with white text; the other segment is weak text
+        // on the bare tray. Click behaviour is unchanged.
         egui::Frame::NONE
             .fill(palette_color(FIELD_BG))
             .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
@@ -559,27 +571,27 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.spacing_mut().interact_size.y = 22.0;
-                    ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+                    ui.spacing_mut().interact_size.y = 16.0;
+                    ui.spacing_mut().button_padding = egui::vec2(9.0, 0.0);
                     for (english, label) in [(true, "English"), (false, "中文")] {
                         let selected = ENGLISH_UI.get() == english;
                         let button = egui::Button::new(
                             egui::RichText::new(label)
-                                .size(11.5)
+                                .size(12.0)
                                 .strong()
                                 .color(if selected {
-                                    palette_color(TEXT_MAIN)
+                                    egui::Color32::WHITE
                                 } else {
                                     palette_color(TEXT_WEAK)
                                 }),
                         )
                         .fill(if selected {
-                            palette_color(PRESSED_BG)
+                            palette_color(ACCENT)
                         } else {
                             egui::Color32::TRANSPARENT
                         })
                         .stroke(egui::Stroke::NONE)
-                        .corner_radius(6);
+                        .corner_radius(4);
                         if ui.add(button).on_hover_text(label).clicked() && !selected {
                             ENGLISH_UI.set(english);
                             save_client_settings(
