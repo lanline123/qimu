@@ -2006,7 +2006,7 @@ fn run() -> Result<i32, String> {
             }
             Ok(0)
         }
-        Command::Lan { cmd } => lan_run(&cli, cmd),
+        Command::Lan { cmd } => lan_run(&cli.library, cli.json, cmd),
         Command::GroupSpace => {
             print(&ctx.call("GET", "/v1/group-space", None)?);
             Ok(0)
@@ -2434,7 +2434,7 @@ fn mig_accept_run(
 
 /// `qimu lan …`：offer / 解析 / 拉取 / 待接收记录 / 在线设备。
 /// 协议见 lan.rs（与客户端 lan_share.rs 同构）。
-fn lan_run(cli: &Cli, cmd: LanCommand) -> Result<i32, String> {
+fn lan_run(library: &Option<String>, json: bool, cmd: LanCommand) -> Result<i32, String> {
     match cmd {
         LanCommand::Offer {
             file,
@@ -2525,7 +2525,7 @@ fn lan_run(cli: &Cli, cmd: LanCommand) -> Result<i32, String> {
                 } else {
                     title
                 };
-                return local::import_package(&cli.library, cli.json, &name, &bytes, folder);
+                return local::import_package(library, json, &name, &bytes, folder);
             }
             let dest = out.ok_or("拉取需指定 --out 写出文件，或 --import 直接导入本地库")?;
             std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;

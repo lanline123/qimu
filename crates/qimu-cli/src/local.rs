@@ -1631,10 +1631,11 @@ fn units_cmd(ctx: &LibCtx, out: &Out, cmd: UnitsCmd) -> Result<i32, String> {
             version,
         } => {
             store.set_use_sel(&unit, &rendition, version.as_deref())?;
-            out.ok(match &version {
+            let msg = match &version {
                 Some(v) => format!("已选用版本 {v}"),
                 None => "已清除选用标记".to_string(),
-            });
+            };
+            out.ok(&msg);
         }
         UnitsCmd::Bindings { unit } => {
             let rows = store.list_page_bindings(&unit)?;
@@ -2571,10 +2572,12 @@ fn products_cmd(ctx: &LibCtx, out: &Out, cmd: ProductsCmd) -> Result<i32, String
             store.delete_product(&id)?;
             out.ok("已取消缓存（本地副本已删除）");
         }
-        ProductsCmd::Cache { .. } => Err(
-            "产品缓存需先从服务器拉取快照（qimu lib products cache 由主程序桥接 REST 拉取后落库）"
-                .into(),
-        ),
+        ProductsCmd::Cache { .. } => {
+            return Err(
+                "产品缓存需先从服务器拉取快照（qimu lib products cache 由主程序桥接 REST 拉取后落库）"
+                    .into(),
+            );
+        }
         ProductsCmd::Folders { cmd } => match cmd {
             ProductFoldersCmd::List => {
                 let rows = store.list_product_folders()?;
@@ -3025,7 +3028,11 @@ fn render_page_thumb(ctx: &LibCtx, page_id: &str, out: Option<&str>) -> Result<P
     match pkg {
         Some(bytes) => {
             qimu_render::render_frag_thumbs(&bytes, &cache_dir)?;
-            qimu_render::read_cached_png(&cached).ok_or_else(|| "渲染未产出缩略图".to_string())
+            if qimu_render::read_cached_png(&cached).is_some() {
+                Ok(cached)
+            } else {
+                Err("渲染未产出缩略图".to_string())
+            }
         }
         None => {
             let (deck_hash, index) = store
