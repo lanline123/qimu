@@ -109,4 +109,4 @@ jobs:
         with:
           name: qimu-windows-setups
           path: |
-            packaging/启幕客户端-Setup.exe
+            packaging/启幕-Setup.exe
