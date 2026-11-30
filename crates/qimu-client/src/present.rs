@@ -1346,6 +1346,16 @@ impl App {
     }
 
     pub(super) fn open_bar_view(&mut self, ui: &mut egui::Ui, target: &BarViewTarget, mode: DcMode) {
+        if mode == DcMode::Notes {
+            // The 备注视图 is a native slot now (view slots,
+            // phase 2): any legacy route that still names the
+            // mode lands on the native #212 slot — it never
+            // reaches the hosted / external chain below (the
+            // five views never jump out, user ruling
+            // 2026-12-01).
+            self.open_notes_view(ui, target);
+            return;
+        }
         // The native sequence thumbnails view (#211
         // convergence) is replaced by any other bar view
         // opening over the same ground: every combination
@@ -1368,17 +1378,16 @@ impl App {
                 let title = s(&item, "title");
                 if !self.present_via_deckcraft(&id, &title, mode, from) {
                     match mode {
-                        DcMode::Thumbnails | DcMode::Notes => {
+                        DcMode::Thumbnails => {
                             // The views are pages now (user
                             // ruling 2026-11-30): thumbnails is
-                            // the deck page itself (#211), notes
-                            // opens the #212 page over it.
+                            // the deck page itself (#211). (Notes
+                            // never reaches this match — it is
+                            // the native slot, delegated at the
+                            // top of this function.)
                             self.open_showroom_deck(&item);
                             if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
                                 st.selected_page = Some(from);
-                            }
-                            if matches!(mode, DcMode::Notes) {
-                                self.open_showroom_present();
                             }
                         }
                         DcMode::Normal => self.present_showroom(&id, &title),
@@ -1911,31 +1920,33 @@ impl App {
         }
     }
 
-    /// Open the 讲稿视图 (prototype presentDlg) over the open
-    /// deck frame: a full-page stream of the deck's pages, each
-    /// page's script editable in place. The deck frame stays
-    /// beneath untouched — closing this frame restores it
-    /// exactly (drill standard: 浮层关闭回发起帧、状态恢复）.
-    /// The save base (full per-version scripts) comes from the
-    /// same payloads the deck's pages were resolved from, in the
-    /// deck loader's own order: the item itself, the offline
-    /// cache bundle, then the source index detail.
-    pub(super) fn open_showroom_present(&mut self) {
-        let (item, pages) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
-            _ => return,
-        };
+    /// Build the 备注视图 payload (prototype presentDlg,
+    /// #212) for a showroom deck: a full-page stream of the
+    /// deck's pages, each page's script editable in place.
+    /// The save base (full per-version scripts) comes from
+    /// the same payloads the deck's pages were resolved
+    /// from, in the deck loader's own order: the item
+    /// itself, the offline cache bundle, then the source
+    /// index detail. Builds WITHOUT touching the notes slot
+    /// (the slot discipline: prepare first — a failed build
+    /// returns None and the open view, if any, stays exactly
+    /// as it was).
+    pub(super) fn build_deck_notes(
+        &mut self,
+        item: &Value,
+        pages: &[ShowroomPage],
+    ) -> Option<SrPresentState> {
         if pages.is_empty() {
             self.msg = "该稿件暂无可查看的页面".into();
-            return;
+            return None;
         }
-        let mut scripts = version_scripts_map(&item);
-        let mut titles = showroom_page_titles(&item);
+        let mut scripts = version_scripts_map(item);
+        let mut titles = showroom_page_titles(item);
         let uncovered = |scripts: &std::collections::HashMap<String, Vec<String>>| {
             pages.iter().any(|p| !scripts.contains_key(&p.version_id))
         };
         if uncovered(&scripts) || titles.len() < pages.len() {
-            if let Some(v) = self.cached_index_detail(&s(&item, "id")) {
+            if let Some(v) = self.cached_index_detail(&s(item, "id")) {
                 for (k, arr) in version_scripts_map(&v) {
                     scripts.entry(k).or_insert(arr);
                 }
@@ -1948,7 +1959,7 @@ impl App {
             }
         }
         if uncovered(&scripts) || titles.len() < pages.len() {
-            let src = s(&item, "source_index_id");
+            let src = s(item, "source_index_id");
             if !src.is_empty() {
                 if let Ok(v) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
                     for (k, arr) in version_scripts_map(&v) {
@@ -1965,8 +1976,112 @@ impl App {
         }
         titles.resize(pages.len(), String::new());
         let edits = pages.iter().map(|p| p.note.clone()).collect();
-        self.showroom.stack.push(SrFrame::Present(SrPresentState {
-            item,
+        let title = s(item, "title");
+        Some(SrPresentState {
+            item: item.clone(),
+            pages: pages.to_vec(),
+            titles,
+            scripts,
+            edits,
+            editing: None,
+            edit_focus: false,
+            edit_failed: None,
+            note_tracks: std::collections::HashMap::new(),
+            page_press: None,
+            page_drag: None,
+            script_on: true,
+            saved_once: false,
+            home: Page::Showroom,
+            host: NotesHost::Deck,
+            title,
+            view_key: format!("deck:{}", s(item, "id")),
+        })
+    }
+
+    /// Open the 备注视图 for the deck on top of the showroom
+    /// stack (the chain's own entries: the deck's segctl,
+    /// the 普通视图's switch, a parked bar request): the
+    /// deck frame stays beneath untouched — the slot renders
+    /// over it and closing the slot restores it exactly
+    /// (drill standard: 浮层关闭回发起帧、状态恢复）.
+    pub(super) fn open_deck_notes(&mut self) {
+        let (item, pages) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
+            _ => return,
+        };
+        if let Some(st) = self.build_deck_notes(&item, &pages) {
+            self.install_notes_slot(st);
+        }
+    }
+
+    /// Build the 备注视图 payload for an index target (the
+    /// #7 overview's selected index, or #7c): the page
+    /// sequence is showroom_pages over the index detail
+    /// payload — the pinned-version flattening the share /
+    /// multi-play resolutions use — and the save base is
+    /// version_scripts_map over the same payload (the data
+    /// layer already eats this shape; what phase 2 adds is
+    /// the entry). The payload is the open detail frame's
+    /// own when it already shows this index on this branch
+    /// (no refetch of what the user is looking at — the
+    /// thumbnails builder's discipline); otherwise it is
+    /// the detail's own GET. Builds WITHOUT touching the
+    /// notes slot.
+    pub(super) fn build_index_notes(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+        name: &str,
+    ) -> Option<SrPresentState> {
+        let branch = if branch.is_empty() {
+            "main".to_string()
+        } else {
+            branch.to_string()
+        };
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d)
+                if d.index_id == index_id
+                    && (if d.branch.is_empty() {
+                        "main".to_string()
+                    } else {
+                        d.branch.clone()
+                    }) == branch =>
+            {
+                d.detail.clone()
+            }
+            _ => match self.call_work(
+                "GET",
+                &format!(
+                    "/v1/indexes/{index_id}?branch={}",
+                    query_component(&branch)
+                ),
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.msg = format!("打开索引失败：{e}");
+                    return None;
+                }
+            },
+        };
+        let pages = showroom_pages(&detail);
+        if pages.is_empty() {
+            self.msg = "该索引暂无可查看的页面".into();
+            return None;
+        }
+        let scripts = version_scripts_map(&detail);
+        let mut titles = showroom_page_titles(&detail);
+        titles.resize(pages.len(), String::new());
+        let edits = pages.iter().map(|p| p.note.clone()).collect();
+        let mut title = s(&detail["index"], "name");
+        if title.is_empty() {
+            title = name.to_string();
+        }
+        if title.is_empty() {
+            title = "索引".to_string();
+        }
+        Some(SrPresentState {
+            item: detail,
             pages,
             titles,
             scripts,
@@ -1979,8 +2094,388 @@ impl App {
             page_drag: None,
             script_on: true,
             saved_once: false,
-            closed: false,
-        }));
+            home: Page::Index,
+            host: NotesHost::Index,
+            title,
+            view_key: format!("index:{index_id}:{branch}"),
+        })
+    }
+
+    /// Build the 备注视图 payload for a multi-select
+    /// temporary sequence (a Pages target): the flattened
+    /// pages ARE the selection — taken over as the target
+    /// resolution built them, never re-resolved. The save
+    /// base and the row titles come from the version
+    /// payloads the client already holds (held_ctx — the
+    /// thumbnails view's context collection, the same
+    /// per-version extraction version_scripts_map
+    /// performs): a page whose version is not held stays
+    /// read-only in its row, exactly the uncovered rule of
+    /// the deck chain. Builds WITHOUT touching the notes
+    /// slot.
+    pub(super) fn build_pages_notes(
+        &self,
+        title: &str,
+        pages: &[ShowroomPage],
+    ) -> SrPresentState {
+        let ctx = self.held_ctx(pages);
+        let mut scripts: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (_, version) in ctx.values() {
+            let vid = s(version, "id");
+            if vid.is_empty() || scripts.contains_key(&vid) {
+                continue;
+            }
+            let total = i(version, "page_count").max(0) as usize;
+            let mut arr: Vec<String> = version["scripts"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.as_str().unwrap_or_default().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            arr.resize(total, String::new());
+            scripts.insert(vid, arr);
+        }
+        let titles = pages
+            .iter()
+            .map(|p| {
+                ctx.get(&p.version_id)
+                    .and_then(|(_, v)| v["pages"].get(p.slot))
+                    .map(|pg| s(pg, "title"))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let edits = pages.iter().map(|p| p.note.clone()).collect();
+        SrPresentState {
+            item: json!({ "title": title }),
+            pages: pages.to_vec(),
+            titles,
+            scripts,
+            edits,
+            editing: None,
+            edit_focus: false,
+            edit_failed: None,
+            note_tracks: std::collections::HashMap::new(),
+            page_press: None,
+            page_drag: None,
+            script_on: true,
+            saved_once: false,
+            home: self.page,
+            host: NotesHost::Plain,
+            title: title.to_string(),
+            view_key: format!("pages:{title}"),
+        }
+    }
+
+    /// Build the 备注视图 payload for a wall-context Unit
+    /// target (#7c's one picked entry, the #6 wall's one
+    /// picked block, a wall's single picked page): the
+    /// version's pages in order via version_pages; a
+    /// single-page target is a one-row view. The save base
+    /// is the version's own scripts array — the thumbnails
+    /// builder's construction. Builds WITHOUT touching the
+    /// notes slot.
+    pub(super) fn build_unit_notes(
+        &self,
+        title: &str,
+        version: &Value,
+        single_page: bool,
+        from: usize,
+    ) -> SrPresentState {
+        let version_id = s(version, "id");
+        let pages = if single_page {
+            let note = version["scripts"]
+                .get(from)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            vec![ShowroomPage {
+                version_id: version_id.clone(),
+                slot: from,
+                note,
+            }]
+        } else {
+            version_pages(version)
+        };
+        let total = i(version, "page_count").max(0) as usize;
+        let mut arr: Vec<String> = version["scripts"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        arr.resize(total, String::new());
+        let mut scripts: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        if !version_id.is_empty() {
+            scripts.insert(version_id.clone(), arr);
+        }
+        let titles = pages
+            .iter()
+            .map(|p| {
+                version["pages"]
+                    .get(p.slot)
+                    .map(|pg| s(pg, "title"))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let edits = pages.iter().map(|p| p.note.clone()).collect();
+        let view_key = if single_page {
+            format!("unit:{version_id}@{from}")
+        } else {
+            format!("unit:{version_id}")
+        };
+        SrPresentState {
+            item: version.clone(),
+            pages,
+            titles,
+            scripts,
+            edits,
+            editing: None,
+            edit_focus: false,
+            edit_failed: None,
+            note_tracks: std::collections::HashMap::new(),
+            page_press: None,
+            page_drag: None,
+            script_on: true,
+            saved_once: false,
+            home: self.page,
+            host: NotesHost::Plain,
+            title: title.to_string(),
+            view_key,
+        }
+    }
+
+    /// Install a freshly built 备注视图 payload into the
+    /// notes slot (view slots, phase 2): re-opening the
+    /// object already open is a no-op — the live view and
+    /// its open editor stay exactly as they are. Otherwise
+    /// the old opening closes first under the close-old
+    /// discipline (settle_notes_slot): its uncommitted edit
+    /// commits, then it folds back into its host; a save
+    /// that fails keeps the OLD view and the new one does
+    /// not open (the evaluation's R2). The thumbnails slot
+    /// on the same home page folds away too — the two
+    /// whole-page views never stack.
+    pub(super) fn install_notes_slot(&mut self, st: SrPresentState) {
+        if let Some(old) = &self.view_slots.notes {
+            let same = old.view_key == st.view_key
+                && old.pages.len() == st.pages.len()
+                && old
+                    .pages
+                    .iter()
+                    .zip(st.pages.iter())
+                    .all(|(a, b)| a.version_id == b.version_id && a.slot == b.slot);
+            if same {
+                return;
+            }
+        }
+        if !self.settle_notes_slot() {
+            return;
+        }
+        if self
+            .view_slots
+            .thumbnails
+            .as_ref()
+            .is_some_and(|t| t.home == st.home)
+        {
+            self.view_slots.thumbnails = None;
+        }
+        self.view_slots.notes = Some(st);
+    }
+
+    /// Settle one notes opening's uncommitted edits (the
+    /// close-old commit discipline): an open editor commits
+    /// through commit_present_row — the official track's
+    /// full scripts PUT, the mine track's local KV — and a
+    /// row left in the failed state retries once. Returns
+    /// false when a save still did not file: the caller
+    /// keeps the old view open and does not open the new
+    /// one (R2).
+    fn settle_notes_state(&mut self, st: &mut SrPresentState) -> bool {
+        if let Some(idx) = st.editing {
+            self.commit_present_row(st, idx);
+        }
+        if st.editing.is_some() {
+            return false;
+        }
+        if let Some(idx) = st.edit_failed {
+            self.commit_present_row(st, idx);
+        }
+        st.edit_failed.is_none()
+    }
+
+    /// Close the notes slot's current opening under the
+    /// close-old discipline: settle it, fold it back into
+    /// its host, drop it. On a settle failure the opening
+    /// is restored untouched and false comes back — the
+    /// new view must not open over an unsaved old one.
+    fn settle_notes_slot(&mut self) -> bool {
+        let Some(mut st) = self.view_slots.notes.take() else {
+            return true;
+        };
+        if self.settle_notes_state(&mut st) {
+            self.fold_notes_back(&st);
+            true
+        } else {
+            self.view_slots.notes = Some(st);
+            false
+        }
+    }
+
+    /// Drop the notes slot's opening outright (an explicit
+    /// close, or the deck-delete cleanup): the open editor
+    /// still gets its commit attempt on the way out — the
+    /// frame era dropped it silently — but the close itself
+    /// is not gated on the save: the user asked to leave,
+    /// and a failed save has already reported itself
+    /// through the status line.
+    pub(super) fn drop_notes_slot(&mut self) {
+        if let Some(mut st) = self.view_slots.notes.take() {
+            let _ = self.settle_notes_state(&mut st);
+            self.fold_notes_back(&st);
+        }
+    }
+
+    /// The 备注视图 is open AND its home is the current page
+    /// (the scoping the badge, the lit bar button and the
+    /// back chain all share — the seq_thumbs discipline).
+    pub(super) fn notes_here(&self) -> bool {
+        self.view_slots
+            .notes
+            .as_ref()
+            .is_some_and(|st| st.home == self.page)
+    }
+
+    /// Fold the notes view away (back / Esc / a replacing
+    /// bar view). Returns true when one was open on the
+    /// current page and is now closed.
+    pub(super) fn close_notes_view(&mut self) -> bool {
+        if self.notes_here() {
+            self.drop_notes_slot();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fold a closing notes opening back into its host: a
+    /// deck host takes the scripts and any working order
+    /// into its frame (identity-checked — a deck that is no
+    /// longer on top keeps nothing), an index host writes
+    /// the saved scripts into the open detail frame's
+    /// payload so the detail the user returns to reads them
+    /// without a reload, a plain host has nothing to fold
+    /// into (its saves already went straight to the store).
+    fn fold_notes_back(&mut self, st: &SrPresentState) {
+        match st.host {
+            NotesHost::Deck => {
+                let deck_id = s(&st.item, "id");
+                self.sync_present_notes(&deck_id, st.pages.clone());
+            }
+            NotesHost::Index => {
+                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                    let index_id = s(&st.item["index"], "id");
+                    if !index_id.is_empty() && d.index_id == index_id {
+                        for entry in d
+                            .detail
+                            .get_mut("resolved_entries")
+                            .and_then(Value::as_array_mut)
+                            .into_iter()
+                            .flatten()
+                        {
+                            let version = &mut entry["resolved"];
+                            let vid = s(version, "id");
+                            let Some(arr) = version
+                                .get_mut("scripts")
+                                .and_then(Value::as_array_mut)
+                            else {
+                                continue;
+                            };
+                            for page in
+                                st.pages.iter().filter(|p| p.version_id == vid)
+                            {
+                                if let Some(cell) = arr.get_mut(page.slot) {
+                                    *cell = json!(page.note);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            NotesHost::Plain => {}
+        }
+    }
+
+    /// Close a 普通视图 frame over deck `item_id` the way
+    /// the showroom dispatcher closes it (its open note
+    /// commits, its reading position folds back into the
+    /// deck frame), so a 备注 opened over the same deck
+    /// reads the deck the normal view left behind — the
+    /// chain switch's parking move, done synchronously now
+    /// that the notes view is a slot rather than a frame
+    /// stacked over the normal one. A normal frame over a
+    /// DIFFERENT deck (or none) is left exactly as it is.
+    pub(super) fn close_normal_frame_for_notes(&mut self, item_id: &str) {
+        let over_this = match self.showroom.stack.top() {
+            SrFrame::Normal(nv) => s(&nv.item, "id") == item_id,
+            _ => false,
+        };
+        if !over_this {
+            return;
+        }
+        if let SrFrame::Normal(mut nv) =
+            self.showroom.stack.replace_top(SrFrame::Wall)
+        {
+            if nv.note_edit.is_some() {
+                self.commit_normal_note(&mut nv);
+            }
+            let (sel, rail_w, notes_h, pages) = (
+                nv.selected_page,
+                nv.rail_w,
+                nv.notes_h,
+                nv.pages.clone(),
+            );
+            self.showroom.stack.pop();
+            self.sync_normal_back(sel, rail_w, notes_h, &pages);
+        }
+    }
+
+    /// The 备注视图 body: replaces the home page's body
+    /// while the view is open (the workspace dispatch checks
+    /// notes_here first). A Light above it renders instead
+    /// of the rows, the seq_thumbs substitution pattern;
+    /// the state rides out of the slot for the render and
+    /// back in after, the frame take-out idiom.
+    pub(super) fn notes_body(&mut self, ui: &mut egui::Ui) {
+        if let Some(light_pos) = self
+            .overlays
+            .iter()
+            .rposition(|o| matches!(o, Overlay::Light(_)))
+        {
+            let modal_above = light_pos + 1 < self.overlays.len();
+            if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                let next = ui
+                    .add_enabled_ui(!modal_above, |ui| {
+                        self.light_ui(ui, light)
+                    })
+                    .inner;
+                if let Some(back) = next {
+                    let at = light_pos.min(self.overlays.len());
+                    self.overlays.insert(at, back);
+                }
+            }
+            return;
+        }
+        let Some(mut st) = self.view_slots.notes.take() else {
+            return;
+        };
+        self.showroom_present(ui, &mut st);
+        self.view_slots.notes = Some(st);
     }
 
     /// Commit one page's edited script （就地保存）: write the
@@ -2020,14 +2515,14 @@ impl App {
         }
     }
 
-    /// Fold a popped 讲稿视图's state back into the deck frame
-    /// beneath it, so the detail the user returns to is current
+    /// Fold a closed 讲稿视图's state back into the deck frame
+    /// it covered, so the detail the user returns to is current
     /// without a reload. The scripts fold back by page identity
     /// (version + slot), not by position: the rows can be
     /// reordered with the restored 前移/后移 buttons, so position
     /// no longer identifies a page (with an untouched order the
     /// identity fold is the old positional fold, page for page).
-    /// When the popped order differs from the deck's pinned
+    /// When the closed order differs from the deck's pinned
     /// order, it also lands as the deck frame's WORKING order —
     /// the one reorder mechanism the wall drag uses
     /// (DeckState.reorder): the wall renders it, the detail
@@ -2035,8 +2530,19 @@ impl App {
     /// the deck with it unsaved is guarded exactly like a
     /// wall-drag reorder. A net-zero rearrangement folds no
     /// order and leaves any earlier working order untouched.
-    pub(super) fn sync_present_notes(&mut self, pages: Vec<ShowroomPage>) {
+    /// The fold is identity-checked (the notes-slot era): it
+    /// lands only when the deck frame on top IS the deck the
+    /// view was opened over — a view outliving its deck (the
+    /// slot survives page switches) folds into nothing.
+    pub(super) fn sync_present_notes(
+        &mut self,
+        deck_id: &str,
+        pages: Vec<ShowroomPage>,
+    ) {
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            if s(&d.item, "id") != deck_id {
+                return;
+            }
             for page in &pages {
                 if let Some(dp) = d
                     .pages
@@ -2140,17 +2646,27 @@ impl App {
     /// this page closes (see sync_present_notes) — never an
     /// immediate write to the pinned order.
     pub(super) fn showroom_present(&mut self, ui: &mut egui::Ui, st: &mut SrPresentState) {
-        let item = st.item.clone();
         // Layout cleanup (user ruling 2026-11-30): no
         // breadcrumb row above the title, no header buttons
         // (the bottom fixed bar carries them), no meta
         // small-print line under the title. The header is the
         // std_title (cards.rs, user ruling 2026-12-01): the
-        // deck name alone straight onto the body frame's top
+        // name alone straight onto the body frame's top
         // padding, no self-added space above it. script_on
         // keeps its open-time value (true) — the notes are
-        // the page.
-        self.std_title(ui, &mut st.item, |_app, _ui| {});
+        // the page. The deck host renders the item itself
+        // through std_title (the double-click rename rides
+        // the deck channel, as on #211); the other hosts
+        // render the same title row in its display form —
+        // their rename lives on their own pages (#7c's title
+        // bar), never a second channel here.
+        if st.host == NotesHost::Deck {
+            self.std_title(ui, &mut st.item, |_app, _ui| {});
+        } else {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(std_title_text(&st.title)));
+            });
+        }
         if st.pages.is_empty() {
             // The empty state's gap takes the std_title B
             // segment's add_space (15), not the old 12 — the
@@ -2201,7 +2717,7 @@ impl App {
         let mut note_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
         egui::ScrollArea::vertical()
-            .id_salt(("showroom-present", item["id"].as_str()))
+            .id_salt(("showroom-present", st.view_key.as_str()))
             .show(ui, |ui| {
                 let total = st.pages.len();
                 for idx in 0..total {

@@ -107,18 +107,20 @@ impl ShowroomState {
 pub(super) enum SrFrame {
     Wall,
     Deck(DeckState),
-    Present(SrPresentState),
     Normal(SrNormalState),
 }
 
-/// 讲稿视图帧（原型 presentDlg，整页 sheetpage）：压在 deck 详情帧
-/// 之上的一整页页面流——每页一行，左稿面（真实渲染图）、右讲稿
-/// 栏。关闭即弹栈回详情帧，详情帧状态原样恢复；本帧保存过的
-/// 讲稿在弹栈时回写详情帧的页列表（见 sync_present_notes）。
+/// 讲稿视图（原型 presentDlg，整页 sheetpage）：一整页页面流——
+/// 每页一行，左稿面（真实渲染图）、右讲稿栏。自视图槽位二期
+/// （2026-12-01）起它不再是压在 deck 详情帧之上的栈帧，而是
+/// App 级备注槽（view_slots.notes）的载荷：宿主可以是演示稿、
+/// 索引或临时页序（见 NotesHost），渲染认 home 页作用域，关闭
+/// 时按宿主把保存过的讲稿回写宿主状态（演示稿见
+/// sync_present_notes）。
 /// 每行带前移/后移调序钮（退役的帧内讲稿列表原有、视图拆页时
-/// 随模式摘除，用户 2026-11-30 令补回）：调序在本帧内交换相邻
-/// 行，弹栈时经同一回写落为详情帧的工作序（DeckState.reorder，
-/// 与墙面拖拽同一机制），不即时改钉版页序。
+/// 随模式摘除，用户 2026-11-30 令补回）：调序在本视图内交换相
+/// 邻行，演示稿宿主下关闭时经同一回写落为详情帧的工作序
+/// （DeckState.reorder，与墙面拖拽同一机制），不即时改钉版页序。
 /// One page's dual-track note state in the 讲稿视图 (org
 /// mode, user ruling 2026-11-30 — the #406 discipline merged
 /// into #212): which track the page's note box shows, and the
@@ -130,6 +132,33 @@ pub(super) enum SrFrame {
 pub(super) struct PresentNoteTrack {
     pub(super) mine: bool,
     pub(super) my_note: Option<String>,
+}
+
+/// What hosts one opening of the 备注视图 (view slots,
+/// phase 2): the view itself — rows, note boxes, dual
+/// tracks, the scripts save — is one implementation for
+/// every host; the host only decides what a close folds
+/// back into and whether the header's title carries the
+/// deck rename channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotesHost {
+    /// A showroom deck: the item is the deck item (its
+    /// header is the std_title, rename included), and a
+    /// close folds the saved scripts and any row reorder
+    /// back into the deck frame it covered
+    /// (sync_present_notes, identity-checked).
+    Deck,
+    /// An index (the #7 overview's selection or the #7c
+    /// detail): the item is the index detail payload, and
+    /// a close folds the saved scripts back into the open
+    /// detail frame's payload, so the detail the user
+    /// returns to reads them without a reload.
+    Index,
+    /// A temporary page sequence or a single version (a
+    /// wall selection): saves go straight to the store
+    /// through the scripts PUT; there is no host state to
+    /// fold back into.
+    Plain,
 }
 
 pub(super) struct SrPresentState {
@@ -193,8 +222,30 @@ pub(super) struct SrPresentState {
     /// The prototype toasts 已就地保存这一页。 exactly once per
     /// opening (presentState.edited); later saves stay silent.
     pub(super) saved_once: bool,
-    /// Set by the breadcrumb / 关闭预览； the dispatcher pops.
-    pub(super) closed: bool,
+    /// The page this opening belongs to (view slots, phase
+    /// 2): the notes view is an App-level slot now, not a
+    /// showroom stack frame — it renders only while its home
+    /// page is current, and its badge and lit bar button
+    /// scope to that page, the seq_thumbs home discipline.
+    pub(super) home: Page,
+    /// What hosts this opening: the fold-back a close
+    /// performs and the header's form follow it — see
+    /// NotesHost.
+    pub(super) host: NotesHost,
+    /// The opening's title for the header and the badge:
+    /// the deck title for the deck host (whose header
+    /// renders the item itself through std_title; this
+    /// field mirrors it at build time), the index name,
+    /// the sequence title or the block title for the other
+    /// hosts, whose headers render this text in the
+    /// std_title form.
+    pub(super) title: String,
+    /// The opening's identity (deck / index / version /
+    /// sequence key): re-opening the same object is a no-op
+    /// that keeps the live view — and its open editor —
+    /// exactly as it is, and the render's scroll identity
+    /// salts on it.
+    pub(super) view_key: String,
 }
 
 /// 演示 deck 帧状态：条目本体 + 已解析的来源索引（可空：个人
@@ -293,7 +344,7 @@ pub(super) struct SrNormalState {
     /// frame's normal_notes_h, the rail width's discipline.
     pub(super) notes_h: f32,
     /// The note save base (full per-version scripts arrays),
-    /// built exactly like the 讲稿视图's (open_showroom_present):
+    /// built exactly like the 讲稿视图's (build_deck_notes):
     /// a page is editable only when its version is covered
     /// here — PUTting a partial array would blank scripts at
     /// slots this page never loaded.
@@ -329,7 +380,8 @@ pub(super) struct SrNormalState {
 /// place that opens the same view lands on the same page
 /// number). Thumbnails is the deck frame itself (#211),
 /// Normal its own page (#216, SrFrame::Normal), Notes the
-/// 讲稿视图 page (#212, SrFrame::Present). The enum names
+/// 讲稿视图 page (#212, the notes view slot since the
+/// view-slots phase 2). The enum names
 /// the pages for switch requests and the deck bar's
 /// snapshot; it is no longer a mode stored on the deck
 /// frame.
@@ -1713,7 +1765,7 @@ impl App {
             return;
         }
         // The note save base, built with the 讲稿视图's own
-        // fallback chain (open_showroom_present): the item
+        // fallback chain (build_deck_notes): the item
         // itself, the offline cache bundle, then the source
         // index detail — a version left uncovered stays
         // read-only in the notes box.
@@ -2059,7 +2111,7 @@ impl App {
     pub(super) fn showroom_detail_toolbar(&mut self, ui: &mut egui::Ui) {
         let (item, reorder_changed, saved_copy) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => (st.item.clone(), deck_reorder_changed(st), st.saved_copy.clone()),
-            SrFrame::Wall | SrFrame::Present(_) | SrFrame::Normal(_) => return,
+            SrFrame::Wall | SrFrame::Normal(_) => return,
         };
         let item_id = s(&item, "id");
         let in_library = self
@@ -4144,7 +4196,7 @@ impl App {
                     self.deck_page_pending = None;
                     match page {
                         DeckView::Normal => self.open_showroom_normal(),
-                        DeckView::Notes => self.open_showroom_present(),
+                        DeckView::Notes => self.open_deck_notes(),
                         DeckView::Thumbnails => {}
                     }
                 }
@@ -4207,7 +4259,7 @@ impl App {
                     self.showroom.stack.pop();
                     self.sync_normal_back(sel, rail_w, notes_h, &pages);
                     if switch == Some(DeckView::Notes) {
-                        self.open_showroom_present();
+                        self.open_deck_notes();
                     }
                 } else {
                     self.showroom.stack.replace_top(SrFrame::Normal(nv));
@@ -4215,24 +4267,10 @@ impl App {
             }
             return;
         }
-        // The 讲稿视图 frame sits on top of the deck frame: the
-        // same take-out pattern, and on close its saved scripts
-        // fold back into the deck frame it restores.
-        if matches!(self.showroom.stack.top(), SrFrame::Present(_)) {
-            if let SrFrame::Present(mut pv) =
-                self.showroom.stack.replace_top(SrFrame::Wall)
-            {
-                self.showroom_present(ui, &mut pv);
-                if pv.closed {
-                    let pages = std::mem::take(&mut pv.pages);
-                    self.showroom.stack.pop();
-                    self.sync_present_notes(pages);
-                } else {
-                    self.showroom.stack.replace_top(SrFrame::Present(pv));
-                }
-            }
-            return;
-        }
+        // The 讲稿视图 is not a frame any more (view slots,
+        // phase 2): the notes slot renders in workspace_ui
+        // over whatever frame is current, and the deck frame
+        // beneath stays exactly as it is while it is open.
         if let SrFrame::Deck(mut deck) = self.showroom.stack.replace_top(SrFrame::Wall) {
             self.showroom_deck(ui, &mut deck);
             if let Some(index) = deck.preview_request.take() {
@@ -4249,7 +4287,7 @@ impl App {
                 self.showroom.stack.replace_top(SrFrame::Deck(deck));
                 match page {
                     DeckView::Normal => self.open_showroom_normal(),
-                    DeckView::Notes => self.open_showroom_present(),
+                    DeckView::Notes => self.open_deck_notes(),
                     DeckView::Thumbnails => {}
                 }
             } else if let Some(copy) = deck.jump_to.take() {

@@ -107,7 +107,10 @@ impl App {
     /// detail, the showroom item collections
     /// (find_showroom_item's universe, share records
     /// included) and the content units' rendition versions.
-    fn held_ctx(
+    /// Shared with the notes slot's Pages builder (view
+    /// slots, phase 2), whose save base and row titles come
+    /// from these same held version payloads.
+    pub(super) fn held_ctx(
         &self,
         pages: &[ShowroomPage],
     ) -> HashMap<String, (String, Value)> {

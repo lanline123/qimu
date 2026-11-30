@@ -12,13 +12,19 @@
 //! 一期（本模块落地）：缩略槽已迁入——载荷就是
 //! seq_thumbs::SeqThumbsState（原 App::seq_thumbs 字段
 //! 收编），构造 / 渲染内核原样复用，只换持有与打开路径。
-//! 其余四槽只建空槽定义：普通 / 备注的载荷仍住演示厅栈
-//! 帧（SrFrame::Normal / SrFrame::Present），内容块视图
-//! 仍住 App::embedded_normal，放映仍住 App::hosted，按
-//! 评估分期逐期收编（二期备注、三期放映、四期普通）。
-//! open_view 是统一打开入口：一期由底栏缩略钮接入；其余
-//! 类型的臂暂经 open_bar_view 的既有路线（槽位本身不落
-//! 载荷），各期迁入时逐臂替换。
+//! 二期（备注）：备注槽落载荷——SrPresentState 连同 home /
+//! host 作用域迁入槽位（构造与渲染在 present.rs），栈帧
+//! SrFrame::Present 就此退役；索引侧补原生入口构造器
+//! （build_index_notes），#7c / #7 总览 / #6 墙面选中进备注
+//! 走同一槽、同一 #212 实现，不再被演示厅链接管、不走托
+//! 管拒绝、永不外跳。开新关旧时旧视图未提交的编辑先提交
+//! 再回写宿主，保存失败则旧槽保留、新视图不开（R2）。
+//! 其余槽位：普通视图的载荷仍住演示厅栈帧
+//! （SrFrame::Normal），内容块视图仍住 App::embedded_normal，
+//! 放映仍住 App::hosted，按评估分期逐期收编（三期放映、
+//! 四期普通）。open_view 是统一打开入口：缩略 / 备注已由
+//! 本模块的槽位路径接入；普通 / 放映暂经 open_bar_view 的
+//! 既有路线（槽位本身不落载荷），各期迁入时逐臂替换。
 //!
 //! 三期（放映）：放映槽已迁入——载荷就是进程内托管放映
 //! 会话 hosted_show::HostedShow（原 App::hosted 字段收
@@ -81,9 +87,9 @@ pub(super) struct ViewSlots {
     /// sequence thumbnails state, constructors and renderer
     /// in seq_thumbs.rs.
     pub(super) thumbnails: Option<SeqThumbsState>,
-    /// 备注视图 #212 — payload migrates off the showroom
-    /// stack in phase 2 (SrPresentState plus its home
-    /// context); empty until then.
+    /// 备注视图 #212 — live since phase 2: the present /
+    /// notes state (SrPresentState with its home scope and
+    /// host), constructors and renderer in present.rs.
     pub(super) notes: Option<SrPresentState>,
     /// 内容块视图 — payload migrates from
     /// App::embedded_normal in its own phase
@@ -115,12 +121,13 @@ impl ViewSlots {
 impl App {
     /// The one view-opening entry (view slots, phase 1):
     /// every bar view button migrates to this entry kind by
-    /// kind, phase by phase. The thumbnails kind runs the
-    /// slot discipline today (open_thumbnails_view); the
-    /// other kinds still route through the standing unified
-    /// opener (open_bar_view) with their mode — their slots
-    /// stay empty until their phases land, and each phase
-    /// replaces one of these arms with its slot path.
+    /// kind, phase by phase. The thumbnails and notes kinds
+    /// run the slot discipline today (open_thumbnails_view /
+    /// open_notes_view); the other kinds still route through
+    /// the standing unified opener (open_bar_view) with
+    /// their mode — their slots stay empty until their
+    /// phases land, and each phase replaces one of these
+    /// arms with its slot path.
     pub(super) fn open_view(&mut self, ui: &mut egui::Ui, kind: ViewKind, target: &BarViewTarget) {
         match kind {
             ViewKind::Thumbnails => self.open_thumbnails_view(ui, target),
@@ -128,7 +135,7 @@ impl App {
             // the normal view's bar route, which the unit
             // view's own bar entry also rides today.
             ViewKind::Normal | ViewKind::UnitView => self.open_bar_view(ui, target, DcMode::Normal),
-            ViewKind::Notes => self.open_bar_view(ui, target, DcMode::Notes),
+            ViewKind::Notes => self.open_notes_view(ui, target),
             // The show slot's entry (phase 3): open_view's
             // Show face is Play; the bar's Presenter button
             // calls open_show_view directly with its mode —
@@ -236,6 +243,55 @@ impl App {
         }
     }
 
+    /// Open the notes view (#212) for a bar target — the
+    /// phase-2 slot path. Every target builds its payload
+    /// to completion BEFORE the slot is touched, then
+    /// installs it (install_notes_slot: the old opening
+    /// commits its uncommitted edit and folds back into
+    /// its host first; a failed build or a failed close-old
+    /// save leaves the open view exactly as it was). The
+    /// showroom target is the deck chain's own deck — the
+    /// bar resolved it page-scoped, so a chain left open on
+    /// the stack is never hijacked by another page's click,
+    /// and opening here never touches the stack beyond
+    /// closing a 普通视图 frame over that same deck (its
+    /// fold-back lands before the notes read the deck).
+    fn open_notes_view(&mut self, _ui: &mut egui::Ui, target: &BarViewTarget) {
+        match target {
+            BarViewTarget::Showroom { item, pages, .. } => {
+                let (item, pages) = (item.clone(), pages.clone());
+                self.close_normal_frame_for_notes(&s(&item, "id"));
+                if let Some(st) = self.build_deck_notes(&item, &pages) {
+                    self.install_notes_slot(st);
+                }
+            }
+            BarViewTarget::Index {
+                index_id,
+                branch,
+                name,
+                ..
+            } => {
+                if let Some(st) = self.build_index_notes(index_id, branch, name) {
+                    self.install_notes_slot(st);
+                }
+            }
+            BarViewTarget::Pages { title, pages } => {
+                let st = self.build_pages_notes(title, pages);
+                self.install_notes_slot(st);
+            }
+            BarViewTarget::Unit {
+                title,
+                version,
+                from,
+                single_page,
+                ..
+            } => {
+                let st = self.build_unit_notes(title, version, *single_page, *from);
+                self.install_notes_slot(st);
+            }
+        }
+    }
+
     /// Open the thumbnails view (#211) for a bar target —
     /// the phase-1 slot path. Sequence targets (Index /
     /// Pages / Unit) build their payload to completion
@@ -254,6 +310,14 @@ impl App {
                 // slot — one thumbnails view site-wide.
                 self.view_slots.thumbnails = None;
                 if self.page == Page::Showroom {
+                    // The notes view is a slot over this page
+                    // now, not a frame: switching to thumbnails
+                    // (the deck page itself) closes it first,
+                    // its fold-back landing in the deck frame
+                    // beneath (close_notes_view is home-gated,
+                    // so a notes view homed on another page is
+                    // not this page's to close).
+                    self.close_notes_view();
                     // Inside an open chain on the showroom
                     // page, "switch to thumbnails" closes the
                     // view frame on top of the deck: the
@@ -268,12 +332,6 @@ impl App {
                         SrFrame::Deck(_) => return,
                         SrFrame::Normal(_) => {
                             if let SrFrame::Normal(st) = self.showroom.stack.top_mut() {
-                                st.closed = true;
-                            }
-                            return;
-                        }
-                        SrFrame::Present(_) => {
-                            if let SrFrame::Present(st) = self.showroom.stack.top_mut() {
                                 st.closed = true;
                             }
                             return;

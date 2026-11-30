@@ -28,23 +28,23 @@ impl App {
     /// views is changing pages). Returns true when a deck
     /// view page was on top and the switch is underway; false
     /// when no deck chain is open (the wall), leaving the
-    /// caller to the unified view opener. A switch that must first close the current
-    /// view frame parks its target in deck_page_pending: the
-    /// frame's close folds its state back into the deck
-    /// frame in showroom_body, which then opens the parked
-    /// page — so the fold-back always lands before the new
-    /// page reads the deck.
+    /// caller to the unified view opener.
     ///
     /// Thumbnails no longer routes through here (view slots
-    /// phase 1): the thumbnails view is a slot opened via
-    /// open_view, and the chain-internal return to the deck
-    /// page lives there too, scoped to the showroom page.
-    /// This switch now serves only the two stack-bound view
-    /// pages (普通 / 备注) until their phases migrate them;
-    /// a Thumbnails request reports "no chain" and falls
-    /// through to the unified opener.
+    /// phase 1), and Notes no longer routes through here
+    /// either (phase 2): both views are slots opened via
+    /// open_view, and their chain-internal moves live there,
+    /// scoped to the showroom page. This switch now serves
+    /// only the one stack-bound view page left （普通） until
+    /// phase 4 migrates it; a Thumbnails or Notes request
+    /// reports "no chain" and falls through to the unified
+    /// opener. (The parking field deck_page_pending has no
+    /// writer left — its two switch arms were the Notes /
+    /// Normal crossings retired above; the consumer in
+    /// showroom_body stays inert until phase 4 retires the
+    /// switch and the field together.)
     fn deck_chain_switch(&mut self, page: DeckView) -> bool {
-        if page == DeckView::Thumbnails {
+        if page != DeckView::Normal {
             return false;
         }
         match self.showroom.stack.top() {
@@ -54,47 +54,10 @@ impl App {
                 // inside the close), so the target page never
                 // opens under a floating preview.
                 self.close_deck_light();
-                match page {
-                    DeckView::Normal => self.open_showroom_normal(),
-                    DeckView::Notes => self.open_showroom_present(),
-                    _ => {}
-                }
+                self.open_showroom_normal();
                 true
             }
-            SrFrame::Normal(_) => {
-                match page {
-                    DeckView::Normal => {}
-                    DeckView::Notes => {
-                        let id = match self.showroom.stack.top() {
-                            SrFrame::Normal(st) => s(&st.item, "id"),
-                            _ => String::new(),
-                        };
-                        if let SrFrame::Normal(st) = self.showroom.stack.top_mut() {
-                            st.closed = true;
-                        }
-                        self.deck_page_pending = Some((id, DeckView::Notes));
-                    }
-                    _ => {}
-                }
-                true
-            }
-            SrFrame::Present(_) => {
-                match page {
-                    DeckView::Notes => {}
-                    DeckView::Normal => {
-                        let id = match self.showroom.stack.top() {
-                            SrFrame::Present(st) => s(&st.item, "id"),
-                            _ => String::new(),
-                        };
-                        if let SrFrame::Present(st) = self.showroom.stack.top_mut() {
-                            st.closed = true;
-                        }
-                        self.deck_page_pending = Some((id, DeckView::Normal));
-                    }
-                    _ => {}
-                }
-                true
-            }
+            SrFrame::Normal(_) => true,
             _ => false,
         }
     }
@@ -418,11 +381,14 @@ impl App {
         // handlers below need &mut self. `view` names the view
         // page on top of the deck chain (user ruling 2026-11-30:
         // the views are pages) — the deck frame is the
-        // thumbnails page, the Normal / Present frames on top
-        // of it are the 普通视图 (#216) / 讲稿 (#212) pages. The
-        // single-page preview is an overlay (the #406 light),
-        // not a frame: the snapshot reads the deck frame
-        // beneath it, whose selected page the light keeps live.
+        // thumbnails page, the Normal frame on top of it is
+        // the 普通视图 (#216) page. The single-page preview
+        // is an overlay (the #406 light), not a frame: the
+        // snapshot reads the deck frame beneath it, whose
+        // selected page the light keeps live. The 讲稿 (#212)
+        // is not read here any more: it is a slot since
+        // phase 2 (view_slots.notes), and its lit state below
+        // reads the slot's identity, not this snapshot.
         let (item, pages, from, view, cached) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => {
                 let cache_key = format!("sr_{}", s(&st.item, "id"));
@@ -452,20 +418,6 @@ impl App {
                     cached,
                 )
             }
-            SrFrame::Present(st) => {
-                let cache_key = format!("sr_{}", s(&st.item, "id"));
-                let cached = self
-                    .cache_entries
-                    .iter()
-                    .any(|e| s(e, "key") == cache_key);
-                (
-                    Some(st.item.clone()),
-                    Some(st.pages.clone()),
-                    0,
-                    DeckView::Notes,
-                    cached,
-                )
-            }
             _ => (None, None, 0, DeckView::Thumbnails, false),
         };
         let deck_open = item.is_some();
@@ -474,8 +426,8 @@ impl App {
         // carries the full resolution). Resolved twice: the
         // standing deck-first scope for the deck actions and
         // the not-yet-migrated view buttons, and the
-        // page-scoped scope for the thumbnails button (view
-        // slots phase 1).
+        // page-scoped scope for the migrated slot buttons
+        // (thumbnails in phase 1, notes in phase 2).
         let view_target = self.bar_view_target(&item, &pages, from, false);
         let page_view_target = self.bar_view_target(&item, &pages, from, true);
         let views_open = view_target.is_some();
@@ -489,7 +441,7 @@ impl App {
         // whose top unit frame hosts it — and clicking the
         // button there is the only place it toggles that
         // editor. The deck chain's view snapshot is scoped
-        // the same way: a Deck / Normal / Present frame left
+        // the same way: a Deck / Normal frame left
         // on the showroom stack is the current view only
         // while the showroom page is the current page. The
         // unit frame's native deck view needs no extra gate:
@@ -517,8 +469,9 @@ impl App {
         // is an Overlay::Present on the overlay stack.
         // External jumps (DeckCraft app, PowerPoint) keep no
         // live in-client state, so they never light the
-        // button. SrFrame::Present is the #212 script view,
-        // not a show — deliberately not counted here.
+        // button. The #212 notes view is a slot
+        // (view_slots.notes), not a show — deliberately not
+        // counted here.
         let presenting = self.view_slots.show.is_some()
             || self
                 .overlays
@@ -657,11 +610,17 @@ impl App {
         // below states why on hover). Pages with no
         // shareable object at all (主页 / 回收站 / 设置 /
         // 消息) stay grey.
-        let share_target: Option<super::prototype_dialogs::ShareSubject> = if let SrFrame::Present(st) =
-            self.showroom.stack.top()
-        {
-            Some(super::prototype_dialogs::ShareSubject::Item(st.item.clone()))
-        } else if deck_open {
+        let share_target: Option<super::prototype_dialogs::ShareSubject> =
+            if let Some(st) = self.view_slots.notes.as_ref().filter(|st| {
+                st.home == self.page && st.host == NotesHost::Deck
+            }) {
+                // The notes view over a deck (the retired
+                // Present frame's branch, slot era): the deck
+                // is the current whole object and the view
+                // carries no page selection — the whole deck
+                // shares.
+                Some(super::prototype_dialogs::ShareSubject::Item(st.item.clone()))
+            } else if deck_open {
             let it = item.clone().unwrap();
             match self.showroom.stack.top() {
                 SrFrame::Deck(st) => match st.selected_page.and_then(|p| {
@@ -1029,9 +988,8 @@ impl App {
                 ui,
                 ChromeIcon::Notes,
                 "备注视图",
-                views_open,
-                (deck_view_current && view == DeckView::Notes)
-                    || unit_deck_view == UnitDeckView::Notes,
+                page_view_target.is_some(),
+                self.notes_here() || unit_deck_view == UnitDeckView::Notes,
                 true,
             )
             .clicked()
@@ -1041,12 +999,26 @@ impl App {
                 // the #101 detail body (the hosted show
                 // refuses editor views and the embedded
                 // editor has no notes entry — see
-                // content_detail::open_unit_deck_view).
+                // content_detail::open_unit_deck_view). It
+                // stays a page-local form (user ruling
+                // 2026-12-01 00:30): unified with #212 in
+                // implementation and shape, never a slot
+                // occupant.
                 self.open_unit_deck_view(UnitDeckView::Notes);
-            } else if !self.deck_chain_switch(DeckView::Notes) {
-                if let Some(target) = &view_target {
-                    self.open_bar_view(ui, target, DcMode::Notes);
-                }
+            } else if let Some(target) = &page_view_target {
+                // The notes view is a view slot now (view
+                // slots phase 2): the unified opener, fed
+                // with the page-scoped target — a deck chain
+                // left open on the showroom stack no longer
+                // swallows this click or hijacks it onto the
+                // deck (the deck_chain_switch route and the
+                // deck-first target both retired for this
+                // button), the index side gets its native
+                // entry at last, and no context routes the
+                // button through the hosted / external chain
+                // (the five views never jump out, user
+                // ruling 2026-12-01).
+                self.open_view(ui, ViewKind::Notes, target);
             }
         }
         // sdThumbs selected: the snapshot's view defaults to
@@ -1158,13 +1130,17 @@ impl App {
         }
         // sdPreview — the #212 script screen (prototype
         // presentDlg): the full-page 讲稿视图 page (#212)
-        // pushed over the deck frame. Since the view-pages
-        // convergence (user ruling 2026-11-30) this is the
-        // same page the 备注视图 button and the detail's
-        // segmented control switch to — the deck no longer
-        // carries an in-detail 讲稿 tier of its own. The
-        // present frame carries its own header actions, so
-        // this button has no mode-selected state of its own.
+        // over the deck. Since the view-pages convergence
+        // (user ruling 2026-11-30) this is the same page the
+        // 备注视图 button and the detail's segmented control
+        // switch to — the deck no longer carries an
+        // in-detail 讲稿 tier of its own; since the view
+        // slots phase 2 it is the notes slot, opened through
+        // the unified opener like the 备注视图 button (this
+        // button keeps its showroom scope: it names the open
+        // deck's own 讲稿）. The view carries its own header
+        // actions, so this button has no mode-selected state
+        // of its own.
         if ChromeIcons
             .tool(
                 ui,
@@ -1176,8 +1152,10 @@ impl App {
             )
             .clicked()
         {
-            if !self.deck_chain_switch(DeckView::Notes) {
-                self.open_showroom_present();
+            if self.page == Page::Showroom {
+                if let Some(target) = &page_view_target {
+                    self.open_view(ui, ViewKind::Notes, target);
+                }
             }
         }
         tool_vsep(ui);
@@ -2049,10 +2027,30 @@ impl App {
                 },
             );
         }
+        // The notes view (#212) folds back one level exactly
+        // where deckbar_back closes it; a Light above it —
+        // and the deck host, whose frame-era wording this
+        // keeps — takes the whole-page wording, the other
+        // hosts the level wording of the thumbnails view.
+        if self.notes_here() {
+            let light_above = self
+                .overlays
+                .iter()
+                .any(|o| matches!(o, Overlay::Light(_)));
+            let deck_host = self
+                .view_slots
+                .notes
+                .as_ref()
+                .is_some_and(|st| st.host == NotesHost::Deck);
+            return Some(if light_above || deck_host {
+                "关闭当前整页视图"
+            } else {
+                "返回上一层"
+            });
+        }
         match self.page {
             Page::Home => None,
             Page::Showroom => match self.showroom.stack.top() {
-                SrFrame::Present(_) => Some("关闭当前整页视图"),
                 SrFrame::Normal(_) => Some("返回稿件详情"),
                 // While the deck's #406 light is open, sdClose
                 // closes the light, not the frame (deckbar_back
@@ -2157,17 +2155,14 @@ impl App {
                 } else if self.close_seq_thumbs() {
                     // The sequence thumbnails view folds
                     // back to the wall it covered.
-                } else if matches!(self.showroom.stack.top(), SrFrame::Present(_)) {
-                    // Close the 讲稿视图 frame: pop back to the
-                    // deck frame it covered, folding in any
-                    // scripts saved while it was open and any
-                    // row reorder as the deck's working order.
-                    let pages = match self.showroom.stack.top() {
-                        SrFrame::Present(pv) => pv.pages.clone(),
-                        _ => Vec::new(),
-                    };
-                    self.showroom.stack.pop();
-                    self.sync_present_notes(pages);
+                } else if self.close_notes_view() {
+                    // The notes view (#212) folds back to the
+                    // deck page it covered: closing settles
+                    // its open editor and folds the saved
+                    // scripts (and any row reorder, as the
+                    // working order) into the deck frame
+                    // beneath — the retired Present frame
+                    // pop's contract, kept by the slot.
                 } else if matches!(self.showroom.stack.top(), SrFrame::Normal(_)) {
                     // Close the 普通视图 page: pop back to the
                     // deck frame, folding its reading position,
@@ -2222,6 +2217,9 @@ impl App {
                 } else if self.close_seq_thumbs() {
                     // A sequence thumbnails view (#211) over
                     // the wall folds back to the wall.
+                } else if self.close_notes_view() {
+                    // The notes view (#212) over the wall
+                    // folds back to the wall it covered.
                 } else if self.close_top_unit_deck_view() {
                     // A native deck view (缩略 / 备注) is open
                     // in the detail body: back folds it to the
@@ -2268,6 +2266,12 @@ impl App {
                     // folds back to the index face it covered
                     // (the overview, or the #7c detail) — one
                     // level, before the frame itself moves.
+                } else if self.close_notes_view() {
+                    // The notes view (#212) folds back the
+                    // same way — one level, before the frame
+                    // itself moves; its saved scripts fold
+                    // into the open detail payload on the way
+                    // out.
                 } else {
                     // Tag first: acting on the frame must not
                     // happen while a stack borrow is alive.
@@ -2762,28 +2766,8 @@ impl App {
                         }]
                     }
                 }
-                SrFrame::Present(pv) => {
-                    // The 讲稿视图 sheet sits on top of the deck
-                    // frame and carries that deck's item: the
-                    // open deck is still the current object, so
-                    // the target is the deck itself, exactly as
-                    // in the Deck arm above. (The matching
-                    // cleanup in deckbar_delete_selection
-                    // collapses the stack to the wall, so the
-                    // buried deck frame never resurfaces.)
-                    let id = s(&pv.item, "id");
-                    if id.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![DelTarget {
-                            kind: "showroom",
-                            id,
-                            label: s(&pv.item, "title"),
-                        }]
-                    }
-                }
                 SrFrame::Normal(pv) => {
-                    // Same shape as the Present arm above: the
+                    // Same shape as the Deck arm above: the
                     // 普通视图 page sits on top of the deck
                     // frame and carries that deck's item, so the
                     // target is the deck itself.
@@ -3092,7 +3076,18 @@ impl App {
                     }
                 }
                 "showroom" => {
-                    // The 讲稿视图 sheet or the 普通视图 page
+                    // The notes view is a slot now, not a
+                    // sheet on the stack: a deck-hosted opening
+                    // of the deck being trashed settles (its
+                    // open editor commits) and drops here, so
+                    // no view of the trashed deck survives the
+                    // cleanup below.
+                    if self.view_slots.notes.as_ref().is_some_and(|st| {
+                        st.host == NotesHost::Deck && s(&st.item, "id") == t.id
+                    }) {
+                        self.drop_notes_slot();
+                    }
+                    // The 普通视图 page
                     // may top the stack with the deck frame
                     // buried beneath it: if the sheet's deck is
                     // the deleted one, collapse the stack to the
@@ -3103,7 +3098,6 @@ impl App {
                     // item id out first, same borrow dance as
                     // deckbar_back.)
                     let sheet_is_target = match self.showroom.stack.top() {
-                        SrFrame::Present(pv) => s(&pv.item, "id") == t.id,
                         SrFrame::Normal(pv) => s(&pv.item, "id") == t.id,
                         _ => false,
                     };

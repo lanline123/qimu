@@ -588,6 +588,66 @@ fn unit_notes_payload(st: &UnitState) -> Option<(String, Vec<Value>)> {
     changed.then_some((vid, scripts))
 }
 
+/// The text one notes-view row's note box displays (the
+/// #212 present_row_shown derivation, converged here by
+/// the all-notes ruling, user 2026-12-01): in org mode on
+/// the mine track, the personal note — the live mine
+/// buffer while one exists, else the stored personal
+/// note, else the official buffer as its not-yet-saved
+/// base; everywhere else the official buffer itself (the
+/// buffers are this view's working state; the stored
+/// array they fold into lives in the detail payload).
+fn unit_note_shown(st: &UnitState, slot: usize, org_on: bool) -> String {
+    if org_on {
+        if let Some(vid) = st.scripts_for.as_deref() {
+            if let Some(t) = st.notes_tracks.get(&(vid.to_string(), slot)) {
+                if t.mine {
+                    return st
+                        .notes_mine_edit
+                        .get(&slot)
+                        .cloned()
+                        .or_else(|| t.my_note.clone())
+                        .unwrap_or_else(|| {
+                            st.scripts_edit
+                                .get(slot)
+                                .cloned()
+                                .unwrap_or_default()
+                        });
+                }
+            }
+        }
+    }
+    st.scripts_edit.get(slot).cloned().unwrap_or_default()
+}
+
+/// Settle one row's personal-track buffer (org dual-track):
+/// it files to the local client-settings KV and the row's
+/// track state follows. A personal note never rides the
+/// official fold (unit_notes_payload folds scripts_edit
+/// wholesale), so every commit path settles the mine
+/// buffer through here first.
+fn settle_unit_mine_edit(st: &mut UnitState, slot: usize) {
+    let Some(vid) = st.scripts_for.clone() else {
+        return;
+    };
+    if !st
+        .notes_tracks
+        .get(&(vid.clone(), slot))
+        .is_some_and(|t| t.mine)
+    {
+        return;
+    }
+    let text = st
+        .notes_mine_edit
+        .get(&slot)
+        .cloned()
+        .unwrap_or_default();
+    store_my_note(&vid, slot, &text);
+    if let Some(t) = st.notes_tracks.get_mut(&(vid, slot)) {
+        t.my_note = if text.is_empty() { None } else { Some(text) };
+    }
+}
+
 /// One version object inside a detail payload, wherever it
 /// rides: a rendition's numbered versions, its working
 /// draft, or its latest pointer (the same version can ride
@@ -988,6 +1048,7 @@ impl App {
             // point at a stale slot in the next view.
             st.notes_editing = None;
             st.notes_edit_base = None;
+            st.notes_edit_failed = None;
             st.deck_view = view;
             if view == UnitDeckView::Notes {
                 seed_unit_notes(st);
@@ -1008,6 +1069,7 @@ impl App {
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             st.notes_editing = None;
             st.notes_edit_base = None;
+            st.notes_edit_failed = None;
             st.deck_view = UnitDeckView::Detail;
         }
         true
@@ -1036,6 +1098,17 @@ impl App {
     /// the notes view shows the unsaved text instead of
     /// losing it.
     pub(super) fn commit_top_unit_notes(&mut self) {
+        // A personal-track editor open in the notes view
+        // files to the local KV first (never the scripts
+        // array) — settle it before the official fold below,
+        // so a view switch never drops it.
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.deck_view == UnitDeckView::Notes {
+                if let Some(slot) = st.notes_editing {
+                    settle_unit_mine_edit(st, slot);
+                }
+            }
+        }
         let pending = match self.content.stack.top_mut() {
             ContentFrame::Unit(st) if st.deck_view == UnitDeckView::Notes => {
                 unit_notes_payload(st)
@@ -1066,9 +1139,17 @@ impl App {
     /// the same fold + PUT as commit_top_unit_notes, with
     /// the state in hand. A failed save keeps the buffers
     /// (the next focus loss or view switch retries).
-    pub(super) fn commit_unit_notes(&mut self, st: &mut UnitState) {
+    /// Returns whether the save filed — the notes body's
+    /// per-row discipline (the #212 failure retention) keys
+    /// on it; a nothing-to-save fold counts as filed.
+    pub(super) fn commit_unit_notes(&mut self, st: &mut UnitState) -> bool {
+        // A personal-track editor files to the KV first —
+        // it never rides this fold.
+        if let Some(slot) = st.notes_editing {
+            settle_unit_mine_edit(st, slot);
+        }
         let Some((vid, scripts)) = unit_notes_payload(st) else {
-            return;
+            return true;
         };
         match self.call_work(
             "PUT",
@@ -1079,8 +1160,37 @@ impl App {
                 set_version_scripts(&mut st.detail, &vid, &scripts);
                 st.scripts_for = None;
                 st.scripts_edit = Vec::new();
+                true
             }
-            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+            Err(e) => {
+                self.msg = format!("讲稿保存失败：{e}");
+                false
+            }
+        }
+    }
+
+    /// Commit one notes-view row's editor by its track (the
+    /// #212 commit_present_row discipline, converged here):
+    /// the mine track files to the local KV and always
+    /// files; the official track goes through
+    /// commit_unit_notes and reports whether the save
+    /// filed, so the caller can keep a failed row's editor
+    /// open with its buffer.
+    pub(super) fn commit_unit_note_edit(
+        &mut self,
+        st: &mut UnitState,
+        slot: usize,
+    ) -> bool {
+        let mine = st.scripts_for.as_ref().is_some_and(|vid| {
+            st.notes_tracks
+                .get(&(vid.clone(), slot))
+                .is_some_and(|t| t.mine)
+        });
+        if mine {
+            settle_unit_mine_edit(st, slot);
+            true
+        } else {
+            self.commit_unit_notes(st)
         }
     }
 
@@ -1172,23 +1282,48 @@ impl App {
     }
 
     /// 备注视图 (#212) of the bar version, natively in the
-    /// detail body: one row per page — the page's real
-    /// thumbnail, its title, and its script. The buffers are
-    /// the UnitState scripts pair the detail reserved for
-    /// this (seeded from the version's full scripts array);
-    /// a focus loss folds the buffers back through the same
-    /// full-array PUT #406 and #212 use (save_light_note /
-    /// save_present_script), so editing here is the
-    /// standing in-place save — never a version bump,
-    /// never a partial array. The edit discipline is the
-    /// #212 standard's (notes convergence, user ruling
-    /// 2026-11-30): a row renders its buffer as display
-    /// text until a double-click on it opens its editor;
-    /// Esc cancels back to the buffer as it was when the
-    /// editor opened; focus loss commits. The layout stays
-    /// this page's own (the 320 thumbnail, the strong title
-    /// line) — the convergence aligns the discipline, not
-    /// the shape.
+    /// detail body: one row per page. Since the all-notes
+    /// convergence (user ruling 2026-12-01 00:57: every
+    /// notes view site-wide is #212's implementation and
+    /// shape) the row IS the #212 row — the slide at the
+    /// prototype's 0.55 / 1.55 share, the note box beside
+    /// it at the slide's height (fill HOVER_BG, radius 6),
+    /// the meta row inside the box as its first row (page
+    /// number + page title), the org dual-track toggle
+    /// under it, and the editor discipline identical: a
+    /// double-click on the box body opens the editor, Esc
+    /// cancels to the open-time text, focus loss commits,
+    /// a failed official save keeps the editor open with
+    /// its buffer. What stays this page's own is the host:
+    /// a page-local form inside #101, never a view-slot
+    /// occupant (slot ruling 2026-12-01 00:30) — and the
+    /// state it edits: the UnitState scripts pair seeded
+    /// from the bar version's full scripts array, folded
+    /// back through the same full-array PUT #212 uses
+    /// (save_present_script), never a version bump, never
+    /// a partial array.
+    ///
+    /// Two deliberate mappings, stated rather than skipped:
+    /// (1) Page order. #212's meta row carries 前移 / 后移
+    /// buttons and its rows take a long-press drag, because
+    /// a deck's view holds a WORKING order that folds back
+    /// into the deck frame on close. A version's page
+    /// sequence has no working-order counterpart: it is
+    /// canonical data (a numbered version is immutable),
+    /// and its order is governed on this detail's own face
+    /// — the page wall's drag, which lands in the working
+    /// draft (the standing publish governance). So the meta
+    /// row here carries the page number and title only: no
+    /// move buttons, no row drag — reordering is one wall
+    /// away, in the surface that owns it.
+    /// (2) Tracks. In org mode #212's official track is
+    /// read-only (a published deck's scripts are the org's,
+    /// not the viewer's to rewrite); this view is the
+    /// block's own authoring surface — the official track
+    /// stays editable here, through the same full PUT, or
+    /// the block's scripts would have no in-place editor
+    /// in org mode at all. The mine track is identical to
+    /// #212's: local KV only, never folded into the array.
     fn unit_notes_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         // No leading add_space(20) (user ruling 2026-12-01):
         // the gap under the header is the std_title B segment
@@ -1204,6 +1339,18 @@ impl App {
             || st.scripts_edit.len() != page_count
         {
             seed_unit_notes(st);
+            // The dual-track state belongs to the version
+            // just seeded: another version's tracks, mine
+            // buffers and failure marks do not carry over.
+            // (The open-editor marker is NOT reset here: a
+            // filed official commit also lands in this reseed
+            // — it clears the buffers by design — and the
+            // editor opened over that commit must survive
+            // into the re-seeded buffers, the standing
+            // behavior.)
+            st.notes_tracks.clear();
+            st.notes_mine_edit.clear();
+            st.notes_edit_failed = None;
         }
         if page_count == 0 {
             ui.label(egui::RichText::new("该版本暂无页面").color(palette_color(TEXT_WEAK)));
@@ -1215,129 +1362,410 @@ impl App {
             st.notes_editing = None;
             st.notes_edit_base = None;
         }
-        let mut commit = false;
+        if st.notes_edit_failed.is_some_and(|slot| slot >= page_count) {
+            st.notes_edit_failed = None;
+        }
+        let org_on = self.org_attached();
+        // Row outcomes, collected during the render and
+        // applied after the rows (the #212 pattern: a commit
+        // addresses the row state as rendered, and applying
+        // inline would fight the borrows the rows hold).
+        let mut save_slot: Option<usize> = None;
         let mut cancel_slot: Option<usize> = None;
         let mut open_slot: Option<usize> = None;
+        let mut track_flip: Option<((String, usize), bool)> = None;
         for slot in 0..page_count {
+            let title = version["pages"]
+                .get(slot)
+                .map(|p| s(p, "title"))
+                .unwrap_or_default();
+            let covered = slot < st.scripts_edit.len();
+            // Dual-track state for this page identity,
+            // loaded lazily on first render (org mode only —
+            // outside it the box is the one official note,
+            // edited as before). An existing personal note
+            // makes its track the default (the #406
+            // derivation, as in #212).
+            let (track_mine, track_my) = if org_on {
+                let t = st
+                    .notes_tracks
+                    .entry((version_id.clone(), slot))
+                    .or_insert_with(|| {
+                        let my = load_my_note(&version_id, slot);
+                        PresentNoteTrack {
+                            mine: my.is_some(),
+                            my_note: my,
+                        }
+                    });
+                (t.mine, t.my_note.clone())
+            } else {
+                (false, None)
+            };
+            let mine_track = org_on && track_mine;
+            let shown = unit_note_shown(st, slot, org_on);
+            let is_editing = st.notes_editing == Some(slot);
             ui.horizontal_top(|ui| {
-                self.thumb_ui(ui, &version_id, slot, 320.0);
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    let title = page_title(&version, slot);
-                    ui.label(
-                        egui::RichText::new(if title.is_empty() {
-                            format!("第 {} 页", slot + 1)
-                        } else {
-                            format!("第 {} 页 · {}", slot + 1, title)
-                        })
-                        .strong(),
-                    );
-                    ui.add_space(6.0);
-                    if slot < st.scripts_edit.len() {
-                        if st.notes_editing == Some(slot) {
-                            let resp = ui.add(
-                                egui::TextEdit::multiline(&mut st.scripts_edit[slot])
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(4),
-                            );
-                            if st.notes_edit_focus {
-                                resp.request_focus();
-                                st.notes_edit_focus = false;
-                            }
-                            // Esc cancels (the standard's
-                            // rule): the slot's buffer goes
-                            // back to what it was when the
-                            // editor opened, and the focus
-                            // surrender it causes must not
-                            // turn into a commit — checked
-                            // inline here and again below.
-                            if resp.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Escape))
-                            {
-                                cancel_slot = Some(slot);
-                                resp.surrender_focus();
-                            }
-                            if resp.lost_focus() && cancel_slot != Some(slot) {
-                                commit = true;
-                            }
-                        } else {
-                            // Display state: the buffer as
-                            // weak text in an area the
-                            // editor's own height (the rows
-                            // do not jump when an editor
-                            // opens), live to a double-click
-                            // — the standard's entry
-                            // gesture, in this page's own
-                            // frameless form.
-                            let text = st.scripts_edit[slot].clone();
-                            let area = ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), 76.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(if text.is_empty() {
-                                                "这一页暂无备注。"
-                                            } else {
-                                                &text
+                let avail = ui.available_width();
+                let gap = 14.0;
+                // The #212 row caliber: the slide at the
+                // prototype's 0.55 / 1.55 share of the
+                // post-gap row, 16:9; the note box beside it
+                // matches its height.
+                let slide_w = ((avail - gap) * (0.55 / 1.55)).max(200.0);
+                let img_h = slide_w * 9.0 / 16.0;
+                // The left column is the slide alone (the
+                // #212 row layout: no caption rides under it).
+                ui.allocate_ui(egui::vec2(slide_w, img_h), |ui| {
+                    self.thumb_ui(ui, &version_id, slot, slide_w);
+                });
+                let note_w = (avail - gap - slide_w).max(160.0);
+                let mut box_rect: Option<egui::Rect> = None;
+                // The in-box track toggle's union rect (org
+                // mode), captured while the frame renders so
+                // the hit layer below can carve it out.
+                let mut toggle_rect: Option<egui::Rect> = None;
+                // The in-box meta row's rect, captured the
+                // same way: the hit layer's header band ends
+                // below it (and below the toggle).
+                let mut meta_rect: Option<egui::Rect> = None;
+                ui.allocate_ui(egui::vec2(note_w, img_h), |ui| {
+                    ui.with_layout(
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            // The note box is the column's
+                            // only frame (the #212 form): it
+                            // fills the column's whole height
+                            // — the slide's height — and the
+                            // row's meta rides inside it as
+                            // its first row.
+                            let box_h = ui.available_height();
+                            let frame = egui::Frame::NONE
+                                .fill(palette_color(HOVER_BG))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin {
+                                    left: 14,
+                                    right: 14,
+                                    top: 12,
+                                    bottom: 12,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width(note_w - 28.0);
+                                    ui.set_min_height((box_h - 24.0).max(0.0));
+                                    // The meta row — the
+                                    // box's first row, on one
+                                    // line: the page number,
+                                    // then the page title
+                                    // (12px, faint / weak; an
+                                    // empty title takes no
+                                    // space). No move buttons
+                                    // ride here — the
+                                    // page-order mapping in
+                                    // this function's doc.
+                                    let meta_row = ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "第 {} 页",
+                                                slot + 1
+                                            ))
+                                            .size(12.0)
+                                            .color(palette_color(TEXT_FAINT)),
+                                        );
+                                        if !title.is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(&title)
+                                                    .size(12.0)
+                                                    .color(palette_color(TEXT_WEAK)),
+                                            );
+                                        }
+                                    });
+                                    meta_rect = Some(meta_row.response.rect);
+                                    ui.add_space(6.0);
+                                    if org_on {
+                                        // Dual-track toggle at
+                                        // the right end of the
+                                        // box's own top row
+                                        // (the #406 / #212
+                                        // placement); disabled
+                                        // while this row's
+                                        // editor is open.
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(
+                                                    egui::Align::Center,
+                                                ),
+                                                |ui| {
+                                                    ui.add_enabled_ui(!is_editing, |ui| {
+                                                        let mine_resp = ui
+                                                            .selectable_label(
+                                                                track_mine,
+                                                                tr("我的备注"),
+                                                            );
+                                                        if mine_resp.clicked() {
+                                                            track_flip = Some((
+                                                                (version_id.clone(), slot),
+                                                                true,
+                                                            ));
+                                                        }
+                                                        let official_resp = ui
+                                                            .selectable_label(
+                                                                !track_mine,
+                                                                tr("官方备注"),
+                                                            );
+                                                        if official_resp.clicked() {
+                                                            track_flip = Some((
+                                                                (version_id.clone(), slot),
+                                                                false,
+                                                            ));
+                                                        }
+                                                        toggle_rect = Some(
+                                                            mine_resp
+                                                                .rect
+                                                                .union(official_resp.rect),
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                    if is_editing {
+                                        // The editor binds the
+                                        // active track's buffer:
+                                        // the mine track's own
+                                        // buffer (seeded from
+                                        // its shown text on
+                                        // first edit), never
+                                        // scripts_edit — the
+                                        // official fold must
+                                        // never see it.
+                                        let buf = if mine_track {
+                                            st.notes_mine_edit
+                                                .entry(slot)
+                                                .or_insert_with(|| shown.clone())
+                                        } else {
+                                            &mut st.scripts_edit[slot]
+                                        };
+                                        let resp = ui.add(
+                                            egui::TextEdit::multiline(buf)
+                                                .desired_width(note_w - 28.0)
+                                                .desired_rows(5)
+                                                .frame(egui::Frame::NONE)
+                                                .hint_text("暂无讲稿"),
+                                        );
+                                        if st.notes_edit_focus {
+                                            resp.request_focus();
+                                            st.notes_edit_focus = false;
+                                        }
+                                        // Esc cancels (the
+                                        // site-wide edit
+                                        // rule): surrender
+                                        // focus and let the
+                                        // cancel handling
+                                        // below restore the
+                                        // buffer; the
+                                        // focus-loss save the
+                                        // surrender sets up is
+                                        // suppressed there.
+                                        if resp.has_focus()
+                                            && ui.input(|i| {
+                                                i.key_pressed(egui::Key::Escape)
                                             })
-                                            .size(13.5)
-                                            .color(palette_color(TEXT_WEAK)),
-                                        )
-                                        .wrap(),
-                                    );
+                                        {
+                                            cancel_slot = Some(slot);
+                                            resp.surrender_focus();
+                                        }
+                                        if resp.lost_focus() {
+                                            save_slot = Some(slot);
+                                        }
+                                    } else {
+                                        // Display state (the
+                                        // #212 box's form):
+                                        // the note as weak
+                                        // text; the editor
+                                        // exists only while
+                                        // the row is being
+                                        // edited.
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(if shown.is_empty() {
+                                                    "这一页暂无备注。"
+                                                } else {
+                                                    &shown
+                                                })
+                                                .size(13.5)
+                                                .color(palette_color(TEXT_WEAK)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if mine_track && track_my.is_none() {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
+                                            )
+                                            .size(11.5)
+                                            .color(palette_color(TEXT_FAINT)),
+                                        );
+                                    }
+                                });
+                            box_rect = Some(frame.response.rect);
+                        },
+                    );
+                });
+                if !is_editing {
+                    // Note-body hit layer (the #212
+                    // discipline): laid over the frame's rect
+                    // below its header band, so the padding
+                    // ring and blank space are live too — a
+                    // double-click on the body opens the
+                    // editor, a single click deliberately does
+                    // nothing. The header band — the meta row
+                    // and, in org mode, the track toggle under
+                    // it — is carved out whole, so its controls
+                    // stay clickable and a double-click on them
+                    // never opens the editor.
+                    if let Some(full_rect) = box_rect {
+                        let header_bottom = [
+                            meta_rect.map(|r| r.max.y),
+                            toggle_rect.map(|r| r.max.y),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .fold(full_rect.min.y, |a: f32, b: f32| a.max(b));
+                        let body_rect = egui::Rect::from_min_max(
+                            egui::pos2(full_rect.min.x, header_bottom),
+                            full_rect.max,
+                        );
+                        if body_rect.height() > 0.0 {
+                            let box_resp = ui.interact(
+                                body_rect,
+                                ui.scope_id().with(("note_box_101", slot)),
+                                if covered {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
                                 },
                             );
-                            let box_resp = ui.interact(
-                                area.response.rect,
-                                ui.scope_id().with(("note_box_101", slot)),
-                                egui::Sense::click(),
-                            );
-                            if box_resp.double_clicked() {
-                                open_slot = Some(slot);
+                            if covered {
+                                if box_resp.double_clicked() {
+                                    open_slot = Some(slot);
+                                }
+                                let _ = box_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("双击编辑备注");
+                            } else {
+                                let _ = box_resp.on_hover_text(
+                                    "此版本讲稿数据不完整，备注只读。",
+                                );
                             }
-                            let _ = box_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("双击编辑备注");
                         }
                     }
-                });
+                }
             });
-            ui.add_space(12.0);
+            ui.add_space(16.0);
         }
+        // An Esc-cancelled edit restores its buffer from
+        // the open-time text and never reaches the save
+        // path — Esc means the edit did not happen. The
+        // editor closes with it, and a recorded save failure
+        // for the row is moot once its buffer is restored.
         if let Some(slot) = cancel_slot {
-            // Esc: restore the slot's buffer to its
-            // open-time value. The buffers are this view's
-            // source of truth, so the restore is what makes
-            // the cancel real; the commit the surrender
-            // would have caused is suppressed at the editor.
+            if save_slot == Some(slot) {
+                save_slot = None;
+            }
             if let Some(base) = st.notes_edit_base.clone() {
-                if let Some(buf) = st.scripts_edit.get_mut(slot) {
+                let mine = org_on
+                    && st
+                        .notes_tracks
+                        .get(&(version_id.clone(), slot))
+                        .is_some_and(|t| t.mine);
+                if mine {
+                    st.notes_mine_edit.insert(slot, base);
+                } else if let Some(buf) = st.scripts_edit.get_mut(slot) {
                     *buf = base;
                 }
             }
-            st.notes_editing = None;
-            st.notes_edit_base = None;
-        } else if let Some(slot) = open_slot {
-            // Opening another slot's editor commits the one
-            // being edited first (the #216 page-switch
-            // rule); the fold below performs it. The new
-            // editor's base is the buffer as it stands —
-            // which may be an earlier failed commit's
-            // unsaved text, and a later Esc returns to
-            // exactly that, never further back.
-            if st.notes_editing.is_some() && st.notes_editing != Some(slot) {
-                commit = true;
+            if st.notes_editing == Some(slot) {
+                st.notes_editing = None;
             }
-            st.notes_editing = Some(slot);
-            st.notes_edit_base = st.scripts_edit.get(slot).cloned();
-            st.notes_edit_focus = true;
-        } else if commit {
-            st.notes_editing = None;
             st.notes_edit_base = None;
+            if st.notes_edit_failed == Some(slot) {
+                st.notes_edit_failed = None;
+            }
         }
-        if commit {
-            self.commit_unit_notes(st);
+        if let Some(slot) = save_slot {
+            // Focus-loss commit, by track: a filed save
+            // closes the editor; a failed official save
+            // keeps it open with its buffer and marks the
+            // row (the #212 failure discipline — the old
+            // close-anyway behavior retires with the
+            // convergence).
+            let filed = self.commit_unit_note_edit(st, slot);
+            if filed {
+                if st.notes_editing == Some(slot) {
+                    st.notes_editing = None;
+                }
+                st.notes_edit_base = None;
+                if st.notes_edit_failed == Some(slot) {
+                    st.notes_edit_failed = None;
+                }
+            } else {
+                st.notes_edit_failed = Some(slot);
+            }
+        }
+        // A dual-track toggle flip lands in the
+        // identity-keyed track map; the row's shown text
+        // re-derives from it next frame (the #212 pattern).
+        if let Some(((fvid, fslot), mine)) = track_flip {
+            let entry = st
+                .notes_tracks
+                .entry((fvid.clone(), fslot))
+                .or_insert_with(|| {
+                    let my = load_my_note(&fvid, fslot);
+                    PresentNoteTrack {
+                        mine: my.is_some(),
+                        my_note: my,
+                    }
+                });
+            entry.mine = mine;
+        }
+        // Opening a row's editor: another row's open editor
+        // commits first (the #216 page-switch rule) — and
+        // if that commit does not file, the old editor
+        // stays and the new one does not open (the #212
+        // guard). The new editor's base is the row's shown
+        // text as it stands — which may be an earlier
+        // failed commit's unsaved text, and a later Esc
+        // returns to exactly that, never further back.
+        if let Some(slot) = open_slot {
+            // The new editor's base is captured BEFORE the
+            // current row's commit: a filed official commit
+            // clears the buffers (they re-seed from the saved
+            // array next render), and the base must be the
+            // row's text as it stood when its editor opened,
+            // not the cleared state.
+            let base = unit_note_shown(st, slot, org_on);
+            if let Some(cur) = st.notes_editing {
+                if cur != slot {
+                    let filed = self.commit_unit_note_edit(st, cur);
+                    if filed {
+                        st.notes_editing = None;
+                        st.notes_edit_base = None;
+                        if st.notes_edit_failed == Some(cur) {
+                            st.notes_edit_failed = None;
+                        }
+                    } else {
+                        st.notes_edit_failed = Some(cur);
+                    }
+                }
+            }
+            if st.notes_editing != Some(slot) {
+                st.notes_editing = Some(slot);
+                st.notes_edit_base = Some(base);
+                st.notes_edit_focus = true;
+            }
         }
     }
 
@@ -6618,6 +7046,24 @@ pub(super) struct UnitState {
     /// unsaved text — cancel discards only this session's
     /// typing, never an older leavings).
     pub(super) notes_edit_base: Option<String>,
+    /// Dual-track note state for the notes view (org mode),
+    /// keyed by page identity (version id + slot) — the
+    /// #212 discipline (PresentNoteTrack, the 讲稿视图's own
+    /// type): lazily loaded from the local KV on the row's
+    /// first render in this view, cleared when the view
+    /// re-seeds for another version.
+    pub(super) notes_tracks:
+        std::collections::HashMap<(String, usize), PresentNoteTrack>,
+    /// Personal-track edit buffers for the notes view, by
+    /// slot: a mine track's text lives here, never in
+    /// scripts_edit — the official commit folds
+    /// scripts_edit wholesale into the version's scripts
+    /// array, and a personal note must never leak into it.
+    pub(super) notes_mine_edit: std::collections::HashMap<usize, String>,
+    /// The notes-view row whose last official commit did
+    /// not file (a failed save): its editor stays open with
+    /// its buffer — the #212 failure discipline.
+    pub(super) notes_edit_failed: Option<usize>,
     pub(super) translate_to: String,
     /// Set by the frame's own close actions （返回 / 删除内容块）;
     /// the dispatcher pops instead of putting the frame back.
@@ -6664,6 +7110,9 @@ impl UnitState {
             notes_editing: None,
             notes_edit_focus: false,
             notes_edit_base: None,
+            notes_tracks: std::collections::HashMap::new(),
+            notes_mine_edit: std::collections::HashMap::new(),
+            notes_edit_failed: None,
             translate_to: String::new(),
             closed: false,
         }

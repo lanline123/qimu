@@ -94,6 +94,17 @@ impl App {
                         self.seq_thumbs_body(ui);
                         return;
                     }
+                    // The notes view (#212, view slots phase
+                    // 2) covers its home page's body the same
+                    // way: one #212 site-wide, homed on the
+                    // page it was opened from, over whatever
+                    // stack that page carries underneath —
+                    // the stack itself is never touched by
+                    // the view's opening.
+                    if self.notes_here() {
+                        self.notes_body(ui);
+                        return;
+                    }
                     match self.page {
                         Page::Home => self.page_home(ui),
                         Page::Showroom => self.sr_main_body(ui),
@@ -355,17 +366,41 @@ impl App {
                 );
             }
         }
+        // The notes view is the #212 page wherever it opens
+        // (view slots, phase 2): the view word follows the
+        // host — a showroom deck's notes are the 讲稿视图，
+        // an index's or a sequence's notes are the 备注视图 —
+        // and the number is the view's own either way (page
+        // numbers belong to the view, user ruling
+        // 2026-11-30).
+        if let Some(st) = &self.view_slots.notes {
+            if st.home == self.page {
+                let home_label = match st.home {
+                    Page::Index => "索引",
+                    Page::Content => "页面",
+                    Page::Showroom => "演示厅",
+                    _ => "页面",
+                };
+                let view_word = if st.host == NotesHost::Deck {
+                    "讲稿视图"
+                } else {
+                    "备注视图"
+                };
+                let title = if st.host == NotesHost::Deck {
+                    s(&st.item, "title")
+                } else {
+                    st.title.clone()
+                };
+                return PageIdentity::new(
+                    Some("212"),
+                    format!("{home_label} · {title} · {view_word}"),
+                    vec![home_label.into(), title, view_word.into()],
+                );
+            }
+        }
         match self.page {
             Page::Home => PageIdentity::new(Some("1"), "主页".into(), vec!["主页".into()]),
             Page::Showroom => match self.showroom.stack.top() {
-                SrFrame::Present(st) => {
-                    let title = s(&st.item, "title");
-                    PageIdentity::new(
-                        Some("212"),
-                        format!("演示厅 · {title} · 讲稿视图"),
-                        vec!["演示厅".into(), title, "讲稿视图".into()],
-                    )
-                }
                 SrFrame::Deck(st) => {
                     let title = s(&st.item, "title");
                     PageIdentity::new(
