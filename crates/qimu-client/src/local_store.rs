@@ -3710,6 +3710,27 @@ impl LocalStore {
                     store.rename_index(id, &str_field(&body, "name").unwrap_or_default())?;
                     Ok(json!({ "ok": true }))
                 }
+                // ---- showroom ----
+                ("POST", ["v1", "showroom", id, "rename"]) => {
+                    // The std_title's deck rename: a row THIS
+                    // library holds renames locally; a row it
+                    // does not hold is an organization item —
+                    // its rename is the server's, so fall
+                    // through (the get_showroom ownership
+                    // discipline of the trash arm above).
+                    let store = self.store.lock().unwrap();
+                    match store.get_showroom(id) {
+                        Ok(Some(_)) => {
+                            store.rename_showroom(
+                                id,
+                                &str_field(&body, "name").unwrap_or_default(),
+                            )?;
+                            Ok(json!({ "ok": true }))
+                        }
+                        Ok(None) => return Err(UNHANDLED.to_string()),
+                        Err(e) => return Err(e),
+                    }
+                }
                 ("POST", ["v1", "indexes", id, "note"]) => {
                     let store = self.store.lock().unwrap();
                     store.set_index_note(id, &str_field(&body, "note").unwrap_or_default())?;

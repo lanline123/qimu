@@ -2554,6 +2554,22 @@ async fn rename_index(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// POST /v1/showroom/:id/rename — retitle a showroom row in
+/// place (the std_title's double-click rename on the deck
+/// pages). Mirrors rename_index: any signed-in user; the
+/// row's own title field changes, nothing else follows.
+async fn rename_showroom(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RenameReq>,
+) -> Api<Value> {
+    let _ = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    store.rename_showroom(&id, &req.name).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// POST /v1/indexes/:id/note — set the index's note （备注）,
 /// edited in place in the index detail page's backbar.
 async fn set_index_note(
@@ -8855,6 +8871,7 @@ async fn main() {
         )
         .route("/v1/attachments/:id/download", get(download_attachment))
         .route("/v1/showroom", get(list_showroom).post(submit_showroom))
+        .route("/v1/showroom/:id/rename", post(rename_showroom))
         .route("/v1/showroom/:id/review", post(review_showroom))
         .route("/v1/notifications", get(list_notifications))
         .route("/v1/submissions", get(list_submissions).post(create_submission))

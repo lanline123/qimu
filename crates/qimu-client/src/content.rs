@@ -3048,14 +3048,16 @@ impl App {
                 };
                 // Font follows the display state (2026-11-30
                 // fix): the field used to fall back to the
-                // 13.5px Body font, so the 17px header name
-                // visibly shrank on double-click. Declared
-                // approximation, same as idx_edit_field: no
-                // weight channel, so the name edits in regular
-                // weight at the display size.
+                // 13.5px Body font, so the header name visibly
+                // shrank on double-click. The name's display
+                // size is the std_title caliber, 18 (user
+                // ruling 2026-12-01). Declared approximation,
+                // same as idx_edit_field: no weight channel,
+                // so the name edits in regular weight at the
+                // display size.
                 let font = egui::FontId::new(
                     match field {
-                        MetaField::Name => 17.0,
+                        MetaField::Name => 18.0,
                         MetaField::Description => 13.0,
                     },
                     egui::FontFamily::Proportional,
@@ -3139,14 +3141,15 @@ impl App {
         // directly with the unit header; back navigation rides on the
         // bottom bar back button and Esc (stack pop one level at a time).
         self.unit_header_ui(ui, st, &unit);
-        // Below the title box the body rides the page side
-        // inset (22px): the embedded editor frame and the
-        // scroll area (thumbnails / kids / version wall) keep
-        // the page line, while the title box above carries
-        // its own 22px spec (its style definition —
-        // UNIT_HEADER_SIDE_INSET). This frame is the detail's
-        // last statement, so the editor branch's returns end
-        // the detail exactly as the old bare returns did.
+        // Below the std_title row the body rides the page
+        // side inset (22px): the embedded editor frame and
+        // the scroll area (thumbnails / kids / version wall)
+        // keep the page line, while the title row above
+        // carries the same 22px by its own spec (its style
+        // definition — UNIT_HEADER_SIDE_INSET). This frame is
+        // the detail's last statement, so the editor branch's
+        // returns end the detail exactly as the old bare
+        // returns did.
         page_side_frame().show(ui, |ui| {
 
             if self

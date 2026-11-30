@@ -383,3 +383,205 @@ impl App {
         })
     }
 }
+
+/// ============================================================
+/// 标准标题（std_title）：以 #216 标题行为基准的全站共用标题
+/// 行（用户 2026-12-01 定名，与标准卡 std_card 同例）。几何：
+/// 行距内容区上方 20（页面 body 的顶边距，本组件不自加）、
+/// 距下方内容 5+15（item_spacing 5 + add_space(15)、尾随间
+/// 距归零——由行后的收尾组成，三页现行 B 段同一口径）。左侧
+/// 是标题本体，一处实现（App::std_title），#211 / #212 /
+/// #216 三页调用；行右侧是各页自有元素（#211 的缓存钮等），
+/// 经 right 闭包以 right_to_left 填入，不在组件内。#101 的
+/// 名字槽取同一文本口径（std_title_text），其行机与保存通
+/// 道是它自己的（见 content_detail.rs 的 unit_header_ui）。
+/// 标题可双击重命名：就地编辑走全站共用的改名编辑口径
+/// （flow_edit_field 一族：LEFT_CENTER、按内容量宽、28px
+/// 行高、聚焦一次、Esc 先于失焦判定、失焦提交），提交走
+/// 演示稿改名通道（POST /v1/showroom/{id}/rename，与索引/
+/// 文件夹改名同一形态：core store + 本地分发 + 服务端路由
+/// 三层同形）。
+/// ============================================================
+
+/// The std_title's text caliber: 18px strong in the main
+/// text colour — the one rendering every std_title surface
+/// shows.
+pub(super) fn std_title_text(text: &str) -> egui::RichText {
+    egui::RichText::new(text.to_string())
+        .strong()
+        .size(18.0)
+        .color(palette_color(TEXT_MAIN))
+}
+
+/// The std_title's open rename editor (App-held, one at a
+/// time): the deck item being renamed and its staged text.
+pub(super) struct DeckTitleEdit {
+    pub(super) item_id: String,
+    pub(super) text: String,
+}
+
+impl App {
+    /// 标准标题本体：左侧标题（或打开时的就地编辑器），右侧
+    /// 是调用方的自有元素（right 闭包）。`item` 是本页帧持
+    /// 有的条目克隆——提交成功时组件把新名写回这份克隆，本
+    /// 页即时生效；墙面列表与栈内其他帧的克隆由
+    /// apply_deck_title 一并同步。
+    pub(super) fn std_title(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &mut Value,
+        right: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        let item_id = s(item, "id");
+        let editing = self
+            .deck_title_edit
+            .as_ref()
+            .is_some_and(|e| e.item_id == item_id);
+        let mut commit = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            if editing {
+                if let Some(edit) = &mut self.deck_title_edit {
+                    // The shared rename-editor contract
+                    // (flow_edit_field's family): the galley
+                    // pinned LEFT_CENTER, the width measured
+                    // from the current text, the 28px row
+                    // height, focus requested once. The font
+                    // follows the display state (18px; TextEdit
+                    // has no weight channel, so the strong face
+                    // is a declared approximation while editing,
+                    // as in idx_edit_field / meta_edit_ui).
+                    let font = egui::FontId::new(18.0, egui::FontFamily::Proportional);
+                    let measured = ui
+                        .painter()
+                        .layout_no_wrap(edit.text.clone(), font.clone(), palette_color(TEXT_MAIN))
+                        .size()
+                        .x;
+                    let width = (measured + 28.0).clamp(160.0, ui.available_width().max(160.0));
+                    let resp = ui.add_sized(
+                        [width, 28.0],
+                        egui::TextEdit::singleline(&mut edit.text)
+                            .font(font)
+                            .align(egui::Align2::LEFT_CENTER),
+                    );
+                    if self.deck_title_edit_focus {
+                        resp.request_focus();
+                        self.deck_title_edit_focus = false;
+                    }
+                    // Esc is checked first: egui surrenders
+                    // the TextEdit's focus on Escape, and that
+                    // blur must not be misread as a commit (the
+                    // folder editor's rule).
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    } else if resp.lost_focus() {
+                        commit = true;
+                    }
+                }
+            } else {
+                let resp = ui
+                    .add(
+                        egui::Label::new(std_title_text(&s(item, "title")))
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text("双击重命名");
+                if resp.double_clicked() {
+                    self.deck_title_edit = Some(DeckTitleEdit {
+                        item_id: item_id.clone(),
+                        text: s(item, "title"),
+                    });
+                    self.deck_title_edit_focus = true;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                right(self, ui);
+            });
+        });
+        if cancel {
+            self.deck_title_edit = None;
+        } else if commit {
+            // An untouched buffer closes without a write
+            // (commit_meta_edit's discipline).
+            let unchanged = self
+                .deck_title_edit
+                .as_ref()
+                .is_some_and(|e| e.text.trim() == s(item, "title"));
+            if unchanged {
+                self.deck_title_edit = None;
+            } else if let Some((id, name)) = self.deck_title_edit_commit() {
+                if id == item_id {
+                    item["title"] = json!(name);
+                }
+            }
+        }
+    }
+
+    /// Commit the std_title's rename editor through the deck
+    /// rename endpoint (POST /v1/showroom/{id}/rename — the
+    /// rename family's shape, mirroring the index/folder
+    /// pairs on the local dispatch and the server alike). An
+    /// emptied name is refused BEFORE the edit state is
+    /// taken, so the editor survives a rejected commit (the
+    /// folder editor's audit-L6 rule). On success returns the
+    /// (item id, new name) so the calling surface can write
+    /// its own item clone back.
+    pub(super) fn deck_title_edit_commit(&mut self) -> Option<(String, String)> {
+        let (item_id, name) = match self.deck_title_edit.as_ref() {
+            Some(edit) => (edit.item_id.clone(), edit.text.trim().to_string()),
+            None => return None,
+        };
+        if name.is_empty() {
+            self.say("名称不能为空");
+            return None;
+        }
+        self.deck_title_edit = None;
+        match self.call_work(
+            "POST",
+            &format!("/v1/showroom/{item_id}/rename"),
+            Some(json!({ "name": name })),
+        ) {
+            Ok(_) => {
+                self.msg = "已重命名".into();
+                self.apply_deck_title(&item_id, &name);
+                Some((item_id, name))
+            }
+            Err(e) => {
+                self.msg = format!("重命名失败：{e}");
+                None
+            }
+        }
+    }
+
+    /// Write a renamed deck's title into every in-memory
+    /// copy the walls and pages render from: the three wall
+    /// lists and every open showroom frame's item clone (one
+    /// deck's chain — #211 under #212/#216 — holds one clone
+    /// per frame). The frame currently being rendered is out
+    /// of the stack while it renders; its clone is written
+    /// back by std_title itself.
+    pub(super) fn apply_deck_title(&mut self, item_id: &str, name: &str) {
+        for list in [
+            &mut self.showroom_live,
+            &mut self.showroom_pending,
+            &mut self.local_showroom,
+        ] {
+            for it in list.iter_mut() {
+                if it.get("id").and_then(|v| v.as_str()) == Some(item_id) {
+                    it["title"] = json!(name);
+                }
+            }
+        }
+        for frame in self.showroom.stack.iter_mut() {
+            let item = match frame {
+                SrFrame::Deck(st) => &mut st.item,
+                SrFrame::Present(st) => &mut st.item,
+                SrFrame::Normal(st) => &mut st.item,
+                SrFrame::Preview(st) => &mut st.item,
+                SrFrame::Wall => continue,
+            };
+            if item.get("id").and_then(|v| v.as_str()) == Some(item_id) {
+                item["title"] = json!(name);
+            }
+        }
+    }
+}

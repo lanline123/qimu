@@ -313,6 +313,13 @@ impl<F> NavStack<F> {
             .first_mut()
             .expect("a nav stack always keeps its root frame")
     }
+
+    /// All frames, bottom to top (the deck-title rename's
+    /// sync walks the open chain: every frame of one deck
+    /// carries its own item clone).
+    fn iter_mut(&mut self) -> std::slice::IterMut<'_, F> {
+        self.frames.iter_mut()
+    }
 }
 
 /// The overlay stack's payloads. Overlays render above the page
@@ -434,6 +441,10 @@ struct App {
     deep_source: Option<Page>,
     folder_edit: Option<FolderEdit>,
     folder_edit_focus: bool,
+    /// The std_title's open rename editor (cards.rs): one at
+    /// a time, keyed to the deck item being renamed.
+    deck_title_edit: Option<DeckTitleEdit>,
+    deck_title_edit_focus: bool,
     folder_delete_confirm: Option<(String, String)>,
     /// Whole-deck duplicate prompt (fingerprint dedup phase
     /// 1): set when a lazy import is held because an existing
@@ -934,6 +945,8 @@ impl App {
             deep_source: None,
             folder_edit: None,
             folder_edit_focus: false,
+            deck_title_edit: None,
+            deck_title_edit_focus: false,
             folder_delete_confirm: None,
             import_dup_prompt: None,
             page_merge: None,

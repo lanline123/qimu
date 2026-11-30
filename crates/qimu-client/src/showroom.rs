@@ -2131,39 +2131,35 @@ impl App {
         // margin alone — 20, the prototype's value. The former
         // unconditional add_space(12) here composed to 37 with
         // its dragged-along item_spacing.
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(s(&item, "title"))
-                    .strong()
-                    .size(18.0)
-                    .color(palette_color(TEXT_MAIN)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if in_library && already_cached {
-                    if btn_primary(ui, "已缓存（点击更新缓存）").clicked() {
-                        act = Some("cache");
-                    }
-                } else if in_library && btn_default(ui, "缓存").clicked() {
+        // The title row is the std_title (cards.rs, user
+        // ruling 2026-12-01): the cache cluster below is this
+        // page's own right-side element, filled through the
+        // component's right closure.
+        self.std_title(ui, &mut st.item, |_app, ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if in_library && already_cached {
+                if btn_primary(ui, "已缓存（点击更新缓存）").clicked() {
                     act = Some("cache");
                 }
-                // No view-page switch or page count on this
-                // title row (user order 2026-11-30): the
-                // segmented control （逐页缩略图 / 普通视图 /
-                // 讲稿） and the N 页 label that rode the
-                // right end are removed — view switching is
-                // the bottom bar's five views alone, the same
-                // removal the #216 title row already took.
-                // This page stays the thumbnails page (#211);
-                // the dispatcher still opens #216 / #212 over
-                // this frame from the page_request the bottom
-                // bar records on it.
-                // No view/export icon cluster here (user order
-                // 2026-11-27, #211 prototype parity): the prototype
-                // detail body carries no action buttons — play /
-                // reading / presenter / export live in the bottom
-                // deck bar, which resolves this frame as its target.
-            });
+            } else if in_library && btn_default(ui, "缓存").clicked() {
+                act = Some("cache");
+            }
+            // No view-page switch or page count on this
+            // title row (user order 2026-11-30): the
+            // segmented control （逐页缩略图 / 普通视图 /
+            // 讲稿） and the N 页 label that rode the
+            // right end are removed — view switching is
+            // the bottom bar's five views alone, the same
+            // removal the #216 title row already took.
+            // This page stays the thumbnails page (#211);
+            // the dispatcher still opens #216 / #212 over
+            // this frame from the page_request the bottom
+            // bar records on it.
+            // No view/export icon cluster here (user order
+            // 2026-11-27, #211 prototype parity): the prototype
+            // detail body carries no action buttons — play /
+            // reading / presenter / export live in the bottom
+            // deck bar, which resolves this frame as its target.
         });
         // No meta line under the title (user ruling
         // 2026-11-28, superseding the 2026-11-25 in-page
@@ -2411,7 +2407,6 @@ impl App {
     /// bottom bar's five views and were removed (user ruling
     /// 2026-11-30); view switches ride the bottom bar.
     pub(super) fn showroom_normal(&mut self, ui: &mut egui::Ui, st: &mut SrNormalState) {
-        let item = st.item.clone();
         if st.pages.is_empty() {
             ui.label(
                 egui::RichText::new("该稿件暂无可查看的页面").color(palette_color(TEXT_WEAK)),
@@ -2445,15 +2440,10 @@ impl App {
         // bottom bar's five views, this set was a duplicate
         // entry). No extra top space of this page's own: the
         // title sits at the shared body top margin like every
-        // other page (user ruling 2026-11-30).
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(s(&item, "title"))
-                    .strong()
-                    .size(18.0)
-                    .color(palette_color(TEXT_MAIN)),
-            );
-        });
+        // other page (user ruling 2026-11-30). The row is the
+        // std_title (cards.rs, user ruling 2026-12-01); this
+        // page has no right-side element of its own.
+        self.std_title(ui, &mut st.item, |_app, _ui| {});
         // B segment (title row -> body row) = 20, composed
         // the #211 way (user ruling 2026-11-30): item_spacing
         // 5 + this add_space(15), trailing item_spacing zeroed.

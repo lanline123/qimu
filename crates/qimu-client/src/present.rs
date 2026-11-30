@@ -2003,18 +2003,18 @@ impl App {
         // breadcrumb row above the title, no header buttons
         // (the bottom fixed bar carries them), no meta
         // small-print line under the title. The header is the
-        // deck name alone, at the #216 title caliber: 18.0
-        // strong straight onto the body frame's top padding,
-        // no self-added space above it. script_on keeps its
-        // open-time value (true) — the notes are the page.
-        ui.label(
-            egui::RichText::new(s(&item, "title"))
-                .strong()
-                .size(18.0)
-                .color(palette_color(TEXT_MAIN)),
-        );
+        // std_title (cards.rs, user ruling 2026-12-01): the
+        // deck name alone straight onto the body frame's top
+        // padding, no self-added space above it. script_on
+        // keeps its open-time value (true) — the notes are
+        // the page.
+        self.std_title(ui, &mut st.item, |_app, _ui| {});
         if st.pages.is_empty() {
-            ui.add_space(12.0);
+            // The empty state's gap takes the std_title B
+            // segment's add_space (15), not the old 12 — the
+            // title-to-content distance is the definition's
+            // 5 + 15 on this page too (normalized 2026-12-01).
+            ui.add_space(15.0);
             ui.label(
                 egui::RichText::new("该稿件暂无可查看的页面").color(palette_color(TEXT_WEAK)),
             );

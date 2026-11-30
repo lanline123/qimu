@@ -7375,6 +7375,24 @@ impl Store {
         Ok(())
     }
 
+    /// Rename a showroom row in place (the std_title's
+    /// double-click rename, POST /v1/showroom/{id}/rename):
+    /// the row's own title field is the deck's name — it does
+    /// NOT follow the source index here (that rule belongs to
+    /// re-submission, update_showroom_commit); a rename is the
+    /// owner's explicit retitle of the standing row. Mirrors
+    /// rename_index's shape.
+    pub fn rename_showroom(&self, id: &str, title: &str) -> SResult<()> {
+        let n = self
+            .conn
+            .execute("UPDATE showroom SET title=?2 WHERE id=?1", params![id, title])
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("演示条目不存在".into());
+        }
+        Ok(())
+    }
+
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {
         let mut stmt = self
             .conn
