@@ -1975,7 +1975,10 @@ impl App {
                             ui.allocate_ui(egui::vec2(note_w, img_h), |ui| {
                                 let frame = egui::Frame::NONE
                                     .fill(palette_color(HOVER_BG))
-                                    .corner_radius(egui::CornerRadius::same(12))
+                                    // Radius 6 (was 12 — pulled back
+                                    // into the site radius scale
+                                    // 0/2/4/6; user ruling 2026-11-30).
+                                    .corner_radius(egui::CornerRadius::same(6))
                                     .inner_margin(egui::Margin {
                                         left: 14,
                                         right: 14,

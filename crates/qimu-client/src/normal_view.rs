@@ -1001,7 +1001,9 @@ impl App {
                 }
                 // The notes box: the site-standard box (the
                 // #406 form, as converged on #216): HOVER_BG
-                // fill, radius 12, no title, weak display
+                // fill, radius 6 (pulled back from 12 into
+                // the site scale 0/2/4/6; user ruling
+                // 2026-11-30), no title, weak display
                 // text, whole-box double-click to edit. The
                 // commit is LOCAL (into the scripts array —
                 // the saves carry it), Esc cancels.
@@ -1015,7 +1017,7 @@ impl App {
                     |ui| {
                         let frame = egui::Frame::NONE
                             .fill(palette_color(HOVER_BG))
-                            .corner_radius(12)
+                            .corner_radius(6)
                             .inner_margin(egui::Margin {
                                 left: 14,
                                 right: 14,

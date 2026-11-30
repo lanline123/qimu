@@ -5403,10 +5403,13 @@ impl App {
                                 // the editor. None when org mode
                                 // is off (no toggle in the box).
                                 let mut toggle_rect: Option<egui::Rect> = None;
-                                // Prototype .note-box: --panel2 fill, 12px radius, 12/14 padding.
+                                // Prototype .note-box: --panel2 fill, 12/14 padding;
+                                // radius 6 here, not the prototype's 12px — pulled
+                                // back into the site radius scale 0/2/4/6 (user
+                                // ruling 2026-11-30).
                                 let note_frame = egui::Frame::NONE
                                     .fill(palette_color(HOVER_BG))
-                                    .corner_radius(12)
+                                    .corner_radius(6)
                                     .inner_margin(egui::Margin {
                                         left: 14,
                                         right: 14,

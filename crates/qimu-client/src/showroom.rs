@@ -2728,9 +2728,11 @@ impl App {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 }
                 // The notes box: the site-standard note box
-                // (the #406 form — HOVER_BG fill, radius 12,
-                // 14/12 margins, NO title; user ruling
-                // 2026-11-30 for this page): the note as weak
+                // (the #406 form — HOVER_BG fill, radius 6,
+                // 14/12 margins, NO title; radius pulled back
+                // from 12 into the site scale 0/2/4/6, user
+                // ruling 2026-11-30; form ruling same day for
+                // this page): the note as weak
                 // text, a double-click anywhere in the box
                 // opens the editor, focus loss commits in
                 // place through the full scripts array (never
@@ -2752,7 +2754,7 @@ impl App {
                         |ui| {
                             let frame = egui::Frame::NONE
                                 .fill(palette_color(HOVER_BG))
-                                .corner_radius(12)
+                                .corner_radius(6)
                                 .inner_margin(egui::Margin {
                                     left: 14,
                                     right: 14,
