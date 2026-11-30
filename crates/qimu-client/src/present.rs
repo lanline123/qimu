@@ -212,17 +212,43 @@ impl App {
     /// copies in the directory are swept (best effort — a copy still
     /// open in DeckCraft simply fails to delete on Windows).
     pub(super) fn export_for_present(&mut self, item_id: &str) -> Result<(std::path::PathBuf, i64), String> {
-        let v = self.call(
-            "POST",
-            &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "kind": "personal", "include_notes": true })),
-        )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or("导出响应缺少稿件数据")?;
-        let bytes = b64d(data)?;
-        let page_count = i(&v, "page_count");
+        // Local-first (the discipline export_showroom_pptx and the
+        // unit/index present paths already follow): a deck that
+        // lives in the local library is assembled in-process, with
+        // the notes carried the same way (assemble_showroom_deck's
+        // include_notes). This road was missing here, and the
+        // server-only export made 开始演示 / 演示者视图 dead on
+        // every local deck: with no server holding the deck the
+        // export failed, and present_via_deckcraft reads any
+        // export failure as a refusal (returns true), so no
+        // fallback ever ran. A local assembly failure falls back
+        // to the server export below, unchanged (T1 discipline).
+        let local_bytes = match &self.local {
+            Some(local) => match local.assemble_showroom_deck(item_id, true) {
+                Some(Ok(v)) => Some(v),
+                Some(Err(e)) => {
+                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                    None
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let (bytes, page_count) = match local_bytes {
+            Some(v) => v,
+            None => {
+                let v = self.call(
+                    "POST",
+                    &format!("/v1/showroom/{item_id}/export"),
+                    Some(json!({ "kind": "personal", "include_notes": true })),
+                )?;
+                let data = v
+                    .get("data_base64")
+                    .and_then(|x| x.as_str())
+                    .ok_or("导出响应缺少稿件数据")?;
+                (b64d(data)?, i(&v, "page_count"))
+            }
+        };
         let dir = qimu_home().join("present");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{item_id}-{}.pptx", dc_content_stamp(&bytes)));
