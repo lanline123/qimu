@@ -11,10 +11,11 @@ impl App {
         // Vertical inset (user ruling 2026-11-30: the buttons'
         // distances to the bar's top and to its bottom must be
         // equal). The bar is 36 high and its tallest resident
-        // control is the 28px page tab, so a symmetric 4px frame
+        // control is the 26px search box, so a symmetric 4px frame
         // inset pins the content band to the bar's exact middle:
-        // tabs land 4/4 and the 26px tool slots and search box
-        // 5/5 by construction, whatever the row layout's own
+        // the 24px page tabs and tool slots (fixed-bar size
+        // ruling 2026-11-30) land 6/6 and the search box 5/5
+        // by construction, whatever the row layout's own
         // centering makes of the full bar height. The separator
         // line at the end of this panel closes the content
         // band's bottom edge (r.max.y - 0.5, the pre-inset rule):

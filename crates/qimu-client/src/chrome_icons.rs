@@ -372,11 +372,18 @@ impl ChromeIcons {
         let style = bar_button_style(enabled, icon_tint);
         let label = tr(label);
         ui.add_enabled_ui(enabled, |ui| {
+            // Shared fixed-bar geometry (user ruling 2026-11-30:
+            // the bars' icons read as filling the whole row, so
+            // both bars step down together — box height 28 -> 24,
+            // glyph 16 -> 14; in the 36px bars that leaves 6px
+            // of air above and below, the same breathing room
+            // the menu row's language pills got. Widths stay:
+            // the complaint was vertical fullness only.)
             let width = if editor { 30.0 } else { 28.0 };
-            IconButton::new(label, egui::vec2(width, 28.0), &style)
+            IconButton::new(label, egui::vec2(width, 24.0), &style)
                 .selected(enabled && selected)
                 .show(ui, |ui, rect, tint| {
-                    self.paint(ui, icon, rect.center(), 16.0, tint)
+                    self.paint(ui, icon, rect.center(), 14.0, tint)
                 })
         })
         .inner

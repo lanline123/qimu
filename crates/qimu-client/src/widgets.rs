@@ -628,9 +628,13 @@ impl App {
         resp.on_hover_text(label).clicked()
     }
 
-    /// Toolbar slot: a 28×26 craft-ui IconButton carrying an
-    /// IconPark glyph at 15px — the prototype's .tool geometry
-    /// (28×26, 6px radius). Its colours are the fixed bars'
+    /// Toolbar slot: a 28×24 craft-ui IconButton carrying an
+    /// IconPark glyph at 14px — stepped down from the
+    /// prototype's .tool geometry (28×26, 15px glyph, 6px
+    /// radius) by the fixed-bar size ruling (user 2026-11-30:
+    /// the bars' icons read as filling the whole row), so the
+    /// tool slots share the bar buttons' 24px box / 14px glyph
+    /// (`ChromeIcons::tool`). Its colours are the fixed bars'
     /// shared three-state set (`bar_button_style`, ruling
     /// 2026-11-30): grey when it cannot be clicked, an accent
     /// outline at rest, accent-filled with a white glyph while
@@ -644,7 +648,7 @@ impl App {
         label: &str,
         icon: ChromeIcon,
     ) -> bool {
-        self.tool_slot_sized(ui, enabled, active, label, icon, 26.0)
+        self.tool_slot_sized(ui, enabled, active, label, icon, 24.0)
             .clicked()
     }
 
@@ -663,7 +667,7 @@ impl App {
                 craft_ui::buttons::IconButton::new(label, egui::vec2(28.0, height), &style)
                     .selected(enabled && active)
                     .show(ui, |ui, rect, icon_tint| {
-                        ChromeIcons.paint(ui, icon, rect.center(), 15.0, icon_tint);
+                        ChromeIcons.paint(ui, icon, rect.center(), 14.0, icon_tint);
                     })
             })
             .inner;
@@ -675,14 +679,14 @@ impl App {
     /// (muted glyph at half strength, no fill, no click) with a
     /// hover tooltip that says so — the toolbar counterpart of
     /// shell.rs's deckbar_placeholder, at tool-slot geometry
-    /// (28x26, 15px glyph). Painted by hand rather than through
+    /// (28x24, 14px glyph). Painted by hand rather than through
     /// a disabled scope because a disabled scope swallows
     /// hover and the tooltip must still work.
     pub(super) fn tool_slot_placeholder(&mut self, ui: &mut egui::Ui, label: &str, icon: ChromeIcon) {
         let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::hover());
+            ui.allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::hover());
         let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
-        ChromeIcons.paint(ui, icon, rect.center(), 15.0, glyph);
+        ChromeIcons.paint(ui, icon, rect.center(), 14.0, glyph);
         resp.on_hover_text(label);
     }
 

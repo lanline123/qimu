@@ -1586,9 +1586,9 @@ impl App {
     /// (deckbar_publish_block). The helper stays for any
     /// future slot.
     fn deckbar_placeholder(&mut self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 24.0), egui::Sense::hover());
         let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
-        ChromeIcons.paint(ui, icon, rect.center(), 16.0, glyph);
+        ChromeIcons.paint(ui, icon, rect.center(), 14.0, glyph);
         resp.on_hover_text(tr(label));
     }
 
@@ -3049,8 +3049,13 @@ impl App {
     }
 
     pub(super) fn page_footer(&mut self, ui: &mut egui::Ui) {
+        // Bar height = the tool row's 36 (user ruling
+        // 2026-11-30: the two fixed bars read uneven while the
+        // deck bar stood taller). The separator below is drawn
+        // at this bar's own top edge (r.min.y + 0.5), so it
+        // follows the bar to its new height unchanged.
         egui::Panel::bottom("deck_bar")
-            .exact_size(46.0)
+            .exact_size(36.0)
             .frame(egui::Frame::NONE.fill(palette_color(PANEL_BG)))
             .show_separator_line(false)
             .show(ui, |ui| {
