@@ -268,6 +268,51 @@ impl App {
         }
     }
 
+    /// Full-resolution stage image for the large
+    /// single-page surfaces (the showroom normal view's
+    /// stage, the single-page preview): the #406 rule — a
+    /// large view renders through stage_slide (bucketed to
+    /// [1280, 2560] px from the package), never the 0.75x
+    /// thumbnail cache thumb_ui serves (user report
+    /// 2026-11-30: the normal view's large image was the
+    /// thumbnail, upscaled). While the stage render is in
+    /// flight — or if it fails — the thumbnail stands in,
+    /// so the surface is never blank; the full render
+    /// replaces it the frame it lands. Allocates exactly
+    /// vec2(width, width * 9 / 16), the same rect thumb_ui
+    /// fills, so callers overlaying an interact on the
+    /// stage rect are unaffected.
+    pub(super) fn stage_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+    ) {
+        let h = width * 9.0 / 16.0;
+        let target_px = (width * ui.ctx().pixels_per_point()).round().max(1280.0) as u32;
+        match self.stage_slide(version_id, page, target_px) {
+            ThumbState::Ready(tex) => {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+                let ts = tex.size_vec2();
+                let draw_rect = if ts.x > 0.0 && ts.y > 0.0 {
+                    let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
+                    egui::Rect::from_center_size(rect.center(), ts * scale)
+                } else {
+                    rect
+                };
+                ui.painter().image(
+                    tex.id(),
+                    draw_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            _ => self.thumb_ui(ui, version_id, page, width),
+        }
+    }
+
     /// Thumbnail for one page of a staged submission fragment
     /// (F1 review preview): the same worker/channel machinery as
     /// `thumb`, keyed by fragment hash; the worker fetches the

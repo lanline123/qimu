@@ -453,7 +453,36 @@ impl App {
             None
         };
         let views_open = view_target.is_some();
-        let normal_open = self.embedded_normal.is_some();
+        // The view buttons' lit states are scoped to the
+        // page that actually shows the view (user report
+        // 2026-11-30: the 普通视图 button stayed lit on the
+        // index detail after an embedded normal view had
+        // been opened on a content block). The embedded
+        // editor session is global state, but it only reads
+        // as "the normal view is open" on the content page
+        // whose top unit frame hosts it — and clicking the
+        // button there is the only place it toggles that
+        // editor. The deck chain's view snapshot is scoped
+        // the same way: a Deck / Normal / Present frame left
+        // on the showroom stack is the current view only
+        // while the showroom page is the current page. The
+        // unit frame's native deck view needs no extra gate:
+        // top_unit_deck_view already reads Detail off the
+        // content page.
+        let normal_open = self.embedded_normal.as_ref().is_some_and(|state| {
+            self.page == Page::Content
+                && matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == state.unit_id)
+        });
+        let deck_view_current = self.page == Page::Showroom;
+        let unit_deck_view = self.top_unit_deck_view();
+        // The native unit deck views live in the #101
+        // detail body: their bar route applies only while
+        // that body is the current frame. A wall selection
+        // also resolves to a Unit view target, but it has no
+        // detail body to switch — it keeps the unified
+        // opener below.
+        let unit_frame_top = self.page == Page::Content
+            && matches!(self.content.stack.top(), ContentFrame::Unit(_));
         // A show actually in progress, for sdPresent's
         // selected (triggered) state: the hosted DeckCraft
         // show lives in self.hosted (while it runs it owns
@@ -971,12 +1000,20 @@ impl App {
                 ChromeIcon::Notes,
                 "备注视图",
                 views_open,
-                view == DeckView::Notes,
+                (deck_view_current && view == DeckView::Notes)
+                    || unit_deck_view == UnitDeckView::Notes,
                 true,
             )
             .clicked()
         {
-            if !self.deck_chain_switch(DeckView::Notes) {
+            if unit_frame_top {
+                // A content block's notes view is native to
+                // the #101 detail body (the hosted show
+                // refuses editor views and the embedded
+                // editor has no notes entry — see
+                // content_detail::open_unit_deck_view).
+                self.open_unit_deck_view(UnitDeckView::Notes);
+            } else if !self.deck_chain_switch(DeckView::Notes) {
                 if let Some(target) = &view_target {
                     self.open_bar_view(ui, target, DcMode::Notes);
                 }
@@ -995,12 +1032,18 @@ impl App {
                 ChromeIcon::Thumbs,
                 "缩略视图",
                 views_open,
-                deck_open && view == DeckView::Thumbnails,
+                (deck_open && deck_view_current && view == DeckView::Thumbnails)
+                    || unit_deck_view == UnitDeckView::Thumbnails,
                 true,
             )
             .clicked()
         {
-            if !self.deck_chain_switch(DeckView::Thumbnails) {
+            if unit_frame_top {
+                // A content block's thumbnails view is
+                // native to the #101 detail body (same
+                // disposition as the notes view above).
+                self.open_unit_deck_view(UnitDeckView::Thumbnails);
+            } else if !self.deck_chain_switch(DeckView::Thumbnails) {
                 if let Some(target) = &view_target {
                     self.open_bar_view(ui, target, DcMode::Thumbnails);
                 }
@@ -1012,7 +1055,7 @@ impl App {
                 ChromeIcon::Reading,
                 "普通视图",
                 views_open || normal_open,
-                normal_open || view == DeckView::Normal,
+                normal_open || (deck_view_current && view == DeckView::Normal),
                 true,
             )
             .clicked()
@@ -1038,6 +1081,11 @@ impl App {
                             *from,
                             *single_page,
                         );
+                        // Opening the normal view folds any
+                        // native deck view back to the detail
+                        // face first (the notes view commits
+                        // on the way out).
+                        self.close_top_unit_deck_view();
                         self.open_embedded_unit_normal(
                             &unit_id,
                             &title,
@@ -1959,6 +2007,13 @@ impl App {
                     // 关闭当前整页视图 — the close still lands
                     // back on the detail frame (T4).
                     "关闭当前整页视图"
+                } else if self.top_unit_deck_view() != UnitDeckView::Detail {
+                    // A native deck view (缩略 / 备注) is open
+                    // in the detail body: back folds it to the
+                    // detail face (deckbar_back's order, after
+                    // the light), worded like the embedded
+                    // normal view's return.
+                    "返回内容页"
                 } else if self.content.stack.depth() > 2 {
                     "返回上一层"
                 } else {
@@ -2075,6 +2130,14 @@ impl App {
                     .rposition(|o| matches!(o, Overlay::Light(_)))
                 {
                     self.overlays.remove(pos);
+                } else if self.close_top_unit_deck_view() {
+                    // A native deck view (缩略 / 备注) is open
+                    // in the detail body: back folds it to the
+                    // detail face, one level at a time — the
+                    // frame stays (the notes view commits on
+                    // the way out). Its place in this order is
+                    // the embedded normal view's, after the
+                    // light.
                 } else if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                     // Pop only — the breadcrumb return in
                     // unit_detail does the same. Mutations made

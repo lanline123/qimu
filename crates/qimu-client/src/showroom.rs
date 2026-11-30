@@ -2192,8 +2192,13 @@ impl App {
     /// reserve), one large page, and that page's script —
     /// read-only. The rail tiles are the wall's own tile
     /// renderer and the stage is the single-page preview's
-    /// composition (thumb_ui + script block), so the page
-    /// draws exactly like the rest of the deck chain. The
+    /// composition (stage render + script block), so the page
+    /// draws exactly like the rest of the deck chain — one
+    /// deliberate exception: the stage image is the
+    /// full-resolution stage render (stage_ui, the #406
+    /// rule), not the rail's thumbnail cache (user report
+    /// 2026-11-30: the large image was the thumbnail,
+    /// upscaled). The
     /// header repeats the deck page's title row with the
     /// view-page segctl, 普通视图 active: switching segments
     /// is changing pages （缩略图 closes back to #211, 讲稿
@@ -2305,7 +2310,10 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt("showroom-normal-stage")
                     .show(ui, |ui| {
-                        self.thumb_ui(ui, &page.version_id, page.slot, width);
+                        // The stage is a large view: the
+                        // full-resolution stage render
+                        // (stage_ui), not the thumbnail cache.
+                        self.stage_ui(ui, &page.version_id, page.slot, width);
                         ui.add_space(8.0);
                         ui.label(format!("第 {} / {} 页", sel + 1, st.pages.len()));
                         ui.add_space(8.0);
@@ -2420,13 +2428,17 @@ impl App {
                 // S4 (drill-align §5): double-clicking the stage
                 // presents from this page — the #406 rule. The
                 // click sense rides an interact over the exact
-                // rect thumb_ui is about to fill (thumb_ui hands
-                // back no response of its own).
+                // rect stage_ui is about to fill (stage_ui hands
+                // back no response of its own and allocates the
+                // same rect thumb_ui did). The stage image is
+                // the full-resolution stage render (user report
+                // 2026-11-30, same fix as the normal view's
+                // stage): this preview is a large view too.
                 let stage_rect = egui::Rect::from_min_size(
                     ui.cursor().min,
                     egui::vec2(width, width * 9.0 / 16.0),
                 );
-                self.thumb_ui(ui, &page.version_id, page.slot, width);
+                self.stage_ui(ui, &page.version_id, page.slot, width);
                 let stage_resp = ui.interact(
                     stage_rect,
                     egui::Id::new("showroom-preview-stage"),

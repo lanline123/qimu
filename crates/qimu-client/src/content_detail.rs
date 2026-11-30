@@ -458,6 +458,107 @@ fn page_note(version: &Value, slot: usize) -> String {
         .to_string()
 }
 
+/// Seed the notes view's buffers from the bar version's
+/// full scripts array (page_note per slot). Buffers already
+/// seeded for this version at this page count are kept: a
+/// failed commit leaves them in place, and re-entering the
+/// view must show the unsaved text, not the stale array.
+fn seed_unit_notes(st: &mut UnitState) {
+    let Some((uv, _)) = resolve_unit_bar_version(st) else {
+        return;
+    };
+    let vid = s(&uv.version, "id");
+    let page_count = i(&uv.version, "page_count").max(0) as usize;
+    if st.scripts_for.as_deref() == Some(vid.as_str()) && st.scripts_edit.len() == page_count {
+        return;
+    }
+    st.scripts_edit = (0..page_count)
+        .map(|slot| page_note(&uv.version, slot))
+        .collect();
+    st.scripts_for = Some(vid);
+}
+
+/// The notes view's commit payload: the version's FULL
+/// scripts array with the edited slots folded in (the
+/// standing in-place save shape — a partial array would
+/// blank scripts this view never loaded). None when the
+/// buffers match the stored array (nothing to save) or the
+/// view is not seeded.
+fn unit_notes_payload(st: &UnitState) -> Option<(String, Vec<Value>)> {
+    let vid = st.scripts_for.clone()?;
+    let version = find_version(&st.detail, &vid)?;
+    let mut scripts: Vec<Value> = version
+        .get("scripts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let page_count = i(version, "page_count").max(0) as usize;
+    if scripts.len() < page_count {
+        scripts.resize(page_count, Value::String(String::new()));
+    }
+    let mut changed = false;
+    for (slot, text) in st.scripts_edit.iter().enumerate() {
+        if slot >= scripts.len() {
+            break;
+        }
+        if scripts[slot].as_str() != Some(text.as_str()) {
+            scripts[slot] = Value::String(text.clone());
+            changed = true;
+        }
+    }
+    changed.then_some((vid, scripts))
+}
+
+/// One version object inside a detail payload, wherever it
+/// rides: a rendition's numbered versions, its working
+/// draft, or its latest pointer (the same version can ride
+/// several of these at once).
+fn find_version<'a>(detail: &'a Value, vid: &str) -> Option<&'a Value> {
+    let rows = detail.get("renditions")?.as_array()?;
+    for row in rows {
+        if let Some(versions) = row.get("versions").and_then(Value::as_array) {
+            if let Some(v) = versions.iter().find(|v| s(v, "id") == vid) {
+                return Some(v);
+            }
+        }
+        for key in ["working", "latest"] {
+            if let Some(v) = row.get(key).filter(|w| w.is_object()) {
+                if s(v, "id") == vid {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Write a saved scripts array back into every occurrence
+/// of the version in the detail payload, so the detail the
+/// user returns to (and a later notes seeding) reads the
+/// saved text without a reload.
+fn set_version_scripts(detail: &mut Value, vid: &str, scripts: &[Value]) {
+    let Some(rows) = detail.get_mut("renditions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows.iter_mut() {
+        if let Some(versions) = row.get_mut("versions").and_then(Value::as_array_mut) {
+            for v in versions.iter_mut() {
+                if s(v, "id") == vid {
+                    v["scripts"] = Value::Array(scripts.to_vec());
+                }
+            }
+        }
+        for key in ["working", "latest"] {
+            let hit = row
+                .get(key)
+                .is_some_and(|v| v.is_object() && s(v, "id") == vid);
+            if hit {
+                row[key]["scripts"] = Value::Array(scripts.to_vec());
+            }
+        }
+    }
+}
+
 /// The client-settings key of one page's personal note
 /// (#406 dual-track, user ruling 2026-11-30): personal
 /// notes live ONLY in the local client-settings KV — never
@@ -752,6 +853,267 @@ impl App {
                 light.note_edit = None;
             }
             Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+        }
+    }
+
+    /// Open one of the detail's native deck views (缩略 /
+    /// 备注) for the bar version, from the bottom bar's view
+    /// buttons. Leaving the embedded normal view folds the
+    /// editor away first (it is rebuilt from the deck bytes
+    /// on reopen, so nothing is lost); leaving the notes
+    /// view folds its buffers back through the scripts PUT
+    /// before the switch, so a view switch never drops an
+    /// edit. The switch is view state only — the detail's
+    /// governance state is not touched.
+    pub(super) fn open_unit_deck_view(&mut self, view: UnitDeckView) {
+        self.commit_top_unit_notes();
+        if self.embedded_normal.is_some() {
+            self.discard_embedded_normal();
+        }
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            st.deck_view = view;
+            if view == UnitDeckView::Notes {
+                seed_unit_notes(st);
+            }
+        }
+    }
+
+    /// Fold the top unit frame's deck view back to the
+    /// detail face (bottom-bar back / Esc / opening the
+    /// embedded normal view). Returns true when a view was
+    /// open and is now closed; the notes view commits on
+    /// the way out.
+    pub(super) fn close_top_unit_deck_view(&mut self) -> bool {
+        if self.top_unit_deck_view() == UnitDeckView::Detail {
+            return false;
+        }
+        self.commit_top_unit_notes();
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            st.deck_view = UnitDeckView::Detail;
+        }
+        true
+    }
+
+    /// The top unit frame's deck view, for the badge and
+    /// the bar's selected states: Detail everywhere else
+    /// (other pages, the wall), so a view left open on a
+    /// block never leaks its number or its lit button onto
+    /// another page.
+    pub(super) fn top_unit_deck_view(&self) -> UnitDeckView {
+        if self.page != Page::Content {
+            return UnitDeckView::Detail;
+        }
+        match self.content.stack.top() {
+            ContentFrame::Unit(st) => st.deck_view,
+            _ => UnitDeckView::Detail,
+        }
+    }
+
+    /// Commit the in-stack notes view's buffers (the frame
+    /// is inside the content stack here, so the payload is
+    /// folded out under a short borrow, the PUT runs, and
+    /// the result lands back under a second short borrow).
+    /// On failure the buffers stay seeded, so re-entering
+    /// the notes view shows the unsaved text instead of
+    /// losing it.
+    pub(super) fn commit_top_unit_notes(&mut self) {
+        let pending = match self.content.stack.top_mut() {
+            ContentFrame::Unit(st) if st.deck_view == UnitDeckView::Notes => {
+                unit_notes_payload(st)
+            }
+            _ => None,
+        };
+        let Some((vid, scripts)) = pending else {
+            return;
+        };
+        match self.call_work(
+            "PUT",
+            &format!("/v1/versions/{vid}/scripts"),
+            Some(json!({ "scripts": scripts.clone() })),
+        ) {
+            Ok(_) => {
+                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                    set_version_scripts(&mut st.detail, &vid, &scripts);
+                    st.scripts_for = None;
+                    st.scripts_edit = Vec::new();
+                }
+            }
+            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+        }
+    }
+
+    /// Commit the notes view's buffers while the frame is
+    /// out of the stack (the detail body's render path):
+    /// the same fold + PUT as commit_top_unit_notes, with
+    /// the state in hand. A failed save keeps the buffers
+    /// (the next focus loss or view switch retries).
+    pub(super) fn commit_unit_notes(&mut self, st: &mut UnitState) {
+        let Some((vid, scripts)) = unit_notes_payload(st) else {
+            return;
+        };
+        match self.call_work(
+            "PUT",
+            &format!("/v1/versions/{vid}/scripts"),
+            Some(json!({ "scripts": scripts.clone() })),
+        ) {
+            Ok(_) => {
+                set_version_scripts(&mut st.detail, &vid, &scripts);
+                st.scripts_for = None;
+                st.scripts_edit = Vec::new();
+            }
+            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+        }
+    }
+
+    /// The detail body while a native deck view is open:
+    /// the view replaces the detail face inside the same
+    /// scroll area, under the unit header (the header, the
+    /// Esc/back order and the bottom bar are the detail's
+    /// own and stay).
+    pub(super) fn unit_deck_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+        match st.deck_view {
+            UnitDeckView::Thumbnails => self.unit_thumbs_view_body(ui, st),
+            UnitDeckView::Notes => self.unit_notes_view_body(ui, st),
+            UnitDeckView::Detail => {}
+        }
+    }
+
+    /// 缩略视图 (#211) of the bar version, natively in the
+    /// detail body: the version's pages as a 280-standard
+    /// tile wall — the same tile the detail's own wall
+    /// draws (frame, art, caption), minus the governance
+    /// strips (bind bar / drag), which belong to the
+    /// detail face. One page is a one-tile wall: the wall
+    /// never short-circuits on count (user report
+    /// 2026-11-30: a single-page drill must still switch).
+    /// Click selects the page (the bar's single-page rule
+    /// follows it), double-click opens #406 on it.
+    fn unit_thumbs_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+        let Some((uv, _)) = resolve_unit_bar_version(st) else {
+            ui.add_space(20.0);
+            ui.label(egui::RichText::new("暂无可查看的版本").color(palette_color(TEXT_WEAK)));
+            return;
+        };
+        let version = uv.version.clone();
+        let version_id = s(&version, "id");
+        let page_count = i(&version, "page_count").max(0) as usize;
+        ui.add_space(20.0);
+        if page_count == 0 {
+            ui.label(egui::RichText::new("该版本暂无页面").color(palette_color(TEXT_WEAK)));
+            return;
+        }
+        let (cols, cell_w) = showroom_columns(ui, 280.0);
+        let inner_w = (cell_w - 4.0).max(120.0);
+        let mut open_slot: Option<usize> = None;
+        for row_start in (0..page_count).step_by(cols) {
+            let row_end = (row_start + cols).min(page_count);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for slot in row_start..row_end {
+                    egui::Frame::NONE
+                        .fill(palette_color(PANEL_BG))
+                        .stroke(egui::Stroke::new(
+                            1.5,
+                            if st.selected_page == Some(slot) {
+                                ACCENT
+                            } else {
+                                palette_color(LINE_34)
+                            },
+                        ))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::same(0))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_w);
+                                let response = self.thumb_response_art(
+                                    ui,
+                                    &version_id,
+                                    slot,
+                                    inner_w,
+                                    false,
+                                    &format!("{} / {}", slot + 1, page_count),
+                                    &page_title(&version, slot),
+                                );
+                                if response.clicked() {
+                                    st.selected_page = Some(slot);
+                                }
+                                if response.double_clicked() {
+                                    open_slot = Some(slot);
+                                }
+                                ui.add_space(10.0);
+                            });
+                        });
+                }
+            });
+            ui.add_space(12.0);
+        }
+        if let Some(slot) = open_slot {
+            self.open_light(st, &version, slot);
+        }
+    }
+
+    /// 备注视图 (#212) of the bar version, natively in the
+    /// detail body: one row per page — the page's real
+    /// thumbnail, its title, and its script in a multiline
+    /// editor. The buffers are the UnitState scripts pair
+    /// the detail reserved for this (seeded from the
+    /// version's full scripts array); a focus loss folds
+    /// the buffers back through the same full-array PUT
+    /// #406 and #212 use (save_light_note /
+    /// save_present_script), so editing here is the
+    /// standing in-place save — never a version bump,
+    /// never a partial array.
+    fn unit_notes_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+        let Some((uv, _)) = resolve_unit_bar_version(st) else {
+            ui.add_space(20.0);
+            ui.label(egui::RichText::new("暂无可查看的版本").color(palette_color(TEXT_WEAK)));
+            return;
+        };
+        let version = uv.version.clone();
+        let version_id = s(&version, "id");
+        let page_count = i(&version, "page_count").max(0) as usize;
+        if st.scripts_for.as_deref() != Some(version_id.as_str())
+            || st.scripts_edit.len() != page_count
+        {
+            seed_unit_notes(st);
+        }
+        ui.add_space(20.0);
+        if page_count == 0 {
+            ui.label(egui::RichText::new("该版本暂无页面").color(palette_color(TEXT_WEAK)));
+            return;
+        }
+        let mut commit = false;
+        for slot in 0..page_count {
+            ui.horizontal_top(|ui| {
+                self.thumb_ui(ui, &version_id, slot, 320.0);
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    let title = page_title(&version, slot);
+                    ui.label(
+                        egui::RichText::new(if title.is_empty() {
+                            format!("第 {} 页", slot + 1)
+                        } else {
+                            format!("第 {} 页 · {}", slot + 1, title)
+                        })
+                        .strong(),
+                    );
+                    ui.add_space(6.0);
+                    if slot < st.scripts_edit.len() {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut st.scripts_edit[slot])
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4),
+                        );
+                        if resp.lost_focus() {
+                            commit = true;
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+        }
+        if commit {
+            self.commit_unit_notes(st);
         }
     }
 
@@ -5757,6 +6119,23 @@ mod tests {
 }
 
 
+/// The #101 detail body's active deck view (user ruling
+/// 2026-11-30: the views are pages — thumbnails #211, notes
+/// #212, normal #216 — and the page number follows the
+/// view). Detail is the block's own face (#101); Thumbnails
+/// / Notes render natively inside the detail body because
+/// the hosted show refuses editor views and the embedded
+/// editor's only embeddable entry is hardcoded to the
+/// Normal layout (see qimu-101views/DIAGNOSIS.md). Normal
+/// has no variant here: it is App::embedded_normal, an
+/// editor session layered over the Detail face.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnitDeckView {
+    Detail,
+    Thumbnails,
+    Notes,
+}
+
 pub(super) struct UnitState {
     pub(super) unit_id: String,
     pub(super) detail: Value,
@@ -5838,6 +6217,15 @@ pub(super) struct UnitState {
     /// Embedded child card height equalization per row.
     pub(super) kid_card_h: std::collections::HashMap<String, f32>,
     pub(super) kid_card_w: f32,
+    /// Which of the block's deck views the detail body
+    /// shows: the detail face itself, or the native 缩略
+    /// (#211) / 备注 (#212) view of the bar version. 普通视图
+    /// (#216) is NOT one of these — it is the embedded
+    /// editor (App::embedded_normal) rendered in this same
+    /// body slot. Switching views never touches the
+    /// detail's governance state (selection, drag, publish
+    /// form all keep their values underneath).
+    pub(super) deck_view: UnitDeckView,
     pub(super) scripts_for: Option<String>, // version id whose 讲稿 is being edited
     pub(super) scripts_edit: Vec<String>,
     pub(super) translate_to: String,
@@ -5880,6 +6268,7 @@ impl UnitState {
             thumb_cell_w: 0.0,
             kid_card_h: std::collections::HashMap::new(),
             kid_card_w: 0.0,
+            deck_view: UnitDeckView::Detail,
             scripts_for: None,
             scripts_edit: Vec::new(),
             translate_to: String::new(),

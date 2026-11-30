@@ -3104,6 +3104,17 @@ impl App {
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             if self.embedded_normal.is_some() {
                 self.close_embedded_normal();
+            } else if st.deck_view != UnitDeckView::Detail {
+                // Esc folds a native deck view (缩略 / 备注)
+                // back to the detail face, one level at a
+                // time — the embedded normal view's place in
+                // this order, right after it. The notes view
+                // commits on the way out. (This branch reads
+                // `st` directly: the frame is out of the
+                // stack while the body renders, so the
+                // stack-side close helper must not run here.)
+                self.commit_unit_notes(st);
+                st.deck_view = UnitDeckView::Detail;
             } else if st.bind_pick.is_some() {
                 st.bind_pick = None;
                 self.msg = "已取消页面挑选".into();
@@ -3213,7 +3224,19 @@ impl App {
                     ui.separator();
                     ui.add_space(6.0);
                 }
-                self.unit_101_body(ui, st);
+                if pick_vid.is_none() && st.deck_view != UnitDeckView::Detail {
+                    // A native deck view (缩略 #211 / 备注
+                    // #212) replaces the detail face inside
+                    // this same scroll area, under the unit
+                    // header — the header, the bottom bar and
+                    // the Esc/back order stay the detail's
+                    // own. Pick mode never carries a deck
+                    // view (it is entered from other pages),
+                    // so the pick face keeps the detail body.
+                    self.unit_deck_view_body(ui, st);
+                } else {
+                    self.unit_101_body(ui, st);
+                }
             });
         });
     }

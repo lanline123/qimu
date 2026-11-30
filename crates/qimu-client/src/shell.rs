@@ -358,7 +358,44 @@ impl App {
                     };
                     let mut path = vec!["页面".to_string()];
                     path.extend(units.iter().map(|st| self.unit_frame_name(st)));
-                    PageIdentity::new(Some(&self.unit_page_no(&top.unit_id)), name, path)
+                    let mut identity =
+                        PageIdentity::new(Some(&self.unit_page_no(&top.unit_id)), name, path);
+                    // The number belongs to the view (user
+                    // ruling 2026-11-30): while a deck view
+                    // is open on the block — the embedded
+                    // normal view (#216), or a native 缩略
+                    // (#211) / 备注 (#212) view in the detail
+                    // body — the badge takes the view's
+                    // number and name, and returning to the
+                    // detail face restores #101. The overlay
+                    // layer in page_identity resolves after
+                    // this and keeps its priority (a #406
+                    // light over a view still reads 406).
+                    let view_label = if self
+                        .embedded_normal
+                        .as_ref()
+                        .is_some_and(|state| state.unit_id == top.unit_id)
+                    {
+                        identity.no = Some("216".to_string());
+                        Some("普通视图")
+                    } else {
+                        match top.deck_view {
+                            UnitDeckView::Thumbnails => {
+                                identity.no = Some("211".to_string());
+                                Some("缩略视图")
+                            }
+                            UnitDeckView::Notes => {
+                                identity.no = Some("212".to_string());
+                                Some("备注视图")
+                            }
+                            UnitDeckView::Detail => None,
+                        }
+                    };
+                    if let Some(label) = view_label {
+                        identity.name = format!("内容块 · {top_name} · {label}");
+                        identity.path.push(label.to_string());
+                    }
+                    identity
                 } else if self.content.cache_open {
                     PageIdentity::new(
                         Some("6b"),

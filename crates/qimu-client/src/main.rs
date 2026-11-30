@@ -79,7 +79,7 @@ use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
 use content_detail::{
     binding_targets, BindPanelState, DetailAct, LightState, PageBindingPick,
-    PageBindingRequest,
+    PageBindingRequest, UnitDeckView,
     UnitState,
 };
 use deck_bar::*;
