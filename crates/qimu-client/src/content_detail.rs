@@ -2919,23 +2919,16 @@ impl App {
                     if show_langs && !hide_langs {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
                             for lang in &ctx.langs {
                                 let state = hist_lang_state(ctx, &st.detail, version, lang);
-                                let (fill, stroke, fg) = match state {
-                                    "synced" => (
-                                        ACCENT,
-                                        egui::Stroke::new(1.0, ACCENT),
-                                        egui::Color32::WHITE,
-                                    ),
+                                let (fill, fg) = match state {
+                                    "synced" => (ACCENT, egui::Color32::WHITE),
                                     "stale" => (
                                         egui::Color32::TRANSPARENT,
-                                        egui::Stroke::NONE,
                                         palette_color(CHIP_ORANGE_FG),
                                     ),
                                     _ => (
                                         palette_color(HOVER_BG),
-                                        egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
                                         palette_color(TEXT_FAINT),
                                     ),
                                 };
@@ -2953,17 +2946,52 @@ impl App {
                                         lang_display_name(lang)
                                     ),
                                 };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(lang.to_uppercase())
-                                        .size(10.0)
-                                        .strong()
-                                        .color(fg),
-                                )
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(6)
-                                .min_size(egui::vec2(32.0, 24.0));
-                                let resp = ui.add(btn).on_hover_text(tip);
+                                // A hand-painted chip in the head
+                                // tag family (user ruling
+                                // 2026-11-30), not an egui Button:
+                                // exactly VH_TAG_H tall like the
+                                // bigver chip and the badge, 12px
+                                // text, 8px side padding, ink-
+                                // centred paint. The Button form
+                                // (10px text, own padding/min-size
+                                // arithmetic) sat visibly taller
+                                // than the version chip and read
+                                // as a different family.
+                                let font =
+                                    egui::FontId::new(12.0, egui::FontFamily::Proportional);
+                                let galley = ui
+                                    .painter()
+                                    .layout_no_wrap(lang.to_uppercase(), font, fg);
+                                let chip_w = (galley.size().x + 16.0).max(32.0);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(chip_w, VH_TAG_H),
+                                    egui::Sense::click(),
+                                );
+                                match state {
+                                    "synced" => {
+                                        ui.painter().rect_filled(rect, 6.0, fill);
+                                    }
+                                    "stale" => {}
+                                    _ => {
+                                        let f = if resp.hovered() {
+                                            palette_color(PRESSED_BG)
+                                        } else {
+                                            fill
+                                        };
+                                        ui.painter().rect_filled(rect, 6.0, f);
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            6.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                palette_color(FIELD_BORDER),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                }
+                                paint_tag_text(ui.painter(), rect, galley, fg);
+                                let resp = resp.on_hover_text(tip);
                                 if state == "stale" {
                                     dashed_card_border(
                                         ui.painter(),
@@ -3149,6 +3177,11 @@ impl App {
 
     /// The .vh-bigver chip: --panel3 fill, radius 6, 12px
     /// medium; the in-use version's chip is accent-filled.
+    /// Its height (VH_TAG_H) is the card head's reference:
+    /// the status badge and the language chips match it
+    /// exactly (user ruling 2026-11-30), and the label is
+    /// ink-centred by paint_tag_text — box centring left the
+    /// digits visibly off-centre in the Monospace face.
     fn bigver_chip(&self, ui: &mut egui::Ui, text: &str, accent_fill: bool) {
         // The prototype's bigver uses a monospace numeric stack
         // with tabular figures （差 35): the client's closest
@@ -3161,7 +3194,7 @@ impl App {
         };
         let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
         let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(galley.size().x + 16.0, 24.0),
+            egui::vec2(galley.size().x + 16.0, VH_TAG_H),
             egui::Sense::hover(),
         );
         ui.painter().rect_filled(
@@ -3173,11 +3206,7 @@ impl App {
                 palette_color(PRESSED_BG)
             },
         );
-        ui.painter().galley(
-            egui::pos2(rect.min.x + 8.0, rect.center().y - galley.size().y / 2.0),
-            galley,
-            fg,
-        );
+        paint_tag_text(ui.painter(), rect, galley, fg);
     }
 
     /// A history card's thumbnail strip (.vh-thumbs): the
@@ -3499,27 +3528,61 @@ impl App {
     }
 }
 
+/// The #101 card head's tag height (user ruling 2026-11-30):
+/// the .vh-bigver chip's 24px is the reference — the status
+/// badge and the language chips are exactly this tall, so
+/// the head's three tags read as one family (same height,
+/// same radius 6, same 12px text, same 8px side padding,
+/// same ink-centred paint).
+const VH_TAG_H: f32 = 24.0;
+
+/// Paint a laid-out tag label centred in `rect` by its INK
+/// bounds (the galley's mesh bounds), not by the galley box.
+/// The box carries the font's full line height (ascent +
+/// descent + line gap), whose centre is not the ink's
+/// centre, so box centring left the version digits visibly
+/// off-centre — worst in the Monospace face (user report
+/// 2026-11-30). Ink centring is font-independent; a galley
+/// without mesh falls back to box centring.
+fn paint_tag_text(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    fg: egui::Color32,
+) {
+    let ink = galley.mesh_bounds;
+    let pos = if ink.is_positive() {
+        egui::pos2(
+            rect.center().x - ink.center().x,
+            rect.center().y - ink.center().y,
+        )
+    } else {
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        )
+    };
+    painter.galley(pos, galley, fg);
+}
+
 /// The history card head's badge form (H4, visual pass
 /// 2026-11-26): the prototype's `.vh-card-head .badge` over
-/// the final `.badge` cascade — 24px tall, 0/10 padding,
-/// radius 6, 12px text at the badge weight 700. The generic
-/// `chip` is the plain `.badge` form (20px, 11px) and stays
-/// untouched for its other surfaces; this head form is
-/// local to #101. The weight rides RichText::strong, the
-/// client's standing approximation for the >=600 tier (G1).
+/// the final `.badge` cascade — 24px tall, radius 6, 12px
+/// text. Side padding is 8px since the 2026-11-30 family
+/// unification (the prototype's 0/10 yields to the user's
+/// one-family ruling; the bigver chip's 0/8 is the shared
+/// value). The generic `chip` is the plain `.badge` form
+/// (20px, 11px) and stays untouched for its other surfaces;
+/// this head form is local to #101.
 fn vh_badge(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
     let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(galley.size().x + 20.0, 24.0),
+        egui::vec2(galley.size().x + 16.0, VH_TAG_H),
         egui::Sense::hover(),
     );
     ui.painter().rect_filled(rect, 6.0, palette_color(bg));
-    ui.painter().galley(
-        egui::pos2(rect.min.x + 10.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        fg,
-    );
+    paint_tag_text(ui.painter(), rect, galley, fg);
 }
 
 /// One history-card caption line at the card's 11.5px faint
