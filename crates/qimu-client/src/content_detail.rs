@@ -88,6 +88,21 @@ pub(super) struct LightState {
     /// One-shot focus request for the note editor (the
     /// renum_focus / idx_edit_focus pattern).
     pub note_edit_focus: bool,
+    /// #406 dual-track notes (org mode, user ruling
+    /// 2026-11-30): which track the note box shows — the
+    /// official script (read-only in org mode) or the
+    /// personal note. Meaningful only while an organization
+    /// session is attached; outside org mode the box is the
+    /// single official note, edited as before.
+    pub note_mine: bool,
+    /// The personal note loaded for (version, slot); None =
+    /// none stored on this machine. While none exists, the
+    /// mine track displays the official text as its base.
+    pub my_note: Option<String>,
+    /// The (version id, slot) `my_note` was loaded for; a
+    /// mismatch reloads it (page and version switches reuse
+    /// this same LightState).
+    pub my_note_key: Option<(String, usize)>,
 }
 
 /// One rendition of the detail payload, governance fields
@@ -434,6 +449,38 @@ fn page_note(version: &Value, slot: usize) -> String {
         .to_string()
 }
 
+/// The client-settings key of one page's personal note
+/// (#406 dual-track, user ruling 2026-11-30): personal
+/// notes live ONLY in the local client-settings KV — never
+/// on the server — keyed by (version, slot).
+fn my_note_key(version_id: &str, slot: usize) -> String {
+    format!("my_note:{version_id}:{slot}")
+}
+
+fn load_my_note(version_id: &str, slot: usize) -> Option<String> {
+    client_settings()
+        .get(&my_note_key(version_id, slot))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// Store a personal note; an empty text removes the key
+/// (the save_client_settings patch semantics: null deletes),
+/// which is the ruling's "saving empty deletes the note".
+fn store_my_note(version_id: &str, slot: usize, text: &str) {
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        my_note_key(version_id, slot),
+        if text.is_empty() {
+            Value::Null
+        } else {
+            Value::String(text.to_string())
+        },
+    );
+    save_client_settings(Value::Object(patch));
+}
+
 /// One page's bind state for one target language, read off the
 /// frame's binding rows (prototype bindsOf[pi][lang]): a real
 /// page binding, a missing-translation mark (kind = "missing",
@@ -649,6 +696,9 @@ impl App {
             target_index: 0,
             note_edit: None,
             note_edit_focus: false,
+            note_mine: false,
+            my_note: None,
+            my_note_key: None,
         }));
     }
 
@@ -692,6 +742,27 @@ impl App {
             }
             Err(e) => self.msg = format!("讲稿保存失败：{e}"),
         }
+    }
+
+    /// Commit the #406 personal-note editor (org dual-track,
+    /// user ruling 2026-11-30): the buffer goes to the local
+    /// client-settings KV only — the version's official
+    /// scripts are never touched, so an official update can
+    /// never overwrite a personal note (it only re-seeds the
+    /// base shown while no personal note exists). An empty
+    /// buffer deletes the personal note.
+    fn save_my_note(&mut self, light: &mut LightState) {
+        let Some(new_text) = light.note_edit.clone() else {
+            return;
+        };
+        let vid = s(&light.version, "id");
+        store_my_note(&vid, light.slot, &new_text);
+        light.my_note = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text)
+        };
+        light.note_edit = None;
     }
 
     pub(crate) fn run_detail_act(&mut self, unit_id: &str, bindings: &[Value], act: DetailAct) {
@@ -4339,6 +4410,59 @@ impl App {
                                     launch_present = true;
                                 }
                                 ui.add_space(10.0);
+                                // #406 dual-track notes (org mode,
+                                // user ruling 2026-11-30): with an
+                                // organization session attached, a
+                                // slim toggle row rides above the
+                                // note box — official (the version's
+                                // script, read-only) vs mine (a
+                                // personal note stored only on this
+                                // machine). The personal note reloads
+                                // whenever the light's version or
+                                // page changes, and an existing one
+                                // makes its track the default.
+                                let org_on = self.org_attached();
+                                let note_vid = s(&light.version, "id");
+                                if light.my_note_key.as_ref()
+                                    != Some(&(note_vid.clone(), light.slot))
+                                {
+                                    light.my_note = load_my_note(&note_vid, light.slot);
+                                    light.note_mine = light.my_note.is_some();
+                                    light.my_note_key = Some((note_vid, light.slot));
+                                }
+                                if org_on {
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_enabled_ui(
+                                                    light.note_edit.is_none(),
+                                                    |ui| {
+                                                        if ui
+                                                            .selectable_label(
+                                                                light.note_mine,
+                                                                tr("我的备注"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            light.note_mine = true;
+                                                        }
+                                                        if ui
+                                                            .selectable_label(
+                                                                !light.note_mine,
+                                                                tr("官方备注"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            light.note_mine = false;
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                }
                                 let mut commit_note = false;
                                 // Prototype .note-box: --panel2 fill, 12px radius, 12/14 padding.
                                 egui::Frame::NONE
@@ -4377,6 +4501,32 @@ impl App {
                                                 .version
                                                 .get("scripts")
                                                 .is_some_and(Value::is_array);
+                                            // Dual-track derivation (org
+                                            // mode): the official track
+                                            // is read-only; the mine
+                                            // track shows the personal
+                                            // note — or the official
+                                            // text as its not-yet-saved
+                                            // base — and is always
+                                            // editable (it writes only
+                                            // the local KV, never the
+                                            // version's scripts, so the
+                                            // full-array guard does not
+                                            // apply to it). Outside org
+                                            // mode the box is the one
+                                            // official note, editable
+                                            // exactly as before.
+                                            let mine_track = org_on && light.note_mine;
+                                            let shown: String = if mine_track {
+                                                light
+                                                    .my_note
+                                                    .clone()
+                                                    .unwrap_or_else(|| note.clone())
+                                            } else {
+                                                note.clone()
+                                            };
+                                            let editable =
+                                                if org_on { mine_track } else { has_scripts };
                                             if light.note_edit.is_some() {
                                                 let resp = ui.add(
                                                     egui::TextEdit::multiline(
@@ -4397,13 +4547,13 @@ impl App {
                                                 if resp.lost_focus() {
                                                     commit_note = true;
                                                 }
-                                            } else if has_scripts {
+                                            } else if editable {
                                                 let resp = ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(if note.is_empty() {
+                                                        egui::RichText::new(if shown.is_empty() {
                                                             "这一页暂无备注。"
                                                         } else {
-                                                            &note
+                                                            &shown
                                                         })
                                                         .size(13.5)
                                                         .color(palette_color(TEXT_WEAK)),
@@ -4412,7 +4562,7 @@ impl App {
                                                     .wrap(),
                                                 );
                                                 if resp.clicked() {
-                                                    light.note_edit = Some(note.clone());
+                                                    light.note_edit = Some(shown.clone());
                                                     light.note_edit_focus = true;
                                                 }
                                                 let _ = resp.on_hover_cursor(
@@ -4421,10 +4571,10 @@ impl App {
                                             } else {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(if note.is_empty() {
+                                                        egui::RichText::new(if shown.is_empty() {
                                                             "这一页暂无备注。"
                                                         } else {
-                                                            &note
+                                                            &shown
                                                         })
                                                         .size(13.5)
                                                         .color(palette_color(TEXT_WEAK)),
@@ -4432,10 +4582,24 @@ impl App {
                                                     .wrap(),
                                                 );
                                             }
+                                            if mine_track && light.my_note.is_none() {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "尚无我的备注：当前显示官方备注，点击正文即可在此基础上新建（只存本机）。",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(palette_color(TEXT_FAINT)),
+                                                );
+                                            }
                                         });
                                     });
                                 if commit_note {
-                                    self.save_light_note(&mut light);
+                                    if org_on && light.note_mine {
+                                        self.save_my_note(&mut light);
+                                    } else {
+                                        self.save_light_note(&mut light);
+                                    }
                                 }
                                 if let Some((zt, zd, zn, zver)) = &zh_orig {
                                     ui.add_space(10.0);

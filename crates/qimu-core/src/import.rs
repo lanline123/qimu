@@ -50,6 +50,16 @@ pub struct ImportOutcome {
     pub slide_count: usize,
     pub fingerprints_match: bool,
     pub units: Vec<ImportedUnit>,
+    /// The index this import built for its deck (fingerprint
+    /// dedup phase 1, design §3.2); None when the import
+    /// produced no blocks.
+    pub index_id: Option<String>,
+    /// The pre-existing index whose resolved page sequence
+    /// is identical to this deck's, found at open (design
+    /// §4). Informational on the staged path — the import
+    /// proceeds regardless; the interactive gate lives on
+    /// the lazy path.
+    pub duplicate_of: Option<crate::store::IndexSeqMatch>,
 }
 
 /// One page of an opened deck (staged import, stage 1): the page
@@ -89,6 +99,11 @@ pub struct ImportOpened {
     pub stem: String,
     pub sections: Option<Vec<pptx::SectionSpan>>,
     pub pages: Vec<OpenedPage>,
+    /// Whole-deck duplicate found at open (fingerprint dedup
+    /// phase 1): the first existing index whose resolved
+    /// page sequence equals this deck's, if any.
+    #[serde(default)]
+    pub duplicate: Option<crate::store::IndexSeqMatch>,
 }
 
 /// One page of a lazily opened deck (lazy import, user ruling
@@ -128,6 +143,12 @@ pub struct LazyOpened {
     pub stem: String,
     pub sections: Option<Vec<pptx::SectionSpan>>,
     pub pages: Vec<LazyPage>,
+    /// Whole-deck duplicate found at open (fingerprint dedup
+    /// phase 1): when set, the pending import is HELD in
+    /// state "dup_hold" — nothing splits or folds — until
+    /// `lazy_resolve_duplicate` records the user's decision.
+    #[serde(default)]
+    pub duplicate: Option<crate::store::IndexSeqMatch>,
 }
 
 /// One pending import's split state, as the split worker, the
@@ -142,6 +163,12 @@ pub struct LazyState {
     pub state: String,
     pub error: String,
     pub pages: Vec<LazyPage>,
+    /// For a deck held by the whole-deck duplicate gate
+    /// (state "dup_hold"), the match holding it — re-derived
+    /// from the row's page fingerprints on every read, so a
+    /// restarted client can present the decision again.
+    #[serde(default)]
+    pub duplicate: Option<crate::store::IndexSeqMatch>,
 }
 
 /// The outcome of one page's split step: the running progress,
@@ -185,6 +212,7 @@ fn lazy_state_of(rec: &PendingImportRec) -> LazyState {
         state: rec.state.clone(),
         error: rec.error.clone(),
         pages: rec.pages.iter().map(lazy_page_of).collect(),
+        duplicate: None,
     }
 }
 
@@ -408,6 +436,19 @@ impl Store {
             let id = crate::store::page_id_for_fp(&s.fingerprint);
             known.push(self.get_page(&id)?);
         }
+        // Whole-deck duplicate detection (fingerprint dedup
+        // phase 1, design §4): the slide listing already
+        // carries every page's fingerprint, so the deck's
+        // sequence fingerprint is known before any split.
+        // Informational on this staged path — the result
+        // reports the hit and the import proceeds regardless;
+        // the interactive gate lives on the lazy path.
+        let deck_fps: Vec<String> =
+            slide_refs.iter().map(|s| s.fingerprint.clone()).collect();
+        let duplicate = self
+            .find_indexes_by_seq_fp(&crate::store::seq_fp_of_fps(&deck_fps))
+            .ok()
+            .and_then(|mut m| if m.is_empty() { None } else { Some(m.remove(0)) });
         let all_known = !known.is_empty() && known.iter().all(|k| k.is_some());
         let mut from_entities = false;
         let mut singles: Vec<Package> = if all_known {
@@ -576,7 +617,78 @@ impl Store {
             stem,
             sections,
             pages,
+            duplicate,
         })
+    }
+
+    /// Build (or adopt) the index a finished import leaves
+    /// for its deck (fingerprint dedup phase 1, design §3.2):
+    /// one entry per final block, in block order, all
+    /// FollowLatest; named after the file stem; landing in
+    /// the index tree's 未分类 (no folder — the import's
+    /// content folder does not map onto the index tree).
+    /// A name held by a DIFFERENT index defers to
+    /// 「（2）」「（3）」…; a same-named index whose main head
+    /// already carries exactly these entries is adopted —
+    /// the staged grouping is idempotent by design and a
+    /// resumed import re-derives the same blocks, so neither
+    /// may mint a twin. Zero blocks build nothing.
+    fn create_import_index(
+        &self,
+        stem: &str,
+        filename: &str,
+        group_id: &str,
+        author: &str,
+        units: &[ImportedUnit],
+    ) -> Result<Option<String>, String> {
+        if units.is_empty() {
+            return Ok(None);
+        }
+        let entries: Vec<IndexEntry> = units
+            .iter()
+            .map(|u| IndexEntry {
+                unit_id: Id(u.unit_id.clone()),
+                rendition_id: Id(u.rendition_id.clone()),
+                policy: EntryPolicy::FollowLatest,
+                locked_semver: None,
+                excerpt_slots: None,
+            })
+            .collect();
+        let existing = self.list_indexes(None)?;
+        let mut n = 1usize;
+        loop {
+            let name = if n == 1 {
+                stem.to_string()
+            } else {
+                format!("{stem}（{n}）")
+            };
+            match existing.iter().find(|i| i.name == name) {
+                Some(idx) => {
+                    let head_entries = self
+                        .branch_head(&idx.id, "main")?
+                        .map(|h| self.get_commit(&h))
+                        .transpose()?
+                        .map(|c| c.entries)
+                        .unwrap_or_default();
+                    if head_entries == entries {
+                        return Ok(Some(idx.id.clone()));
+                    }
+                }
+                None => {
+                    let idx = self.create_index_with_message(
+                        &name,
+                        None,
+                        group_id,
+                        author,
+                        "company",
+                        &format!("导入自 {filename}"),
+                        entries,
+                    )?;
+                    return Ok(Some(idx.id));
+                }
+            }
+            n += 1;
+        }
     }
 
     /// Import stage 2 — grouping (staged import, user ruling
@@ -625,20 +737,39 @@ impl Store {
                     })
                     .collect(),
                 None => {
+                    let units: Vec<ImportedUnit> = opened
+                        .pages
+                        .iter()
+                        .map(|p| ImportedUnit {
+                            unit_id: p.unit_id.clone(),
+                            rendition_id: p.rendition_id.clone(),
+                            version_id: p.version_id.clone(),
+                            semver: p.semver.clone(),
+                            pages: 1,
+                        })
+                        .collect();
+                    // Grouping-completion transition
+                    // (fingerprint dedup phase 1): the
+                    // sectionless grouping is a no-op, but it
+                    // is still this deck's completion — build
+                    // its index. Best-effort like the lazy
+                    // path: the import itself has landed.
+                    let index_id = self
+                        .create_import_index(
+                            &opened.stem,
+                            &opened.stem,
+                            group_id,
+                            author,
+                            &units,
+                        )
+                        .ok()
+                        .flatten();
                     return Ok(ImportOutcome {
                         slide_count: opened.slide_count,
                         fingerprints_match: opened.fingerprints_match,
-                        units: opened
-                            .pages
-                            .iter()
-                            .map(|p| ImportedUnit {
-                                unit_id: p.unit_id.clone(),
-                                rendition_id: p.rendition_id.clone(),
-                                version_id: p.version_id.clone(),
-                                semver: p.semver.clone(),
-                                pages: 1,
-                            })
-                            .collect(),
+                        units,
+                        index_id,
+                        duplicate_of: opened.duplicate.clone(),
                     });
                 }
             },
@@ -855,10 +986,22 @@ impl Store {
                 self.delete_unit_permanent(&p.unit_id)?;
             }
         }
+        // Grouping-completion transition (fingerprint dedup
+        // phase 1): build the deck's index from its final
+        // blocks. Best-effort — the grouping has landed, and
+        // failing the call now would misreport a finished
+        // import; create_import_index adopts on repeat calls,
+        // so a retry never mints a twin either.
+        let index_id = self
+            .create_import_index(&opened.stem, &opened.stem, group_id, author, &created)
+            .ok()
+            .flatten();
         Ok(ImportOutcome {
             slide_count: opened.slide_count,
             fingerprints_match: opened.fingerprints_match,
             units: created,
+            index_id,
+            duplicate_of: opened.duplicate.clone(),
         })
     }
 
@@ -1141,6 +1284,20 @@ impl Store {
             .trim_end_matches(".pptx")
             .trim_end_matches(".PPTX")
             .to_string();
+        // Whole-deck duplicate detection (fingerprint dedup
+        // phase 1, design §4): every page's fingerprint is
+        // already known from the slide listing, so the deck's
+        // sequence fingerprint can be checked against the
+        // library's indexes before anything splits or folds.
+        // A hit holds the import (state "dup_hold", below)
+        // for the client's three-way decision instead of
+        // completing — inline or via the worker — unasked.
+        let deck_fps: Vec<String> =
+            slide_refs.iter().map(|s| s.fingerprint.clone()).collect();
+        let duplicate = self
+            .find_indexes_by_seq_fp(&crate::store::seq_fp_of_fps(&deck_fps))
+            .ok()
+            .and_then(|mut m| if m.is_empty() { None } else { Some(m.remove(0)) });
         let deck_hash = self.file_put(bytes)?;
         // The sectionless naming rule (shared with import_open):
         // the slide's title text, or `第N页` when it carries none.
@@ -1324,9 +1481,14 @@ impl Store {
             blocks: blocks.map(|b| b.to_vec()),
             grouped: Vec::new(),
             verified: None,
-            state: "splitting".to_string(),
+            state: if duplicate.is_some() {
+                "dup_hold".to_string()
+            } else {
+                "splitting".to_string()
+            },
             error: String::new(),
             created_ms: now_ms(),
+            index_id: None,
         };
         let opened = LazyOpened {
             pending_id: pending_id.clone(),
@@ -1334,6 +1496,7 @@ impl Store {
             stem: stem.clone(),
             sections,
             pages: rec.pages.iter().map(lazy_page_of).collect(),
+            duplicate: duplicate.clone(),
         };
         if rec.pages.is_empty() {
             // Nothing to split: no durable state to track.
@@ -1344,7 +1507,7 @@ impl Store {
         // the worker — fold and verify inline so no pending row
         // survives (its LazyOpened above stays truthful: those
         // page units are the import result or were just folded).
-        if rec.pages.iter().all(|p| p.split) && !rec.pages.is_empty() {
+        if duplicate.is_none() && rec.pages.iter().all(|p| p.split) && !rec.pages.is_empty() {
             let mut rec = rec;
             let (_, done) = self.lazy_advance(&mut rec)?;
             if done {
@@ -1392,6 +1555,7 @@ impl Store {
             fingerprints_match: rec.verified.unwrap_or(false),
             stem: rec.stem.clone(),
             sections: rec.sections.clone(),
+            duplicate: None,
             pages: rec
                 .pages
                 .iter()
@@ -1501,7 +1665,96 @@ impl Store {
                 }
             }
         }
-        Ok((grouped_units, rec.state != "failed"))
+        let done = rec.state != "failed";
+        if done && rec.index_id.is_none() {
+            // Grouping-completion transition (fingerprint
+            // dedup phase 1, design §3.2): build the deck's
+            // index exactly once, from its final blocks. The
+            // id is written back to the durable row the moment
+            // the index exists — before the caller deletes the
+            // row on completion — so a crash in between cannot
+            // build a second one on resume. Failures are
+            // absorbed: the import itself has landed, and
+            // wedging the split pipeline over its index would
+            // strand the whole deck.
+            if let Ok(units) = self.lazy_final_units(rec) {
+                if let Ok(Some(index_id)) = self.create_import_index(
+                    &rec.stem,
+                    &rec.filename,
+                    &rec.group_id,
+                    &rec.author,
+                    &units,
+                ) {
+                    rec.index_id = Some(index_id.clone());
+                    let _ = self.set_pending_import_index_id(&rec.id, &index_id);
+                }
+            }
+        }
+        Ok((grouped_units, done))
+    }
+
+    /// The final block list of a completed pending import,
+    /// in deck order (fingerprint dedup phase 1): the blocks
+    /// its grouping produced, for the auto-built index's
+    /// entries. Folded specs resolve through fold_block's own
+    /// adoption (idempotent — a folded block is found, never
+    /// rebuilt); a spec left unfolded by a vanished page
+    /// contributes its surviving pages' wrappers; a
+    /// sectionless deck's wrappers ARE its blocks.
+    fn lazy_final_units(&self, rec: &PendingImportRec) -> Result<Vec<ImportedUnit>, String> {
+        let mut units = Vec::new();
+        match Self::lazy_specs(rec) {
+            None => {
+                for p in &rec.pages {
+                    if p.gone {
+                        continue;
+                    }
+                    if self.get_unit(&p.unit_id).is_ok() {
+                        units.push(ImportedUnit {
+                            unit_id: p.unit_id.clone(),
+                            rendition_id: p.rendition_id.clone(),
+                            version_id: p.version_id.clone(),
+                            semver: p.semver.clone(),
+                            pages: 1,
+                        });
+                    }
+                }
+            }
+            Some(specs) => {
+                let opened = Self::lazy_opened_view(rec);
+                for (pos, spec) in specs.iter().enumerate() {
+                    if spec.pages.is_empty() {
+                        continue;
+                    }
+                    if rec.grouped.contains(&pos) {
+                        if let Ok(Some(unit)) = self.fold_block(
+                            &opened,
+                            spec,
+                            rec.folder_id.as_deref(),
+                            &rec.group_id,
+                            &rec.author,
+                        ) {
+                            units.push(unit);
+                        }
+                    } else {
+                        for i in &spec.pages {
+                            if let Some(p) = rec.pages.get(*i) {
+                                if p.split && !p.gone && self.get_unit(&p.unit_id).is_ok() {
+                                    units.push(ImportedUnit {
+                                        unit_id: p.unit_id.clone(),
+                                        rendition_id: p.rendition_id.clone(),
+                                        version_id: p.version_id.clone(),
+                                        semver: p.semver.clone(),
+                                        pages: 1,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(units)
     }
 
     /// Split ONE page of a pending import (the background
@@ -1538,6 +1791,22 @@ impl Store {
                 done: false,
                 failed: true,
                 error: rec.error.clone(),
+            });
+        }
+        if rec.state == "dup_hold" {
+            // Held by the whole-deck duplicate gate: no page
+            // advances until lazy_resolve_duplicate releases
+            // or discards the deck. Report the standing counts
+            // so a stray split call is a harmless no-op.
+            return Ok(LazySplitOutcome {
+                pending_id: rec.id.clone(),
+                index,
+                split_count: rec.pages.iter().filter(|p| p.split || p.gone).count(),
+                slide_count: rec.slide_count,
+                grouped_units: Vec::new(),
+                done: false,
+                failed: false,
+                error: String::new(),
             });
         }
         let resolved = rec
@@ -1628,14 +1897,64 @@ impl Store {
         Ok(lazy_state_of(&rec))
     }
 
+    /// The whole-deck duplicate decision (fingerprint dedup
+    /// phase 1): a deck lazy_open held in state "dup_hold"
+    /// because an existing index already carries its exact
+    /// page sequence. `proceed = true` releases the hold —
+    /// the row returns to "splitting" and the split worker
+    /// drives it to completion (folds and the auto-built
+    /// index included) through the ordinary split calls;
+    /// the decision itself does no folding, so it stays a
+    /// light state flip on whichever thread records it.
+    /// `proceed = false` discards the import at the record
+    /// level: the pending row is deleted, while the wrappers
+    /// this open landed stay on the wall as ordinary
+    /// one-page blocks — the same end state as dismissing a
+    /// failed import; pages already in the library are never
+    /// removed. Calling it on a row that is not held is a
+    /// no-op reporting the row's current state.
+    pub fn lazy_resolve_duplicate(
+        &self,
+        pending_id: &str,
+        proceed: bool,
+    ) -> Result<LazyState, String> {
+        let mut rec = self
+            .get_pending_import(pending_id)?
+            .ok_or_else(|| "待分割记录不存在".to_string())?;
+        if rec.state != "dup_hold" {
+            return Ok(lazy_state_of(&rec));
+        }
+        if !proceed {
+            self.delete_pending_import(&rec.id)?;
+            rec.state = "discarded".to_string();
+            return Ok(lazy_state_of(&rec));
+        }
+        rec.state = "splitting".to_string();
+        self.update_pending_import(&rec)?;
+        Ok(lazy_state_of(&rec))
+    }
+
     /// Every pending import's current split state (the worker's
     /// work list and the client's resume source at startup).
     pub fn lazy_states(&self) -> Result<Vec<LazyState>, String> {
-        Ok(self
-            .list_pending_imports()?
-            .iter()
-            .map(lazy_state_of)
-            .collect())
+        let recs = self.list_pending_imports()?;
+        let mut out = Vec::with_capacity(recs.len());
+        for rec in &recs {
+            let mut state = lazy_state_of(rec);
+            if rec.state == "dup_hold" {
+                // Re-derive the holding match from the row's
+                // own page fingerprints, so a client that
+                // restarted while the decision was outstanding
+                // can present it again.
+                let fps: Vec<String> = rec.pages.iter().map(|p| p.fp.clone()).collect();
+                state.duplicate = self
+                    .find_indexes_by_seq_fp(&crate::store::seq_fp_of_fps(&fps))
+                    .ok()
+                    .and_then(|mut m| if m.is_empty() { None } else { Some(m.remove(0)) });
+            }
+            out.push(state);
+        }
+        Ok(out)
     }
 
     /// Derive an English companion index: for every entry of the

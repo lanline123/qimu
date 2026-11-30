@@ -322,6 +322,11 @@ pub struct PendingImportRec {
     pub state: String,
     pub error: String,
     pub created_ms: i64,
+    /// The index the completed import built for its deck
+    /// (fingerprint dedup phase 1): written the moment the
+    /// index exists, so a repeated open / resumed split never
+    /// builds a second one.
+    pub index_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -644,6 +649,40 @@ pub struct IndexTagRec {
     pub branch: String,
     pub name: String,
     pub commit_id: String,
+}
+
+/// The sequence fingerprint of an ordered page-fingerprint
+/// list (fingerprint dedup phase 1, design §4.1): SHA-256 of
+/// the fingerprints joined by '\n'. Page count, order and
+/// every page's fingerprint all feed it, so any difference
+/// yields a different sequence fingerprint. The empty
+/// sequence has no fingerprint (empty string) and never
+/// matches anything.
+pub fn seq_fp_of_fps(fps: &[String]) -> String {
+    if fps.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    h.update(fps.join("\n").as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// One whole-deck duplicate hit (fingerprint dedup phase 1):
+/// an existing index whose branch head — or one of its
+/// published tags, when `tag_name` is set — resolves to
+/// exactly the page sequence an import is bringing in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexSeqMatch {
+    pub index_id: String,
+    pub index_name: String,
+    pub created_ms: i64,
+    pub page_count: i64,
+    /// The branch whose head matched, or the branch the
+    /// matching tag sits on.
+    pub branch: String,
+    /// Some(tag name) when a published tag matched instead of
+    /// the branch head (the head has since moved on).
+    pub tag_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1090,9 +1129,9 @@ CREATE TABLE IF NOT EXISTS version_renumbers(id TEXT PRIMARY KEY, version_id TEX
 CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
 CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
 CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, PRIMARY KEY(index_id, name));
+CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(index_id, name));
 CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL, seq_fp TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
@@ -1110,7 +1149,7 @@ CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT);
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
 ";
@@ -1211,6 +1250,10 @@ impl Store {
             ("versions", "pub_reason", "TEXT NOT NULL DEFAULT ''"),
             ("versions", "pub_by", "TEXT NOT NULL DEFAULT ''"),
             ("versions", "pub_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("index_branches", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
+            ("index_branches", "seq_page_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("index_tags", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
+            ("pending_imports", "index_id", "TEXT"),
         ] {
             let has: bool = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
@@ -1239,6 +1282,14 @@ impl Store {
         // versions keep reading through the fragment fallback.
         if let Err(e) = store.migrate_page_entities() {
             eprintln!("page entity migration skipped: {e}");
+        }
+        // Index sequence fingerprints (fingerprint dedup phase
+        // 1): the same best-effort posture — a library whose old
+        // indexes cannot be resolved yet must still open; an
+        // unresolvable head/tag keeps an empty seq_fp and
+        // simply never matches an import.
+        if let Err(e) = store.backfill_index_seq_fps() {
+            eprintln!("index seq_fp backfill skipped: {e}");
         }
         Ok(store)
     }
@@ -1544,15 +1595,16 @@ impl Store {
             state: r.get(13)?,
             error: r.get(14)?,
             created_ms: r.get(15)?,
+            index_id: r.get(16)?,
         })
     }
 
-    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms";
+    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id";
 
     pub fn insert_pending_import(&self, rec: &PendingImportRec) -> SResult<()> {
         self.conn
             .execute(
-                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 params![
                     rec.id,
                     rec.filename,
@@ -1573,6 +1625,7 @@ impl Store {
                     rec.state,
                     rec.error,
                     rec.created_ms,
+                    rec.index_id,
                 ],
             )
             .map_err(db_err)?;
@@ -1626,6 +1679,22 @@ impl Store {
                     rec.state,
                     rec.error,
                 ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Record the index a completed import built for its
+    /// deck (fingerprint dedup phase 1). Written the moment
+    /// the index exists — before the pending row's own
+    /// completion handling deletes or rewrites the row — so a
+    /// crash in between cannot build a second index on
+    /// resume: the surviving row already names the first.
+    pub fn set_pending_import_index_id(&self, id: &str, index_id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE pending_imports SET index_id=?2 WHERE id=?1",
+                params![id, index_id],
             )
             .map_err(db_err)?;
         Ok(())
@@ -5145,6 +5214,31 @@ impl Store {
         scope: &str,
         entries: Vec<IndexEntry>,
     ) -> SResult<IndexRec> {
+        self.create_index_with_message(
+            name,
+            folder_id,
+            group_id,
+            maintainer,
+            scope,
+            "创建索引",
+            entries,
+        )
+    }
+
+    /// create_index with a caller-chosen initial commit
+    /// message (the import flow labels the index it builds
+    /// for a deck 「导入自 {文件名}」; every other caller
+    /// keeps 「创建索引」 via create_index).
+    pub fn create_index_with_message(
+        &self,
+        name: &str,
+        folder_id: Option<&str>,
+        group_id: &str,
+        maintainer: &str,
+        scope: &str,
+        message: &str,
+        entries: Vec<IndexEntry>,
+    ) -> SResult<IndexRec> {
         self.check_home_folder(folder_id, "index", "索引")?;
         let id = new_id("idx");
         self.conn
@@ -5159,7 +5253,7 @@ impl Store {
                 params![id],
             )
             .map_err(db_err)?;
-        self.create_commit(&id, "main", maintainer, "创建索引", entries)?;
+        self.create_commit(&id, "main", maintainer, message, entries)?;
         self.get_index(&id)
     }
 
@@ -5255,8 +5349,8 @@ impl Store {
 
     pub fn create_branch(&self, index_id: &str, name: &str, from_branch: &str) -> SResult<()> {
         let inserted = self.conn.execute(
-            "INSERT INTO index_branches(index_id, name, head_commit, source_index_id, source_branch, fork_commit_id)
-             SELECT index_id, ?2, head_commit, index_id, name, head_commit
+            "INSERT INTO index_branches(index_id, name, head_commit, source_index_id, source_branch, fork_commit_id, seq_fp, seq_page_count)
+             SELECT index_id, ?2, head_commit, index_id, name, head_commit, seq_fp, seq_page_count
              FROM index_branches WHERE index_id=?1 AND name=?3",
             params![index_id, name, from_branch],
         ).map_err(db_err)?;
@@ -5468,6 +5562,13 @@ impl Store {
         } else {
             write(&self.conn)?;
         }
+        // Sequence fingerprint maintenance (fingerprint dedup
+        // phase 1): the branch head just moved, so its stored
+        // seq_fp follows. Pure bookkeeping — refresh absorbs
+        // its own failures (an unresolvable sequence stores
+        // empty and never matches), so this cannot fail the
+        // commit.
+        let _ = self.refresh_branch_seq(index_id, branch);
         Ok(rec)
     }
 
@@ -5638,6 +5739,10 @@ impl Store {
                 params![id, index_id, branch, name, head],
             )
             .map_err(db_err)?;
+        // Sequence fingerprint maintenance (fingerprint dedup
+        // phase 1): the tag pins this head, so it carries the
+        // head's sequence fingerprint from birth.
+        let _ = self.refresh_tag_seq(&id);
         Ok(IndexTagRec {
             id,
             index_id: index_id.into(),
@@ -5666,6 +5771,215 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
         Ok(rows)
+    }
+
+    /// The resolved page-fingerprint sequence of one commit
+    /// (fingerprint dedup phase 1, design §4.1): entries in
+    /// order, each resolved through the same path the export
+    /// funnel uses (`resolve_entry_version` +
+    /// `excerpt_positions`), page fingerprints in resolved
+    /// order. An entry that resolves to no version fails the
+    /// whole computation — callers treat that as "no
+    /// sequence": the stored seq_fp stays empty and the index
+    /// never matches an import (missed reports over false
+    /// alarms).
+    pub fn commit_page_fps(&self, commit_id: &str) -> SResult<Vec<String>> {
+        let commit = self.get_commit(commit_id)?;
+        let mut fps = Vec::new();
+        for e in &commit.entries {
+            let version = self
+                .resolve_entry_version(e)?
+                .ok_or_else(|| "条目无法解析到版本".to_string())?;
+            match &e.excerpt_slots {
+                Some(slots) => {
+                    for pos in excerpt_positions(&version, slots) {
+                        if let Some(p) = version.pages.get(pos) {
+                            fps.push(p.fp.clone());
+                        }
+                    }
+                }
+                None => fps.extend(version.pages.iter().map(|p| p.fp.clone())),
+            }
+        }
+        Ok(fps)
+    }
+
+    /// Recompute and store one branch head's sequence
+    /// fingerprint. Any failure (no head yet, an unresolvable
+    /// entry) stores the empty fingerprint instead of
+    /// propagating: seq bookkeeping must never fail the write
+    /// that moved the head.
+    fn refresh_branch_seq(&self, index_id: &str, branch: &str) -> SResult<()> {
+        let (seq_fp, count) = match self.branch_head(index_id, branch)? {
+            Some(head) => match self.commit_page_fps(&head) {
+                Ok(fps) => (seq_fp_of_fps(&fps), fps.len() as i64),
+                Err(_) => (String::new(), 0),
+            },
+            None => (String::new(), 0),
+        };
+        self.conn
+            .execute(
+                "UPDATE index_branches SET seq_fp=?3, seq_page_count=?4 WHERE index_id=?1 AND name=?2",
+                params![index_id, branch, seq_fp, count],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// refresh_branch_seq for one tag row (tags store only
+    /// the fingerprint; a hit's page count is recomputed on
+    /// read).
+    fn refresh_tag_seq(&self, tag_id: &str) -> SResult<()> {
+        let commit_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT commit_id FROM index_tags WHERE id=?1",
+                params![tag_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let seq_fp = match commit_id {
+            Some(cid) => match self.commit_page_fps(&cid) {
+                Ok(fps) => seq_fp_of_fps(&fps),
+                Err(_) => String::new(),
+            },
+            None => String::new(),
+        };
+        self.conn
+            .execute(
+                "UPDATE index_tags SET seq_fp=?2 WHERE id=?1",
+                params![tag_id, seq_fp],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Store::open backfill: every branch head / tag whose
+    /// seq_fp is still empty gets one recomputation pass.
+    /// Per-row failures are absorbed by the refresh helpers
+    /// (they store empty), so one unresolvable old index can
+    /// block neither the rest nor the open itself.
+    fn backfill_index_seq_fps(&self) -> SResult<()> {
+        let branches: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT index_id, name FROM index_branches WHERE seq_fp='' AND head_commit IS NOT NULL")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        };
+        for (index_id, branch) in &branches {
+            let _ = self.refresh_branch_seq(index_id, branch);
+        }
+        let tag_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM index_tags WHERE seq_fp=''")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        };
+        for tag_id in &tag_ids {
+            let _ = self.refresh_tag_seq(tag_id);
+        }
+        Ok(())
+    }
+
+    /// Whole-deck duplicate lookup (fingerprint dedup phase
+    /// 1, design §4.2): active, non-trashed indexes whose
+    /// branch head or any published tag carries exactly this
+    /// page-sequence fingerprint. Heads are reported before
+    /// tags (the head is what a re-import collides with
+    /// today; a tag hit means the released version is the
+    /// same deck), each group oldest first — the caller
+    /// presents the first hit.
+    pub fn find_indexes_by_seq_fp(&self, seq_fp: &str) -> SResult<Vec<IndexSeqMatch>> {
+        if seq_fp.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trashed = self.trashed_ids("index")?;
+        let mut out = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT i.id, i.name, i.created_ms, b.name, b.seq_page_count FROM index_branches b JOIN indexes_tbl i ON i.id = b.index_id WHERE b.seq_fp=?1 AND i.lifecycle='active' ORDER BY i.created_ms, i.id")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![seq_fp], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            for (index_id, name, created_ms, branch, count) in rows {
+                if trashed.contains(&index_id) {
+                    continue;
+                }
+                out.push(IndexSeqMatch {
+                    index_id,
+                    index_name: name,
+                    created_ms,
+                    page_count: count,
+                    branch,
+                    tag_name: None,
+                });
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT i.id, i.name, i.created_ms, t.branch, t.name, t.commit_id FROM index_tags t JOIN indexes_tbl i ON i.id = t.index_id WHERE t.seq_fp=?1 AND i.lifecycle='active' ORDER BY i.created_ms, i.id")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![seq_fp], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            for (index_id, name, created_ms, branch, tag_name, commit_id) in rows {
+                if trashed.contains(&index_id) {
+                    continue;
+                }
+                let page_count = self
+                    .commit_page_fps(&commit_id)
+                    .map(|fps| fps.len() as i64)
+                    .unwrap_or(0);
+                out.push(IndexSeqMatch {
+                    index_id,
+                    index_name: name,
+                    created_ms,
+                    page_count,
+                    branch,
+                    tag_name: Some(tag_name),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Resolve an index entry to the version it currently points at.

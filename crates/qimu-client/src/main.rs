@@ -3886,6 +3886,15 @@ enum BarViewTarget {
         from: usize,
         single_page: bool,
     },
+    /// A temporary page sequence (multi-select play, user
+    /// ruling 2026-11-30): pages drawn from several versions,
+    /// played as one ad-hoc index. Nothing is registered or
+    /// persisted; the sequence is assembled on open, the way
+    /// the share dialog assembles its Pages subject.
+    Pages {
+        title: String,
+        pages: Vec<ShowroomPage>,
+    },
 }
 
 #[derive(Clone)]
@@ -4090,7 +4099,10 @@ enum ImportEvent {
     /// which account/mode switches do not invalidate (G4 N4:
     /// local-mode imports are account-independent and keep
     /// running across them).
-    LazyOpened(String),
+    /// Carries the whole-deck duplicate match when the open
+    /// hit one (fingerprint dedup phase 1) — the deck is held
+    /// in the store and the duplicate prompt decides its fate.
+    LazyOpened(String, Option<Value>),
     /// Lazy import: one page's split step landed (see
     /// LazyProgressInfo). Sent by the split worker after EVERY
     /// page, always paired with a repaint request on the wake
@@ -4123,6 +4135,48 @@ struct LazyPendingUi {
     split_count: usize,
     failed: bool,
     error: String,
+}
+
+/// The whole-deck duplicate prompt's payload (fingerprint
+/// dedup phase 1, design §4.4): a lazy import opened and its
+/// page sequence exactly matched an existing index; the deck
+/// sits held in the store (state "dup_hold") until the user
+/// picks one of the three ways out.
+#[derive(Clone)]
+struct ImportDupPrompt {
+    pending_id: String,
+    filename: String,
+    index_id: String,
+    index_name: String,
+    branch: String,
+    tag_name: Option<String>,
+    page_count: i64,
+    created_ms: i64,
+}
+
+impl ImportDupPrompt {
+    /// From a store match (the `duplicate` object of a
+    /// LazyOpened payload or of a held LazyState).
+    fn from_match(pending_id: &str, filename: &str, d: &Value) -> ImportDupPrompt {
+        let branch = s(d, "branch");
+        ImportDupPrompt {
+            pending_id: pending_id.to_string(),
+            filename: filename.to_string(),
+            index_id: s(d, "index_id"),
+            index_name: s(d, "index_name"),
+            branch: if branch.is_empty() {
+                "main".to_string()
+            } else {
+                branch
+            },
+            tag_name: d
+                .get("tag_name")
+                .and_then(|t| t.as_str())
+                .map(|t| t.to_string()),
+            page_count: i(d, "page_count"),
+            created_ms: i(d, "created_ms"),
+        }
+    }
 }
 
 /// Commands to the lazy split worker. Priority, highest first:
@@ -4307,6 +4361,10 @@ struct App {
     folder_edit: Option<FolderEdit>,
     folder_edit_focus: bool,
     folder_delete_confirm: Option<(String, String)>,
+    /// Whole-deck duplicate prompt (fingerprint dedup phase
+    /// 1): set when a lazy import is held because an existing
+    /// index already carries its exact page sequence.
+    import_dup_prompt: Option<ImportDupPrompt>,
     /// Folder delete in flight on its worker thread: (folder id,
     /// mode). The delete never runs on the UI thread (see
     /// folder_delete_window); this doubles as the single-flight
@@ -4437,12 +4495,14 @@ struct App {
         Option<std::sync::Arc<Vec<u8>>>,
         Result<PdfImg, String>,
     )>,
-    /// LAN update-mirror check (craft-update protocol layer, prompt only):
-    /// the note shown when the mirror offers a newer release, plus the
-    /// worker channel — payload is (was_manual, result).
+    /// Update check (craft-update protocol layer, prompt only):
+    /// the note shown when a channel offers a newer release, plus
+    /// the worker channel — payload is (was_manual, channel_used,
+    /// result); the channel follows the login-state split (user
+    /// ruling 2026-11-30, see update_channel).
     upd_note: Option<String>,
-    upd_tx: std::sync::mpsc::Sender<(bool, Result<Option<String>, String>)>,
-    upd_rx: std::sync::mpsc::Receiver<(bool, Result<Option<String>, String>)>,
+    upd_tx: std::sync::mpsc::Sender<(bool, UpdateChannel, Result<Option<String>, String>)>,
+    upd_rx: std::sync::mpsc::Receiver<(bool, UpdateChannel, Result<Option<String>, String>)>,
     /// AI translation: worker channel plus, while a job is in flight,
     /// (unit id, runs done, runs total) for the progress readout next
     /// to the translate button.
@@ -4677,6 +4737,79 @@ fn render_pdf_page(bytes: &std::sync::Arc<Vec<u8>>, page: usize) -> Result<PdfIm
         rgba,
         pages,
     })
+}
+
+/// The update channel a check runs against (user ruling
+/// 2026-11-30, login-state split): a named (real-name) session
+/// is served by its organization server's LAN mirror; every
+/// other state — anonymous, unconnected — is served by the
+/// project's GitHub Releases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateChannel {
+    LanMirror,
+    Github,
+}
+
+/// Whether a server address points at this machine. The
+/// client's built-in default server is a loopback address
+/// (http://127.0.0.1:8730), and the channel ruling bars it as
+/// an update source: a fresh, unconnected client must never
+/// probe its own loopback for releases.
+fn server_is_loopback(server: &str) -> bool {
+    let rest = server
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    rest.starts_with("127.")
+        || rest.starts_with("localhost")
+        || rest.starts_with("[::1]")
+        || rest.starts_with("::1")
+}
+
+/// One GitHub Releases probe for the not-logged-in update
+/// channel (user ruling 2026-11-30): the same craft-update
+/// protocol layer as the LAN mirror, read from the public
+/// API — prompt only, nothing is downloaded or installed.
+fn github_update_check() -> Result<Option<String>, String> {
+    let text = ureq::get("https://api.github.com/repos/lanline123/qimu/releases")
+        .timeout(std::time::Duration::from_secs(5))
+        .set("User-Agent", "qimu-client")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("读取 GitHub 发布列表失败：{e}"))?
+        .into_string()
+        .map_err(|e| format!("读取 GitHub 发布列表失败：{e}"))?;
+    let latest = craft_update::parse_github_release_list(&text, "lanline123/qimu", false)
+        .map_err(|e| format!("解析 GitHub 发布列表失败：{e}"))?;
+    let Some(rel) = latest else { return Ok(None) };
+    let (Some(rel_v), Some(cur_v)) = (
+        rel.version.as_ref(),
+        craft_update::parse_version(env!("CARGO_PKG_VERSION")),
+    ) else {
+        return Ok(None);
+    };
+    if !craft_update::version::offers_update(rel_v, &cur_v) {
+        return Ok(None);
+    }
+    let mut note = format!(
+        "发现新版本 {}（当前 v{}）：{}",
+        rel.version_label(),
+        env!("CARGO_PKG_VERSION"),
+        rel.name
+    );
+    // The release carries the server installer next to the
+    // client's; offer the client's (the parser has already
+    // confined every asset URL to this repo's own downloads).
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(".exe") && !a.name.contains("服务端"))
+        .or_else(|| rel.assets.first());
+    if let Some(asset) = asset {
+        note += &format!("；安装包 {} 可从 GitHub 下载：{}", asset.name, asset.url);
+    }
+    note += "（仅提示，不会自动下载安装）";
+    Ok(Some(note))
 }
 
 /// One LAN update-mirror probe against a qimu-server's /update/ endpoints,
@@ -4915,7 +5048,7 @@ struct CardDrag {
 /// One in-progress press on a content-wall card, tracked by
 /// `App::content_wall` — the folder tree's FolderPress pattern
 /// applied to cards (user ruling 2026-11-25): the press must
-/// rest for FOLDER_LONG_PRESS_SECS within
+/// rest for LONG_PRESS_SECS within
 /// FOLDER_PRESS_MOVE_TOLERANCE before the drag arms, so plain
 /// clicks and scroll starts never become drags. `ids` is the
 /// dragged set in display order — the deck bar's effective
@@ -4948,13 +5081,17 @@ struct EntryPress {
 /// UI thread at all.
 type FolderDeleteEvent = (u64, String, String, Result<Value, String>);
 
-/// How long the pointer must rest on a folder row before the row
-/// becomes draggable (user ruling 2026-11-24: a plain press must
-/// never start a drag — "一点就拖" was the old behaviour's bug).
-/// 400ms sits in the usual long-press band (350–450ms): long
-/// enough that clicks and scroll starts never arm a drag, short
-/// enough to feel responsive.
-const FOLDER_LONG_PRESS_SECS: f64 = 0.4;
+/// THE long-press duration of the whole client (user ruling
+/// 2026-11-30: one site-wide value — it began as the folder
+/// tree's 0.4s, which felt too long on #7c, so every gate now
+/// shares 0.3s): folder rows, content-wall cards, #7c entries
+/// and insert-order cards all arm their drags through
+/// LongPressGate, whose only duration read is this constant.
+/// The 2026-11-24 ruling stands: a plain press must never
+/// start a drag — the rest is what separates a click (or a
+/// scroll start) from a drag. (#101's version wall is
+/// movement-armed by prototype design and uses no gate.)
+const LONG_PRESS_SECS: f64 = 0.3;
 
 /// How far the pointer may wander from the press point while the
 /// long-press is still pending. Beyond this the gesture is a
@@ -5001,7 +5138,7 @@ impl LongPressGate {
         if pos.is_some_and(|p| p.distance(self.origin) > FOLDER_PRESS_MOVE_TOLERANCE) {
             return LongPressStep::Cancel;
         }
-        if now - self.since >= FOLDER_LONG_PRESS_SECS {
+        if now - self.since >= LONG_PRESS_SECS {
             self.armed = true;
             LongPressStep::Arm
         } else {
@@ -5770,7 +5907,10 @@ fn lazy_background_pick(
         .dispatch("POST", "/v1/import/lazy-list", None)
         .and_then(|r| r.ok())?;
     for st in states.as_array()? {
-        if s(st, "state") == "failed" {
+        if s(st, "state") == "failed" || s(st, "state") == "dup_hold" {
+            // failed: terminal until dismissed. dup_hold:
+            // waiting on the duplicate decision — the worker
+            // must not advance it underneath the prompt.
             continue;
         }
         let pid = s(st, "pending_id");
@@ -5919,6 +6059,7 @@ impl App {
             folder_edit: None,
             folder_edit_focus: false,
             folder_delete_confirm: None,
+            import_dup_prompt: None,
             folder_deleting: None,
             folder_del_tx,
             folder_del_rx,
@@ -6417,20 +6558,64 @@ impl App {
                 // survives the login.
                 self.clear_account_state();
                 self.refresh_all();
-                self.check_lan_update(false);
+                self.check_update(false);
             }
             Err(e) => self.msg = format!("登录失败：{e}"),
         }
     }
 
-    /// LAN update-mirror check (craft-update protocol layer; prompt only —
-    /// never downloads or installs). Runs on a worker thread against the
-    /// active server's /update/ mirror; the result lands via upd_rx.
-    fn check_lan_update(&mut self, manual: bool) {
+    /// True when the active connection is a named (real-name)
+    /// session — identity decisions key on the connection's
+    /// anon flag plus its live status, the same pair
+    /// `anon_active` reads from the other side.
+    fn named_session_active(&self) -> bool {
+        self.active
+            .and_then(|i| self.conns.get(i))
+            .is_some_and(|c| !c.anon && c.status == ConnStatus::Connected)
+    }
+
+    /// The primary update channel under the login-state split
+    /// (user ruling 2026-11-30): a named session checks its
+    /// organization server's /update/ mirror; every other
+    /// state (anonymous, unconnected) checks GitHub Releases.
+    /// A loopback server is never an update source, so a named
+    /// session against one lands on GitHub too.
+    fn update_channel(&self) -> UpdateChannel {
+        if self.named_session_active() && !server_is_loopback(&self.server) {
+            UpdateChannel::LanMirror
+        } else {
+            UpdateChannel::Github
+        }
+    }
+
+    /// Update check (craft-update protocol layer; prompt only —
+    /// never downloads or installs). Runs on a worker thread
+    /// against the channel update_channel selects; a failed
+    /// LAN-mirror probe falls back to GitHub, so "no channel"
+    /// is reported only when both are unreachable (a mirror
+    /// that answers is authoritative — its Ok(None) never
+    /// falls back). The result lands via upd_rx.
+    fn check_update(&mut self, manual: bool) {
+        let channel = self.update_channel();
         let server = self.server.clone();
         let tx = self.upd_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send((manual, lan_update_check(&server)));
+            let (used, res) = match channel {
+                UpdateChannel::LanMirror => match lan_update_check(&server) {
+                    Err(lan_err) => match github_update_check() {
+                        Err(gh_err) => (
+                            UpdateChannel::Github,
+                            Err(format!(
+                                "组织服务器镜像不可用（{lan_err}）；GitHub 不可用（{gh_err}）"
+                            )),
+                        ),
+                        ok => (UpdateChannel::Github, ok),
+                    },
+                    ok => (UpdateChannel::LanMirror, ok),
+                },
+                UpdateChannel::Github => (UpdateChannel::Github, github_update_check()),
+            };
+            let _ = tx.send((manual, used, res));
         });
     }
 
@@ -13999,8 +14184,12 @@ impl eframe::App for App {
             }
             ctx.request_repaint();
         }
-        // Collect a finished LAN update-mirror check (prompt only).
-        while let Ok((manual, res)) = self.upd_rx.try_recv() {
+        // Collect a finished update check (prompt only). An
+        // automatic check stays silent unless a release is
+        // offered; a manual check always answers — up-to-date
+        // names the channel that answered, and a failure says
+        // plainly that no update channel was reachable.
+        while let Ok((manual, channel, res)) = self.upd_rx.try_recv() {
             match res {
                 Ok(Some(note)) => {
                     self.msg = note.clone();
@@ -14009,12 +14198,19 @@ impl eframe::App for App {
                 Ok(None) => {
                     self.upd_note = None;
                     if manual {
-                        self.msg = "已是最新版本（局域网镜像未提供更新）".into();
+                        self.msg = match channel {
+                            UpdateChannel::LanMirror => {
+                                "已是最新版本（组织服务器镜像未提供更新）".into()
+                            }
+                            UpdateChannel::Github => {
+                                "已是最新版本（GitHub 未提供更新）".into()
+                            }
+                        };
                     }
                 }
                 Err(e) => {
                     if manual {
-                        self.msg = format!("检查更新失败：{e}");
+                        self.msg = format!("检查更新失败：无可用更新通道（{e}）");
                     }
                 }
             }
@@ -14231,20 +14427,35 @@ impl eframe::App for App {
                         }
                     }
                 }
-                ImportEvent::LazyOpened(pending_id) => {
+                ImportEvent::LazyOpened(pending_id, dup) => {
                     // The deck is open: its pages are on the wall
                     // (refresh), the split state is adopted, and
                     // the split worker takes it from here. The
                     // "importing" latch only covered the open.
-                    self.importing = None;
-                    self.lazy_sync_pending(&pending_id);
-                    self.lazy_ensure_worker();
-                    self.lazy_send(LazyCmd::Kick);
-                    // Phase-1 (design §3.1 point 5): the opened
-                    // beat formally homes in the event set as
-                    // LocalWork consumed at once — the snapshot
-                    // path, with the F3 non-blocking semantics.
-                    self.changed_now(Change::LocalWork);
+                    let opened_name = self.importing.take().unwrap_or_default();
+                    if let Some(d) = dup {
+                        // Whole-deck duplicate (fingerprint
+                        // dedup phase 1): the deck is HELD in
+                        // the store (state "dup_hold") — adopt
+                        // nothing into the split pipeline and do
+                        // not kick the worker; the three-way
+                        // prompt decides first.
+                        self.import_dup_prompt = Some(ImportDupPrompt::from_match(
+                            &pending_id,
+                            &opened_name,
+                            &d,
+                        ));
+                        self.changed_now(Change::LocalWork);
+                    } else {
+                        self.lazy_sync_pending(&pending_id);
+                        self.lazy_ensure_worker();
+                        self.lazy_send(LazyCmd::Kick);
+                        // Phase-1 (design §3.1 point 5): the opened
+                        // beat formally homes in the event set as
+                        // LocalWork consumed at once — the snapshot
+                        // path, with the F3 non-blocking semantics.
+                        self.changed_now(Change::LocalWork);
+                    }
                 }
                 ImportEvent::LazyProgress(info) => {
                     self.lazy_on_progress(info);
@@ -14374,6 +14585,7 @@ impl eframe::App for App {
         self.about_window(ui);
         self.folder_sync_window(ui);
         self.msg_clear_window(ui);
+        self.import_dup_window(ui);
         self.overlay_stack_ui(ui, screen);
         self.force_change_pw_ui(ui);
     }
@@ -15166,6 +15378,20 @@ impl App {
     /// right now. The reachability latch (`org_unreachable`,
     /// audit issue 4) is the second conjunct: a session that was
     /// live but whose server has stopped answering is offline.
+    /// Whether an organization session is attached at all —
+    /// a named or anonymous connection in a live session
+    /// state, WITHOUT org_online's reachability latch: UI
+    /// that belongs to the organization face (e.g. the #406
+    /// dual-track notes) must not vanish mid-view because
+    /// the server stopped answering.
+    fn org_attached(&self) -> bool {
+        self.active
+            .and_then(|i| self.conns.get(i))
+            .is_some_and(|c| {
+                matches!(c.status, ConnStatus::Connected | ConnStatus::Anonymous)
+            })
+    }
+
     fn org_online(&self) -> bool {
         // The session status says who we are; the reachability
         // latch says whether the server has answered lately
@@ -16179,6 +16405,17 @@ impl App {
                     self.present_unit_page_version(title, version, mode, *from);
                 } else {
                     self.present_unit_version(title, version, mode, *from);
+                }
+            }
+            BarViewTarget::Pages { title, pages } => {
+                let (title, pages) = (title.clone(), pages.clone());
+                match self.share_pages_bytes(&pages) {
+                    Ok(bytes) => {
+                        self.open_deck_views(&title, &bytes, pages.len() as i64, mode, 0);
+                    }
+                    Err(e) => {
+                        self.msg = format!("演示失败：{e}");
+                    }
                 }
             }
         }
@@ -20564,7 +20801,7 @@ impl App {
             }
         }
         self.lazy_pendings.insert(
-            pid,
+            pid.clone(),
             LazyPendingUi {
                 stem: s(st, "stem"),
                 slide_count: i(st, "slide_count") as usize,
@@ -20573,6 +20810,18 @@ impl App {
                 error: s(st, "error"),
             },
         );
+        if s(st, "state") == "dup_hold" && self.import_dup_prompt.is_none() {
+            // A client that restarted while the duplicate
+            // decision was outstanding re-presents the prompt
+            // (the store re-derives the match into the state).
+            if let Some(d) = st.get("duplicate").filter(|d| !d.is_null()) {
+                self.import_dup_prompt = Some(ImportDupPrompt::from_match(
+                    &pid,
+                    &s(st, "filename"),
+                    d,
+                ));
+            }
+        }
     }
 
     fn lazy_sync_pending(&mut self, pending_id: &str) {
@@ -20819,7 +21068,14 @@ impl App {
                         );
                         match r {
                             Ok(v) => {
-                                let _ = tx.send(ImportEvent::LazyOpened(s(&v, "pending_id")));
+                                let dup = v
+                                    .get("duplicate")
+                                    .cloned()
+                                    .filter(|d| !d.is_null());
+                                let _ = tx.send(ImportEvent::LazyOpened(
+                                    s(&v, "pending_id"),
+                                    dup,
+                                ));
                             }
                             Err(e) => {
                                 let _ =
@@ -20969,7 +21225,7 @@ impl App {
         // Card drag long-press gate (user ruling 2026-11-25):
         // the folder tree's gate in the same shape — a press on
         // a card arms only after it has rested
-        // FOLDER_LONG_PRESS_SECS within
+        // LONG_PRESS_SECS within
         // FOLDER_PRESS_MOVE_TOLERANCE; until then the card is a
         // plain click target and the wall scrolls exactly as
         // before. The press itself is created in flow_unit_card;
@@ -23158,7 +23414,7 @@ impl App {
         let mut action: Option<Act> = None;
         // Long-press gate (user ruling 2026-11-24): a folder drag
         // starts only after the pointer has rested on the row for
-        // FOLDER_LONG_PRESS_SECS without wandering past
+        // LONG_PRESS_SECS without wandering past
         // FOLDER_PRESS_MOVE_TOLERANCE. Until then the row is a
         // plain click target and the sidebar scrolls exactly as
         // before — the drag state is managed here rather than by
@@ -26379,6 +26635,145 @@ impl App {
         }
     }
 
+    /// Whole-deck duplicate prompt (fingerprint dedup phase
+    /// 1, design §4.4): a lazy import finished opening and
+    /// its page sequence exactly matches an existing index.
+    /// The deck is held in the store (state "dup_hold") —
+    /// nothing has split or folded — so cancelling costs
+    /// nothing but the pending row. Three ways out: open the
+    /// existing index (the default), import anyway (the
+    /// worker then proceeds exactly as for any other deck),
+    /// or cancel. The ✕ takes the cancel path.
+    fn import_dup_window(&mut self, ui: &mut egui::Ui) {
+        let Some(p) = self.import_dup_prompt.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut act: Option<&'static str> = None;
+        egui::Window::new("这份 PPT 已经导入过了")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(640.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(600.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(
+                                egui::RichText::new("这份 PPT 已经导入过了")
+                                    .strong()
+                                    .size(19.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                        });
+                    });
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Min),
+                        |ui| {
+                            if dlg_close_x(ui) {
+                                act = Some("cancel");
+                            }
+                        },
+                    );
+                });
+                ui.add_space(8.0);
+                let tag_note = match &p.tag_name {
+                    Some(t) => format!("（命中的是它的发布版「{t}」）"),
+                    None => String::new(),
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "《{}》与本次导入的《{}》页序完全一致（共 {} 页），导入于 {}。{}",
+                        p.index_name,
+                        p.filename,
+                        p.page_count,
+                        fmt_time(p.created_ms),
+                        tag_note,
+                    ))
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "重复导入不会新增任何页面（页面已全部在库中），只会多出一个内容相同的索引。",
+                    )
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if btn_primary(ui, "打开已有索引").clicked() {
+                                act = Some("open");
+                            }
+                            if btn_default(ui, "仍要导入一份新的").clicked() {
+                                act = Some("proceed");
+                            }
+                            if btn_weak(ui, "取消").clicked() {
+                                act = Some("cancel");
+                            }
+                        },
+                    );
+                });
+            });
+        if !open {
+            act = Some("cancel");
+        }
+        let Some(act) = act else { return };
+        self.import_dup_prompt = None;
+        match act {
+            "open" => {
+                let _ = self.call_work(
+                    "POST",
+                    "/v1/import/lazy-dup-decision",
+                    Some(json!({ "pending_id": p.pending_id, "proceed": false })),
+                );
+                self.lazy_pendings.remove(&p.pending_id);
+                self.lazy_unit_page
+                    .retain(|_, (pid, _)| pid != &p.pending_id);
+                self.page = Page::Index;
+                self.open_index_detail_as(&p.index_id, p.branch.clone());
+            }
+            "proceed" => {
+                match self.call_work(
+                    "POST",
+                    "/v1/import/lazy-dup-decision",
+                    Some(json!({ "pending_id": p.pending_id, "proceed": true })),
+                ) {
+                    Ok(_) => {
+                        self.lazy_sync_pending(&p.pending_id);
+                        self.lazy_ensure_worker();
+                        self.lazy_send(LazyCmd::Kick);
+                    }
+                    Err(e) => {
+                        self.msg = format!("继续导入失败：{e}");
+                    }
+                }
+            }
+            _ => {
+                let _ = self.call_work(
+                    "POST",
+                    "/v1/import/lazy-dup-decision",
+                    Some(json!({ "pending_id": p.pending_id, "proceed": false })),
+                );
+                self.lazy_pendings.remove(&p.pending_id);
+                self.lazy_unit_page
+                    .retain(|_, (pid, _)| pid != &p.pending_id);
+                self.msg = "已取消导入（页面已在库中，未做任何改动）".into();
+            }
+        }
+    }
+
     fn folder_delete_window(&mut self, ui: &mut egui::Ui) {
         let Some((id, name)) = self.folder_delete_confirm.clone() else {
             return;
@@ -27974,6 +28369,9 @@ impl App {
                                                         target_index: 0,
                                                         note_edit: None,
                                                         note_edit_focus: false,
+                                                        note_mine: false,
+                                                        my_note: None,
+                                                        my_note_key: None,
                                                     },
                                                 ));
                                             }
@@ -28222,6 +28620,9 @@ impl App {
                                                         target_index: 0,
                                                         note_edit: None,
                                                         note_edit_focus: false,
+                                                        note_mine: false,
+                                                        my_note: None,
+                                                        my_note_key: None,
                                                     },
                                                 ));
                                             } else if thumb_resp.clicked() {
@@ -28958,7 +29359,7 @@ impl App {
         }
         ui.add_space(14.0);
         ui.label(
-            egui::RichText::new("软件更新（局域网镜像）")
+            egui::RichText::new("软件更新")
                 .strong()
                 .size(16.0)
                 .color(palette_color(TEXT_MAIN)),
@@ -28971,9 +29372,17 @@ impl App {
                     .color(palette_color(TEXT_WEAK)),
             );
             if ui.button("检查更新").clicked() {
-                self.check_lan_update(true);
+                self.check_update(true);
             }
         });
+        ui.label(
+            egui::RichText::new(match self.update_channel() {
+                UpdateChannel::LanMirror => "更新通道：组织服务器镜像（已登录）",
+                UpdateChannel::Github => "更新通道：GitHub 发布（未登录）",
+            })
+            .size(11.5)
+            .color(palette_color(TEXT_WEAK)),
+        );
         if let Some(note) = &self.upd_note {
             ui.add_space(4.0);
             ui.label(

@@ -728,9 +728,11 @@ impl App {
     /// library, the REST fragment otherwise) — and the
     /// singles are assembled in sequence order with their
     /// speaker notes written back. Nothing is registered
-    /// or persisted: the sequence exists only in this
-    /// dialog's artifact.
-    fn share_pages_bytes(&mut self, pages: &[ShowroomPage]) -> Result<Vec<u8>, String> {
+    /// or persisted: the sequence exists only as this
+    /// call's artifact — the share dialog's file, or the
+    /// deck-bar views' in-process deck (BarViewTarget::Pages
+    /// opens the same bytes; pub(super) for that caller).
+    pub(super) fn share_pages_bytes(&mut self, pages: &[ShowroomPage]) -> Result<Vec<u8>, String> {
         if pages.is_empty() {
             return Err("没有可分享的页面".into());
         }

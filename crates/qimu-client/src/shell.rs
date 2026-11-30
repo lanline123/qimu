@@ -380,12 +380,10 @@ impl App {
         // closed by a 1px --line (drawn by hand — the panels' own
         // separator lines stay off).
         // ====
-        // The frame's one page-identity resolution: the menu-row
-        // path text below reads from it, and so does the
-        // deck-bar page chip (page_identity is the client's
-        // single resolver — no site computes its own page
-        // number or name).
-        let crumb_path = self.page_identity().path.join(" · ");
+        // Page identity still resolves through page_identity()
+        // alone (the deck-bar page chip reads it; the menu row
+        // no longer renders a path text — user ruling
+        // 2026-11-30).
         // Row 1 — menu bar (.menubar-row): the text menus on the
         // left; on the right, the session cluster in the
         // prototype's slots — the server and account as quiet
@@ -453,7 +451,7 @@ impl App {
                         ui.menu_button(egui::RichText::new(tr("帮助")).size(12.0), |ui| {
                             ui.set_min_width(160.0);
                             if ui.button(tr("检查更新")).clicked() {
-                                self.check_lan_update(true);
+                                self.check_update(true);
                                 ui.close();
                             }
                             if ui.button(tr("关于启幕")).clicked() {
@@ -464,37 +462,6 @@ impl App {
                         .response
                         .on_hover_text(tr("帮助"))
                         .on_disabled_hover_text(tr("帮助"));
-                        // 申请公开 (user ruling 2026-11-27): the
-                        // menu bar's entry to the organization
-                        // chain — the only publish action that
-                        // needs the server. Always clickable;
-                        // the push dialog and the submission
-                        // chain behind it carry the gates
-                        // (online / identity / pending package),
-                        // and with no index in context the click
-                        // prompts instead of acting.
-                        if ui
-                            .button(egui::RichText::new(tr("申请公开")).size(12.0))
-                            .clicked()
-                        {
-                            self.apply_public();
-                        }
-                        // Page path text (prototype #crumbView):
-                        // in the prototype it rides the title bar
-                        // after the brand ("启幕 · 索引总览 ·
-                        // 公司介绍 · 编辑"); the client dropped
-                        // the in-app title bar (ruling 2026-11-24),
-                        // so it is transposed into the menu row,
-                        // after the menus — the menus keep their
-                        // seats no matter how long the path gets.
-                        // Display only this phase (clickable path
-                        // is a phase-2 question).
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(format!("启幕 · {crumb_path}"))
-                                .size(12.0)
-                                .color(palette_color(TEXT_WEAK)),
-                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             self.workspace_preferences(ui);
                             ui.add_space(6.0);
@@ -661,8 +628,13 @@ impl App {
         };
         let deck_open = item.is_some();
         // View target: the open deck first, then the card selected
-        // on the current page. Showroom and index cards open their
-        // whole presentation; content-page cards open one page.
+        // on the current page (views unification, user rulings
+        // 2026-11-25 / 2026-11-30: any page's selection feeds all
+        // five views — a deck or an index plays its whole page
+        // sequence, a content block its version's pages in order,
+        // a single page just itself, and a multi-selection on a
+        // wall or in an index detail plays as a temporary page
+        // sequence in display order).
         let view_target: Option<BarViewTarget> = if deck_open {
             Some(BarViewTarget::Showroom {
                 item: item.clone().unwrap(),
@@ -752,7 +724,21 @@ impl App {
                             from: 0,
                         })
                     } else {
-                        None
+                        // Multi-select play (user ruling
+                        // 2026-11-30): the picked entries play
+                        // as one temporary page sequence in
+                        // detail order — detail_entry_pages
+                        // flattens them with excerpts applied,
+                        // the #7c share resolution's own list.
+                        let pages = detail_entry_pages(&d.detail, &targets);
+                        if pages.is_empty() {
+                            None
+                        } else {
+                            Some(BarViewTarget::Pages {
+                                title: s(&d.detail["index"], "name"),
+                                pages,
+                            })
+                        }
                     }
                 }
                 _ => None,
@@ -760,23 +746,75 @@ impl App {
         } else if self.page == Page::Content {
             match self.content.stack.top() {
                 ContentFrame::Wall(w) => {
-                    let selected = if w.multi.len() == 1 {
-                        w.multi.first().cloned()
-                    } else if w.multi.is_empty() {
-                        w.selected.clone()
+                    if w.multi.len() > 1 {
+                        // Multi-select play (user ruling
+                        // 2026-11-30): the picked blocks play
+                        // as one temporary index — their latest
+                        // versions' pages concatenated in WALL
+                        // order (card_rects is rebuilt in display
+                        // order every render; blocks the
+                        // virtualized wall never built keep their
+                        // selection order at the tail — the #6
+                        // share resolution's own sequencing).
+                        let mut ordered: Vec<String> = Vec::new();
+                        for (uid, _, _) in &w.card_rects {
+                            if w.multi.contains(uid) && !ordered.contains(uid) {
+                                ordered.push(uid.clone());
+                            }
+                        }
+                        for uid in &w.multi {
+                            if !ordered.contains(uid) {
+                                ordered.push(uid.clone());
+                            }
+                        }
+                        let mut pages: Vec<ShowroomPage> = Vec::new();
+                        let mut blocks = 0usize;
+                        let mut only_title = String::new();
+                        for uid in &ordered {
+                            if let Some(version) = self.unit_latest_version(uid) {
+                                let vp = version_pages(&version);
+                                if !vp.is_empty() {
+                                    blocks += 1;
+                                    only_title = self.unit_name(uid);
+                                    pages.extend(vp);
+                                }
+                            }
+                        }
+                        if pages.is_empty() {
+                            None
+                        } else {
+                            Some(BarViewTarget::Pages {
+                                title: if blocks == 1 {
+                                    only_title
+                                } else {
+                                    format!("所选 {blocks} 个内容块")
+                                },
+                                pages,
+                            })
+                        }
                     } else {
-                        None
-                    };
-                    selected.and_then(|uid| {
-                        let version = self.unit_latest_version(&uid)?;
-                        (i(&version, "page_count") >= 1).then(|| BarViewTarget::Unit {
-                            unit_id: uid.clone(),
-                            title: self.unit_name(&uid),
-                            version,
-                            from: 0,
-                            single_page: true,
+                        let selected = if w.multi.len() == 1 {
+                            w.multi.first().cloned()
+                        } else {
+                            w.selected.clone()
+                        };
+                        selected.and_then(|uid| {
+                            let version = self.unit_latest_version(&uid)?;
+                            (i(&version, "page_count") >= 1).then(|| BarViewTarget::Unit {
+                                unit_id: uid.clone(),
+                                title: self.unit_name(&uid),
+                                version,
+                                from: 0,
+                                // A wall card is a content
+                                // block: it plays its version's
+                                // pages in order (a one-page
+                                // block plays its one page) —
+                                // never just the first page
+                                // (user ruling 2026-11-30).
+                                single_page: false,
+                            })
                         })
-                    })
+                    }
                 }
                 ContentFrame::Unit(st) => {
                     super::content_detail::resolve_unit_bar_version(st).and_then(|(t, non_latest)| {
@@ -798,15 +836,27 @@ impl App {
                         } else {
                             name
                         };
+                        // A picked page plays alone (user
+                        // ruling 2026-11-30: in #101 a clicked
+                        // page of a version opens by itself —
+                        // the Normal view holds just that page);
+                        // with no page picked the whole version
+                        // plays in order. The pick indexes the
+                        // SHOWN version and a version-card pick
+                        // clears it, so it never disagrees with
+                        // the bar version resolved above (the
+                        // resolve_unit_share invariant); an
+                        // out-of-range pick falls back to the
+                        // whole version instead of a wrong page.
+                        let single = st
+                            .selected_page
+                            .filter(|slot| *slot < page_count as usize);
                         Some(BarViewTarget::Unit {
                             unit_id: st.unit_id.clone(),
                             title,
                             version: t.version,
-                            from: st
-                                .selected_page
-                                .unwrap_or(0)
-                                .min(page_count as usize - 1),
-                            single_page: true,
+                            from: single.unwrap_or(0),
+                            single_page: single.is_some(),
                         })
                     })
                 }
@@ -1343,8 +1393,9 @@ impl App {
             // selected index, and an overview with nothing
             // selected prompts instead of greying
             // (button-state standard: clickable + prompt beats
-            // disabled). The organization chain lives in the
-            // menu bar's 申请公开， not here.
+            // disabled). The organization chain lives in
+            // 申请公开 (the index context's and the local-demo
+            // card's entries), not here.
             if ChromeIcons
                 .tool(
                     ui,
@@ -1889,10 +1940,13 @@ impl App {
         }
     }
 
-    /// 申请公开 (user ruling 2026-11-27): the menu-bar entry
-    /// to the organization chain — submit the current /
-    /// selected index for admin review through the push
-    /// dialog (the 申请公开 dialog) and push_index_to_showroom.
+    /// 申请公开 (user ruling 2026-11-27): the organization
+    /// chain's entry — reached from the index context and
+    /// the local-demo card's right-click menu (the menu-row
+    /// button was removed, user ruling 2026-11-30) — submit
+    /// the current / selected index for admin review through
+    /// the push dialog (the 申请公开 dialog) and
+    /// push_index_to_showroom.
     /// This is the one publish action that needs the server;
     /// the dialog chain carries the existing gates (online,
     /// identity, pending package, governance), so this entry

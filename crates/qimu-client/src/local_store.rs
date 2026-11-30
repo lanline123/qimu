@@ -2188,6 +2188,23 @@ impl LocalStore {
                     )?;
                     Ok(json!({ "ok": true }))
                 }
+                // Whole-deck duplicate decision (fingerprint
+                // dedup phase 1): the user answered the
+                // 「已经导入过了」 prompt — proceed releases the
+                // held deck to the split worker, anything else
+                // discards it at the record level.
+                ("POST", ["v1", "import", "lazy-dup-decision"]) => {
+                    let proceed = body
+                        .get("proceed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let store = self.store.lock().unwrap();
+                    let state = store.lazy_resolve_duplicate(
+                        &str_field(&body, "pending_id").unwrap_or_default(),
+                        proceed,
+                    )?;
+                    Ok(serde_json::to_value(&state).unwrap_or_default())
+                }
                 ("POST", ["v1", "import"]) => {
                     let bytes = b64_field(&body, "data_base64")?;
                     let blocks = import_block_specs(&body);
