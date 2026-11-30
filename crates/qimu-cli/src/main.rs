@@ -2577,7 +2577,7 @@ fn lan_run(library: &Option<String>, json: bool, cmd: LanCommand) -> Result<i32,
                     title
                 };
                 let _ = offer;
-                let rc = local::import_package(&cli.library, cli.json, &name, &bytes, folder);
+                let rc = local::import_package(library, json, &name, &bytes, folder);
                 if rc == Ok(0) {
                     let _ = lan::pending_remove(&code);
                 }
