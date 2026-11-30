@@ -735,6 +735,14 @@ struct App {
     dc_rx: std::sync::mpsc::Receiver<DcEvent>,
     dc_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     dc_auto_quit: bool,
+    /// Presenter-flag value a finished jump still owes DeckCraft
+    /// (B3): set when restoring `presenter_before` could not be
+    /// delivered because the control channel was already dead;
+    /// the next successful dc_jump connection pays it before it
+    /// reads or sets the flag, so a dead channel delays the
+    /// restore instead of leaking the flag into the user's own
+    /// DeckCraft use.
+    dc_presenter_pending_restore: Option<bool>,
     /// 设置 → 演示偏好「放映打开方式」: which engine the unified
     /// view opener routes to (ruling 2026-11-25).
     present_engine: PresentEngine,
@@ -775,6 +783,17 @@ struct App {
     /// dropped on the first frame its show has ended, and qimu's
     /// fonts/visuals are restored (hosted_show::restore_host_ui).
     hosted: Option<hosted_show::HostedShow>,
+    /// The native window handle captured at startup (eframe's
+    /// CreationContext), kept for the presenter dual-screen move
+    /// （方案甲， ruling 2026-11-30): enumerating monitors and
+    /// moving the client's own window are winit operations —
+    /// egui's viewport info names only the current monitor.
+    winit_window: Option<std::sync::Arc<winit::window::Window>>,
+    /// Physical outer position the main window occupied before a
+    /// presenter dual-screen move; Some only while such a move is
+    /// in effect, restored when the hosted show ends (or when a
+    /// Presenter start fails after moving).
+    presenter_moved_from: Option<(i32, i32)>,
     embedded_normal: Option<EmbeddedNormalState>,
     /// The native sequence thumbnails view (#211
     /// convergence, user ruling 2026-11-30): an index's /
@@ -1047,6 +1066,7 @@ impl App {
             lan_import: None,
             dc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dc_auto_quit: load_dc_auto_quit(),
+            dc_presenter_pending_restore: None,
             present_engine: load_present_engine(),
             ext_apps: detect_ext_apps(),
             undo_stack: Vec::new(),
@@ -1056,6 +1076,8 @@ impl App {
             folder_del_undo: None,
             plaza_item_folders: load_plaza_item_folders(),
             hosted: None,
+            winit_window: cc.winit_window().cloned(),
+            presenter_moved_from: None,
             embedded_normal: None,
             seq_thumbs: None,
             index_maintenance_return: None,
@@ -1624,6 +1646,11 @@ impl eframe::App for App {
                 self.hosted = Some(h);
             } else {
                 hosted_show::HostedShow::restore_host_ui(ui.ctx());
+                // 方案甲： a presenter dual-screen move ends with
+                // the show — the guest has already exited
+                // fullscreen in its finish path, so the window can
+                // go back to the screen and position it came from.
+                self.presenter_restore_main_window();
                 self.msg = "放映结束，已回到启幕".into();
             }
             return;

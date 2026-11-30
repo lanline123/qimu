@@ -49,9 +49,12 @@ pub(super) enum DcEvent {
 pub(super) struct DcSession {
     pub(super) child: std::process::Child,
     pub(super) port: u16,
-    /// DeckCraft's presenter_view flag before our jump, restored on
-    /// the auto-quit return path (it is a persisted DeckCraft
-    /// preference; our jump must not leak into the user's own use).
+    /// DeckCraft's presenter_view flag before our jump, restored
+    /// when the jump's show or session ends — on every exit path,
+    /// via `dc_settle_presenter_flag` when the direct restore
+    /// cannot run (B3). It is a persisted DeckCraft preference;
+    /// our jump must not leak into the user's own use. None once
+    /// settled.
     pub(super) presenter_before: Option<bool>,
     /// The disposable copy handed to DeckCraft for this jump.
     pub(super) file: std::path::PathBuf,
@@ -291,12 +294,37 @@ impl App {
         if mode.uses_editor_view() {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
-        let show = hosted_show::HostedShow::start(title, bytes, mode, from, None)?;
+        // 方案甲 (presenter dual-screen, ruling 2026-11-30): when
+        // a second display is connected, a Presenter start first
+        // moves the client's own window to the other display. In
+        // DeckCraft's model the audience picture is the host root
+        // viewport going fullscreen, so it lands on that display;
+        // the presenter window is an extra viewport the guest
+        // opens on the local side. Play starts and single-display
+        // starts never move, and a failed start rolls the move
+        // back immediately (the restore on show end lives in
+        // App::ui's hosted-end branch).
+        let moved = matches!(mode, DcMode::Presenter) && self.presenter_move_main_window();
+        let show = match hosted_show::HostedShow::start(title, bytes, mode, from, None) {
+            Ok(show) => show,
+            Err(e) => {
+                if moved {
+                    self.presenter_restore_main_window();
+                }
+                return Err(e);
+            }
+        };
         let d = show.damage;
         self.hosted = Some(show);
         let mut msg = match mode {
             DcMode::Play => format!("已开始演示：{title}"),
-            DcMode::Presenter => format!("已开始演示：{title}（演示者视图）"),
+            DcMode::Presenter => {
+                if moved {
+                    format!("已开始演示：{title}（演示者视图，观众画面已移至第二块屏幕）")
+                } else {
+                    format!("已开始演示：{title}（演示者视图）")
+                }
+            }
             DcMode::Normal | DcMode::Thumbnails | DcMode::Notes => unreachable!(),
         };
         let mut notes = Vec::new();
@@ -317,6 +345,66 @@ impl App {
         }
         self.msg = msg;
         Ok(())
+    }
+
+    /// 方案甲： move the client's main window to a display other
+    /// than the one it is on, ahead of a hosted Presenter show.
+    /// Returns true only when the window actually moved — its
+    /// original physical outer position is then recorded in
+    /// `presenter_moved_from` for the end-of-show restore. Fewer
+    /// than two displays, no captured window handle, or a window
+    /// position no display contains all leave the window where it
+    /// is: the show still starts, on the window's own display.
+    /// Positions are winit physical pixels throughout, so mixed
+    /// per-monitor scaling does not distort the move.
+    pub(super) fn presenter_move_main_window(&mut self) -> bool {
+        let Some(window) = self.winit_window.clone() else {
+            return false;
+        };
+        let monitors: Vec<_> = window.available_monitors().collect();
+        if monitors.len() < 2 {
+            return false;
+        }
+        let Ok(origin) = window.outer_position() else {
+            return false;
+        };
+        // A display "holds" the window when its rectangle contains
+        // the window's outer top-left corner.
+        let holds = |m: &_| {
+            let p = m.position();
+            let sz = m.size();
+            origin.x >= p.x
+                && origin.x < p.x + sz.width as i32
+                && origin.y >= p.y
+                && origin.y < p.y + sz.height as i32
+        };
+        if !monitors.iter().any(holds) {
+            return false;
+        }
+        let Some(target) = monitors.iter().find(|m| !holds(m)) else {
+            return false;
+        };
+        let tp = target.position();
+        self.presenter_moved_from = Some((origin.x, origin.y));
+        window.set_outer_position(winit::dpi::PhysicalPosition::new(tp.x, tp.y));
+        true
+    }
+
+    /// Undo a presenter dual-screen move （方案甲）: put the main
+    /// window back at the physical position recorded by
+    /// `presenter_move_main_window`. No-op when no move is in
+    /// effect. Called when the hosted show ends (App::ui's
+    /// hosted-end branch — the guest has already exited fullscreen
+    /// in its finish path) and when a Presenter start fails after
+    /// moving, so the client never stays stranded on the audience
+    /// display without a show.
+    pub(super) fn presenter_restore_main_window(&mut self) {
+        let Some((x, y)) = self.presenter_moved_from.take() else {
+            return;
+        };
+        if let Some(window) = &self.winit_window {
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
     }
 
     /// Present a showroom item (T2). The export always carries the
@@ -921,7 +1009,9 @@ impl App {
     /// (design §2.3): reuse the instance when its control channel
     /// answers, otherwise launch it with `--control` on a free port;
     /// if the channel never comes up, degrade to a plain
-    /// `deckcraft --show` launch and say so. Editor views use
+    /// `deckcraft --show` launch and say so (Presenter refuses
+    /// the degradation instead — the plain launch cannot set the
+    /// presenter flag, B2). Editor views use
     /// `app.open` → `ui.set` → slide selection → `ui.focus`; shows
     /// set the presenter flag, then use `show.start`. The presenter
     /// flag is explicit because it is a persisted DeckCraft preference.
@@ -939,6 +1029,23 @@ impl App {
         if let Some(sess) = &mut self.dc {
             if let Ok(mut ctl) = DcControl::connect(sess.port) {
                 if let Ok(v) = ctl.call("ui.inspect", json!({})) {
+                    // B3: a presenter-flag restore an earlier
+                    // session could not deliver is owed to this
+                    // instance — pay it before this jump reads or
+                    // sets the flag, and the value it restores is
+                    // this jump's true "before".
+                    if let Some(owed) = self.dc_presenter_pending_restore {
+                        if ctl
+                            .call(
+                                "command",
+                                json!({ "command": "show.presenter", "params": { "on": owed } }),
+                            )
+                            .is_ok()
+                        {
+                            self.dc_presenter_pending_restore = None;
+                            sess.presenter_before = Some(owed);
+                        }
+                    }
                     if sess.presenter_before.is_none() {
                         sess.presenter_before = v
                             .get("ui")
@@ -956,6 +1063,9 @@ impl App {
                 }
             }
             if live.is_none() {
+                // B3: the old session's flag bookkeeping settles
+                // before its record goes away.
+                self.dc_settle_presenter_flag();
                 self.dc_forget(false);
             }
         }
@@ -976,14 +1086,33 @@ impl App {
                 }
             };
             match dc_wait_ready(port) {
-                Some((ctl, v)) => {
-                    let presenter_before = v
-                        .get("ui")
-                        // UiState is #[serde(rename_all = "camelCase")]:
-                        // the wire key is presenterView; keep the
-                        // snake_case spelling as a fallback.
-                        .and_then(|u| u.get("presenterView").or_else(|| u.get("presenter_view")))
-                        .and_then(|x| x.as_bool());
+                Some((mut ctl, v)) => {
+                    // B3: pay any presenter-flag restore an earlier
+                    // session owed before this jump reads or sets
+                    // the flag; the paid value is this jump's true
+                    // "before".
+                    let mut presenter_before = None;
+                    if let Some(owed) = self.dc_presenter_pending_restore {
+                        if ctl
+                            .call(
+                                "command",
+                                json!({ "command": "show.presenter", "params": { "on": owed } }),
+                            )
+                            .is_ok()
+                        {
+                            self.dc_presenter_pending_restore = None;
+                            presenter_before = Some(owed);
+                        }
+                    }
+                    if presenter_before.is_none() {
+                        presenter_before = v
+                            .get("ui")
+                            // UiState is #[serde(rename_all = "camelCase")]:
+                            // the wire key is presenterView; keep the
+                            // snake_case spelling as a fallback.
+                            .and_then(|u| u.get("presenterView").or_else(|| u.get("presenter_view")))
+                            .and_then(|x| x.as_bool());
+                    }
                     self.dc = Some(DcSession {
                         child,
                         port,
@@ -996,6 +1125,23 @@ impl App {
                 None => {
                     if mode.uses_editor_view() {
                         self.msg = "DeckCraft 控制通道不可用，无法打开普通、缩略图或备注视图".into();
+                        return false;
+                    }
+                    if matches!(mode, DcMode::Presenter) {
+                        // B2: the degraded plain launch runs
+                        // outside the control protocol, so it
+                        // cannot set the presenter flag — starting
+                        // it would silently turn the requested
+                        // presenter view into a plain audience
+                        // show. Refuse the degradation instead:
+                        // the doors above fall back on false
+                        // (showroom decks land in the built-in
+                        // presenter, which has a speaker view) or
+                        // surface this message.
+                        let mut child = child;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        self.msg = "DeckCraft 控制通道不可用：降级打开无法开启演示者视图，本次未打开".into();
                         return false;
                     }
                     // The channel never answered (e.g. the port was
@@ -1069,7 +1215,7 @@ impl App {
                     DcMode::Play => format!("已在 DeckCraft 开始演示：{title}"),
                     DcMode::Normal => format!("已在 DeckCraft 打开普通视图：{title}"),
                     DcMode::Presenter => format!(
-                        "已在 DeckCraft 开始演示：{title}（演示者视图需第二显示器，将在副屏打开）"
+                        "已在 DeckCraft 开始演示：{title}（演示者视图已开启：观众画面在 DeckCraft 主窗口，演示者窗另行打开）"
                     ),
                     DcMode::Thumbnails => format!("已在 DeckCraft 打开缩略视图：{title}"),
                     DcMode::Notes => format!("已在 DeckCraft 打开备注视图：{title}"),
@@ -1089,11 +1235,74 @@ impl App {
                 true
             }
             Err(e) => {
+                // B3: the run may already have set the presenter
+                // flag (show modes set it before show.start) —
+                // restore the found value on this same connection
+                // before reporting the failure, and mark the
+                // session settled; if even that call fails, the
+                // value is owed to the next connection instead.
+                if matches!(mode, DcMode::Play | DcMode::Presenter) {
+                    if let Some(prev) = self.dc.as_ref().and_then(|s| s.presenter_before) {
+                        let restored = ctl
+                            .call(
+                                "command",
+                                json!({ "command": "show.presenter", "params": { "on": prev } }),
+                            )
+                            .is_ok();
+                        if let Some(sess) = &mut self.dc {
+                            sess.presenter_before = None;
+                        }
+                        if !restored {
+                            self.dc_presenter_pending_restore = Some(prev);
+                        }
+                    }
+                }
                 self.msg = format!("DeckCraft 跳转失败：{e}");
                 false
             }
         };
         started
+    }
+
+    /// B3: deliver one presenter-flag restore over a fresh
+    /// control connection. False when the value could not be
+    /// delivered (channel dead or the command refused).
+    pub(super) fn dc_try_restore_presenter(port: u16, prev: bool) -> bool {
+        match DcControl::connect(port) {
+            Ok(mut ctl) => ctl
+                .call(
+                    "command",
+                    json!({ "command": "show.presenter", "params": { "on": prev } }),
+                )
+                .is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// B3: settle the managed session's presenter flag: restore
+    /// the value the jump found, so our jump never leaks into the
+    /// user's own DeckCraft use. When the channel cannot deliver
+    /// the restore, the value is recorded as owed in
+    /// `dc_presenter_pending_restore` and the next successful
+    /// dc_jump connection pays it before anything else. The
+    /// session is marked settled either way, so no exit path
+    /// restores twice. Called on every path that ends a session
+    /// or its show: auto-quit off at show end, channel Gone,
+    /// child exit, and a superseded session in dc_jump.
+    pub(super) fn dc_settle_presenter_flag(&mut self) {
+        let Some((port, prev)) = self
+            .dc
+            .as_ref()
+            .and_then(|s| s.presenter_before.map(|p| (s.port, p)))
+        else {
+            return;
+        };
+        if let Some(sess) = &mut self.dc {
+            sess.presenter_before = None;
+        }
+        if !Self::dc_try_restore_presenter(port, prev) {
+            self.dc_presenter_pending_restore = Some(prev);
+        }
     }
 
     /// Drop the managed-session record (retires its watcher via the
@@ -1137,11 +1346,24 @@ impl App {
                                     );
                                 }
                                 let _ = ctl.call("app.quit", json!({}));
+                            } else if sess.presenter_before.is_some() {
+                                // B3: the channel is already dead,
+                                // so the restore cannot be delivered
+                                // here — it is owed to the next
+                                // connection instead of leaking.
+                                self.dc_presenter_pending_restore = sess.presenter_before;
                             }
                         }
                         self.dc_forget(false);
                         self.msg = "放映结束，已回到启幕".into();
                     } else if self.dc.is_some() {
+                        // B3: the show ended; the flag our jump set
+                        // must not leak into the user's own
+                        // DeckCraft use just because auto-quit is
+                        // off. The session record stays (DeckCraft
+                        // still holds the deck), with the flag
+                        // settled.
+                        self.dc_settle_presenter_flag();
                         self.msg = "放映已结束（DeckCraft 仍开着这份稿件）".into();
                     }
                 }
@@ -1154,6 +1376,10 @@ impl App {
                         None => false,
                     };
                     if dead {
+                        // B3: settle the flag before the record
+                        // goes away (the channel is dead, so this
+                        // records the value as owed).
+                        self.dc_settle_presenter_flag();
                         self.dc_forget(false);
                         self.msg = "演示已结束（DeckCraft 已退出）".into();
                     }
@@ -1165,6 +1391,9 @@ impl App {
             None => false,
         };
         if exited {
+            // B3: same settlement as the Gone path — the process
+            // is gone, so the restore is recorded as owed.
+            self.dc_settle_presenter_flag();
             self.dc_forget(false);
             self.msg = "演示已结束（DeckCraft 已退出）".into();
         }

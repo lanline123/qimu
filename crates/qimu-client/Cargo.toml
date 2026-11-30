@@ -25,6 +25,14 @@ egui = "0.37"
 egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
 fontique = { version = "0.11.1", default-features = false, features = ["system"] }
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+# winit is already in the tree — eframe builds against the
+# workspace-patched storytold fork (root [patch.crates-io]) — so
+# this edge adds no new crate; it only lets the client name the
+# window handle captured at startup (App::new) for the presenter
+# dual-screen move （方案甲）: monitor enumeration and moving the
+# client's own window are winit operations, and egui's viewport
+# info names only the current monitor.
+winit = "0.30"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 ureq = { version = "2", features = ["json"] }

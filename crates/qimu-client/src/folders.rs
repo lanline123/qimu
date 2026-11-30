@@ -105,56 +105,63 @@ impl App {
         }
         let all_icon = ChromeIcon::Settings;
         let width = ui.available_width();
-        ui.horizontal(|ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.x = 0.0;
-            // The 全部 row spans the full width: the new-folder
-            // button moved to the sidebar's 目录 header row (user
-            // ruling 2026-11-24).
-            let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(width.max(1.0), 28.0),
-                egui::Sense::click(),
-            );
-            let selected_all = selected.is_none();
-            if selected_all {
-                ui.painter().rect_filled(rect, 6.0, palette_color(SEL_BG));
-            } else if response.hovered() {
-                ui.painter().rect_filled(rect, 6.0, palette_color(HOVER_BG));
-            }
-            let icon_rect = egui::Rect::from_min_size(
-                egui::pos2(rect.min.x + 10.0, rect.center().y - 7.5),
-                egui::vec2(15.0, 15.0),
-            );
-            ChromeIcons.paint(
-                ui,
-                all_icon,
-                icon_rect.center(),
-                15.0,
+        // The inbox （分享） tree carries no 全部 row of its
+        // own (user ruling 2026-11-30): the share sidebar
+        // already has a 「全部 · N」 source-filter row above
+        // the tree, and the duplicate lower 全部 goes. Every
+        // other scope keeps its root row.
+        if scope != "inbox" {
+            ui.horizontal(|ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // The 全部 row spans the full width: the new-folder
+                // button moved to the sidebar's 目录 header row (user
+                // ruling 2026-11-24).
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(width.max(1.0), 28.0),
+                    egui::Sense::click(),
+                );
+                let selected_all = selected.is_none();
                 if selected_all {
+                    ui.painter().rect_filled(rect, 6.0, palette_color(SEL_BG));
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, 6.0, palette_color(HOVER_BG));
+                }
+                let icon_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + 10.0, rect.center().y - 7.5),
+                    egui::vec2(15.0, 15.0),
+                );
+                ChromeIcons.paint(
+                    ui,
+                    all_icon,
+                    icon_rect.center(),
+                    15.0,
+                    if selected_all {
+                        palette_color(ACCENT)
+                    } else {
+                        palette_color(ICON_TINT)
+                    },
+                );
+                let text_color = if selected_all {
                     palette_color(ACCENT)
                 } else {
-                    palette_color(ICON_TINT)
-                },
-            );
-            let text_color = if selected_all {
-                palette_color(ACCENT)
-            } else {
-                palette_color(TEXT_MAIN)
-            };
-            ui.painter().text(
-                egui::pos2(rect.min.x + 31.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                tr("全部"),
-                egui::FontId::proportional(12.5),
-                text_color,
-            );
-            if response.clicked() {
-                *selected = None;
-            }
+                    palette_color(TEXT_MAIN)
+                };
+                ui.painter().text(
+                    egui::pos2(rect.min.x + 31.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    tr("全部"),
+                    egui::FontId::proportional(12.5),
+                    text_color,
+                );
+                if response.clicked() {
+                    *selected = None;
+                }
 
-            // (No add button on this row any more — it lives on
-            // the 目录 header row; see the allocation note above.)
-        });
+                // (No add button on this row any more — it lives on
+                // the 目录 header row; see the allocation note above.)
+            });
+        }
         // an inline editor for a NEW root folder sits right under 全部
         if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none()) {
             self.folder_edit_row(ui, 0.0, ChromeIcon::Folder, palette_color(ICON_TINT));
