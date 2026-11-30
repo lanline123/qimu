@@ -58,14 +58,14 @@
 //! their doors resolve no spec and run the byte road exactly
 //! as before.
 //!
-//! THE SWITCH: the design's hard gate — dual-path per-page
-//! render diff = 0 and notes verbatim over the corpus
-//! (`dual_path_diffs` below is the runnable harness) — has
-//! not been executed yet, and the gate rule is that an
-//! unpassed gate means the direct path is NOT enabled by
-//! default. So: `QIMU_DIRECT_SHOW=1` opts in; anything else
-//! keeps every door on the byte road, byte for byte. Flip
-//! the default only after the gate runs green.
+//! THE SWITCH: the direct path is the DEFAULT road (user
+//! ruling 2026-12-01: the dual-path render-diff gate is
+//! dropped — direct construction IS the rendering path,
+//! and the comparison harness was removed with the gate).
+//! The env var survives only as an ops kill switch in the
+//! OFF direction: `QIMU_DIRECT_SHOW=0` disables the direct
+//! path and sends every door back to the byte road; unset,
+//! or any other value, keeps it on.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -90,13 +90,16 @@ const L1_MEDIA_BUDGET: usize = 256 << 20;
 const L2_DECK_KEEP: usize = 4;
 
 /// The direct path's master switch (see the module doc:
-/// shipped default OFF, pending the render-diff gate).
+/// default ON since the 2026-12-01 ruling; the env var
+/// is an ops kill switch only — `QIMU_DIRECT_SHOW=0`
+/// turns the direct path off, anything else leaves it
+/// on).
 pub fn direct_show_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("QIMU_DIRECT_SHOW")
-            .map(|v| v == "1")
-            .unwrap_or(false)
+            .map(|v| v != "0")
+            .unwrap_or(true)
     })
 }
 
@@ -703,8 +706,8 @@ fn inject_notes(doc: &mut Presentation, scripts: &[&str], damage: &mut BuildDama
 // text body and every table cell's, recursively through
 // groups; chart internals are NOT covered (they live in
 // their own package parts on the XML road, outside the
-// slide parts the scan reads — a known coverage boundary
-// the design leaves to the render-diff gate's corpus).
+// slide parts the scan reads — a known coverage boundary,
+// shared with the byte road).
 // A token must sit inside a single run, as on the XML
 // road; runs of kind Text and Field carry `<a:t>` text
 // there, Break/Math do not. The value goes in raw where
@@ -835,186 +838,5 @@ fn probe_clips(p: &mut Presentation) {
     let mut probed = HashMap::new();
     for slide in &mut p.slides {
         rec(&mut Arc::make_mut(slide).shapes, &p.media, &mut probed, 0);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The hard gate's harness (design §6): run one deck down
-// BOTH roads and diff it page by page — the rendered PNG
-// bytes must be identical and the notes text verbatim.
-// The byte road's model is the whole-deck import the
-// byte road itself performs (import + repair + probe,
-// the engine's `open_checked` minus its file bookkeeping);
-// the direct road's model comes from this module's store.
-// A non-empty result means the gate fails and the direct
-// path must stay behind its switch. Rendering uses the
-// fork's renderer directly (the show layer's frame cache
-// lives inside the per-show state and is not part of the
-// equivalence question), single-threaded at scale 1 for
-// determinism.
-// ---------------------------------------------------------------------------
-
-/// Build `spec`'s deck directly and the same deck from
-/// `byte_deck` (the assembled + notes-written +
-/// personalized whole-deck bytes the byte road would
-/// open), then diff every page's render and notes.
-/// `Ok(vec![])` = the two roads agree on this deck.
-pub fn dual_path_diffs(
-    spec: &ShowDeckSpec,
-    byte_deck: &[u8],
-) -> Result<Vec<String>, String> {
-    let mut store = ShowModelStore::new();
-    let (direct, _) = store.build(spec)?;
-    let mut byte_model = deckcraft_pptx::import_report(byte_deck)
-        .map_err(|e| format!("字节路整包导入失败：{e}"))?
-        .0;
-    deckcraft_format::repair(&mut byte_model);
-    probe_clips(&mut byte_model);
-    let mut diffs = Vec::new();
-    if direct.slides.len() != byte_model.slides.len() {
-        diffs.push(format!(
-            "页数不同：直构 {} 页 vs 字节路 {} 页",
-            direct.slides.len(),
-            byte_model.slides.len()
-        ));
-        return Ok(diffs);
-    }
-    for i in 0..direct.slides.len() {
-        let a = render_page_png(&direct, i)?;
-        let b = render_page_png(&byte_model, i)?;
-        if a != b {
-            diffs.push(format!("第 {} 页渲染不同", i + 1));
-        }
-        let na = direct.slides[i].notes.text();
-        let nb = byte_model.slides[i].notes.text();
-        if na != nb {
-            diffs.push(format!(
-                "第 {} 页讲稿不同：直构 {na:?} vs 字节路 {nb:?}",
-                i + 1
-            ));
-        }
-    }
-    Ok(diffs)
-}
-
-/// One page rendered exactly as the renderer's own
-/// path does it (render_slide + PNG at scale 1).
-fn render_page_png(pres: &Presentation, page: usize) -> Result<Vec<u8>, String> {
-    if page >= pres.slides.len() {
-        return Err(format!("第 {} 页不存在", page + 1));
-    }
-    let mut opts = deckcraft_render::RenderOpts::default();
-    opts.scale = 1.0;
-    opts.threads = 1;
-    let canvas = deckcraft_render::render_slide(pres, page, &opts);
-    Ok(canvas.to_png_at(deckcraft_render::dpi_for_scale(1.0)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use deckcraft_model::Slide;
-
-    /// The classic 1x1 transparent PNG.
-    const PNG_1PX: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
-        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
-        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
-
-    /// A synthetic source deck in the shape the corpus
-    /// needs: two masters (the merge must import the
-    /// second page's master rather than collapse onto
-    /// the base's), a text page carrying a `{{name}}`
-    /// placeholder and package notes, and a picture page.
-    /// Exported to PPTX and run through production's own
-    /// machinery (split into per-page packages for the
-    /// direct road; assemble + set_notes_text + substitute
-    /// for the byte road) so the gate compares the roads
-    /// on the real corpus shape, not on hand-built bytes.
-    fn source_deck() -> Presentation {
-        let mut doc = Presentation::default();
-        for i in 0..2 {
-            let mut master = deckcraft_model::Master::default();
-            master.id = doc.alloc_id().map(MasterId).unwrap();
-            master.name = format!("M{i}");
-            let mut layout = deckcraft_model::Layout::default();
-            layout.id = doc.alloc_id().map(LayoutId).unwrap();
-            layout.name = "Title Only".into();
-            master.layouts.push(layout);
-            doc.masters.push(Arc::new(master));
-        }
-        let pic = doc
-            .add_media("dot.png", "image/png", PNG_1PX.to_vec())
-            .expect("media id");
-        // Page 1: text with a placeholder + package notes.
-        let mut s1 = Slide::default();
-        s1.id = doc.alloc_id().map(SlideId).unwrap();
-        s1.layout = doc.masters[0].layouts[0].id;
-        let mut shape = Shape::default();
-        shape.id = doc.alloc_id().map(ShapeId).unwrap();
-        shape.kind = ShapeKind::Shape;
-        shape.text_box = true;
-        shape.text = Some(TextBody::from_text("欢迎 {{name}}"));
-        s1.shapes.push(shape);
-        s1.has_notes_slide = true;
-        s1.notes = TextBody::from_text("包内原注");
-        doc.slides.push(Arc::new(s1));
-        // Page 2: a picture hanging from the second master.
-        let mut s2 = Slide::default();
-        s2.id = doc.alloc_id().map(SlideId).unwrap();
-        s2.layout = doc.masters[1].layouts[0].id;
-        let mut pic_shape = Shape::default();
-        pic_shape.id = doc.alloc_id().map(ShapeId).unwrap();
-        pic_shape.kind = ShapeKind::Picture {
-            fill: deckcraft_model::style::PictureFill {
-                media: pic,
-                ..Default::default()
-            },
-        };
-        s2.shapes.push(pic_shape);
-        doc.slides.push(Arc::new(s2));
-        doc.fix_next_id();
-        doc
-    }
-
-    #[test]
-    fn gate_synthetic_corpus_dual_path_agrees() {
-        let src = source_deck();
-        let src_bytes = deckcraft_pptx::export(&src).expect("export");
-        let pkg = qimu_core::pptx::Package::load(&src_bytes).expect("load");
-        let singles = qimu_core::pptx::split(&pkg).expect("split");
-        assert_eq!(singles.len(), 2);
-        let mut values = BTreeMap::new();
-        values.insert("name".to_string(), "张三".to_string());
-        let spec = ShowDeckSpec {
-            pages: singles
-                .iter()
-                .enumerate()
-                .map(|(i, p)| SpecPage {
-                    page_id: format!("pg_test{i}"),
-                    fp: format!("fp-test-{i}"),
-                    package: p.to_bytes().expect("page bytes"),
-                })
-                .collect(),
-            scripts: vec!["第一页讲稿".into(), String::new()],
-            personalize: Some(values.clone()),
-        };
-        // The byte road, composed exactly as the doors
-        // compose it: assemble, per-slide notes writes
-        // (non-empty scripts only), personalize.
-        let mut assembled = qimu_core::assemble::assemble(&singles).expect("assemble");
-        for (slot, script) in spec.scripts.iter().enumerate() {
-            if !script.is_empty() {
-                qimu_core::pptx::set_notes_text(&mut assembled, slot, script);
-            }
-        }
-        let missing = qimu_core::personalize::substitute(&mut assembled, &values, &[]);
-        assert!(missing.is_empty(), "fixture tokens must resolve: {missing:?}");
-        let byte_deck = assembled.to_bytes().expect("byte deck");
-        let diffs = dual_path_diffs(&spec, &byte_deck).expect("dual path");
-        assert!(diffs.is_empty(), "dual-path diffs: {diffs:?}");
     }
 }

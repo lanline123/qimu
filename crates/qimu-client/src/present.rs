@@ -433,9 +433,10 @@ impl App {
     /// call this before their byte road. True = the show
     /// started (the door is done). False = run the byte
     /// road exactly as before. The gates, in order: the
-    /// direct switch (default OFF until the render-diff
-    /// gate passes — see direct_show.rs), the default
-    /// engine (a chosen DeckCraft / PowerPoint engine
+    /// direct switch (default ON since the 2026-12-01
+    /// ruling; only the `QIMU_DIRECT_SHOW=0` ops kill
+    /// switch turns it off — see direct_show.rs), the
+    /// default engine (a chosen DeckCraft / PowerPoint engine
     /// takes the open outright and needs real bytes), and
     /// a non-editor mode. A build or start failure is NOT
     /// a refusal: it is counted, logged, and the byte road
