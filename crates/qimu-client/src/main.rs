@@ -26,9 +26,7 @@ mod hosted_audio;
 mod local_render;
 mod local_store;
 mod modal_kit;
-use prototype_dialogs::{
-    PullDialogState, PushDialogState, ShareCodeState, ShareDialogState, ShareSentState,
-};
+use prototype_dialogs::{PullDialogState, PushDialogState, ShareDialogState};
 
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use content_detail::{
@@ -24965,16 +24963,20 @@ impl App {
                         ui.add_space(12.0);
                     }
                     // Folder-less blocks (and blocks whose folder
-                    // no longer exists): one untitled card group
-                    // closing the flow. A block filed under another
-                    // board's folder is NOT loose — it belongs to
-                    // that board and stays out of this flow.
+                    // no longer exists — or whose folder id names
+                    // another board's folder, which this flow never
+                    // renders as a block): one untitled card group
+                    // closing the flow. Units live only on this
+                    // board, so a block filed under a foreign folder
+                    // has no other home surface; it joins the loose
+                    // group instead of vanishing (orphan check
+                    // 2026-11-30).
                     let root_items: Vec<Value> = all_units
                         .iter()
                         .filter(|it| {
                             let fid = unit_folder(it);
                             fid.is_empty()
-                                || !self.folders.iter().any(|f| s(f, "id") == fid)
+                                || !folders.iter().any(|f| s(f, "id") == fid)
                         })
                         .cloned()
                         .collect();
@@ -26218,11 +26220,10 @@ impl App {
             };
             if effective.len() == 2 && effective.iter().any(|id| id == &uid) {
                 let page_of = |unit_id: &str| -> Option<String> {
-                    let it = self.units.iter().find(|it| {
-                        it.get("unit")
-                            .map(|u| s(u, "id") == unit_id)
-                            .unwrap_or(false)
-                    })?;
+                    let it = self
+                        .units
+                        .iter()
+                        .find(|it| s(it.get("unit")?, "id") == unit_id)?;
                     let latest = it
                         .get("renditions")
                         .and_then(|r| r.get(0))
@@ -30300,7 +30301,7 @@ impl App {
                             ui.label(
                                 egui::RichText::new(format!("来源：{src}"))
                                     .size(13.0)
-                                    .color(palette_color(TEXT_WEAK)),
+                                    .color(palette_color(TEXT_SUB)),
                             );
                             let reg = if side.created_ms > 0 {
                                 fmt_time(side.created_ms)
@@ -30313,7 +30314,7 @@ impl App {
                                     side.ref_count
                                 ))
                                 .size(13.0)
-                                .color(palette_color(TEXT_WEAK)),
+                                .color(palette_color(TEXT_SUB)),
                             );
                             ui.add_space(6.0);
                             if d.winner == side.page_id {
@@ -30345,7 +30346,7 @@ impl App {
                             "该页正被演示《{t}》钉为正式版引用，请先更新该演示或将其下架，再进行合并。"
                         ))
                         .size(13.5)
-                        .color(palette_color(ROSE)),
+                        .color(palette_color(DANGER)),
                     );
                 }
                 ui.add_space(14.0);
