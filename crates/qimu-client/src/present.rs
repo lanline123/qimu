@@ -301,14 +301,14 @@ impl App {
     fn show_start_message(
         mode: DcMode,
         title: &str,
-        moved: bool,
+        arranged: bool,
         d: &hosted_show::DamageNote,
     ) -> String {
         let mut msg = match mode {
             DcMode::Play => format!("已开始演示：{title}"),
             DcMode::Presenter => {
-                if moved {
-                    format!("已开始演示：{title}（演示者视图，观众画面已移至第二块屏幕）")
+                if arranged {
+                    format!("已开始演示：{title}（演示者视图：演示者在主屏，观众画面在第二块屏幕）")
                 } else {
                     format!("已开始演示：{title}（演示者视图）")
                 }
@@ -361,22 +361,31 @@ impl App {
         // can be issued); this keeps the replacement true
         // at the ownership point.
         self.close_show_slot();
-        // 方案甲 (presenter dual-screen, ruling 2026-11-30): when
-        // a second display is connected, a Presenter start first
-        // moves the client's own window to the other display. In
-        // DeckCraft's model the audience picture is the host root
-        // viewport going fullscreen, so it lands on that display;
-        // the presenter window is an extra viewport the guest
-        // opens on the local side. Play starts and single-display
-        // starts never move, and a failed start rolls the move
-        // back immediately (the restore on show end lives in
-        // App::ui's hosted-end branch).
-        let moved = matches!(mode, DcMode::Presenter) && self.presenter_move_main_window();
+        // Presenter dual-screen arrangement (ruling 2026-12-01,
+        // completing 方案甲 of 2026-11-30): with a second display
+        // connected, a Presenter start arranges the two screens
+        // before the guest starts — the client's own window goes
+        // to screen 2 (in DeckCraft's model the audience picture
+        // is the host root viewport going fullscreen, so it lands
+        // on that display) and the guest is told to open its
+        // presenter window on screen 1, the primary display.
+        // Play starts and single-display starts arrange nothing,
+        // and a failed start rolls the move back immediately
+        // (the restore on show end lives in App::ui's
+        // hosted-end branch).
+        let (arranged, presenter_pos) = if matches!(mode, DcMode::Presenter) {
+            match self.presenter_arrange_screens() {
+                Some(pos) => (true, Some(pos)),
+                None => (false, None),
+            }
+        } else {
+            (false, None)
+        };
         let t0 = std::time::Instant::now();
-        let show = match hosted_show::HostedShow::start(title, bytes, mode, from, None) {
+        let show = match hosted_show::HostedShow::start(title, bytes, mode, from, None, presenter_pos) {
             Ok(show) => show,
             Err(e) => {
-                if moved {
+                if arranged {
                     self.presenter_restore_main_window();
                 }
                 return Err(e);
@@ -390,7 +399,7 @@ impl App {
         ));
         let d = show.damage;
         self.view_slots.show = Some(show);
-        self.msg = Self::show_start_message(mode, title, moved, &d);
+        self.msg = Self::show_start_message(mode, title, arranged, &d);
         Ok(())
     }
 
@@ -400,9 +409,9 @@ impl App {
     /// entities in the resident store and adopt it into a
     /// fresh guest. No assembled bytes, no file, no base64,
     /// no whole-deck parse anywhere on this path. The
-    /// presenter dual-screen move （方案甲） and its
-    /// rollback, and the start message, are the byte
-    /// road's own, shared verbatim.
+    /// presenter dual-screen arrangement （屏1 演示者 /
+    /// 屏2 观众） and its rollback, and the start message,
+    /// are the byte road's own, shared verbatim.
     pub(super) fn start_hosted_show_direct(
         &mut self,
         title: &str,
@@ -426,7 +435,14 @@ impl App {
         // build, so a build failure leaves an occupied
         // slot untouched.
         self.close_show_slot();
-        let moved = matches!(mode, DcMode::Presenter) && self.presenter_move_main_window();
+        let (arranged, presenter_pos) = if matches!(mode, DcMode::Presenter) {
+            match self.presenter_arrange_screens() {
+                Some(pos) => (true, Some(pos)),
+                None => (false, None),
+            }
+        } else {
+            (false, None)
+        };
         let show = match hosted_show::HostedShow::start_direct(
             title,
             doc,
@@ -434,10 +450,11 @@ impl App {
             mode,
             from,
             None,
+            presenter_pos,
         ) {
             Ok(show) => show,
             Err(e) => {
-                if moved {
+                if arranged {
                     self.presenter_restore_main_window();
                 }
                 return Err(e);
@@ -445,7 +462,7 @@ impl App {
         };
         let d = show.damage;
         self.view_slots.show = Some(show);
-        self.msg = Self::show_start_message(mode, title, moved, &d);
+        self.msg = Self::show_start_message(mode, title, arranged, &d);
         crate::perf_log(&format!(
             "show.direct title={} pages={} total_ms={}",
             title,
@@ -521,57 +538,107 @@ impl App {
         })
     }
 
-    /// 方案甲： move the client's main window to a display other
-    /// than the one it is on, ahead of a hosted Presenter show.
-    /// Returns true only when the window actually moved — its
-    /// original physical outer position is then recorded in
-    /// `presenter_moved_from` for the end-of-show restore. Fewer
-    /// than two displays, no captured window handle, or a window
-    /// position no display contains all leave the window where it
-    /// is: the show still starts, on the window's own display.
-    /// Positions are winit physical pixels throughout, so mixed
-    /// per-monitor scaling does not distort the move.
-    pub(super) fn presenter_move_main_window(&mut self) -> bool {
-        let Some(window) = self.winit_window.clone() else {
-            return false;
-        };
-        let monitors: Vec<_> = window.available_monitors().collect();
+    /// Presenter dual-screen arrangement (user ruling
+    /// 2026-12-01; completes 方案甲 of 2026-11-30, which moved
+    /// the main window but left the presenter window's landing
+    /// to the OS): with at least two displays connected,
+    /// screen 1 — the primary display — takes the Presenter
+    /// View and screen 2 — the first non-primary display in
+    /// winit's enumeration order — takes the audience picture.
+    ///
+    /// DeckCraft's window model defines the two windows but
+    /// no placement for either (fork audit 2026-12-01: the
+    /// audience is the host root viewport fullscreened in
+    /// place, the presenter window is built with title + size
+    /// only, and neither the library, nor DeckCraft's own app
+    /// entry, nor its settings name a display for anything),
+    /// so the host supplies the missing placement inside that
+    /// model: this function moves the client's own window
+    /// onto screen 2 (the guest's root-viewport fullscreen
+    /// follows it there) and returns the point the guest must
+    /// open its presenter window at, which the caller hands
+    /// to `HostedShow` as a service (`Services::presenter_pos`
+    /// in the fork).
+    ///
+    /// Returns `None` — and moves nothing — with fewer than
+    /// two displays, no captured window handle, or no display
+    /// distinct from the primary (mirrored outputs): the show
+    /// still starts, both windows on the one screen (D1). A
+    /// move actually made records the window's original
+    /// physical outer position in `presenter_moved_from` for
+    /// the end-of-show restore; a window already on screen 2
+    /// is left where it is and needs no restore. The move is
+    /// winit physical pixels, so mixed per-monitor scaling
+    /// does not distort it; the returned presenter point is
+    /// egui screen points — physical ÷ the primary display's
+    /// scale factor, inset from its top-left corner — the
+    /// unit `ViewportBuilder::with_position` speaks.
+    pub(super) fn presenter_arrange_screens(&mut self) -> Option<egui::Pos2> {
+        let window = self.winit_window.clone()?;
+        let monitors: Vec<winit::monitor::MonitorHandle> = window.available_monitors().collect();
         if monitors.len() < 2 {
-            return false;
+            return None;
         }
-        let Ok(origin) = window.outer_position() else {
-            return false;
+        // Displays are keyed by (position, size): eagerly typed
+        // tuples, because an untyped closure over the monitors
+        // leaves the position type ambiguous (E0282 — the
+        // lesson the 方案甲 code recorded).
+        let key = |m: &winit::monitor::MonitorHandle| {
+            let p = m.position();
+            let sz = m.size();
+            (p.x, p.y, sz.width, sz.height)
         };
-        // A display "holds" the window when its rectangle contains
-        // the window's outer top-left corner. The rectangles are
-        // computed eagerly: an untyped closure over the monitors
-        // leaves the position type ambiguous (E0282).
-        let rects: Vec<(i32, i32, i32, i32)> = monitors
-            .iter()
-            .map(|m| {
-                let p = m.position();
-                let sz = m.size();
-                (p.x, p.y, p.x + sz.width as i32, p.y + sz.height as i32)
+        // Screen 1: the primary display. winit names it
+        // directly; the fallbacks are the display at the
+        // physical origin (the virtual desktop's origin is the
+        // primary display's top-left corner), then simply the
+        // first display listed.
+        let primary = window
+            .primary_monitor()
+            .filter(|pm| monitors.iter().any(|m| key(m) == key(pm)))
+            .or_else(|| {
+                monitors
+                    .iter()
+                    .find(|m| m.position().x == 0 && m.position().y == 0)
+                    .cloned()
             })
-            .collect();
-        let holds = |r: &(i32, i32, i32, i32)| {
-            origin.x >= r.0 && origin.x < r.2 && origin.y >= r.1 && origin.y < r.3
+            .or_else(|| monitors.first().cloned())?;
+        let pkey = key(&primary);
+        // Screen 2: the first display that is not screen 1.
+        let second = monitors.iter().find(|m| key(m) != pkey).cloned()?;
+        // Move the client's own window onto screen 2 unless it
+        // is already there. "There" is its current display, or —
+        // when winit cannot name one — the display holding its
+        // outer top-left corner.
+        let on_second = match window.current_monitor() {
+            Some(cm) => key(&cm) == key(&second),
+            None => window.outer_position().map_or(false, |o| {
+                let p = second.position();
+                let sz = second.size();
+                o.x >= p.x && o.x < p.x + sz.width as i32 && o.y >= p.y && o.y < p.y + sz.height as i32
+            }),
         };
-        if !rects.iter().any(holds) {
-            return false;
+        if !on_second {
+            if let Ok(origin) = window.outer_position() {
+                let tp = second.position();
+                self.presenter_moved_from = Some((origin.x, origin.y));
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(tp.x, tp.y));
+            }
         }
-        let Some(idx) = rects.iter().position(|r| !holds(r)) else {
-            return false;
-        };
-        let tp = monitors[idx].position();
-        self.presenter_moved_from = Some((origin.x, origin.y));
-        window.set_outer_position(winit::dpi::PhysicalPosition::new(tp.x, tp.y));
-        true
+        // The presenter window's target point: the primary
+        // display's top-left corner, inset so the window's
+        // frame clears the screen corner, in egui screen
+        // points (the primary display's own scale factor is
+        // the divisor — the window is being sent to it).
+        let scale = primary.scale_factor() as f32;
+        let pp = primary.position();
+        let inset = 40.0;
+        Some(egui::pos2(pp.x as f32 / scale + inset, pp.y as f32 / scale + inset))
     }
 
-    /// Undo a presenter dual-screen move （方案甲）: put the main
-    /// window back at the physical position recorded by
-    /// `presenter_move_main_window`. No-op when no move is in
+    /// Undo a presenter dual-screen move: put the main window
+    /// back at the physical position recorded by
+    /// `presenter_arrange_screens`. No-op when no move is in
     /// effect. Called when the hosted show ends (App::ui's
     /// hosted-end branch — the guest has already exited fullscreen
     /// in its finish path) and when a Presenter start fails after

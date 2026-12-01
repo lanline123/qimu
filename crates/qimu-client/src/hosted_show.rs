@@ -84,9 +84,20 @@ impl DamageNote {
 /// exactly the same hosting rules (module doc, rules 1–4).
 fn slide_app_shell(
     displays: Option<Box<dyn FnMut() -> Option<usize>>>,
+    presenter_pos: Option<egui::Pos2>,
 ) -> SlideApp {
     let mut services = Services::default();
     services.displays = displays;
+    // Presenter dual-screen arrangement (user ruling 2026-12-01):
+    // the caller computed the Presenter View window's target point
+    // on the primary display (present.rs `presenter_arrange_screens`);
+    // the guest asks the service once when the show starts and
+    // opens its presenter window there. `None` keeps the
+    // platform's default placement — the single-display case (D1)
+    // and every non-show guest.
+    if let Some(pos) = presenter_pos {
+        services.presenter_pos = Some(Box::new(move || Some(pos)));
+    }
     services.audio_out = std::env::var_os("QIMU_NO_AUDIO")
         .is_none()
         .then(|| Box::new(crate::hosted_audio::CpalOut::default()) as Box<dyn deckcraft_media::AudioOut>);
@@ -97,8 +108,9 @@ fn load_slide_app(
     name: &str,
     bytes: &[u8],
     displays: Option<Box<dyn FnMut() -> Option<usize>>>,
+    presenter_pos: Option<egui::Pos2>,
 ) -> Result<(SlideApp, DamageNote), String> {
-    let mut app = slide_app_shell(displays);
+    let mut app = slide_app_shell(displays, presenter_pos);
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     let opened = app
         .session
@@ -143,12 +155,20 @@ impl HostedShow {
     /// `None` — the shell does not inject a display count, matching
     /// upstream's Windows factory behavior, so Presenter View opens
     /// on a single screen too.
+    ///
+    /// `presenter_pos` is the dual-screen arrangement's other half
+    /// (user ruling 2026-12-01): the point on the primary display
+    /// the guest opens its Presenter View window at, computed by
+    /// the caller (`presenter_arrange_screens`) when a second
+    /// display is connected; `None` on a single display and for
+    /// Play starts.
     pub fn start(
         name: &str,
         bytes: &[u8],
         mode: crate::DcMode,
         from: usize,
         displays: Option<Box<dyn FnMut() -> Option<usize>>>,
+        presenter_pos: Option<egui::Pos2>,
     ) -> Result<Self, String> {
         if matches!(
             mode,
@@ -156,7 +176,7 @@ impl HostedShow {
         ) {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
-        let (mut app, damage) = load_slide_app(name, bytes, displays)?;
+        let (mut app, damage) = load_slide_app(name, bytes, displays, presenter_pos)?;
 
         // `UiState::default()` has `presenter_view: true`, so set the
         // flag explicitly per mode — the same discipline dc_jump
@@ -197,6 +217,7 @@ impl HostedShow {
         mode: crate::DcMode,
         from: usize,
         displays: Option<Box<dyn FnMut() -> Option<usize>>>,
+        presenter_pos: Option<egui::Pos2>,
     ) -> Result<Self, String> {
         if matches!(
             mode,
@@ -204,7 +225,7 @@ impl HostedShow {
         ) {
             return Err("普通视图使用内嵌编辑器；缩略图和备注视图需要 DeckCraft 桌面应用".into());
         }
-        let mut app = slide_app_shell(displays);
+        let mut app = slide_app_shell(displays, presenter_pos);
         let idx = deckcraft_engine::cmd::file::add_opened(
             &mut app.session,
             name,
@@ -280,7 +301,7 @@ pub struct EmbeddedEditor {
 #[allow(dead_code)]
 impl EmbeddedEditor {
     pub fn start(name: &str, bytes: &[u8], from: usize) -> Result<Self, String> {
-        let (mut app, damage) = load_slide_app(name, bytes, None)?;
+        let (mut app, damage) = load_slide_app(name, bytes, None, None)?;
         app.ui.view = ViewMode::Normal;
         app.ui.presenter_view = false;
         app.ui.notes = false;
@@ -351,7 +372,7 @@ pub struct NormalEditCore {
 
 impl NormalEditCore {
     pub fn start(name: &str, bytes: &[u8], from: usize) -> Result<Self, String> {
-        let (mut app, damage) = load_slide_app(name, bytes, None)?;
+        let (mut app, damage) = load_slide_app(name, bytes, None, None)?;
         app.ui.view = ViewMode::Normal;
         app.ui.presenter_view = false;
         app.ui.notes = false;
@@ -386,7 +407,7 @@ impl NormalEditCore {
     pub fn reload(&mut self, name: &str, bytes: &[u8], at: usize) -> Result<(), String> {
         let pane = self.app.ui.pane.clone();
         let pane_width = self.app.ui.pane_width;
-        let (mut app, damage) = load_slide_app(name, bytes, None)?;
+        let (mut app, damage) = load_slide_app(name, bytes, None, None)?;
         app.ui.view = ViewMode::Normal;
         app.ui.presenter_view = false;
         app.ui.notes = false;

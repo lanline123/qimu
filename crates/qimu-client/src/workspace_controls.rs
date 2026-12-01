@@ -551,29 +551,34 @@ impl App {
             self.navigate_to(Page::Messages);
         }
 
-        // Language switch (second correction, user ruling
-        // 2026-11-30). The first rebuild (aae91e4b) shrank
-        // the segments and recoloured the selected one
-        // ACCENT — but the thing the user asked to shrink
-        // is the OUTERMOST bordered tray, and on a real
-        // machine it never got shorter: the tray Frame
-        // measures the content region it is given, and the
-        // content was wrapped in `horizontal_centered`,
-        // which allocates the full height of the strip it
-        // sits in (the same behaviour menu_bar.rs documents
-        // for the panel row) — so the painted tray stayed
-        // as tall as the strip whatever the segment height
-        // inside it; only the lining changed. The row is a
-        // plain horizontal now: its height is the tallest
-        // segment. The tray's painted height is the segment
-        // (16) plus the inner margin on both sides (2×1)
-        // plus the frame stroke on both sides (2×1) = 20px
-        // in the 32px menu row, 6px of air top and bottom,
-        // centred by the row's right-to-left layout. (An
-        // earlier reading of this sum forgot the stroke:
-        // egui's Frame widget rect adds it on every side,
-        // so a 2px inner margin painted 22, not 20.) The
-        // selected segment is back to its pre-rebuild
+        // Language switch (height settled at 24, user
+        // ruling 2026-12-01). What actually sets this
+        // tray's height is the content row's reservation,
+        // not the segments: `ui.horizontal` reserves the
+        // CALLER Ui's `spacing.interact_size.y` up front,
+        // and the centred cross-axis layout fills each
+        // segment's frame to that reserved height, so the
+        // reservation is committed to the row in full. The
+        // content Ui inherits the global interact height
+        // (28, palette.rs apply_modern_style), so unpinned
+        // the row is 28 and the painted tray is
+        // 28 + 2×1 margin + 2×1 stroke = 32 — the whole
+        // menu row, whatever the segments ask for. Four
+        // earlier corrections (aae91e4b, cd01e875,
+        // 14092282) only ever changed the lining and the
+        // segments' own minimum, never this layer, which
+        // is why the tray never got shorter. The pin in
+        // the Frame closure below sets the content Ui's
+        // interact height to 20 BEFORE the horizontal
+        // call: row reservation 20, segments 20 (their
+        // local spacing matches), painted tray
+        // = 20 + 2×1 + 2×1 = 24, flush with the 24px
+        // icon buttons in this cluster, 4px of air top
+        // and bottom in the 32px row, centred by the
+        // row's right-to-left layout. Do not re-derive
+        // the tray height from the segment height alone;
+        // that accounting is what kept missing the 28.
+        // The selected segment keeps its pre-rebuild
         // treatment — PRESSED_BG ground with TEXT_MAIN
         // text, the prototype .seg-pills `.on` reading
         // (panel ground, ink text): no ACCENT fill, no
@@ -584,9 +589,10 @@ impl App {
             .corner_radius(6)
             .inner_margin(1)
             .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 20.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.spacing_mut().interact_size.y = 16.0;
+                    ui.spacing_mut().interact_size.y = 20.0;
                     ui.spacing_mut().button_padding = egui::vec2(9.0, 0.0);
                     for (english, label) in [(true, "English"), (false, "中文")] {
                         let selected = ENGLISH_UI.get() == english;

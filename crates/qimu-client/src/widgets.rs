@@ -410,6 +410,16 @@ pub(super) fn segmented(
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(2))
                 .show(ui, |ui| {
+                    // Pin the row reservation before the
+                    // horizontal call: unpinned, the content
+                    // Ui inherits the global interact height
+                    // (28) and the row commits it in full,
+                    // painting 28 + 2×2 margin + 2×1 stroke
+                    // = 34 instead of the intended
+                    // 26 + 4 + 2 = 32 below (the menu-bar
+                    // language tray's height bug, same
+                    // skeleton — see workspace_controls.rs).
+                    ui.spacing_mut().interact_size.y = 26.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         for (i, label) in labels.iter().enumerate() {
