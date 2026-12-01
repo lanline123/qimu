@@ -55,7 +55,7 @@ pub(crate) fn values_of<T: serde::Serialize>(recs: Vec<T>) -> Vec<Value> {
 /// The in-process local library: one core Store, its seeded machine
 /// owner and the default group local content belongs to.
 pub struct LocalStore {
-    store: Mutex<Store>,
+    pub(crate) store: Mutex<Store>,
     /// The machine owner seeded into the library (core's standalone
     /// owner). Data preparation only — no account UI is involved.
     pub owner: UserRec,
@@ -268,7 +268,7 @@ impl LocalStore {
     /// index_detail, and the dispatch heavy arms) and log waits
     /// over 5ms to the perf log. Zero cost when QIMU_PERF_LOG is
     /// off beyond the Instant read itself.
-    fn lock_timed(&self, what: &str) -> std::sync::MutexGuard<'_, Store> {
+    pub(crate) fn lock_timed(&self, what: &str) -> std::sync::MutexGuard<'_, Store> {
         let t = std::time::Instant::now();
         let guard = self.store.lock().unwrap();
         let waited = t.elapsed().as_millis();

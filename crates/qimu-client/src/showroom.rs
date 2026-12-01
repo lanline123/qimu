@@ -2713,7 +2713,7 @@ impl App {
     /// cached source index next); a page whose version
     /// payload cannot be had contributes "" and can never
     /// be part of a verified duplicate run.
-    fn deck_pages_entity_ids(
+    pub(crate) fn deck_pages_entity_ids(
         &mut self,
         item: &Value,
         pages: &[ShowroomPage],
