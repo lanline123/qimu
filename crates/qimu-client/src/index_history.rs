@@ -347,7 +347,7 @@ impl App {
             .and_then(|pid| by_id.get(pid).copied());
         let diff = commit_diff_text(commit, commit["parent_id"].as_str(), parent);
         let entry_count = commit["entries"].as_array().map_or(0, Vec::len);
-        let suggestion = next_tag_name(st, &branch);
+        let suggestion = next_tag_name(&st.detail, &branch);
         let tags_line = if commit_tags.is_empty() {
             "未打 tag".to_string()
         } else {
@@ -580,7 +580,7 @@ fn commit_diff_text(
     parent_id: Option<&str>,
     parent: Option<&Value>,
 ) -> String {
-    let entries = commit["entries"].as_array().map_or(&[], Vec::as_slice);
+    let entries: &[Value] = commit["entries"].as_array().map_or(&[], Vec::as_slice);
     let Some(parent) = parent else {
         return if parent_id.is_some() {
             format!("{} 条目快照", entries.len())
@@ -588,7 +588,8 @@ fn commit_diff_text(
             format!("初始提交 · {} 条目", entries.len())
         };
     };
-    let parent_entries = parent["entries"].as_array().map_or(&[], Vec::as_slice);
+    let parent_entries: &[Value] =
+        parent["entries"].as_array().map_or(&[], Vec::as_slice);
     fn keys(rows: &[Value]) -> Vec<String> {
         let mut counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
@@ -634,9 +635,9 @@ fn commit_diff_text(
 /// when its input is empty: the branch's highest existing
 /// version bumped one minor (the prototype auto-names the
 /// same way), or 1.0.0 when the branch has no tags yet.
-fn next_tag_name(st: &IndexDetailState, branch: &str) -> String {
+fn next_tag_name(detail: &Value, branch: &str) -> String {
     let mut best: Option<(u64, u64, u64)> = None;
-    if let Some(tags) = st.detail["tags"].as_array() {
+    if let Some(tags) = detail["tags"].as_array() {
         for tag in tags {
             if s(tag, "branch") != branch {
                 continue;

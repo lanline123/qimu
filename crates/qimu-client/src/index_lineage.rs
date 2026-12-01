@@ -682,10 +682,10 @@ fn lineage_row(
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let click_pos =
+            ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
         row = response.clicked()
-            && response
-                .interact_pos()
-                .map_or(true, |pos| !button_rect.contains(pos));
+            && click_pos.map_or(true, |pos| !button_rect.contains(pos));
     }
     LineageRowOutcome {
         button: clicked,
