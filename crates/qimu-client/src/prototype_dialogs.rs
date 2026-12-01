@@ -1441,7 +1441,7 @@ Ok(ShareFetch::Link(path)) => {
                             state.error = "正在导入，请稍候…".into();
                         } else {
                             let folder_id = self.content.folder_filter.clone();
-                            self.import_ppt_path(path, folder_id);
+                            self.import_ppt_path(path, folder_id, None);
                             return;
                         }
                     }
@@ -1800,7 +1800,7 @@ Err(error) => {
             .and_then(|_| std::fs::write(&path, &bytes))
             .map_err(|e| format!("写入失败：{e}"))?;
         let folder_id = self.content.folder_filter.clone();
-        self.import_ppt_path(path, folder_id);
+        self.import_ppt_path(path, folder_id, None);
         Ok(title)
     }
 

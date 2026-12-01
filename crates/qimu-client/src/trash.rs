@@ -65,6 +65,19 @@ pub(super) struct DelTarget {
 /// redo entry, and executing a redo captures its counter-entry
 /// back — the two stacks are mirror images over the same core
 /// snapshot/restore faces.
+/// One rendition's language relabel (language marking, user
+/// ruling 2026-12-01): the line wore `from_lang` before the
+/// marking and `to_lang` after it. The relabel is its own
+/// inverse, so undo and redo carry the same snaps and differ
+/// only in which of the two languages they write back.
+#[derive(Debug, Clone)]
+pub(super) struct RendLangSnap {
+    pub(super) unit_id: String,
+    pub(super) rendition_id: String,
+    pub(super) from_lang: String,
+    pub(super) to_lang: String,
+}
+
 pub(super) enum UndoAction {
     /// Card drag (move_units): restore every unit's recorded
     /// home + seat (the move renumbers the whole library).
@@ -108,6 +121,22 @@ pub(super) enum UndoAction {
         version_id: String,
         unit_id: String,
         old_page_ids: Vec<String>,
+    },
+    /// Language marking (whole-line form): write every
+    /// snap's `from_lang` back onto its rendition. A batch
+    /// marking is ONE entry, however many blocks it relabeled.
+    RenditionLang { entries: Vec<RendLangSnap> },
+    /// Page binding write (bind / move-bind / unbind from #31
+    /// or #105, language module D10, user ruling 2026-12-01):
+    /// restore the rows the write removed (verbatim originals,
+    /// snapshotted before the write landed) and drop the rows
+    /// it added (by id). The swap rides call_work, so it lands
+    /// in whichever library owns the unit — the same channel
+    /// the write itself used.
+    PageBindings {
+        unit_id: String,
+        removed: Vec<Value>,
+        added_ids: Vec<String>,
     },
     /// Folder creation: delete the folder again — guarded on it
     /// still being empty at undo time.
@@ -191,6 +220,18 @@ pub(super) enum RedoAction {
         version_id: String,
         unit_id: String,
         new_page_ids: Vec<String>,
+    },
+    /// Language marking (whole-line form): re-apply every
+    /// snap's `to_lang` to its rendition.
+    RenditionLang { entries: Vec<RendLangSnap> },
+    /// Page binding write: re-apply it — drop the rows the
+    /// undo restored (named by the ids the undo's swap minted
+    /// for them) and re-create the rows the original write
+    /// added (verbatim originals, captured by the undo).
+    PageBindings {
+        unit_id: String,
+        added: Vec<Value>,
+        removed_ids: Vec<String>,
     },
     /// Folder creation: re-insert the folder row the undo
     /// deleted, verbatim (identity and fields preserved).
@@ -554,6 +595,46 @@ impl App {
     /// redo). A capture that comes back empty (the state it
     /// needed is already gone) skips the redo entry rather
     /// than blocking the undo.
+    /// Write one language back onto every snap's rendition —
+    /// the marking undo/redo body (`to` picks which of the
+    /// snap's two languages is written). Every entry is
+    /// attempted; the first failure is reported after the
+    /// loop, so one stale line never strands the rest of the
+    /// batch. The open unit's detail reloads when its own
+    /// block is among the snaps.
+    fn apply_rendition_lang_snaps(
+        &mut self,
+        entries: &[RendLangSnap],
+        to: bool,
+    ) -> Result<Vec<Change>, String> {
+        let mut first_err: Option<String> = None;
+        for e in entries {
+            let lang = if to { &e.to_lang } else { &e.from_lang };
+            if let Err(err) = self.call_work(
+                "POST",
+                &format!("/v1/renditions/{}/language", e.rendition_id),
+                Some(json!({ "lang": lang })),
+            ) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        let open_unit = match self.content.stack.top() {
+            ContentFrame::Unit(st) => Some(st.unit_id.clone()),
+            _ => None,
+        };
+        if let Some(uid) = &open_unit {
+            if entries.iter().any(|e| &e.unit_id == uid) {
+                self.reload_unit_detail(uid);
+            }
+        }
+        Ok(vec![Change::Units])
+    }
+
     pub(super) fn do_undo(&mut self) {
         let Some(entry) = self.undo_stack.pop() else {
             return;
@@ -784,6 +865,20 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
+            UndoAction::RenditionLang { entries } => {
+                // The relabel is its own inverse: the redo
+                // re-applies the same snaps' `to_lang`.
+                let redo = Some(RedoEntry {
+                    label: label.clone(),
+                    action: RedoAction::RenditionLang {
+                        entries: entries.clone(),
+                    },
+                });
+                match self.apply_rendition_lang_snaps(&entries, false) {
+                    Ok(changes) => Ok((changes, redo)),
+                    Err(e) => Err(e),
+                }
+            }
             UndoAction::FolderCreated { id } => {
                 // Redo capture: the folder's full row, taken
                 // before the delete below removes it — the redo
@@ -915,6 +1010,46 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
+            UndoAction::PageBindings {
+                unit_id,
+                removed,
+                added_ids,
+            } => {
+                // Redo capture: the added rows as they currently
+                // stand are the write's post-image; the swap
+                // returns the ids it mints for the restored
+                // rows, which the redo needs as its delete list.
+                // All-or-nothing, like CreatedUnits: a partial
+                // capture skips the redo entry rather than
+                // letting it restore a subset and misreport it.
+                let current = self.fetch_page_bindings(&unit_id).unwrap_or_default();
+                let added: Vec<Value> = current
+                    .iter()
+                    .filter(|b| added_ids.contains(&s(b, "id")))
+                    .cloned()
+                    .collect();
+                match self.swap_page_bindings(&unit_id, &added_ids, &removed) {
+                    Ok(restored_ids) => {
+                        self.reload_unit_detail_if_open(&unit_id);
+                        let redo = if added.len() == added_ids.len()
+                            && restored_ids.len() == removed.len()
+                        {
+                            Some(RedoEntry {
+                                label: label.clone(),
+                                action: RedoAction::PageBindings {
+                                    unit_id: unit_id.clone(),
+                                    added,
+                                    removed_ids: restored_ids,
+                                },
+                            })
+                        } else {
+                            None
+                        };
+                        Ok((vec![Change::Units], redo))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         };
         match result {
             Ok((changes, redo)) => {
@@ -1139,6 +1274,15 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
+            RedoAction::RenditionLang { entries } => {
+                let counter = UndoAction::RenditionLang {
+                    entries: entries.clone(),
+                };
+                match self.apply_rendition_lang_snaps(&entries, true) {
+                    Ok(changes) => Ok((changes, Some(counter))),
+                    Err(e) => Err(e),
+                }
+            }
             RedoAction::FolderCreated { folder } => match &self.local {
                 Some(local) => match local.redo_restore_folder_row(&folder) {
                     Ok(()) => {
@@ -1236,6 +1380,42 @@ impl App {
                 },
                 None => Err("本地库不可用".into()),
             },
+            RedoAction::PageBindings {
+                unit_id,
+                added,
+                removed_ids,
+            } => {
+                // Counter-capture: the rows the undo restored
+                // (named by removed_ids) as they currently stand
+                // are the counter-entry's `removed`; the swap's
+                // minted ids for the re-created `added` rows
+                // become its `added_ids`. All-or-nothing, as in
+                // the undo arm.
+                let current = self.fetch_page_bindings(&unit_id).unwrap_or_default();
+                let removed_now: Vec<Value> = current
+                    .iter()
+                    .filter(|b| removed_ids.contains(&s(b, "id")))
+                    .cloned()
+                    .collect();
+                match self.swap_page_bindings(&unit_id, &removed_ids, &added) {
+                    Ok(minted) => {
+                        self.reload_unit_detail_if_open(&unit_id);
+                        let counter = if removed_now.len() == removed_ids.len()
+                            && minted.len() == added.len()
+                        {
+                            Some(UndoAction::PageBindings {
+                                unit_id: unit_id.clone(),
+                                removed: removed_now,
+                                added_ids: minted,
+                            })
+                        } else {
+                            None
+                        };
+                        Ok((vec![Change::Units], counter))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         };
         match result {
             Ok((changes, counter)) => {

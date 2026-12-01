@@ -547,10 +547,21 @@ pub(crate) async fn put_languages(
     Json(req): Json<LanguagesReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role != "super" {
-        return Err(forbidden());
-    }
     let store = st.store.lock().unwrap();
+    if user.role != "super" {
+        // Language module D1 (user ruling 2026-12-01): adding a
+        // language from #105 is open to every signed-in user —
+        // a write whose list still contains every existing
+        // name is accepted from any role. Removals stay
+        // super-only, as does the settings page's full edit.
+        let raw = store.get_setting("languages").map_err(bad)?;
+        let old: Vec<String> = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
+        if !old.iter().all(|name| req.languages.contains(name)) {
+            return Err(forbidden());
+        }
+    }
     store
         .set_setting("languages", &json!(req.languages).to_string())
         .map_err(bad)?;

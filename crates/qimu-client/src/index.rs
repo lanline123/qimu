@@ -246,10 +246,15 @@ impl IndexDetailState {
     }
 
     /// Whether the card at `pos` renders in the selected state:
-    /// the anchor card and every multi-set card show it (the
-    /// content wall's ring rule).
+    /// the effective-set rule — the multi set decides when it
+    /// holds anything, else the anchor alone (a Ctrl-toggled-off
+    /// anchor must not keep its ring while out of the set).
     pub(super) fn entry_is_selected(&self, pos: usize) -> bool {
-        self.entry_anchor == Some(pos) || self.entry_sel.contains(&pos)
+        if self.entry_sel.is_empty() {
+            self.entry_anchor == Some(pos)
+        } else {
+            self.entry_sel.contains(&pos)
+        }
     }
 }
 
@@ -2151,8 +2156,11 @@ impl App {
     ) -> Option<String> {
         let mut open = None;
         let xid = s(x, "id");
-        let selected = ov.selected.as_deref() == Some(xid.as_str())
-            || ov.multi.contains(&xid);
+        let selected = if ov.multi.is_empty() {
+            ov.selected.as_deref() == Some(xid.as_str())
+        } else {
+            ov.multi.contains(&xid)
+        };
         let scope = IndexScope::of(x);
         let title = s(x, "name");
         let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
@@ -3079,6 +3087,15 @@ impl App {
                                             );
                                             blocked_rects.push(tile_resp.rect);
                                             if tile_resp.double_clicked() {
+                                                // Bind data rides along
+                                                // (language module phase 1,
+                                                // PLAN §2.6): read directly
+                                                // for the entry's unit.
+                                                let (bindings, targets, cur_lang) = self
+                                                    .light_bind_data(
+                                                        &s(&entry, "unit_id"),
+                                                        &s(&ver, "id"),
+                                                    );
                                                 self.overlays.retain(|o| {
                                                     !matches!(o, Overlay::Light(_))
                                                 });
@@ -3090,8 +3107,8 @@ impl App {
                                                         pages: light_pages_of(&ver),
                                                         index: page,
                                                         ctx: LightCtx::Plain,
-                                                        bindings: Vec::new(),
-                                                        targets: Vec::new(),
+                                                        bindings,
+                                                        targets,
                                                         target_index: 0,
                                                         note_edit: None,
                                                         note_edit_focus: false,
@@ -3100,6 +3117,10 @@ impl App {
                                                         my_note_key: None,
                                                         variants: None,
                                                         variants_for: None,
+                                                        cur_lang,
+                                                        bind_press: None,
+                                                        lang_menu_open: false,
+                                                        lang_input: String::new(),
                                                     },
                                                 ));
                                             }
@@ -3353,6 +3374,15 @@ impl App {
                                             // order is the arbitration); a
                                             // single click keeps switching.
                                             if thumb_resp.double_clicked() {
+                                                // Bind data rides along
+                                                // (language module phase 1,
+                                                // PLAN §2.6): read directly
+                                                // for the entry's unit.
+                                                let (bindings, targets, cur_lang) = self
+                                                    .light_bind_data(
+                                                        &s(&entry, "unit_id"),
+                                                        &s(v, "id"),
+                                                    );
                                                 self.overlays.retain(|o| {
                                                     !matches!(o, Overlay::Light(_))
                                                 });
@@ -3364,8 +3394,8 @@ impl App {
                                                         pages: light_pages_of(&v),
                                                         index: 0,
                                                         ctx: LightCtx::Plain,
-                                                        bindings: Vec::new(),
-                                                        targets: Vec::new(),
+                                                        bindings,
+                                                        targets,
                                                         target_index: 0,
                                                         note_edit: None,
                                                         note_edit_focus: false,
@@ -3374,6 +3404,10 @@ impl App {
                                                         my_note_key: None,
                                                         variants: None,
                                                         variants_for: None,
+                                                        cur_lang,
+                                                        bind_press: None,
+                                                        lang_menu_open: false,
+                                                        lang_input: String::new(),
                                                     },
                                                 ));
                                             } else if thumb_resp.clicked() {
@@ -3484,12 +3518,38 @@ impl App {
                                 }
                             }
                         } else if multi_key {
+                            // Seed the set with the anchor's
+                            // implicit membership before
+                            // toggling: a plain click leaves
+                            // the selection in the anchor alone
+                            // (set empty), and toggling against
+                            // the bare set dropped that entry
+                            // from the effective selection —
+                            // a Ctrl+click read as a plain
+                            // click (user report 2026-12-01;
+                            // same fix as select.rs).
+                            if st.entry_sel.is_empty() {
+                                if let Some(a) =
+                                    st.entry_anchor.filter(|a| *a < entries.len())
+                                {
+                                    st.entry_sel.push(a);
+                                }
+                            }
                             if let Some(ix) = st.entry_sel.iter().position(|p| *p == pos) {
                                 st.entry_sel.remove(ix);
                             } else {
                                 st.entry_sel.push(pos);
                             }
-                            st.entry_anchor = Some(pos);
+                            // Toggling the last selected entry
+                            // off empties the selection — the
+                            // anchor goes too, or the
+                            // entry_targets fallback would
+                            // resurrect it.
+                            st.entry_anchor = if st.entry_sel.is_empty() {
+                                None
+                            } else {
+                                Some(pos)
+                            };
                         } else {
                             st.entry_sel.clear();
                             st.entry_anchor = Some(pos);

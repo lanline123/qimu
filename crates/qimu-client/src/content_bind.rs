@@ -24,6 +24,113 @@ pub(super) struct PageBindingRequest {
     pub to_slot: i64,
 }
 
+/// A cross-unit bind request (#105 drawer, phase 2 plan A):
+/// like PageBindingRequest, but the target version belongs to
+/// another unit and the target page is named by entity id
+/// (`to_page_id`, the core's verification key). `to_lang` /
+/// `to_unit_name` ride along for the completion message and
+/// the bound-card source line — display data the same-unit
+/// path resolves from the frame detail, which a foreign
+/// target has no frame for.
+#[derive(Clone)]
+pub(super) struct CrossBindingRequest {
+    pub unit_id: String,
+    pub from_version_id: String,
+    pub from_slot: i64,
+    pub to_version_id: String,
+    pub to_slot: i64,
+    pub to_page_id: String,
+    pub to_lang: String,
+    pub to_unit_name: String,
+}
+
+/// Which unit owns a version, per the library list the client
+/// already holds (`App::units`, unit_json rows): returns
+/// (unit id, unit name, rendition lang, the rendition row).
+/// The row rides along because cross-target resolution needs
+/// the rendition's current shown version for relocation. The
+/// search covers each rendition's versions, its working draft
+/// and its `latest` payload, so it works for both list shapes
+/// (the local face fills versions; the REST list fills only
+/// latest/working).
+pub(super) fn version_owner(
+    units: &[Value],
+    version_id: &str,
+) -> Option<(String, String, String, Value)> {
+    if version_id.is_empty() {
+        return None;
+    }
+    for row in units {
+        let unit = row.get("unit")?;
+        let unit_id = s(unit, "id");
+        let unit_name = s(unit, "name");
+        let renditions = row
+            .get("renditions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for rrow in renditions {
+            let lang = s(&rrow["rendition"], "lang");
+            let mut candidates: Vec<&Value> = Vec::new();
+            if let Some(versions) = rrow.get("versions").and_then(Value::as_array) {
+                candidates.extend(versions.iter());
+            }
+            if let Some(working) = rrow.get("working") {
+                if working.is_object() {
+                    candidates.push(working);
+                }
+            }
+            if let Some(latest) = rrow.get("latest") {
+                if latest.is_object() {
+                    candidates.push(latest);
+                }
+            }
+            if candidates.iter().any(|v| s(v, "id") == version_id) {
+                return Some((unit_id, unit_name, lang, rrow));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a binding row is a cross-unit row for the #105
+/// sidebar: a real page binding (never a missing mark) whose
+/// target version is owned by a unit OTHER than the anchor's.
+/// Rows whose target owner cannot be found in the library
+/// list are NOT classified cross — they keep the baseline
+/// disposition (not rendered by the light), never the cross
+/// section's clear-row action.
+pub(super) fn is_cross_binding(units: &[Value], anchor_unit_id: &str, binding: &Value) -> bool {
+    if s(binding, "kind") == "missing" {
+        return false;
+    }
+    match version_owner(units, &s(binding, "to_version_id")) {
+        Some((owner, _, _, _)) => owner != anchor_unit_id,
+        None => false,
+    }
+}
+
+/// The read-side fate of one cross-unit binding row (plan A
+/// §3.5): the snapshot (to_version_id, to_slot) still names
+/// the bound page entity, or the entity was re-located by id
+/// in the target rendition's current shown version, or it is
+/// gone (page deleted / unit deleted) and the row should
+/// render grey with a clear-row action — never auto-deleted.
+#[derive(Clone)]
+pub(super) enum CrossTarget {
+    Live {
+        version: Value,
+        slot: usize,
+        unit_id: String,
+        unit_name: String,
+        lang: String,
+    },
+    Gone {
+        unit_name: String,
+        lang: String,
+    },
+}
+
 /// The bind panel's open state (prototype `bindPanel{key, pi,
 /// lang}`): which page of the shown version it serves, and which
 /// target language its candidate list currently shows. Lives on
@@ -152,6 +259,28 @@ impl App {
         }
         push(&mut codes, "bi");
         codes
+    }
+
+    /// The language-marking list (user ruling 2026-12-01):
+    /// the languages the right-click「标记语言」menus and the
+    /// import button's「导入为{语言}」menu offer — the global
+    /// content-language set, the same list #105's language
+    /// modules are built from. It rides the client's ONE
+    /// existing read of that set (`lang_options`, filled from
+    /// GET /v1/settings/languages on refresh); the zh/en/ja
+    /// fallback mirrors bind_lang_codes for a profile whose
+    /// list has not loaded. No second store of the list is
+    /// introduced: when the local face learns to answer the
+    /// languages route, this list fills in locally too, with
+    /// no change here.
+    pub(super) fn mark_lang_options(&self) -> Vec<(String, String)> {
+        if !self.lang_options.is_empty() {
+            return self.lang_options.clone();
+        }
+        ["zh", "en", "ja"]
+            .iter()
+            .map(|code| (code.to_string(), lang_display_name(code)))
+            .collect()
     }
 
     /// The display name of the language a binding addresses,
@@ -733,10 +862,104 @@ impl App {
                 st.bind_pick = None;
             }
         }
-        self.reload_unit_detail(&request.unit_id);
+        // Undo (Ctrl+Z, language module D10): the rows this
+        // write removed ride along verbatim (the `removed`
+        // snapshot above), and the row it added is named by id
+        // — read back by exact match, since the POST does not
+        // return it. A write that replaced rows is a move-bind
+        // (改绑); a plain one a bind. The entry is skipped if
+        // the added row cannot be identified.
+        if let Ok(rows) = self.fetch_page_bindings(&request.unit_id) {
+            if let Some(added) = exact_binding(&rows, &request) {
+                let label = if removed.is_empty() {
+                    "页面绑定".to_string()
+                } else {
+                    "移动绑定".to_string()
+                };
+                self.push_undo(
+                    label,
+                    UndoAction::PageBindings {
+                        unit_id: request.unit_id.clone(),
+                        removed,
+                        added_ids: vec![s(&added, "id")],
+                    },
+                );
+            }
+        }
+        self.reload_unit_detail_if_open(&request.unit_id);
         // Bindings reshape the resolved page sequence, so the
         // wall card's page count can move with them.
         self.changed(Change::Units);
+    }
+
+    /// One cross-unit bind from the #105 drawer (phase 2,
+    /// plan A): the target page lives in ANOTHER unit, named
+    /// by entity id so the core can verify it against the
+    /// (version, slot) snapshot. Cross binds never displace
+    /// existing rows and never ask the occupation question —
+    /// a cross target page is a shared reference that may
+    /// serve many source pages — so this path is a plain
+    /// insert, deliberately NOT routed through
+    /// request_page_binding / apply_page_binding (whose
+    /// same-source-target replacement and occupation confirm
+    /// are same-unit semantics). Returns whether the row
+    /// landed; the caller refreshes the light's bindings.
+    pub(super) fn apply_cross_page_binding(&mut self, request: &CrossBindingRequest) -> bool {
+        // Undo (Ctrl+Z, language module D10): snapshot the
+        // existing row ids first — the POST does not return
+        // the row it minted, and an idempotent no-op insert
+        // must not earn an undo entry that would delete a
+        // pre-existing row.
+        let before_ids: Vec<String> = self
+            .fetch_page_bindings(&request.unit_id)
+            .map(|rows| rows.iter().map(|b| s(b, "id")).collect())
+            .unwrap_or_default();
+        let result = self.call_work(
+            "POST",
+            &format!("/v1/units/{}/page-bindings", request.unit_id),
+            Some(json!({
+                "from_version_id": request.from_version_id,
+                "from_slot": request.from_slot,
+                "to_version_id": request.to_version_id,
+                "to_slot": request.to_slot,
+                "to_page_id": request.to_page_id,
+            })),
+        );
+        match result {
+            Ok(_) => {
+                self.msg = format!(
+                    "已绑定：第 {} 页 · {} ↔ 第 {} 页（{}）。",
+                    request.from_slot + 1,
+                    lang_display_name(&request.to_lang),
+                    request.to_slot + 1,
+                    request.to_unit_name
+                );
+                if let Ok(rows) = self.fetch_page_bindings(&request.unit_id) {
+                    if let Some(added) = rows.iter().find(|b| {
+                        !before_ids.contains(&s(b, "id"))
+                            && s(b, "from_version_id") == request.from_version_id
+                            && i(b, "from_slot") == request.from_slot
+                            && s(b, "to_version_id") == request.to_version_id
+                            && i(b, "to_slot") == request.to_slot
+                    }) {
+                        let added_id = s(added, "id");
+                        self.push_undo(
+                            "页面绑定".to_string(),
+                            UndoAction::PageBindings {
+                                unit_id: request.unit_id.clone(),
+                                removed: Vec::new(),
+                                added_ids: vec![added_id],
+                            },
+                        );
+                    }
+                }
+                true
+            }
+            Err(error) => {
+                self.msg = format!("绑定失败：{error}");
+                false
+            }
+        }
     }
 
     fn restore_page_binding(&mut self, unit_id: &str, binding: &Value) {
@@ -758,6 +981,15 @@ impl App {
     }
 
     pub(super) fn delete_page_binding_msg(&mut self, unit_id: &str, binding_id: &str, ok_msg: &str) {
+        // Undo (Ctrl+Z, language module D10): snapshot the row
+        // verbatim before it goes — the delete names only its
+        // id, and the undo needs the whole row to restore it.
+        // A failed read just skips the undo entry; the delete
+        // itself proceeds exactly as before.
+        let snapshot = self
+            .fetch_page_bindings(unit_id)
+            .ok()
+            .and_then(|rows| rows.iter().find(|b| s(b, "id") == binding_id).cloned());
         match self.call_work(
             "POST",
             &format!("/v1/units/{unit_id}/page-bindings/{binding_id}/delete"),
@@ -765,13 +997,104 @@ impl App {
         ) {
             Ok(_) => {
                 self.msg = ok_msg.into();
-                self.reload_unit_detail(unit_id);
+                if let Some(row) = snapshot {
+                    self.push_undo(
+                        "解除页面绑定".to_string(),
+                        UndoAction::PageBindings {
+                            unit_id: unit_id.to_string(),
+                            removed: vec![row],
+                            added_ids: Vec::new(),
+                        },
+                    );
+                }
+                self.reload_unit_detail_if_open(unit_id);
                 // Same reasoning as apply_page_binding: the
                 // resolved sequence (and page count) can move.
                 self.changed(Change::Units);
             }
             Err(error) => self.msg = format!("解绑失败：{error}"),
         }
+    }
+
+    /// The unit's current binding rows, through the same
+    /// call_work channel every binding write uses.
+    pub(super) fn fetch_page_bindings(&mut self, unit_id: &str) -> Result<Vec<Value>, String> {
+        let v = self.call_work(
+            "GET",
+            &format!("/v1/units/{unit_id}/page-bindings"),
+            None,
+        )?;
+        Ok(v.get("bindings")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// The binding-domain swap the undo stack rides on
+    /// (language module D10): delete the rows named by
+    /// `delete_ids`, then re-create the rows in `restore`
+    /// verbatim (kind included — a restored missing mark keeps
+    /// its to_slot = -1). Returns the ids the restores were
+    /// minted, read back by tuple match against the post-swap
+    /// list, skipping ids that already existed before the
+    /// swap. Any failed step aborts with its error; a partial
+    /// landing is reported, never hidden.
+    pub(super) fn swap_page_bindings(
+        &mut self,
+        unit_id: &str,
+        delete_ids: &[String],
+        restore: &[Value],
+    ) -> Result<Vec<String>, String> {
+        let before = self.fetch_page_bindings(unit_id)?;
+        let before_ids: Vec<String> = before.iter().map(|b| s(b, "id")).collect();
+        for id in delete_ids {
+            self.call_work(
+                "POST",
+                &format!("/v1/units/{unit_id}/page-bindings/{id}/delete"),
+                None,
+            )?;
+        }
+        for row in restore {
+            let mut body = json!({
+                "from_version_id": s(row, "from_version_id"),
+                "from_slot": i(row, "from_slot"),
+                "to_version_id": s(row, "to_version_id"),
+                "to_slot": i(row, "to_slot"),
+                "kind": s(row, "kind"),
+            });
+            // A cross-unit row (phase 2) only re-lands through
+            // the cross door: both dispatchers route on a
+            // non-empty to_page_id, and the core's cross add
+            // refuses same-unit targets — while the core fills
+            // to_page_id on same-unit rows too. The field
+            // therefore rides only for genuinely cross rows.
+            if is_cross_binding(&self.units, unit_id, row) {
+                body["to_page_id"] = json!(s(row, "to_page_id"));
+            }
+            self.call_work(
+                "POST",
+                &format!("/v1/units/{unit_id}/page-bindings"),
+                Some(body),
+            )?;
+        }
+        if restore.is_empty() {
+            return Ok(Vec::new());
+        }
+        let after = self.fetch_page_bindings(unit_id)?;
+        let mut minted = Vec::new();
+        for row in restore {
+            if let Some(found) = after.iter().find(|b| {
+                !before_ids.contains(&s(b, "id"))
+                    && s(b, "from_version_id") == s(row, "from_version_id")
+                    && i(b, "from_slot") == i(row, "from_slot")
+                    && s(b, "to_version_id") == s(row, "to_version_id")
+                    && i(b, "to_slot") == i(row, "to_slot")
+                    && s(b, "kind") == s(row, "kind")
+            }) {
+                minted.push(s(found, "id"));
+            }
+        }
+        Ok(minted)
     }
 
     /// 标缺译 / 无对应页： replace whatever this page had toward

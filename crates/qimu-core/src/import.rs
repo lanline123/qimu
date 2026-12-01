@@ -401,6 +401,7 @@ impl Store {
         group_id: &str,
         author: &str,
         blocks: Option<&[ImportBlockSpec]>,
+        deck_lang: Option<&str>,
     ) -> Result<ImportOpened, String> {
         let pkg = Package::load(bytes)?;
         let slide_refs = pptx::slides(&pkg)?;
@@ -531,7 +532,7 @@ impl Store {
                 }
                 _ => (slide_name(i), None, None),
             };
-            let lang = lang.as_deref().unwrap_or("zh");
+            let lang = lang.as_deref().or(deck_lang).unwrap_or("zh");
             let form = form.as_deref().unwrap_or("标准");
             // Adopt a wrapper an earlier open of this deck
             // already landed for this page (audit N4).
@@ -719,8 +720,9 @@ impl Store {
         group_id: &str,
         author: &str,
         blocks: Option<Vec<ImportBlockSpec>>,
+        deck_lang: Option<&str>,
     ) -> Result<ImportOutcome, String> {
-        let specs: Vec<ImportBlockSpec> = match blocks {
+        let mut specs: Vec<ImportBlockSpec> = match blocks {
             Some(blocks) => blocks,
             None => match &opened.sections {
                 Some(spans) => spans
@@ -774,6 +776,20 @@ impl Store {
                 }
             },
         };
+        // Deck-level import language (user ruling 2026-12-01:
+        // the import button's right-click「导入为{语言}」): a
+        // spec that names no language of its own — the caller's
+        // plan or a section span — takes the deck's, so the
+        // fold below lands every block on the one language the
+        // user picked; without one the historical default (zh)
+        // applies at each spec's own fallback.
+        if let Some(dl) = deck_lang {
+            for spec in &mut specs {
+                if spec.lang.is_none() {
+                    spec.lang = Some(dl.to_string());
+                }
+            }
+        }
         let total = opened.pages.len();
         // Phase 0 — validate EVERYTHING before writing anything
         // (audit N4): bounds and page-entity existence for all
@@ -1214,10 +1230,18 @@ impl Store {
         group_id: &str,
         author: &str,
         blocks: Option<Vec<ImportBlockSpec>>,
+        deck_lang: Option<&str>,
     ) -> Result<ImportOutcome, String> {
-        let opened =
-            self.import_open(filename, bytes, folder_id, group_id, author, blocks.as_deref())?;
-        self.import_group(&opened, folder_id, group_id, author, blocks)
+        let opened = self.import_open(
+            filename,
+            bytes,
+            folder_id,
+            group_id,
+            author,
+            blocks.as_deref(),
+            deck_lang,
+        )?;
+        self.import_group(&opened, folder_id, group_id, author, blocks, deck_lang)
     }
 
     /// Lazy import, the open (user ruling 2026-11-25, "先打开、
@@ -1262,6 +1286,7 @@ impl Store {
         group_id: &str,
         author: &str,
         blocks: Option<&[ImportBlockSpec]>,
+        deck_lang: Option<&str>,
     ) -> Result<LazyOpened, String> {
         let pkg = Package::load(bytes)?;
         let slide_refs = pptx::slides(&pkg)?;
@@ -1329,7 +1354,7 @@ impl Store {
                     }
                     _ => (slide_name(i), None, None),
                 };
-                let lang = lang.as_deref().unwrap_or("zh");
+                let lang = lang.as_deref().or(deck_lang).unwrap_or("zh");
                 let form = form.as_deref().unwrap_or("标准");
                 let page_id = crate::store::page_id_for_fp(&s.fingerprint);
                 let info = crate::store::PageInfo {
@@ -1479,6 +1504,7 @@ impl Store {
             sections: sections.clone(),
             pages,
             blocks: blocks.map(|b| b.to_vec()),
+            lang: deck_lang.map(|l| l.to_string()),
             grouped: Vec::new(),
             verified: None,
             state: if duplicate.is_some() {
@@ -1526,7 +1552,15 @@ impl Store {
     /// sectionless deck's wrappers ARE its final blocks).
     fn lazy_specs(rec: &PendingImportRec) -> Option<Vec<ImportBlockSpec>> {
         if let Some(blocks) = &rec.blocks {
-            return Some(blocks.clone());
+            let mut blocks = blocks.clone();
+            if let Some(dl) = &rec.lang {
+                for spec in &mut blocks {
+                    if spec.lang.is_none() {
+                        spec.lang = Some(dl.clone());
+                    }
+                }
+            }
+            return Some(blocks);
         }
         rec.sections.as_ref().map(|spans| {
             spans
@@ -1539,7 +1573,11 @@ impl Store {
                     },
                     pages: sp.pages.clone(),
                     form: None,
-                    lang: None,
+                    // The deck's chosen import language rides
+                    // the pending record (lazy_open's deck_lang),
+                    // so a section fold lands on the same
+                    // language the wrappers were opened with.
+                    lang: rec.lang.clone(),
                 })
                 .collect()
         })

@@ -13,6 +13,7 @@ mod community;
 mod content;
 mod content_bind;
 mod content_detail;
+mod content_drawer;
 mod content_history;
 mod content_light;
 mod deck_bar;
@@ -93,7 +94,7 @@ use content_bind::{
     PageBindState, PageBindingPick, PageBindingRequest,
 };
 use content_detail::{
-    desc_line, display_versions, lang_display_name, latest_version, load_my_note,
+    desc_line, display_versions, lang_code_of, lang_display_name, latest_version, load_my_note,
     my_note_key, page_desc, page_note, page_title, rendition_rows,
     resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
     store_my_note, unit_note_shown, unit_notes_payload, unit_page_is_selected,
@@ -506,6 +507,17 @@ struct App {
     /// The content-wall card currently being pressed (long-press
     /// card drag gate); see CardPress.
     card_press: Option<CardPress>,
+    /// The #105 cross-source page picker's state (language
+    /// modules phase 2, plan A + the drag design's docked
+    /// drawer): anchored to one stage page, rendered in place
+    /// of the light sidebar's bind face. None while closed.
+    bind_drawer: Option<BindDrawerState>,
+    /// Read-side resolution cache for cross-unit binding rows
+    /// (content_drawer::App::resolve_cross_target), keyed by
+    /// the viewing page's anchor + binding id + target page
+    /// id — a page turn keys a fresh resolution, so a target
+    /// rendition's newer version is picked up on the turn.
+    cross_cache: std::collections::HashMap<String, CrossTarget>,
     /// Folder sync dialog (user ruling 2026-11-25): open flag,
     /// the server folder list fetched when the dialog opened,
     /// and the ids the user has ticked for pulling down. Sync is
@@ -979,6 +991,8 @@ impl App {
             trash_org_inflight: None,
             folder_press: None,
             card_press: None,
+            bind_drawer: None,
+            cross_cache: std::collections::HashMap::new(),
             folder_sync_open: false,
             folder_sync_list: vec![],
             folder_sync_checked: std::collections::HashSet::new(),
@@ -2229,10 +2243,37 @@ impl App {
                         self.overlays.last(),
                         Some(Overlay::Light(l)) if l.note_edit.is_some()
                     );
+                    // An armed drag-bind takes the Esc next
+                    // (drag-bind design §3.2): it cancels the
+                    // drag and the press is consumed here, so
+                    // one Esc never both cancels a drag AND
+                    // closes the light under it. The add-language
+                    // panel ranks below the drag (the two never
+                    // coexist — a press cannot start inside the
+                    // panel) and above the close.
+                    let dragging = matches!(
+                        self.overlays.last(),
+                        Some(Overlay::Light(l)) if l
+                            .bind_press
+                            .as_ref()
+                            .is_some_and(|p| p.gate.armed)
+                    );
+                    let lang_menu = matches!(
+                        self.overlays.last(),
+                        Some(Overlay::Light(l)) if l.lang_menu_open
+                    );
                     if editing {
                         if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
                             l.note_edit = None;
                             l.note_edit_focus = false;
+                        }
+                    } else if dragging {
+                        if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
+                            l.bind_press = None;
+                        }
+                    } else if lang_menu {
+                        if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
+                            l.lang_menu_open = false;
                         }
                     } else {
                         self.overlays.pop();

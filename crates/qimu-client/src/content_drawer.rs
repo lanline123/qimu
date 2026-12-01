@@ -1,0 +1,1004 @@
+use super::*;
+
+// ----------------------------------------------------------------
+// #105 语言模块二期 — 跨来源绑定簇 (105 language modules
+// phase 2, plan A + the docked drawer of the drag design):
+// the drawer's state and page derivation, the sidebar drawer
+// face (search + content-block / page-wall sections, click
+// multi-select and long-press drag), and the cross-source
+// bound-card section of the light sidebar with its read-side
+// target resolution (snapshot check, relocation by page id,
+// grey "gone" state with a clear-row action).
+//
+// Same-unit binding lives in content_bind.rs and is untouched
+// by this file: cross rows are a separate, additive surface.
+// ----------------------------------------------------------------
+
+/// One bindable page of another unit, as the drawer lists it:
+/// everything a cross bind needs (the core verifies
+/// `page_id` against (version_id, slot)) plus its display
+/// data. `wall` marks the page-wall section (single-page
+/// units), the rest group under their unit's name.
+#[derive(Clone)]
+pub(super) struct DrawerPageRef {
+    pub unit_id: String,
+    pub unit_name: String,
+    pub version_id: String,
+    pub slot: usize,
+    pub page_id: String,
+    pub lang: String,
+    pub title: String,
+    pub desc: String,
+    pub wall: bool,
+}
+
+/// One in-progress press on a drawer card — the CardPress
+/// shape (drag.rs) applied to drawer pages: the shared
+/// long-press gate must arm before the press becomes a drag,
+/// so plain clicks (selection toggles) and scroll starts
+/// never turn into drags. `rect` is the pressed card's cover
+/// rect; a release inside it with the gate unarmed settles as
+/// a click.
+#[derive(Clone)]
+pub(super) struct DrawerPress {
+    pub page: DrawerPageRef,
+    pub gate: LongPressGate,
+    pub grab: egui::Vec2,
+    pub size: egui::Vec2,
+    pub rect: egui::Rect,
+}
+
+/// The docked page picker's state (drag design §2.3: the
+/// sidebar switches in place, never a modal). It is anchored
+/// to ONE stage page — (unit, from_version, from_slot) is the
+/// snapshot every bind from this drawer lands on, even if the
+/// light's page moves meanwhile; paging to another page
+/// retires the drawer (the light clears a mismatched state),
+/// exactly as the language modules recompute per page.
+/// Lives on the App (not on LightState) so it survives the
+/// light value's by-value round trip through light_ui.
+#[derive(Clone)]
+pub(super) struct BindDrawerState {
+    pub unit_id: String,
+    pub from_version_id: String,
+    pub from_slot: i64,
+    pub query: String,
+    /// The shared wall selection model (select.rs), keyed by
+    /// page entity id — page ids are content-derived and
+    /// globally unique, so they key the drawer directly.
+    pub anchor: Option<String>,
+    pub selected: Vec<String>,
+    pub press: Option<DrawerPress>,
+    /// The armed drag set: the pressed card's same-language
+    /// selection group, or the pressed card alone (drag
+    /// design §4 — a group drag carries only pages of the
+    /// pressed card's language; the anchor is one page and
+    /// 1-to-many is the binding's own semantics, no zip).
+    pub drag: Option<Vec<DrawerPageRef>>,
+}
+
+impl BindDrawerState {
+    pub(super) fn new(unit_id: String, from_version_id: String, from_slot: i64) -> Self {
+        Self {
+            unit_id,
+            from_version_id,
+            from_slot,
+            query: String::new(),
+            anchor: None,
+            selected: Vec::new(),
+            press: None,
+            drag: None,
+        }
+    }
+
+    /// Whether this drawer belongs to the light's current
+    /// page (its anchor snapshot is the light's anchor).
+    /// Deck lights never match: a deck page has no language
+    /// face, and the drawer must not surface there even if a
+    /// deck page's (unit, version, slot) happened to coincide
+    /// with a stale drawer's anchor.
+    pub(super) fn matches(&self, light: &LightState) -> bool {
+        !matches!(light.ctx, LightCtx::Deck { .. })
+            && self.unit_id == light.unit_id
+            && self.from_version_id == s(&light.version, "id")
+            && self.from_slot == light.slot as i64
+    }
+}
+
+/// What one frame of the drawer face asks the light to do,
+/// settled by light_ui after the frame (the same after-frame
+/// pattern as the sidebar's bind / unbind locals).
+#[derive(Default)]
+pub(super) struct DrawerActions {
+    pub close: bool,
+    pub bind: Vec<DrawerPageRef>,
+}
+
+/// The rendition's shown version for drawer / resolution
+/// purposes: the bind cluster's latest (numbered,
+/// non-recalled — the version the bind panel offers), with
+/// the list row's `latest` payload as the fallback for the
+/// REST list shape, which leaves `versions` empty.
+pub(super) fn drawer_shown_version(rrow: &Value) -> Option<Value> {
+    latest_version(rrow).or_else(|| {
+        let latest = rrow.get("latest")?;
+        if latest.is_object() {
+            Some(latest.clone())
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether a library unit is a page-wall single-page block:
+/// exactly one rendition whose shown version holds exactly
+/// one page. Everything else is a content block.
+pub(super) fn is_wall_unit(unit_row: &Value) -> bool {
+    let renditions = unit_row
+        .get("renditions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if renditions.len() != 1 {
+        return false;
+    }
+    drawer_shown_version(&renditions[0])
+        .map(|v| i(&v, "page_count") == 1)
+        .unwrap_or(false)
+}
+
+/// The drawer's page stock, derived from the library list
+/// the client already holds — no extra fetch: every unit
+/// except the anchor's own, each rendition's shown version's
+/// pages, split into content-block groups (by unit) and the
+/// flat page-wall list. Pages without an entity id cannot be
+/// cross-bound (the core verifies by id) and are skipped.
+pub(super) fn collect_drawer_pages(
+    units: &[Value],
+    anchor_unit_id: &str,
+) -> (Vec<(String, Vec<DrawerPageRef>)>, Vec<DrawerPageRef>) {
+    let mut blocks: Vec<(String, Vec<DrawerPageRef>)> = Vec::new();
+    let mut wall: Vec<DrawerPageRef> = Vec::new();
+    for row in units {
+        let unit = row.get("unit").cloned().unwrap_or(Value::Null);
+        let unit_id = s(&unit, "id");
+        if unit_id.is_empty() || unit_id == anchor_unit_id {
+            continue;
+        }
+        let unit_name = s(&unit, "name");
+        let unit_wall = is_wall_unit(row);
+        let renditions = row
+            .get("renditions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut pages: Vec<DrawerPageRef> = Vec::new();
+        for rrow in &renditions {
+            let lang = s(&rrow["rendition"], "lang");
+            let Some(version) = drawer_shown_version(rrow) else {
+                continue;
+            };
+            let version_id = s(&version, "id");
+            let page_rows = version
+                .get("pages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for (slot, page) in page_rows.iter().enumerate() {
+                let page_id = s(page, "id");
+                if page_id.is_empty() {
+                    continue;
+                }
+                pages.push(DrawerPageRef {
+                    unit_id: unit_id.clone(),
+                    unit_name: unit_name.clone(),
+                    version_id: version_id.clone(),
+                    slot,
+                    page_id,
+                    lang: lang.clone(),
+                    title: page_title(&version, slot),
+                    desc: page_desc(&version, slot),
+                    wall: unit_wall,
+                });
+            }
+        }
+        if pages.is_empty() {
+            continue;
+        }
+        if unit_wall {
+            wall.extend(pages);
+        } else {
+            blocks.push((unit_name, pages));
+        }
+    }
+    (blocks, wall)
+}
+
+/// The anchor page's own language, resolved through the
+/// library list (the version's rendition's lang). Falls back
+/// to "zh" — the same default the light's own derivations
+/// use when no frame answers.
+pub(super) fn anchor_lang(units: &[Value], version_id: &str) -> String {
+    if let Some((_, _, lang, _)) = version_owner(units, version_id) {
+        if !lang.is_empty() {
+            return lang;
+        }
+    }
+    "zh".to_string()
+}
+
+/// Whether a page is already bound to the drawer's anchor:
+/// a row from the anchor naming this very page entity.
+fn bound_to_anchor(bindings: &[Value], drawer: &BindDrawerState, page_id: &str) -> bool {
+    bindings.iter().any(|b| {
+        s(b, "from_version_id") == drawer.from_version_id
+            && i(b, "from_slot") == drawer.from_slot
+            && s(b, "to_page_id") == page_id
+            && s(b, "kind") != "missing"
+    })
+}
+
+impl App {
+    /// Read-side resolution of one cross-unit binding row
+    /// (plan A §3.5), cached on the App under the viewing
+    /// page's anchor key (so a page turn re-resolves against
+    /// the target rendition's then-current shown version):
+    /// the snapshot names the page → Live at the snapshot;
+    /// the page moved to the target rendition's newer shown
+    /// version → Live at the re-located slot; the page (or
+    /// its unit) is gone → Gone, rendered grey with a
+    /// clear-row action and never auto-deleted.
+    pub(super) fn resolve_cross_target(
+        &mut self,
+        anchor_key: &str,
+        binding: &Value,
+    ) -> CrossTarget {
+        let key = format!(
+            "{}|{}@{}",
+            anchor_key,
+            s(binding, "id"),
+            s(binding, "to_page_id")
+        );
+        if let Some(target) = self.cross_cache.get(&key) {
+            return target.clone();
+        }
+        let target = self.resolve_cross_target_uncached(binding);
+        self.cross_cache.insert(key, target.clone());
+        target
+    }
+
+    fn resolve_cross_target_uncached(&mut self, binding: &Value) -> CrossTarget {
+        let to_version_id = s(binding, "to_version_id");
+        let to_slot = i(binding, "to_slot").max(0) as usize;
+        let to_page_id = s(binding, "to_page_id");
+        let mut unit_id = String::new();
+        let mut unit_name = String::new();
+        let mut lang = String::new();
+        let mut snapshot: Option<Value> = None;
+        let mut shown: Option<Value> = None;
+        if let Some((uid, uname, lg, rrow)) = version_owner(&self.units, &to_version_id) {
+            unit_id = uid;
+            unit_name = uname;
+            lang = lg;
+            let mut candidates: Vec<Value> = Vec::new();
+            if let Some(versions) = rrow.get("versions").and_then(Value::as_array) {
+                candidates.extend(versions.iter().cloned());
+            }
+            if let Some(working) = rrow.get("working") {
+                if working.is_object() {
+                    candidates.push(working.clone());
+                }
+            }
+            if let Some(latest) = rrow.get("latest") {
+                if latest.is_object() {
+                    candidates.push(latest.clone());
+                }
+            }
+            snapshot = candidates
+                .iter()
+                .find(|v| s(v, "id") == to_version_id)
+                .cloned();
+            shown = drawer_shown_version(&rrow);
+        }
+        if snapshot.is_none() {
+            // The list did not carry the version (the REST
+            // list's shape): fetch it directly, then find its
+            // rendition's owner in the list by rendition id.
+            if let Ok(v) = self.call_work(
+                "GET",
+                &format!("/v1/versions/{to_version_id}"),
+                None,
+            ) {
+                let ver = v
+                    .get("version")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if ver.is_object() {
+                    let rendition_id = s(&ver, "rendition_id");
+                    snapshot = Some(ver);
+                    for row in &self.units {
+                        let renditions = row
+                            .get("renditions")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        for rrow in &renditions {
+                            if s(&rrow["rendition"], "id") == rendition_id {
+                                unit_id = s(&row["unit"], "id");
+                                unit_name = s(&row["unit"], "name");
+                                lang = s(&rrow["rendition"], "lang");
+                                shown = drawer_shown_version(rrow);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let page_at = |version: &Value, slot: usize| -> String {
+            version
+                .get("pages")
+                .and_then(Value::as_array)
+                .and_then(|pages| pages.get(slot))
+                .map(|p| s(p, "id"))
+                .unwrap_or_default()
+        };
+        // Snapshot first: versions are immutable, so a match
+        // here is exact forever. A legacy row without a page
+        // id trusts its snapshot outright.
+        if let Some(version) = &snapshot {
+            if to_page_id.is_empty() || page_at(version, to_slot) == to_page_id {
+                return CrossTarget::Live {
+                    version: version.clone(),
+                    slot: to_slot,
+                    unit_id,
+                    unit_name,
+                    lang,
+                };
+            }
+        }
+        // Relocation: the entity in the rendition's current
+        // shown version, wherever it sits now.
+        if !to_page_id.is_empty() {
+            if let Some(version) = &shown {
+                if s(version, "id") != to_version_id {
+                    let pages = version
+                        .get("pages")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(slot) =
+                        pages.iter().position(|p| s(p, "id") == to_page_id)
+                    {
+                        return CrossTarget::Live {
+                            version: version.clone(),
+                            slot,
+                            unit_id,
+                            unit_name,
+                            lang,
+                        };
+                    }
+                }
+            }
+        }
+        CrossTarget::Gone { unit_name, lang }
+    }
+}
+
+impl App {
+    /// The cross-source bound cards of the light sidebar:
+    /// this page's cross-unit rows, grouped by target
+    /// language, each card resolved read-side (see
+    /// resolve_cross_target). Live cards wear the candidate
+    /// cards' own form plus a source chip and the corner ×
+    /// (unbind, through the caller's `unbind` local — the
+    /// delete route is the source unit's, cross rows
+    /// included). Gone cards render grey, are never
+    /// draggable, and offer only the clear-row action.
+    pub(super) fn cross_bound_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        light: &LightState,
+        unbind: &mut Option<Value>,
+    ) {
+        let from_version_id = s(&light.version, "id");
+        let rows: Vec<Value> = light
+            .bindings
+            .iter()
+            .filter(|b| {
+                s(b, "from_version_id") == from_version_id
+                    && i(b, "from_slot") == light.slot as i64
+                    && is_cross_binding(&self.units, &light.unit_id, b)
+            })
+            .cloned()
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        // Resolve everything before painting (resolution may
+        // fetch; the section borrows stay simple this way).
+        let anchor_key = format!(
+            "{}:{}:{}",
+            light.unit_id,
+            from_version_id,
+            light.slot
+        );
+        let resolved: Vec<(Value, CrossTarget)> = rows
+            .into_iter()
+            .map(|b| {
+                let target = self.resolve_cross_target(&anchor_key, &b);
+                (b, target)
+            })
+            .collect();
+        let side_width = 300.0;
+        let mut langs: Vec<String> = Vec::new();
+        for (_, target) in &resolved {
+            let lang = match target {
+                CrossTarget::Live { lang, .. } => lang.clone(),
+                CrossTarget::Gone { lang, .. } => lang.clone(),
+            };
+            if !langs.contains(&lang) {
+                langs.push(lang);
+            }
+        }
+        for lang in &langs {
+            ui.add_space(10.0);
+            let head = if lang.is_empty() {
+                "跨来源绑定".to_string()
+            } else {
+                format!("{} · 跨来源", lang_display_name(lang))
+            };
+            ui.label(egui::RichText::new(head).strong().size(13.0));
+            ui.add_space(6.0);
+            let mut first = true;
+            for (binding, target) in &resolved {
+                let row_lang = match target {
+                    CrossTarget::Live { lang, .. } => lang,
+                    CrossTarget::Gone { lang, .. } => lang,
+                };
+                if row_lang != lang {
+                    continue;
+                }
+                if !first {
+                    ui.add_space(6.0);
+                }
+                first = false;
+                match target {
+                    CrossTarget::Live {
+                        version,
+                        slot,
+                        unit_id: owner_id,
+                        unit_name,
+                        ..
+                    } => {
+                        let version_id = s(version, "id");
+                        let pages = i(version, "page_count").max(0) as usize;
+                        let source = {
+                            let owner_row = self
+                                .units
+                                .iter()
+                                .find(|r| s(&r["unit"], "id") == *owner_id);
+                            match owner_row {
+                                Some(r) if is_wall_unit(r) => {
+                                    format!("页面墙 · {unit_name}")
+                                }
+                                _ => unit_name.clone(),
+                            }
+                        };
+                        let mut cover_rect = egui::Rect::NOTHING;
+                        let card_resp = standard_card_v(
+                            ui,
+                            true,
+                            None,
+                            true,
+                            CardVariant::Normal,
+                            |ui| {
+                                ui.set_width(side_width - 2.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let cover_resp = self.thumb_response_art(
+                                    ui,
+                                    &version_id,
+                                    *slot,
+                                    side_width - 2.0,
+                                    false,
+                                    &format!(
+                                        "{} · {} / {}",
+                                        lang_display_name(lang),
+                                        slot + 1,
+                                        pages
+                                    ),
+                                    &page_title(version, *slot),
+                                );
+                                cover_rect = cover_resp.rect;
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        left: 12,
+                                        right: 12,
+                                        top: 10,
+                                        bottom: 10,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(side_width - 26.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(page_title(
+                                                        version, *slot,
+                                                    ))
+                                                    .strong()
+                                                    .size(13.0),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    egui::vec2(5.0, 4.0);
+                                                chip(
+                                                    ui,
+                                                    &source,
+                                                    palette_color(ACCENT_DEEP),
+                                                    CHIP_BLUE_BG,
+                                                );
+                                            });
+                                        });
+                                    });
+                            },
+                        );
+                        let _ = card_resp;
+                        if cover_rect.is_positive() {
+                            let btn_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    cover_rect.max.x - 6.0 - 26.0,
+                                    cover_rect.min.y + 6.0,
+                                ),
+                                egui::vec2(26.0, 26.0),
+                            );
+                            let u_resp = ui.interact(
+                                btn_rect,
+                                ui.scope_id().with(("lb_x_unbind", s(binding, "id"))),
+                                egui::Sense::click(),
+                            );
+                            let bg = if u_resp.hovered() {
+                                egui::Color32::from_rgba_unmultiplied(8, 10, 9, 210)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(8, 10, 9, 150)
+                            };
+                            ui.painter().rect(
+                                btn_rect,
+                                6.0,
+                                bg,
+                                egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 80),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                btn_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "×",
+                                egui::FontId::proportional(14.0),
+                                egui::Color32::WHITE,
+                            );
+                            if u_resp.clicked() {
+                                *unbind = Some(binding.clone());
+                            }
+                            let _ = u_resp
+                                .on_hover_text("解除绑定")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                    }
+                    CrossTarget::Gone { unit_name, .. } => {
+                        egui::Frame::NONE
+                            .fill(palette_color(HOVER_BG))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                palette_color(FIELD_BORDER),
+                            ))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin {
+                                left: 12,
+                                right: 12,
+                                top: 10,
+                                bottom: 10,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(side_width - 26.0);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("来源页已不可用")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(palette_color(TEXT_FAINT)),
+                                        );
+                                        if !unit_name.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(unit_name.clone())
+                                                    .size(12.0)
+                                                    .color(palette_color(TEXT_FAINT)),
+                                            );
+                                        }
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if btn_default(ui, "清除").clicked() {
+                                                *unbind = Some(binding.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    /// The docked page picker (drag design §2.3): rendered
+    /// INSTEAD of the light sidebar's bind face while the
+    /// drawer state matches the light's page. Search plus the
+    /// content-block / page-wall sections; two completion
+    /// paths side by side — drag a card to the stage (the
+    /// press is serviced here, the drop is settled by
+    /// light_ui against the stage rect), or click-select
+    /// (the shared wall selection model) and confirm with
+    /// 「绑定所选 N 页」. The drawer never unbinds (PLAN
+    /// §3.3(c)): already-bound cards are marked and inert.
+    pub(super) fn bind_drawer_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        light: &LightState,
+        acts: &mut DrawerActions,
+    ) {
+        let Some(mut drawer) = self.bind_drawer.take() else {
+            return;
+        };
+        let side_width = 300.0;
+        let anchor_lang = anchor_lang(&self.units, &s(&light.version, "id"));
+        let (blocks, wall) = collect_drawer_pages(&self.units, &light.unit_id);
+        let query = drawer.query.trim().to_lowercase();
+        let matches_query = |p: &DrawerPageRef| {
+            query.is_empty()
+                || p.title.to_lowercase().contains(&query)
+                || p.unit_name.to_lowercase().contains(&query)
+        };
+        // Display order of every selectable page (the shared
+        // selection model's range order).
+        let mut order: Vec<String> = Vec::new();
+        for (_, pages) in &blocks {
+            for p in pages.iter().filter(|p| matches_query(p)) {
+                order.push(p.page_id.clone());
+            }
+        }
+        for p in wall.iter().filter(|p| matches_query(p)) {
+            order.push(p.page_id.clone());
+        }
+
+        // Esc layering: an armed/pending drag cancels first,
+        // a bare Esc closes the drawer. Consumption is
+        // arbitrated in esc_interaction_active (deck_bar).
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if drawer.drag.is_some() || drawer.press.is_some() {
+                drawer.drag = None;
+                drawer.press = None;
+            } else {
+                acts.close = true;
+            }
+        }
+
+        // Service the press: arm into a drag set, or retire.
+        if let Some(press) = &mut drawer.press {
+            match press.gate.update(ui.ctx()) {
+                LongPressStep::Keep => {}
+                LongPressStep::Cancel => {
+                    drawer.press = None;
+                }
+                LongPressStep::Arm => {
+                    let pressed = press.page.clone();
+                    let set = if drawer.selected.contains(&pressed.page_id) {
+                        let mut set: Vec<DrawerPageRef> = Vec::new();
+                        for (_, pages) in &blocks {
+                            for p in pages {
+                                if p.lang == pressed.lang
+                                    && drawer.selected.contains(&p.page_id)
+                                {
+                                    set.push(p.clone());
+                                }
+                            }
+                        }
+                        for p in &wall {
+                            if p.lang == pressed.lang
+                                && drawer.selected.contains(&p.page_id)
+                            {
+                                set.push(p.clone());
+                            }
+                        }
+                        if set.is_empty() {
+                            set.push(pressed);
+                        }
+                        set
+                    } else {
+                        vec![pressed]
+                    };
+                    drawer.drag = Some(set);
+                }
+            }
+        }
+        // A release with an unarmed press settles as a click
+        // on the pressed card (selection toggle through the
+        // shared model). An armed drag is settled by
+        // light_ui's drop resolution, not here.
+        if drawer.drag.is_none() {
+            if let Some(press) = &drawer.press {
+                if ui.input(|i| i.pointer.primary_released()) {
+                    let pos = ui.input(|i| i.pointer.interact_pos());
+                    if pos.is_some_and(|p| press.rect.contains(p)) {
+                        let mods = ui.input(|i| i.modifiers);
+                        apply_wall_select(
+                            &mut drawer.anchor,
+                            &mut drawer.selected,
+                            &order,
+                            &press.page.page_id.clone(),
+                            mods,
+                        );
+                    }
+                    drawer.press = None;
+                }
+            }
+        }
+
+        ui.horizontal(|ui| {
+            if btn_default(ui, "‹ 返回").clicked() {
+                acts.close = true;
+            }
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("选页绑定").strong().size(14.5));
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "绑定到当前页 · 第 {} 页（长按拖到大图上，或点选后确认）",
+                drawer.from_slot + 1
+            ))
+            .size(12.0)
+            .color(palette_color(TEXT_WEAK)),
+        );
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut drawer.query)
+                .hint_text("搜索页标题 / 内容块名")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(10.0);
+
+        let mut any_shown = false;
+        for (unit_name, pages) in &blocks {
+            let shown: Vec<&DrawerPageRef> =
+                pages.iter().filter(|p| matches_query(p)).collect();
+            if shown.is_empty() {
+                continue;
+            }
+            any_shown = true;
+            ui.label(
+                egui::RichText::new(format!("内容块 · {unit_name}"))
+                    .strong()
+                    .size(12.5),
+            );
+            ui.add_space(6.0);
+            for page in shown {
+                self.drawer_card_ui(
+                    ui, light, &mut drawer, page, false, side_width, &anchor_lang,
+                );
+                ui.add_space(6.0);
+            }
+            ui.add_space(4.0);
+        }
+        let wall_shown: Vec<&DrawerPageRef> =
+            wall.iter().filter(|p| matches_query(p)).collect();
+        if !wall_shown.is_empty() {
+            any_shown = true;
+            ui.label(egui::RichText::new("页面墙").strong().size(12.5));
+            ui.add_space(6.0);
+            for page in wall_shown {
+                self.drawer_card_ui(
+                    ui, light, &mut drawer, page, true, side_width, &anchor_lang,
+                );
+                ui.add_space(6.0);
+            }
+        }
+        if !any_shown {
+            ui.label(
+                egui::RichText::new("没有匹配的页")
+                    .size(13.0)
+                    .color(palette_color(TEXT_FAINT)),
+            );
+        }
+
+        // The click path's confirm: the selected pages that
+        // can still land (not same-language, not already
+        // bound to this anchor), bound as one group.
+        let bindable: Vec<DrawerPageRef> = {
+            let mut all: Vec<DrawerPageRef> = Vec::new();
+            for (_, pages) in &blocks {
+                all.extend(pages.iter().cloned());
+            }
+            all.extend(wall.iter().cloned());
+            all.into_iter()
+                .filter(|p| {
+                    drawer.selected.contains(&p.page_id)
+                        && p.lang != anchor_lang
+                        && !bound_to_anchor(&light.bindings, &drawer, &p.page_id)
+                })
+                .collect()
+        };
+        ui.add_space(6.0);
+        let bind_label = format!("绑定所选 {} 页", bindable.len());
+        let resp = ui.add_enabled(
+            !bindable.is_empty(),
+            egui::Button::new(
+                egui::RichText::new(bind_label)
+                    .size(12.5)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(ACCENT)
+            .corner_radius(6)
+            .min_size(egui::vec2(side_width, 30.0)),
+        );
+        if resp.clicked() {
+            acts.bind = bindable;
+            drawer.selected.clear();
+            drawer.anchor = None;
+        }
+
+        if !acts.close {
+            self.bind_drawer = Some(drawer);
+        }
+    }
+
+    /// One drawer card: the sidebar candidate card's form —
+    /// cover with an eyebrow (language, and the owning unit
+    /// on the flat wall list), title, and a chip row carrying
+    /// the state that matters here （已绑 / 同语言 / desc).
+    /// Bindable cards take the press; inert cards （同语言 —
+    /// a page can only bind as its own language's
+    /// correspondence, and the anchor's own language has no
+    /// module — and 已绑 cards, which the drawer never
+    /// unbinds) render dimmed and take no press at all.
+    #[allow(clippy::too_many_arguments)]
+    fn drawer_card_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        light: &LightState,
+        drawer: &mut BindDrawerState,
+        page: &DrawerPageRef,
+        wall_list: bool,
+        side_width: f32,
+        anchor_lang: &str,
+    ) {
+        let same_lang = page.lang == anchor_lang;
+        let bound = bound_to_anchor(&light.bindings, drawer, &page.page_id);
+        let inert = same_lang || bound;
+        let selected = drawer.selected.contains(&page.page_id);
+        let eyebrow = if wall_list {
+            format!(
+                "{} · {}",
+                page.unit_name,
+                lang_display_name(&page.lang)
+            )
+        } else {
+            format!(
+                "{} · 第 {} 页",
+                lang_display_name(&page.lang),
+                page.slot + 1
+            )
+        };
+        let title_color = if inert {
+            palette_color(TEXT_FAINT)
+        } else {
+            palette_color(TEXT_MAIN)
+        };
+        let mut cover_rect = egui::Rect::NOTHING;
+        let card_resp = standard_card_v(
+            ui,
+            selected || bound,
+            None,
+            true,
+            CardVariant::Normal,
+            |ui| {
+                ui.set_width(side_width - 2.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let cover_resp = self.thumb_response_art(
+                    ui,
+                    &page.version_id,
+                    page.slot,
+                    side_width - 2.0,
+                    false,
+                    &eyebrow,
+                    &page.title,
+                );
+                cover_rect = cover_resp.rect;
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(side_width - 26.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(page.title.clone())
+                                        .strong()
+                                        .size(13.0)
+                                        .color(title_color),
+                                )
+                                .truncate(),
+                            );
+                            if bound || same_lang || !page.desc.is_empty() {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                    if bound {
+                                        chip(
+                                            ui,
+                                            "已绑",
+                                            palette_color(ACCENT_DEEP),
+                                            CHIP_BLUE_BG,
+                                        );
+                                    }
+                                    if same_lang {
+                                        chip(
+                                            ui,
+                                            "同语言",
+                                            palette_color(TEXT_WEAK),
+                                            palette_color(HOVER_BG),
+                                        );
+                                    }
+                                    if !page.desc.is_empty() {
+                                        chip(
+                                            ui,
+                                            &desc_line(&page.desc, 26),
+                                            palette_color(ACCENT_DEEP),
+                                            CHIP_BLUE_BG,
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    });
+            },
+        );
+        // Press creation on the cover rect only (the #31
+        // wall's discipline: the card's lower body never arms
+        // a drag). The release-side click settlement lives in
+        // bind_drawer_sidebar's press servicing.
+        if !inert
+            && drawer.press.is_none()
+            && drawer.drag.is_none()
+            && cover_rect.is_positive()
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                if cover_rect.contains(origin) {
+                    let now = ui.input(|i| i.time);
+                    drawer.press = Some(DrawerPress {
+                        page: page.clone(),
+                        gate: LongPressGate::start(now, origin),
+                        grab: origin - cover_rect.min,
+                        size: cover_rect.size(),
+                        rect: cover_rect,
+                    });
+                }
+            }
+        }
+        let _ = card_resp;
+    }
+}

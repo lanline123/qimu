@@ -217,6 +217,7 @@ pub(super) fn staged_import_thread(
     folder_id: &Option<String>,
     group_id: &str,
     blocks: Option<Value>,
+    lang: Option<String>,
     wake: Option<&egui::Context>,
 ) -> Result<Value, String> {
     let data = b64e(bytes);
@@ -230,6 +231,9 @@ pub(super) fn staged_import_thread(
         if let Some(b) = blocks {
             body["blocks"] = b;
         }
+        if let Some(l) = &lang {
+            body["lang"] = json!(l);
+        }
         return work_call_thread(local, server, token, "POST", "/v1/import", Some(body));
     }
     let mut open_body = json!({
@@ -240,6 +244,9 @@ pub(super) fn staged_import_thread(
     });
     if let Some(b) = &blocks {
         open_body["blocks"] = b.clone();
+    }
+    if let Some(l) = &lang {
+        open_body["lang"] = json!(l);
     }
     let opened = work_call_thread(
         local,
@@ -308,6 +315,9 @@ pub(super) fn staged_import_thread(
     });
     if let Some(b) = blocks {
         group_body["blocks"] = b;
+    }
+    if let Some(l) = &lang {
+        group_body["lang"] = json!(l);
     }
     work_call_thread(
         local,
@@ -657,6 +667,7 @@ impl App {
                             &folder_id,
                             &group_id,
                             Some(blocks),
+                            None,
                             wake.as_ref(),
                         )
                         .map_err(|e| format!("导入失败：{e}"))?;
@@ -949,6 +960,27 @@ impl App {
     /// under it and the pending record carries it into the fold,
     /// so grouped blocks land there too.
     pub(super) fn act_import_ppt_into(&mut self, folder_id: Option<String>) {
+        self.act_import_ppt_into_lang(folder_id, None);
+    }
+
+    /// 导入为{语言} (user ruling 2026-12-01): the import
+    /// button's right-click form — the identical picker and
+    /// pipeline as the single-click import, with the deck's
+    /// language chosen up front instead of defaulting to
+    /// Chinese. Every block the import creates lands on a
+    /// rendition of that language (core threads it through
+    /// the open / fold stages as the deck default; a block
+    /// plan naming its own language still wins for its pages).
+    pub(super) fn act_import_ppt_as(&mut self, lang: &str) {
+        let folder_id = self.content.folder_filter.clone();
+        self.act_import_ppt_into_lang(folder_id, Some(lang.to_string()));
+    }
+
+    pub(super) fn act_import_ppt_into_lang(
+        &mut self,
+        folder_id: Option<String>,
+        lang: Option<String>,
+    ) {
         if !self.need_identity_local("导入 PPT") {
             return;
         }
@@ -960,7 +992,7 @@ impl App {
             .add_filter("PowerPoint", &["pptx"])
             .pick_file()
         {
-            self.import_ppt_path(path, folder_id);
+            self.import_ppt_path(path, folder_id, lang);
         }
     }
 
@@ -1009,7 +1041,7 @@ impl App {
         let mut it = good.into_iter();
         if self.importing.is_none() {
             if let Some(first) = it.next() {
-                self.import_ppt_path(first, folder_id.clone());
+                self.import_ppt_path(first, folder_id.clone(), None);
             }
         }
         for rest in it {
@@ -1031,7 +1063,7 @@ impl App {
             return;
         }
         let (path, folder_id) = self.paste_import_queue.remove(0);
-        self.import_ppt_path(path, folder_id);
+        self.import_ppt_path(path, folder_id, None);
     }
 
     /// file picker's selection lands in, shared with the
@@ -1043,7 +1075,12 @@ impl App {
     /// points at. The identity / already-importing gates
     /// stay with the callers; this body is the pipeline
     /// itself, unchanged.
-    pub(super) fn import_ppt_path(&mut self, path: std::path::PathBuf, folder_id: Option<String>) {
+    pub(super) fn import_ppt_path(
+        &mut self,
+        path: std::path::PathBuf,
+        folder_id: Option<String>,
+        lang: Option<String>,
+    ) {
         if let Ok(bytes) = std::fs::read(&path) {
             let name = path
                 .file_name()
@@ -1069,12 +1106,15 @@ impl App {
                 self.msg = format!("正在打开「{name}」…");
                 let wake = self.lazy_wake_ctx.clone();
                 std::thread::spawn(move || {
-                    let body = json!({
+                    let mut body = json!({
                         "filename": name,
                         "data_base64": b64e(&bytes),
                         "folder_id": folder_id,
                         "group_id": group_id,
                     });
+                    if let Some(l) = &lang {
+                        body["lang"] = json!(l);
+                    }
                     let r = work_call_thread(
                         &local,
                         &server,
@@ -1122,6 +1162,7 @@ impl App {
                     &folder_id,
                     &group_id,
                     None,
+                    lang.clone(),
                     wake.as_ref(),
                 );
                 let done = match r {

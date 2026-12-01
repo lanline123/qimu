@@ -39,8 +39,24 @@
 
 use base64::Engine as _;
 use deckcraft_engine::Session;
-use deckcraft_ui_egui::{Services, SlideApp, ViewMode};
+use deckcraft_ui_egui::{Services, SlideApp, UiLocale, ViewMode};
 use serde_json::{Value, json};
+
+/// The guest editing surface's interface language, mirroring the
+/// client's own UI language at the moment the guest is built
+/// (menu-bar language tray → `ENGLISH_UI`, restored from the
+/// client-settings `locale` key by `init_i18n`). English UI →
+/// the guest edits in English; Chinese UI → Chinese. The guest
+/// takes the value once, at build time: flipping the client's
+/// language mid-session does not re-language a live editor —
+/// reopen the editing page and it follows.
+fn deckcraft_ui_locale() -> UiLocale {
+    if crate::workspace_controls::ENGLISH_UI.get() {
+        UiLocale::EnUs
+    } else {
+        UiLocale::ZhHans
+    }
+}
 
 /// What the load reported about the deck copy: pages or media that
 /// could not be read, fonts the deck names that are unavailable.
@@ -87,6 +103,7 @@ fn slide_app_shell(
     presenter_pos: Option<egui::Pos2>,
 ) -> SlideApp {
     let mut services = Services::default();
+    services.ui_locale = deckcraft_ui_locale();
     services.displays = displays;
     // Presenter dual-screen arrangement (user ruling 2026-12-01):
     // the caller computed the Presenter View window's target point
@@ -127,16 +144,45 @@ pub struct HostedShow {
     /// The mode the show was started in, reduced to the one
     /// bit the shell's page identity reads (renumber
     /// 2026-12-01: Presenter is view 103, Play is 102).
-    /// Recorded at construction; the guest's own
-    /// `presenter_view` flag carries the live state.
+    /// Recorded at construction as the fallback for when
+    /// the guest's show is already gone; while a show is
+    /// live, [`HostedShow::presenter`] reads the guest's
+    /// live flag instead — the show's own `presenter`
+    /// field, the same one the presenter window's close
+    /// button writes.
     presenter: bool,
 }
 
 impl HostedShow {
-    /// Whether this show runs in the presenter mode
-    /// (演示者视图 103) rather than plain Play （放映 102).
+    /// Whether this show is in the presenter mode
+    /// (演示者视图 103) rather than plain Play （放映 102),
+    /// read live from the guest while its show runs: the
+    /// guest's own presenter flag is the state its windows
+    /// show — the presenter window's close button writes
+    /// it, and [`HostedShow::set_presenter`] flips it — so
+    /// a presenter window closed inside DeckCraft stops
+    /// reading as presenter here on the next frame. The
+    /// construction record answers only once the guest's
+    /// show is gone.
     pub fn presenter(&self) -> bool {
-        self.presenter
+        self.app.show_presenter().unwrap_or(self.presenter)
+    }
+
+    /// Switch the live show's presenter mode in place:
+    /// the guest performs the same write its presenter
+    /// window's close button performs on itself, so the
+    /// one show continues with its current slide, timer
+    /// and pen strokes — nothing restarts, nothing is
+    /// rebuilt. Returns the show's presenter state after
+    /// the call.
+    pub fn set_presenter(&mut self, on: bool) -> bool {
+        self.app.set_show_presenter(on)
+    }
+
+    /// The live show's current slide, read back from the
+    /// guest; `None` once its show has ended.
+    pub fn current_slide(&self) -> Option<usize> {
+        self.app.show_slide()
     }
 }
 
@@ -538,6 +584,12 @@ pub struct EmbeddedFullEditor {
     app: SlideApp,
     pub damage: DamageNote,
     saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>>,
+    /// The interface language captured when the editor was opened.
+    /// The post-save re-base rebuilds the guest through the same
+    /// `build`, and it must not re-read the client's current
+    /// language there: a session keeps the language it opened
+    /// with, even if the tray flips mid-edit.
+    ui_locale: UiLocale,
 }
 
 impl EmbeddedFullEditor {
@@ -549,7 +601,8 @@ impl EmbeddedFullEditor {
     pub fn start(name: &str, bytes: &[u8], from: usize) -> Result<Self, String> {
         let saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>> =
             std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let (mut app, damage) = Self::build(name, bytes, &saves)?;
+        let ui_locale = deckcraft_ui_locale();
+        let (mut app, damage) = Self::build(name, bytes, &saves, ui_locale)?;
         app.ui.view = ViewMode::Normal;
         app.ui.presenter_view = false;
         app.ui.notes = true;
@@ -559,7 +612,12 @@ impl EmbeddedFullEditor {
                 .execute("slide.go", &json!({ "index": from.min(slides - 1) }))
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Self { app, damage, saves })
+        Ok(Self {
+            app,
+            damage,
+            saves,
+            ui_locale,
+        })
     }
 
     /// The guest construction shared by start and reload: same
@@ -570,9 +628,11 @@ impl EmbeddedFullEditor {
         name: &str,
         bytes: &[u8],
         saves: &std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>>,
+        ui_locale: UiLocale,
     ) -> Result<(SlideApp, DamageNote), String> {
         let queue = saves.clone();
         let mut services = Services::default();
+        services.ui_locale = ui_locale;
         services.audio_out = std::env::var_os("QIMU_NO_AUDIO")
             .is_none()
             .then(|| Box::new(crate::hosted_audio::CpalOut::default()) as Box<dyn deckcraft_media::AudioOut>);
@@ -604,7 +664,7 @@ impl EmbeddedFullEditor {
     /// survives; the reading position is the caller's.
     pub fn reload(&mut self, name: &str, bytes: &[u8], at: usize) -> Result<(), String> {
         let ui_state = self.app.ui.clone();
-        let (mut app, damage) = Self::build(name, bytes, &self.saves)?;
+        let (mut app, damage) = Self::build(name, bytes, &self.saves, self.ui_locale)?;
         app.ui = ui_state;
         let slides = app.session.active().map_or(0, |doc| doc.doc.slides.len());
         let current = if slides > 0 {

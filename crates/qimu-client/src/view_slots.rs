@@ -165,6 +165,10 @@ impl App {
     /// show slot: the hosted start functions close an
     /// occupied slot before the new session is adopted
     /// (close_show_slot), so a new show replaces the old.
+    /// A mode call that finds the slot occupied by a live
+    /// hosted show is the one exception: it switches that
+    /// show's presenter mode in place (the guest's own
+    /// in-show write) and starts nothing.
     /// The dispatch itself is the doors' own per-kind
     /// resolution (the same doors open_bar_view fed), and
     /// every door is fenced for show modes inside
@@ -182,6 +186,25 @@ impl App {
         target: &BarViewTarget,
         mode: DcMode,
     ) {
+        // A mode switch of the live hosted show (the
+        // BUG-1/2 adaptation): while a hosted show occupies
+        // the slot the guest owns the window and this
+        // client's navigation state is frozen, so a Play /
+        // Presenter call that reaches this entry addresses
+        // that show — flip the guest's presenter mode in
+        // place, the write DeckCraft's own presenter window
+        // performs on itself, instead of closing the slot
+        // and restarting the show at the target's page
+        // (which dropped the current slide, the timer and
+        // the pen strokes). A call for the mode already
+        // live changes nothing. The doors below run only
+        // when no show is live.
+        if matches!(mode, DcMode::Play | DcMode::Presenter) {
+            if let Some(show) = &mut self.view_slots.show {
+                show.set_presenter(matches!(mode, DcMode::Presenter));
+                return;
+            }
+        }
         match target {
             BarViewTarget::Showroom { item, pages, from } => {
                 let (item, pages, from) = (item.clone(), pages.clone(), *from);

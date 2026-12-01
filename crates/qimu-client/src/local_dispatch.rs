@@ -14,6 +14,18 @@ use std::collections::BTreeMap;
 /// The nine heavy dispatch arms of the phase-1 measurement plan
 /// (design §4.1 M2): routes that hold the store lock through
 /// second-scale CPU/IO work. Matched on the query-stripped path.
+/// The local library's content-language names: the `languages`
+/// setting parsed as a name array, with the same default the
+/// server's languages route falls back to (中文 / 英语 / 日语).
+fn local_language_names(store: &qimu_core::store::Store) -> Vec<String> {
+    store
+        .get_setting("languages")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()])
+}
+
 fn heavy_arm(method: &str, path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);
     matches!(
@@ -120,6 +132,7 @@ impl LocalStore {
                         &str_field(&body, "group_id").unwrap_or_default(),
                         &self.owner.display_name,
                         blocks.as_deref(),
+                        opt_str_field(&body, "lang"),
                     )?;
                     Ok(serde_json::to_value(&opened).unwrap_or_default())
                 }
@@ -139,6 +152,7 @@ impl LocalStore {
                         &str_field(&body, "group_id").unwrap_or_default(),
                         &self.owner.display_name,
                         blocks,
+                        opt_str_field(&body, "lang"),
                     )?;
                     Ok(json!({
                         "ok": true,
@@ -164,6 +178,7 @@ impl LocalStore {
                         &str_field(&body, "group_id").unwrap_or_default(),
                         &self.owner.display_name,
                         blocks.as_deref(),
+                        opt_str_field(&body, "lang"),
                     )?;
                     Ok(serde_json::to_value(&opened).unwrap_or_default())
                 }
@@ -233,6 +248,7 @@ impl LocalStore {
                         &str_field(&body, "group_id").unwrap_or_default(),
                         &self.owner.display_name,
                         blocks,
+                        opt_str_field(&body, "lang"),
                     )?;
                     Ok(json!({
                         "ok": true,
@@ -456,15 +472,34 @@ impl LocalStore {
                 ("POST", ["v1", "units", id, "page-bindings"]) => {
                     let store = self.store.lock().unwrap();
                     store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let b = store.add_page_binding(
-                        id,
-                        &str_field(&body, "from_version_id").unwrap_or_default(),
-                        body.get("from_slot").and_then(|v| v.as_i64()).unwrap_or(0),
-                        &str_field(&body, "to_version_id").unwrap_or_default(),
-                        body.get("to_slot").and_then(|v| v.as_i64()).unwrap_or(0),
-                        &str_field(&body, "kind").unwrap_or_else(|| "manual".to_string()),
-                        &self.owner.display_name,
-                    )?;
+                    // A body carrying `to_page_id` is a cross-unit
+                    // bind (#105 drawer, plan A): it goes through
+                    // the core's controlled cross branch, which
+                    // verifies the named page entity sits at the
+                    // named slot. Same-unit binds (no page id)
+                    // keep the original path untouched.
+                    let to_page_id = str_field(&body, "to_page_id").unwrap_or_default();
+                    let b = if to_page_id.is_empty() {
+                        store.add_page_binding(
+                            id,
+                            &str_field(&body, "from_version_id").unwrap_or_default(),
+                            body.get("from_slot").and_then(|v| v.as_i64()).unwrap_or(0),
+                            &str_field(&body, "to_version_id").unwrap_or_default(),
+                            body.get("to_slot").and_then(|v| v.as_i64()).unwrap_or(0),
+                            &str_field(&body, "kind").unwrap_or_else(|| "manual".to_string()),
+                            &self.owner.display_name,
+                        )?
+                    } else {
+                        store.add_cross_page_binding(
+                            id,
+                            &str_field(&body, "from_version_id").unwrap_or_default(),
+                            body.get("from_slot").and_then(|v| v.as_i64()).unwrap_or(0),
+                            &str_field(&body, "to_version_id").unwrap_or_default(),
+                            body.get("to_slot").and_then(|v| v.as_i64()).unwrap_or(0),
+                            &to_page_id,
+                            &self.owner.display_name,
+                        )?
+                    };
                     Ok(serde_json::to_value(&b).unwrap_or(Value::Null))
                 }
                 ("POST", ["v1", "units", id, "page-bindings", bid, "delete"]) => {
@@ -630,6 +665,70 @@ impl LocalStore {
                     let version_id = body.get("version_id").and_then(|v| v.as_str());
                     store.set_use_sel(id, rendition_id, version_id)?;
                     Ok(json!({ "ok": true }))
+                }
+                // Language marking, whole-line form (user
+                // ruling 2026-12-01): relabel a rendition's
+                // language. A rendition this library does not
+                // hold falls through to the server face
+                // (UNHANDLED), exactly like seed-working.
+                ("POST", ["v1", "renditions", id, "language"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_rendition(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let lang = body
+                        .get("lang")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let rend = store.set_rendition_language(id, lang)?;
+                    Ok(json!({
+                        "ok": true,
+                        "rendition": serde_json::to_value(&rend).unwrap_or(Value::Null),
+                    }))
+                }
+                // Language marking, subset form (user ruling
+                // 2026-12-01, 16:34): move / copy some pages of
+                // one version into the unit's target-language
+                // line's working draft (core
+                // `move_pages_to_language`). Same fallthrough
+                // discipline: a unit this library does not hold
+                // is the server face's to answer.
+                ("POST", ["v1", "units", id, "move-pages-to-language"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_unit(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let from_version_id = body
+                        .get("from_version_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let page_ids: Vec<String> = body
+                        .get("page_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let lang = body
+                        .get("lang")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let outcome = store.move_pages_to_language(
+                        id,
+                        from_version_id,
+                        &page_ids,
+                        lang,
+                        &self.owner.display_name,
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "rendition_id": outcome.rendition_id,
+                        "version_id": outcome.version_id,
+                        "copied": outcome.copied,
+                        "moved": outcome.moved,
+                    }))
                 }
                 ("POST", ["v1", "units", id, "lang-mount"]) => {
                     let store = self.store.lock().unwrap();
@@ -1041,6 +1140,44 @@ impl LocalStore {
                         .into_iter()
                         .find(|f| f.id == *id);
                     Ok(serde_json::to_value(&folder).unwrap_or(Value::Null))
+                }
+                // ---- settings: content languages (language
+                // module D1, user ruling 2026-12-01) ----
+                // The local library's own copy of the global
+                // language list: the settings page's list lives
+                // on the organization server, but a purely local
+                // user must be able to read and extend the list
+                // too (#105's add-language writes here when no
+                // server session is attached). Same payload
+                // shape as the server's routes_auth::languages;
+                // codes are derived from the names with the
+                // shared table (content_detail::lang_code_of),
+                // never stored.
+                ("GET", ["v1", "settings", "languages"]) => {
+                    let store = self.lock_timed("GET /v1/settings/languages");
+                    let names = local_language_names(&store);
+                    let mut codes: Vec<String> = Vec::new();
+                    for name in &names {
+                        let code = lang_code_of(name);
+                        if !code.is_empty() && !codes.contains(&code) {
+                            codes.push(code);
+                        }
+                    }
+                    Ok(json!({ "languages": names, "codes": codes }))
+                }
+                ("PUT", ["v1", "settings", "languages"]) => {
+                    let names: Vec<String> = body
+                        .get("languages")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let store = self.lock_timed("PUT /v1/settings/languages");
+                    store.set_setting("languages", &json!(names).to_string())?;
+                    Ok(json!({ "ok": true }))
                 }
                 // ---- trash ----
                 ("GET", ["v1", "trash"]) => {

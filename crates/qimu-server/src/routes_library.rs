@@ -753,6 +753,10 @@ pub(crate) struct ImportReq {
     folder_id: Option<String>,
     group_id: String,
     blocks: Option<Vec<ImportBlock>>,
+    /// Deck-level import language (user ruling 2026-12-01:
+    /// the import button's right-click「导入为{语言}」); absent
+    /// on every default (single-click) import.
+    lang: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -828,6 +832,7 @@ pub(crate) async fn import_deck(
             &req.group_id,
             &user.display_name,
             blocks,
+            req.lang.as_deref(),
         )
         .map_err(bad)?;
     Ok(Json(json!({
@@ -1180,6 +1185,86 @@ pub(crate) async fn set_lang_mount(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct RenditionLanguageReq {
+    lang: String,
+}
+
+/// POST /v1/renditions/:id/language — language marking,
+/// whole-line form (user ruling 2026-12-01): relabel the
+/// rendition's language (core `Store::set_rendition_language`).
+/// Every language derivation in the system reads this field,
+/// so the relabel is effective everywhere at once; a target
+/// outside the configured list and a same-form collision
+/// refuse in core. Same capability shape as use-sel.
+pub(crate) async fn set_rendition_language(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RenditionLanguageReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        let rend = store.get_rendition(&id).map_err(|_| not_found())?;
+        store.get_unit(&rend.unit_id).map_err(bad)?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let rend = store
+        .set_rendition_language(&id, &req.lang)
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "ok": true,
+        "rendition": serde_json::to_value(&rend).unwrap_or(Value::Null),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MovePagesToLanguageReq {
+    from_version_id: String,
+    page_ids: Vec<String>,
+    lang: String,
+}
+
+/// POST /v1/units/:id/move-pages-to-language — language
+/// marking, subset form (user ruling 2026-12-01, 16:34):
+/// move (draft / working source) or copy (published source)
+/// some pages of one version into the unit's target-language
+/// line's working draft (core
+/// `Store::move_pages_to_language`). Same capability shape
+/// as remove-pages.
+pub(crate) async fn move_pages_to_language(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MovePagesToLanguageReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        store.get_unit(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let outcome = store
+        .move_pages_to_language(
+            &id,
+            &req.from_version_id,
+            &req.page_ids,
+            &req.lang,
+            &user.display_name,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "ok": true,
+        "rendition_id": outcome.rendition_id,
+        "version_id": outcome.version_id,
+        "copied": outcome.copied,
+        "moved": outcome.moved,
+    })))
+}
+
+#[derive(Deserialize)]
 pub(crate) struct LineOrderReq {
     rendition_id: String,
     version_ids: Vec<String>,
@@ -1516,6 +1601,11 @@ pub(crate) struct PageBindingReq {
     to_version_id: String,
     to_slot: i64,
     kind: Option<String>,
+    /// Cross-unit binds (#105 drawer, plan A) name the target
+    /// page entity; its presence routes the request through the
+    /// core's controlled cross branch. Absent for same-unit
+    /// binds, which keep the original path.
+    to_page_id: Option<String>,
 }
 
 pub(crate) async fn list_page_bindings(
@@ -1546,17 +1636,32 @@ pub(crate) async fn add_page_binding(
     };
     need_cap(&st, &user, &unit.group_id, "publish")?;
     let store = st.store.lock().unwrap();
-    let b = store
-        .add_page_binding(
-            &id,
-            &req.from_version_id,
-            req.from_slot,
-            &req.to_version_id,
-            req.to_slot,
-            req.kind.as_deref().unwrap_or("manual"),
-            &user.display_name,
-        )
-        .map_err(bad)?;
+    let b = match req.to_page_id.as_deref().filter(|p| !p.is_empty()) {
+        // Cross-unit bind (plan A): the core verifies the named
+        // page entity sits at the named target slot.
+        Some(to_page_id) => store
+            .add_cross_page_binding(
+                &id,
+                &req.from_version_id,
+                req.from_slot,
+                &req.to_version_id,
+                req.to_slot,
+                to_page_id,
+                &user.display_name,
+            )
+            .map_err(bad)?,
+        None => store
+            .add_page_binding(
+                &id,
+                &req.from_version_id,
+                req.from_slot,
+                &req.to_version_id,
+                req.to_slot,
+                req.kind.as_deref().unwrap_or("manual"),
+                &user.display_name,
+            )
+            .map_err(bad)?,
+    };
     Ok(Json(json!(b)))
 }
 

@@ -107,6 +107,50 @@ pub(super) struct LightState {
     /// reloads (page and version switches reuse this same
     /// LightState). A restore clears it to force a reload.
     pub variants_for: Option<String>,
+    /// The current page's own language, resolved when the
+    /// light was opened (from the unit detail's rendition
+    /// rows). The language modules exclude it; lights over
+    /// their own unit frame re-derive it from the frame every
+    /// frame and ignore this copy, but a Plain light has no
+    /// frame — this is its only source. Empty = unknown.
+    pub cur_lang: String,
+    /// An in-progress press on a language-module page card
+    /// (drag-bind design, 2026-12-01): pending until the
+    /// long-press gate arms, a drag from then on. Lives here
+    /// (not in a frame) because the light itself is the drag's
+    /// whole world — source cards, stage and unbind zone all
+    /// render inside light_ui.
+    pub bind_press: Option<BindPress>,
+    /// The add-language panel under the sidebar's 语言 header
+    /// is expanded (language module phase 1). An inline
+    /// expansion, not a floating popup: it lives inside the
+    /// scrolling rail, so no popup positioning or Esc
+    /// interplay arises — the overlay Esc routing closes the
+    /// panel before it would close the light (see main.rs).
+    pub lang_menu_open: bool,
+    /// The add-language panel's custom-name input buffer.
+    pub lang_input: String,
+}
+
+/// One language module of the #105 sidebar (language module
+/// phase 1, PLAN §3.1): a language of the global list (or a
+/// target language the list does not name), its display name,
+/// and the block's latest version in that language when one
+/// exists — None is the module's 尚无此语言版本 state.
+pub(super) struct LangModule {
+    pub code: String,
+    pub name: String,
+    pub target: Option<UnitVersion>,
+}
+
+/// One rendered language-module card's hit geometry, kept for
+/// the frame's drag resolve pass (the bound source card's
+/// dim-out paints over its card rect).
+struct BindCardHit {
+    to_version_id: String,
+    to_slot: i64,
+    card_rect: egui::Rect,
+    exact: bool,
 }
 
 impl LightState {
@@ -144,6 +188,14 @@ impl App {
         let version_id = s(version, "id");
         let bindings = st.bindings.clone();
         let targets = binding_targets(&st.detail, &version_id);
+        let cur_lang = rendition_rows(&st.detail)
+            .iter()
+            .find(|r| {
+                r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
+                    || r.versions.iter().any(|v| s(v, "id") == version_id)
+            })
+            .map(|r| r.lang.clone())
+            .unwrap_or_else(|| "zh".to_string());
         st.selected_page = Some(slot);
         st.visual_sel = Some(UnitVisualSel::Page(slot));
         st.bind_pick = None;
@@ -166,6 +218,10 @@ impl App {
             my_note_key: None,
             variants: None,
             variants_for: None,
+            cur_lang,
+            bind_press: None,
+            lang_menu_open: false,
+            lang_input: String::new(),
         }));
     }
 
@@ -179,9 +235,11 @@ impl App {
     /// own detail frame it takes the frame's bindings /
     /// targets and syncs the frame's page selection, exactly
     /// like open_light; from the wall or an index entry no
-    /// unit frame stands underneath, so bindings / targets
-    /// ride empty (the Plain construction's values) while
-    /// the context stays Unit — a light never survives page
+    /// unit frame stands underneath, so the bind data is read
+    /// directly for the unit (light_bind_data — it used to
+    /// ride empty, which made the sidebar falsely claim
+    /// 暂无其他语言版本 there, PLAN §2.6) while the context
+    /// stays Unit — a light never survives page
     /// navigation (navigate_to drops it), so the editor
     /// door's own frame check (open_light_editor) can only
     /// ever pair this light with the frame it was opened
@@ -204,16 +262,39 @@ impl App {
         let version_id = s(version, "id");
         let mut bindings: Vec<Value> = Vec::new();
         let mut targets: Vec<UnitVersion> = Vec::new();
+        let mut cur_lang = String::new();
+        let mut framed = false;
         if self.page == Page::Content {
             if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                 if st.unit_id == unit_id {
                     bindings = st.bindings.clone();
                     targets = binding_targets(&st.detail, &version_id);
+                    cur_lang = rendition_rows(&st.detail)
+                        .iter()
+                        .find(|r| {
+                            r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
+                                || r.versions.iter().any(|v| s(v, "id") == version_id)
+                        })
+                        .map(|r| r.lang.clone())
+                        .unwrap_or_else(|| "zh".to_string());
+                    framed = true;
                     st.selected_page = Some(slot);
                     st.visual_sel = Some(UnitVisualSel::Page(slot));
                     st.bind_pick = None;
                 }
             }
+        }
+        if !framed {
+            // No unit frame underneath (the pages wall, an
+            // index entry): read the bind data directly instead
+            // of riding empty — riding empty is what made the
+            // sidebar claim 暂无其他语言版本 for blocks that
+            // have other-language versions (PLAN §2.6, fixed
+            // with the language modules).
+            let (b, t, lang) = self.light_bind_data(unit_id, &version_id);
+            bindings = b;
+            targets = t;
+            cur_lang = lang;
         }
         let pages = if single_page {
             vec![LightPage {
@@ -244,7 +325,154 @@ impl App {
             my_note_key: None,
             variants: None,
             variants_for: None,
+            cur_lang,
+            bind_press: None,
+            lang_menu_open: false,
+            lang_input: String::new(),
         }));
+    }
+
+    /// Bind data for a light whose unit frame is not
+    /// underneath (Plain lights; wall- / index-opened Unit
+    /// lights): the unit detail and its binding rows, read
+    /// directly — the fix for the sidebar's false
+    /// 暂无其他语言版本 on those faces (PLAN §2.6). Returns
+    /// (bindings, targets, the version's own language —
+    /// empty when the detail cannot be read).
+    pub(super) fn light_bind_data(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+    ) -> (Vec<Value>, Vec<UnitVersion>, String) {
+        let Ok(detail) = self.call_work("GET", &format!("/v1/units/{unit_id}"), None) else {
+            return (Vec::new(), Vec::new(), String::new());
+        };
+        let bindings = self.fetch_page_bindings(unit_id).unwrap_or_default();
+        let targets = binding_targets(&detail, version_id);
+        let lang = rendition_rows(&detail)
+            .iter()
+            .find(|r| {
+                r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
+                    || r.versions.iter().any(|v| s(v, "id") == version_id)
+            })
+            .map(|r| r.lang.clone())
+            .unwrap_or_default();
+        (bindings, targets, lang)
+    }
+
+    /// Refresh a light's bindings / targets after a binding
+    /// write: from its own unit frame when that frame is the
+    /// stack top (the frame's reload already syncs open
+    /// lights, this just mirrors its state), otherwise by
+    /// direct read — a Plain light's writes must show on its
+    /// cards at once, never read as "not bound" (drag-bind
+    /// design §八).
+    pub(super) fn refresh_light_bindings(&mut self, light: &mut LightState) {
+        if let ContentFrame::Unit(st) = self.content.stack.top() {
+            if st.unit_id == light.unit_id {
+                light.bindings = st.bindings.clone();
+                light.targets = binding_targets(&st.detail, &s(&light.version, "id"));
+                return;
+            }
+        }
+        if light.unit_id.is_empty() {
+            return;
+        }
+        let (bindings, targets, _) =
+            self.light_bind_data(&light.unit_id, &s(&light.version, "id"));
+        light.bindings = bindings;
+        light.targets = targets;
+    }
+
+    /// The global content-language list as (code, name)
+    /// pairs, in list order: the loaded options, or the
+    /// zh/en/ja fallback bind_lang_codes uses before the
+    /// list has loaded.
+    pub(super) fn content_language_pairs(&self) -> Vec<(String, String)> {
+        if self.lang_options.is_empty() {
+            ["zh", "en", "ja"]
+                .iter()
+                .map(|c| (c.to_string(), lang_display_name(c)))
+                .collect()
+        } else {
+            self.lang_options.clone()
+        }
+    }
+
+    /// #105's add-language (language module D1/D2, user
+    /// ruling 2026-12-01): append one language NAME to the
+    /// global content-language list. The write goes to the
+    /// organization server while a session is attached (where
+    /// the append-only rule admits any signed-in role) and to
+    /// the local library's own list otherwise — one list per
+    /// store, and #105 edits the one its pages belong to. On
+    /// success the loaded options re-read from the same
+    /// channel, so every #105 shows the new module at once.
+    /// A name whose derived code already appears in the list
+    /// is refused as 已在清单中 (the PLAN §3.3(a) collision
+    /// rule). Returns whether the language was added.
+    pub(super) fn add_content_language(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.msg = "先输入要添加的语言名称".into();
+            return false;
+        }
+        let server = self.token.is_some();
+        let cur = if server {
+            self.call("GET", "/v1/settings/languages", None)
+        } else {
+            self.call_work("GET", "/v1/settings/languages", None)
+        };
+        let Ok(v) = cur else {
+            self.msg = "读取语言清单失败".into();
+            return false;
+        };
+        let mut names: Vec<String> = v
+            .get("languages")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let code = lang_code_of(name);
+        if names.iter().any(|n| n == name || lang_code_of(n) == code) {
+            self.msg = format!("「{name}」已在清单中");
+            return false;
+        }
+        names.push(name.to_string());
+        let put = if server {
+            self.call(
+                "PUT",
+                "/v1/settings/languages",
+                Some(json!({ "languages": names })),
+            )
+        } else {
+            self.call_work(
+                "PUT",
+                "/v1/settings/languages",
+                Some(json!({ "languages": names })),
+            )
+        };
+        match put {
+            Ok(_) => {
+                let back = if server {
+                    self.call("GET", "/v1/settings/languages", None)
+                } else {
+                    self.call_work("GET", "/v1/settings/languages", None)
+                };
+                if let Ok(v) = back {
+                    self.apply_languages_payload(&v);
+                }
+                self.msg = format!("已加入「{name}」");
+                true
+            }
+            Err(e) => {
+                self.msg = e;
+                false
+            }
+        }
     }
 
     /// Commit the #406 note editor (user ruling 2026-11-30):
@@ -1185,6 +1413,10 @@ impl App {
     /// Render #406 stage slide (.big-slide): full-resolution real page
     /// rendered directly from the PPTX package (never reuses thumbnails).
     /// Returns true when the stage was double-clicked to launch live show.
+    /// Renders the stage; returns (double-clicked → present,
+    /// the stage's rect). The rect rides along for the
+    /// drag-bind resolve pass: the stage is the drag's primary
+    /// drop target (drag-bind design §2.4).
     fn light_stage_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -1193,7 +1425,7 @@ impl App {
         width: f32,
         eyebrow: &str,
         version_tag: &str,
-    ) -> bool {
+    ) -> (bool, egui::Rect) {
         let h = width * 9.0 / 16.0;
         let version_id = s(version, "id");
         let target_px = (width * ui.ctx().pixels_per_point()).round().max(1280.0) as u32;
@@ -1330,14 +1562,56 @@ impl App {
                 }
             }
         }
-        resp.on_hover_text("真实页面预览 · ←/→ 翻页 · 双击进入放映")
-            .double_clicked()
+        (
+            resp.on_hover_text("真实页面预览 · ←/→ 翻页 · 双击进入放映")
+                .double_clicked(),
+            rect,
+        )
     }
 
     pub(super) fn light_ui(&mut self, ui: &mut egui::Ui, mut light: LightState) -> Option<Overlay> {
         let mut request = None;
         let mut unbind = None;
-        let mut start_pick = false;
+        // The module whose 绑定 button was clicked this frame
+        // (its target version); the pick epilogue below arms
+        // the #31 pick for exactly that language.
+        let mut pick_target: Option<UnitVersion> = None;
+        // A drag-bind drop on the stage / own module: applied
+        // directly in the epilogue, WITHOUT the move-bind
+        // confirm the click path keeps (drag-bind design §六,
+        // D8 — the drag's hover copy already promised the
+        // outcome, and Ctrl+Z is the way back).
+        let mut drag_request: Option<PageBindingRequest> = None;
+        // A language name chosen in the add-language panel.
+        let mut add_lang: Option<String> = None;
+        // A no-version module's 绑定 button was clicked: the
+        // epilogue reports the state (the cross-source picker
+        // is phase 2; phase 1 has nowhere further to go).
+        let mut no_version_note: Option<String> = None;
+        // Drag geometry collected while rendering: the stage
+        // rect (the primary drop target), each module's rect
+        // (secondary targets / invalid dimming), each card's
+        // rect (the bound source's dim-out), and the sidebar
+        // column's (left, width, body bottom) for the unbind
+        // zone the resolve pass paints at the rail's foot.
+        let mut stage_rect = egui::Rect::NOTHING;
+        let mut module_rects: Vec<(String, egui::Rect)> = Vec::new();
+        let mut card_hits: Vec<BindCardHit> = Vec::new();
+        let mut side_zone: Option<(f32, f32, f32)> = None;
+        // #105 drawer (phase 2): the rail entry button arms
+        // `open_drawer`; the drawer face fills `drawer_acts`;
+        // both settle after the frame, below.
+        let mut open_drawer = false;
+        let mut drawer_acts = DrawerActions::default();
+        // A drawer anchored to another page (paged away, or a
+        // different light's page) retires on sight: its binds
+        // were snapshotted to that page (drag design §3.2),
+        // and the language faces recompute per page.
+        if let Some(drawer) = &self.bind_drawer {
+            if !drawer.matches(&light) {
+                self.bind_drawer = None;
+            }
+        }
         if light.targets.is_empty() {
             light.target_index = 0;
         } else {
@@ -1502,6 +1776,75 @@ impl App {
 
         let mut launch_present = false;
 
+        // Language modules (language module phase 1, PLAN
+        // §3.1): one module per language of the global list,
+        // in list order — the current page's own language
+        // builds none — then any target language the list
+        // does not name, in target order. A module's target is
+        // the block's latest version in that language, when
+        // one exists. The module set is what replaces the old
+        // single-target segctl rail: every language is present
+        // whether or not this block has a version in it.
+        let bind_cur_lang = if top_unit.is_some() {
+            cur_lang.clone()
+        } else if !light.cur_lang.is_empty() {
+            light.cur_lang.clone()
+        } else {
+            cur_lang.clone()
+        };
+        let mut modules: Vec<LangModule> = Vec::new();
+        for (code, name) in self.content_language_pairs() {
+            if code == bind_cur_lang || modules.iter().any(|m| m.code == code) {
+                continue;
+            }
+            let target = light
+                .targets
+                .iter()
+                .find(|t| t.lang == code)
+                .cloned();
+            modules.push(LangModule {
+                code,
+                name,
+                target,
+            });
+        }
+        for t in &light.targets {
+            if t.lang == bind_cur_lang || modules.iter().any(|m| m.code == t.lang) {
+                continue;
+            }
+            modules.push(LangModule {
+                code: t.lang.clone(),
+                name: lang_display_name(&t.lang),
+                target: Some(t.clone()),
+            });
+        }
+        // Module order (phase 2): the global list order is
+        // the base; modules with bound pages come first as a
+        // stable partition — group-internal order stays the
+        // list order (bound measured by the same predicate
+        // the module status line uses).
+        {
+            let cur_vid = s(&light.version, "id");
+            let bound_of = |m: &LangModule| -> bool {
+                m.target.as_ref().is_some_and(|t| {
+                    let tid = s(&t.version, "id");
+                    light.bindings.iter().any(|b| {
+                        s(b, "from_version_id") == cur_vid
+                            && s(b, "to_version_id") == tid
+                    })
+                })
+            };
+            modules.sort_by_key(|m| if bound_of(m) { 0 } else { 1 });
+        }
+        // The drag state at render time: an armed press
+        // suppresses the cards' click-bind (the release that
+        // ends a drag must not also read as a click — the
+        // resolve pass owns that release).
+        let bind_drag_armed = light
+            .bind_press
+            .as_ref()
+            .is_some_and(|p| p.gate.armed);
+
         // Render inside CentralPanel (.sheetpage #lightDlg inside #pageHost):
         // top bar, 268px left sidebar, and 46px bottom bar remain visible.
         egui::Frame::NONE
@@ -1517,6 +1860,16 @@ impl App {
                 let avail_h = ui.available_height();
                 let side_width = 300.0;
                 let left_width = (avail_w - 14.0 - side_width).max(260.0);
+                // The unbind zone's anchor for the drag resolve
+                // pass: the sidebar column's left edge and the
+                // light body's bottom (the zone is painted
+                // viewport-fixed at the rail's foot, below the
+                // scrolling rail content).
+                side_zone = Some((
+                    ui.max_rect().min.x + left_width + 14.0,
+                    side_width,
+                    ui.max_rect().max.y,
+                ));
                 let stage_width = left_width
                     .min(((avail_h - 140.0).max(220.0)) * 16.0 / 9.0)
                     .max(260.0);
@@ -1542,26 +1895,32 @@ impl App {
                                 if stage_width < left_width {
                                     ui.horizontal(|ui| {
                                         ui.add_space(((left_width - stage_width) / 2.0).max(0.0));
-                                        if self.light_stage_ui(
+                                        let (present, rect) = self.light_stage_ui(
                                             ui,
                                             &light.version,
                                             light.slot,
                                             stage_width,
                                             &eyebrow,
                                             &version_tag,
-                                        ) {
+                                        );
+                                        stage_rect = rect;
+                                        if present {
                                             launch_present = true;
                                         }
                                     });
-                                } else if self.light_stage_ui(
-                                    ui,
-                                    &light.version,
-                                    light.slot,
-                                    stage_width,
-                                    &eyebrow,
-                                    &version_tag,
-                                ) {
-                                    launch_present = true;
+                                } else {
+                                    let (present, rect) = self.light_stage_ui(
+                                        ui,
+                                        &light.version,
+                                        light.slot,
+                                        stage_width,
+                                        &eyebrow,
+                                        &version_tag,
+                                    );
+                                    stage_rect = rect;
+                                    if present {
+                                        launch_present = true;
+                                    }
                                 }
                                 ui.add_space(10.0);
                                 // #406 dual-track notes (org mode,
@@ -2062,259 +2421,1086 @@ impl App {
                             });
 
                             // ---- Right: .lb-side (fixed 300px, direct on APP_BG) ----
+                            // Language modules (language module phase 1,
+                            // PLAN §3): the rail is the module stack — a
+                            // 语言 header with the add-language tool, then
+                            // one module per language of the global list.
+                            // A deck page has no language-bind panel: the
+                            // column stays entirely empty rather than
+                            // claiming 暂无其他语言版本 for a face that
+                            // never had variants.
                             ui.vertical(|ui| {
                                 ui.set_width(side_width);
+                                let side_left = ui.cursor().min.x;
                                 if matches!(light.ctx, LightCtx::Deck { .. }) {
-                                    // A deck page has no language-bind
-                                    // panel: the column stays empty
-                                    // rather than claiming 暂无其他语言版本
-                                    // for a face that never had variants.
                                     return;
                                 }
-                                if light.targets.is_empty() {
+                                // The docked drawer (phase 2)
+                                // replaces the module face in
+                                // place while it matches this
+                                // page — Deck lights never reach
+                                // here (returned above).
+                                if self
+                                    .bind_drawer
+                                    .as_ref()
+                                    .is_some_and(|d| d.matches(&light))
+                                {
+                                    self.bind_drawer_sidebar(
+                                        ui,
+                                        &light,
+                                        &mut drawer_acts,
+                                    );
+                                    return;
+                                }
+                                // ---- Rail header: 语言 + 新增语言 ----
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("语言").strong().size(14.5));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ChromeIcons
+                                                .tool(
+                                                    ui,
+                                                    ChromeIcon::Plus,
+                                                    "新增语言",
+                                                    true,
+                                                    light.lang_menu_open,
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
+                                                light.lang_menu_open = !light.lang_menu_open;
+                                            }
+                                        },
+                                    );
+                                });
+                                if light.lang_menu_open {
+                                    // The add-language panel (D1/D2): the
+                                    // settings page's preset nine, minus
+                                    // the ones already listed, plus a
+                                    // custom name. #105 only ever adds —
+                                    // removal stays on the settings page.
+                                    ui.add_space(8.0);
+                                    egui::Frame::NONE
+                                        .fill(palette_color(PANEL_BG))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin {
+                                            left: 10,
+                                            right: 10,
+                                            top: 10,
+                                            bottom: 10,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.set_width(side_width - 20.0);
+                                            let listed: Vec<String> = self
+                                                .content_language_pairs()
+                                                .into_iter()
+                                                .map(|(_, n)| n)
+                                                .collect();
+                                            let presets = [
+                                                "英语",
+                                                "日语",
+                                                "法语",
+                                                "德语",
+                                                "韩语",
+                                                "西班牙语",
+                                                "葡萄牙语",
+                                                "俄语",
+                                                "阿拉伯语",
+                                            ];
+                                            let mut any_preset = false;
+                                            for p in presets {
+                                                if listed.iter().any(|n| n == p) {
+                                                    continue;
+                                                }
+                                                any_preset = true;
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(format!("＋ {p}"))
+                                                            .min_size(egui::vec2(
+                                                                side_width - 20.0,
+                                                                26.0,
+                                                            )),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    add_lang = Some(p.to_string());
+                                                }
+                                            }
+                                            if any_preset {
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut light.lang_input,
+                                                    )
+                                                    .hint_text("自定义语言名称")
+                                                    .desired_width(side_width - 20.0 - 62.0),
+                                                );
+                                                if ui.button("添加").clicked() {
+                                                    add_lang =
+                                                        Some(light.lang_input.clone());
+                                                }
+                                            });
+                                        });
+                                }
+                                // ---- Language modules ----
+                                if modules.is_empty() {
+                                    // The D5 residue: the hint survives
+                                    // only when there is no other
+                                    // language to build a module for.
+                                    ui.add_space(10.0);
                                     ui.label(
                                         egui::RichText::new("暂无其他语言版本")
                                             .size(13.0)
                                             .color(palette_color(TEXT_FAINT)),
                                     );
-                                    return;
                                 }
-                                let target = light.targets[light.target_index].clone();
-                                if light.targets.len() > 1 {
-                                    let labels: Vec<String> = light
-                                        .targets
-                                        .iter()
-                                        .map(|t| lang_display_name(&t.lang))
-                                        .collect();
-                                    let label_refs: Vec<&str> =
-                                        labels.iter().map(|s| s.as_str()).collect();
-                                    if let Some(next) = segmented(
-                                        ui,
-                                        &label_refs,
-                                        light.target_index,
-                                        SegStyle::Soft,
-                                    ) {
-                                        light.target_index = next;
-                                    }
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new(lang_display_name(&target.lang))
-                                            .strong()
-                                            .size(14.5),
-                                    );
-                                }
-                                ui.add_space(6.0);
-                                let target = light.targets[light.target_index].clone();
-                                let target_id = s(&target.version, "id");
-                                let pages = i(&target.version, "page_count").max(0) as usize;
-                                for slot in 0..pages {
-                                    if slot > 0 {
+                                for (mi, module) in modules.iter().enumerate() {
+                                    if mi > 0 {
+                                        ui.add_space(6.0);
+                                        ui.separator();
                                         ui.add_space(6.0);
                                     }
-                                    let candidate = PageBindingRequest {
-                                        unit_id: light.unit_id.clone(),
-                                        from_version_id: s(&light.version, "id"),
-                                        from_slot: light.slot as i64,
-                                        to_version_id: target_id.clone(),
-                                        to_slot: slot as i64,
+                                    let module_top = ui.cursor().min.y;
+                                    let bound_count = module.target.as_ref().map_or(0, |t| {
+                                        let tid = s(&t.version, "id");
+                                        light
+                                            .bindings
+                                            .iter()
+                                            .filter(|b| {
+                                                s(b, "from_version_id")
+                                                    == s(&light.version, "id")
+                                                    && s(b, "to_version_id") == tid
+                                            })
+                                            .count()
+                                    });
+                                    let status = match &module.target {
+                                        None => "尚无此语言版本".to_string(),
+                                        Some(_) if bound_count > 0 => {
+                                            format!("已绑 {bound_count} 页")
+                                        }
+                                        Some(_) => "未绑定".to_string(),
                                     };
-                                    let exact = exact_binding(&light.bindings, &candidate);
-                                    let occupied = occupied_binding(&light.bindings, &candidate);
-                                    let mut cover_rect = egui::Rect::NOTHING;
-                                    let mut unbind_rect = egui::Rect::NOTHING;
-                                    let card_resp = standard_card_v(
-                                        ui,
-                                        exact.is_some(),
-                                        None,
-                                        true,
-                                        CardVariant::Normal,
-                                        |ui| {
-                                            ui.set_width(side_width - 2.0);
-                                            ui.spacing_mut().item_spacing.y = 0.0;
-                                            let cover_resp = self.thumb_response_art(
-                                                ui,
-                                                &target_id,
-                                                slot,
-                                                side_width - 2.0,
-                                                false,
-                                                &format!(
-                                                    "{} · {} / {}",
-                                                    lang_display_name(&target.lang),
-                                                    slot + 1,
-                                                    pages
-                                                ),
-                                                &page_title(&target.version, slot),
-                                            );
-                                            cover_rect = cover_resp.rect;
-                                            egui::Frame::NONE
-                                                .inner_margin(egui::Margin {
-                                                    left: 12,
-                                                    right: 12,
-                                                    top: 10,
-                                                    bottom: 10,
-                                                })
-                                                .show(ui, |ui| {
-                                                    ui.vertical(|ui| {
-                                                        ui.set_width(side_width - 26.0);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(page_title(
-                                                                    &target.version,
-                                                                    slot,
-                                                                ))
-                                                                .strong()
-                                                                .size(13.0),
-                                                            )
-                                                            .truncate(),
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&module.name)
+                                                .strong()
+                                                .size(14.5),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(status)
+                                                        .size(12.0)
+                                                        .color(palette_color(TEXT_FAINT)),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                    match &module.target {
+                                        Some(t) => {
+                                            let target = t.clone();
+                                            let target_id = s(&target.version, "id");
+                                            let pages =
+                                                i(&target.version, "page_count").max(0) as usize;
+                                            for slot in 0..pages {
+                                                if slot > 0 {
+                                                    ui.add_space(6.0);
+                                                }
+                                                let candidate = PageBindingRequest {
+                                                    unit_id: light.unit_id.clone(),
+                                                    from_version_id: s(&light.version, "id"),
+                                                    from_slot: light.slot as i64,
+                                                    to_version_id: target_id.clone(),
+                                                    to_slot: slot as i64,
+                                                };
+                                                let exact =
+                                                    exact_binding(&light.bindings, &candidate);
+                                                let occupied =
+                                                    occupied_binding(&light.bindings, &candidate);
+                                                let mut cover_rect = egui::Rect::NOTHING;
+                                                let mut unbind_rect = egui::Rect::NOTHING;
+                                                let card_resp = standard_card_v(
+                                                    ui,
+                                                    exact.is_some(),
+                                                    None,
+                                                    true,
+                                                    CardVariant::Normal,
+                                                    |ui| {
+                                                        ui.set_width(side_width - 2.0);
+                                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                                        let cover_resp = self.thumb_response_art(
+                                                            ui,
+                                                            &target_id,
+                                                            slot,
+                                                            side_width - 2.0,
+                                                            false,
+                                                            &format!(
+                                                                "{} · {} / {}",
+                                                                module.name,
+                                                                slot + 1,
+                                                                pages
+                                                            ),
+                                                            &page_title(&target.version, slot),
                                                         );
-                                                        let cand_desc =
-                                                            page_desc(&target.version, slot);
-                                                        if !cand_desc.is_empty()
-                                                            || occupied.is_some()
+                                                        cover_rect = cover_resp.rect;
+                                                        egui::Frame::NONE
+                                                            .inner_margin(egui::Margin {
+                                                                left: 12,
+                                                                right: 12,
+                                                                top: 10,
+                                                                bottom: 10,
+                                                            })
+                                                            .show(ui, |ui| {
+                                                                ui.vertical(|ui| {
+                                                                    ui.set_width(
+                                                                        side_width - 26.0,
+                                                                    );
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                page_title(
+                                                                                    &target
+                                                                                        .version,
+                                                                                    slot,
+                                                                                ),
+                                                                            )
+                                                                            .strong()
+                                                                            .size(13.0),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    let cand_desc =
+                                                                        page_desc(
+                                                                            &target.version,
+                                                                            slot,
+                                                                        );
+                                                                    if !cand_desc.is_empty()
+                                                                        || occupied.is_some()
+                                                                    {
+                                                                        ui.add_space(6.0);
+                                                                        ui.horizontal_wrapped(
+                                                                            |ui| {
+                                                                                ui.spacing_mut()
+                                                                                    .item_spacing =
+                                                                                    egui::vec2(
+                                                                                        5.0, 4.0,
+                                                                                    );
+                                                                                if !cand_desc
+                                                                                    .is_empty()
+                                                                                {
+                                                                                    chip(
+                                                                                        ui,
+                                                                                        &desc_line(
+                                                                                            &cand_desc,
+                                                                                            26,
+                                                                                        ),
+                                                                                        palette_color(
+                                                                                            ACCENT_DEEP,
+                                                                                        ),
+                                                                                        CHIP_BLUE_BG,
+                                                                                    );
+                                                                                }
+                                                                                if occupied
+                                                                                    .is_some()
+                                                                                {
+                                                                                    chip(
+                                                                                        ui,
+                                                                                        "已被其他页占用",
+                                                                                        palette_color(
+                                                                                            CHIP_ORANGE_FG,
+                                                                                        ),
+                                                                                        CHIP_ORANGE_BG,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                });
+                                                            });
+                                                    },
+                                                );
+                                                let card_rect = card_resp.response.rect;
+                                                // Top-right corner × button on bound cards (.cache-corner > .cache-ic).
+                                                if exact.is_some() && cover_rect.is_positive() {
+                                                    let btn_rect = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            cover_rect.max.x - 6.0 - 26.0,
+                                                            cover_rect.min.y + 6.0,
+                                                        ),
+                                                        egui::vec2(26.0, 26.0),
+                                                    );
+                                                    unbind_rect = btn_rect;
+                                                    let u_resp = ui.interact(
+                                                        btn_rect,
+                                                        ui.scope_id().with((
+                                                            "lb_unbind",
+                                                            &target_id,
+                                                            slot,
+                                                        )),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let bg = if u_resp.hovered() {
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            8, 10, 9, 210,
+                                                        )
+                                                    } else {
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            8, 10, 9, 150,
+                                                        )
+                                                    };
+                                                    ui.painter().rect(
+                                                        btn_rect,
+                                                        6.0,
+                                                        bg,
+                                                        egui::Stroke::new(
+                                                            1.0,
+                                                            egui::Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 80,
+                                                            ),
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().text(
+                                                        btn_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "×",
+                                                        egui::FontId::proportional(14.0),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                    if u_resp.clicked() {
+                                                        unbind = exact.clone();
+                                                    }
+                                                    let _ = u_resp
+                                                        .on_hover_text("解除绑定")
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                }
+                                                // Whole-card click binds (unless click landed on ×).
+                                                // While a drag press is armed the release
+                                                // belongs to the resolve pass, not to this
+                                                // click (drag-bind design §三).
+                                                if card_rect.is_positive()
+                                                    && !bind_drag_armed
+                                                    && ui.input(|inp| {
+                                                        inp.pointer.primary_clicked()
+                                                    })
+                                                {
+                                                    if let Some(pos) =
+                                                        ui.input(|inp| inp.pointer.interact_pos())
+                                                    {
+                                                        if card_rect.contains(pos)
+                                                            && !unbind_rect.contains(pos)
+                                                            && exact.is_none()
                                                         {
-                                                            ui.add_space(6.0);
-                                                            ui.horizontal_wrapped(|ui| {
-                                                                ui.spacing_mut().item_spacing =
-                                                                    egui::vec2(5.0, 4.0);
-                                                                if !cand_desc.is_empty() {
-                                                                    chip(
-                                                                        ui,
-                                                                        &desc_line(&cand_desc, 26),
-                                                                        palette_color(ACCENT_DEEP),
-                                                                        CHIP_BLUE_BG,
-                                                                    );
-                                                                }
-                                                                if occupied.is_some() {
-                                                                    chip(
-                                                                        ui,
-                                                                        "已被其他页占用",
-                                                                        palette_color(
-                                                                            CHIP_ORANGE_FG,
-                                                                        ),
-                                                                        CHIP_ORANGE_BG,
-                                                                    );
-                                                                }
+                                                            request = Some(candidate.clone());
+                                                        }
+                                                    }
+                                                }
+                                                // Drag-bind press (drag-bind design §三):
+                                                // a primary press starting on the card
+                                                // body (not on the ×) becomes a
+                                                // candidate drag; the long-press gate
+                                                // arms it after 0.25s. The click path
+                                                // above stays as it was — an armed
+                                                // release is owned by the resolve pass.
+                                                if light.bind_press.is_none()
+                                                    && cover_rect.is_positive()
+                                                    && ui.input(|inp| {
+                                                        inp.pointer.primary_pressed()
+                                                    })
+                                                {
+                                                    if let Some(origin) =
+                                                        ui.input(|inp| inp.pointer.press_origin())
+                                                    {
+                                                        if cover_rect.contains(origin)
+                                                            && !unbind_rect.contains(origin)
+                                                        {
+                                                            let now = ui.input(|inp| inp.time);
+                                                            light.bind_press = Some(BindPress {
+                                                                from_version_id: s(
+                                                                    &light.version,
+                                                                    "id",
+                                                                ),
+                                                                from_slot: light.slot as i64,
+                                                                to_version_id: target_id
+                                                                    .clone(),
+                                                                to_slot: slot as i64,
+                                                                lang: module.code.clone(),
+                                                                bound: exact.is_some(),
+                                                                occupied: occupied.is_some(),
+                                                                gate: LongPressGate::start(
+                                                                    now, origin,
+                                                                ),
+                                                                grab: origin - cover_rect.min,
+                                                                cover_size: cover_rect.size(),
                                                             });
                                                         }
-                                                    });
+                                                    }
+                                                }
+                                                card_hits.push(BindCardHit {
+                                                    to_version_id: target_id.clone(),
+                                                    to_slot: slot as i64,
+                                                    card_rect,
+                                                    exact: exact.is_some(),
                                                 });
-                                        },
-                                    );
-                                    let card_rect = card_resp.response.rect;
-                                    // Top-right corner × button on bound cards (.cache-corner > .cache-ic).
-                                    if exact.is_some() && cover_rect.is_positive() {
-                                        let btn_rect = egui::Rect::from_min_size(
-                                            egui::pos2(
-                                                cover_rect.max.x - 6.0 - 26.0,
-                                                cover_rect.min.y + 6.0,
-                                            ),
-                                            egui::vec2(26.0, 26.0),
-                                        );
-                                        unbind_rect = btn_rect;
-                                        let u_resp = ui.interact(
-                                            btn_rect,
-                                            ui.scope_id().with(("lb_unbind", &target_id, slot)),
-                                            egui::Sense::click(),
-                                        );
-                                        let bg = if u_resp.hovered() {
-                                            egui::Color32::from_rgba_unmultiplied(8, 10, 9, 210)
-                                        } else {
-                                            egui::Color32::from_rgba_unmultiplied(8, 10, 9, 150)
-                                        };
-                                        ui.painter().rect(
-                                            btn_rect,
-                                            6.0,
-                                            bg,
-                                            egui::Stroke::new(
-                                                1.0,
-                                                egui::Color32::from_rgba_unmultiplied(
-                                                    255, 255, 255, 80,
-                                                ),
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        ui.painter().text(
-                                            btn_rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "×",
-                                            egui::FontId::proportional(14.0),
-                                            egui::Color32::WHITE,
-                                        );
-                                        if u_resp.clicked() {
-                                            unbind = exact.clone();
-                                        }
-                                        let _ = u_resp
-                                            .on_hover_text("解除绑定")
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    }
-                                    // Whole-card click binds (unless click landed on ×).
-                                    if card_rect.is_positive()
-                                        && ui.input(|inp| inp.pointer.primary_clicked())
-                                    {
-                                        if let Some(pos) =
-                                            ui.input(|inp| inp.pointer.interact_pos())
-                                        {
-                                            if card_rect.contains(pos)
-                                                && !unbind_rect.contains(pos)
-                                                && exact.is_none()
+                                            }
+                                            ui.add_space(10.0);
+                                            // Prototype #lbGoBind: primary full-width button.
+                                            if ui
+                                                .add_sized(
+                                                    egui::vec2(side_width, 30.0),
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr("绑定"))
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT)
+                                                    .corner_radius(6),
+                                                )
+                                                .clicked()
                                             {
-                                                request = Some(candidate);
+                                                pick_target = Some(target.clone());
+                                            }
+                                        }
+                                        None => {
+                                            // No version in this language yet:
+                                            // the 绑定 button stays (PLAN §3.1)
+                                            // and reports the state — the
+                                            // cross-source picker that could
+                                            // fill it is phase 2.
+                                            if ui
+                                                .add_sized(
+                                                    egui::vec2(side_width, 30.0),
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr("绑定"))
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT)
+                                                    .corner_radius(6),
+                                                )
+                                                .clicked()
+                                            {
+                                                no_version_note = Some(module.name.clone());
                                             }
                                         }
                                     }
+                                    let module_bottom = ui.cursor().min.y;
+                                    module_rects.push((
+                                        module.code.clone(),
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(side_left, module_top),
+                                            egui::pos2(side_left + side_width, module_bottom),
+                                        ),
+                                    ));
                                 }
+                                // Cross-source bound rows (phase
+                                // 2): pages bound to this page
+                                // from other blocks, grouped by
+                                // their own language below the
+                                // modules, then the drawer entry.
+                                self.cross_bound_section(ui, &light, &mut unbind);
                                 ui.add_space(10.0);
-                                // Prototype #lbGoBind: primary full-width button.
                                 if ui
                                     .add_sized(
                                         egui::vec2(side_width, 30.0),
                                         egui::Button::new(
-                                            egui::RichText::new(tr("绑定"))
-                                                .size(12.5)
-                                                .strong()
-                                                .color(egui::Color32::WHITE),
+                                            egui::RichText::new("从其他页面选页绑定")
+                                                .size(12.5),
                                         )
-                                        .fill(ACCENT)
                                         .corner_radius(6),
                                     )
                                     .clicked()
                                 {
-                                    start_pick = true;
+                                    open_drawer = true;
                                 }
                             });
                         });
                     });
             });
 
+        // ---- Drag-bind resolve (drag-bind design §三/§四) ----
+        // The press lives on the light; its gate advances here,
+        // after the rail rendered (the cards created it during
+        // the render). A release while armed resolves the drop
+        // against the geometry this frame collected: the stage,
+        // the press's own-language module, or — for an
+        // already-bound card — the unbind zone at the rail's
+        // foot. The anchor is the press's snapshot from the
+        // drag-start frame (§七): the current page may have
+        // been flipped mid-drag; the drop still binds the page
+        // the drag started from.
+        if light.bind_press.is_some() {
+            let released = ui.input(|inp| inp.pointer.primary_released());
+            let mut press = light.bind_press.take().unwrap();
+            let mut keep = false;
+            if released {
+                if press.gate.armed {
+                    let pos = ui.input(|inp| inp.pointer.interact_pos());
+                    if press.bound {
+                        if let (Some(pos), Some((zx, zw, zb))) = (pos, side_zone) {
+                            let zone = egui::Rect::from_min_max(
+                                egui::pos2(zx, zb - 44.0),
+                                egui::pos2(zx + zw, zb - 8.0),
+                            );
+                            if zone.contains(pos) {
+                                let probe = PageBindingRequest {
+                                    unit_id: light.unit_id.clone(),
+                                    from_version_id: press.from_version_id.clone(),
+                                    from_slot: press.from_slot,
+                                    to_version_id: press.to_version_id.clone(),
+                                    to_slot: press.to_slot,
+                                };
+                                if let Some(row) = exact_binding(&light.bindings, &probe) {
+                                    unbind = Some(row);
+                                }
+                            }
+                        }
+                    } else if let Some(pos) = pos {
+                        let own_module = module_rects
+                            .iter()
+                            .find(|(code, _)| *code == press.lang)
+                            .map(|(_, r)| *r);
+                        if stage_rect.contains(pos)
+                            || own_module.is_some_and(|r| r.contains(pos))
+                        {
+                            drag_request = Some(PageBindingRequest {
+                                unit_id: light.unit_id.clone(),
+                                from_version_id: press.from_version_id.clone(),
+                                from_slot: press.from_slot,
+                                to_version_id: press.to_version_id.clone(),
+                                to_slot: press.to_slot,
+                            });
+                        }
+                    }
+                }
+                // An unarmed release was a click; the click path
+                // already handled it during the render.
+            } else {
+                match press.gate.update(ui.ctx()) {
+                    LongPressStep::Cancel => {}
+                    LongPressStep::Arm | LongPressStep::Keep => {
+                        keep = true;
+                    }
+                }
+            }
+            if keep {
+                // Paint the drag: invalid targets dim (for a
+                // bound source every module is invalid — its
+                // only target is the unbind zone), the stage /
+                // own module preview the drop with the promised
+                // outcome, the unbind zone rises for a bound
+                // source, and the ghost follows the pointer.
+                let pos = ui.input(|inp| inp.pointer.interact_pos());
+                let painter = ui.painter().clone();
+                let dim = egui::Color32::from_rgba_unmultiplied(10, 10, 14, 150);
+                for (code, r) in &module_rects {
+                    if press.bound || *code != press.lang {
+                        painter.rect_filled(*r, 0.0, dim);
+                    }
+                }
+                // Valid-target previews (design §七): dashed
+                // ACCENT frames on the stage and on the press's
+                // own-language module for the whole drag, hovered
+                // or not — the drop targets announce themselves
+                // before the pointer arrives.
+                let press_lang_name = modules
+                    .iter()
+                    .find(|m| m.code == press.lang)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| lang_display_name(&press.lang));
+                if !press.bound {
+                    let dashed = |r: egui::Rect| {
+                        let r = r.shrink(0.5);
+                        let corners = [
+                            r.left_top(),
+                            r.right_top(),
+                            r.right_bottom(),
+                            r.left_bottom(),
+                            r.left_top(),
+                        ];
+                        for shape in egui::Shape::dashed_line(
+                            &corners,
+                            egui::Stroke::new(1.0, ACCENT),
+                            5.0,
+                            4.0,
+                        ) {
+                            painter.add(shape);
+                        }
+                    };
+                    dashed(stage_rect);
+                    if let Some((_, r)) =
+                        module_rects.iter().find(|(code, _)| *code == press.lang)
+                    {
+                        dashed(*r);
+                    }
+                }
+                if let Some(pos) = pos {
+                    if !press.bound {
+                        let own_module = module_rects
+                            .iter()
+                            .find(|(code, _)| *code == press.lang)
+                            .map(|(_, r)| *r);
+                        let on_stage = stage_rect.contains(pos);
+                        let on_own = own_module.is_some_and(|r| r.contains(pos));
+                        let drop_rect = if on_stage {
+                            Some(stage_rect)
+                        } else if on_own {
+                            own_module
+                        } else {
+                            None
+                        };
+                        if let Some(target_rect) = drop_rect {
+                            painter.rect_filled(target_rect, 6.0, ACCENT.gamma_multiply(0.10));
+                            painter.rect_stroke(
+                                target_rect,
+                                6.0,
+                                egui::Stroke::new(1.5, ACCENT),
+                                egui::StrokeKind::Inside,
+                            );
+                            // Hover copy (design §3.3): the chip
+                            // names the target it sits on, and an
+                            // occupied page's chip promises the
+                            // move-bind in the orange family.
+                            let (text, chip_bg, chip_fg) = if press.occupied {
+                                (
+                                    if on_stage {
+                                        "松开：把这一页改绑到当前页".to_string()
+                                    } else {
+                                        format!("松开：改绑到{press_lang_name}")
+                                    },
+                                    palette_color(CHIP_ORANGE_BG),
+                                    palette_color(CHIP_ORANGE_FG),
+                                )
+                            } else if on_stage {
+                                (
+                                    "松开：绑定到当前页".to_string(),
+                                    palette_color(PANEL_BG),
+                                    ACCENT,
+                                )
+                            } else {
+                                (
+                                    format!("松开：绑定到{press_lang_name}"),
+                                    palette_color(PANEL_BG),
+                                    ACCENT,
+                                )
+                            };
+                            let galley = painter.layout_no_wrap(
+                                text,
+                                egui::FontId::proportional(12.5),
+                                chip_fg,
+                            );
+                            let chip_rect = egui::Rect::from_min_size(
+                                target_rect.center()
+                                    - galley.size() / 2.0
+                                    - egui::vec2(10.0, 5.0),
+                                galley.size() + egui::vec2(20.0, 10.0),
+                            );
+                            painter.rect_filled(chip_rect, 6.0, chip_bg);
+                            painter.galley(
+                                chip_rect.min + egui::vec2(10.0, 5.0),
+                                galley,
+                                chip_fg,
+                            );
+                        }
+                    }
+                    if press.bound {
+                        // The source card dims to 40% (design §七):
+                        // the binding row itself is being carried.
+                        if let Some(hit) = card_hits.iter().find(|h| {
+                            h.exact
+                                && h.to_version_id == press.to_version_id
+                                && h.to_slot == press.to_slot
+                        }) {
+                            painter.rect_filled(
+                                hit.card_rect,
+                                6.0,
+                                egui::Color32::from_rgba_unmultiplied(10, 10, 14, 153),
+                            );
+                        }
+                        if let Some((zx, zw, zb)) = side_zone {
+                            let zone = egui::Rect::from_min_max(
+                                egui::pos2(zx, zb - 44.0),
+                                egui::pos2(zx + zw, zb - 8.0),
+                            );
+                            let hover = zone.contains(pos);
+                            if hover {
+                                painter.rect_filled(
+                                    zone,
+                                    6.0,
+                                    palette_color(ROSE).gamma_multiply(0.10),
+                                );
+                                painter.rect_stroke(
+                                    zone,
+                                    6.0,
+                                    egui::Stroke::new(1.5, palette_color(ROSE)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else {
+                                let r = zone.shrink(0.5);
+                                let corners = [
+                                    r.left_top(),
+                                    r.right_top(),
+                                    r.right_bottom(),
+                                    r.left_bottom(),
+                                    r.left_top(),
+                                ];
+                                for shape in egui::Shape::dashed_line(
+                                    &corners,
+                                    egui::Stroke::new(1.0, palette_color(TEXT_WEAK)),
+                                    5.0,
+                                    4.0,
+                                ) {
+                                    painter.add(shape);
+                                }
+                            }
+                            painter.text(
+                                zone.center(),
+                                egui::Align2::CENTER_CENTER,
+                                if hover {
+                                    "松开：解除绑定"
+                                } else {
+                                    "拖到这里解除绑定"
+                                },
+                                egui::FontId::proportional(12.5),
+                                if hover {
+                                    palette_color(ROSE)
+                                } else {
+                                    palette_color(TEXT_WEAK)
+                                },
+                            );
+                        }
+                    }
+                    // The ghost: the dragged page's own thumbnail.
+                    let ghost_rect =
+                        egui::Rect::from_min_size(pos - press.grab, press.cover_size);
+                    match self.thumb(&press.to_version_id, press.to_slot as usize) {
+                        Some(tex) => {
+                            painter.image(
+                                tex.id(),
+                                ghost_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                            );
+                        }
+                        None => {
+                            painter.rect_filled(
+                                ghost_rect,
+                                0.0,
+                                palette_color(HOVER_BG).gamma_multiply(0.85),
+                            );
+                        }
+                    }
+                    painter.rect_stroke(
+                        ghost_rect,
+                        0.0,
+                        egui::Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                light.bind_press = Some(press);
+            }
+        }
+
+        // ---- #105 drawer settlement (phase 2) ----
+        if open_drawer {
+            self.bind_drawer = Some(BindDrawerState::new(
+                light.unit_id.clone(),
+                s(&light.version, "id"),
+                light.slot as i64,
+            ));
+        }
+        if drawer_acts.close {
+            self.bind_drawer = None;
+        }
+        let mut drawer_bind: Vec<DrawerPageRef> = drawer_acts.bind;
+        // An armed drawer drag: paint the stage feedback and
+        // the ghost, and settle the drop against the stage
+        // rect captured this frame. The drag set and the
+        // press ride out of the drawer state first, so the
+        // thumbnail cache can be borrowed freely.
+        let drag_view = self.bind_drawer.as_ref().and_then(|d| {
+            d.drag
+                .as_ref()
+                .map(|set| (set.clone(), d.press.clone()))
+        });
+        if let Some((set, press)) = drag_view {
+            let painter = ui.painter().clone();
+            match ui.input(|i| i.pointer.interact_pos()) {
+                Some(pos) => {
+                    let over_stage =
+                        stage_rect.is_positive() && stage_rect.contains(pos);
+                    if over_stage {
+                        painter.rect_filled(
+                            stage_rect,
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(
+                                ACCENT.r(),
+                                ACCENT.g(),
+                                ACCENT.b(),
+                                26,
+                            ),
+                        );
+                        painter.rect_stroke(
+                            stage_rect,
+                            6.0,
+                            egui::Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        let label = if set.len() > 1 {
+                            format!("松开：绑定所选 {} 页到当前页", set.len())
+                        } else {
+                            "松开：绑定到当前页".to_string()
+                        };
+                        let font = egui::FontId::new(
+                            12.5,
+                            egui::FontFamily::Proportional,
+                        );
+                        let galley = painter.layout_no_wrap(
+                            label,
+                            font,
+                            palette_color(ACCENT),
+                        );
+                        let chip_size = galley.size() + egui::vec2(20.0, 12.0);
+                        let chip_rect = egui::Rect::from_center_size(
+                            egui::pos2(
+                                stage_rect.center().x,
+                                stage_rect.max.y - 14.0 - chip_size.y / 2.0,
+                            ),
+                            chip_size,
+                        );
+                        painter.rect_filled(
+                            chip_rect,
+                            6.0,
+                            palette_color(PANEL_BG),
+                        );
+                        painter.galley(
+                            chip_rect.min + egui::vec2(10.0, 6.0),
+                            galley,
+                            palette_color(ACCENT),
+                        );
+                    } else if stage_rect.is_positive() {
+                        let corners = [
+                            stage_rect.min,
+                            egui::pos2(stage_rect.max.x, stage_rect.min.y),
+                            stage_rect.max,
+                            egui::pos2(stage_rect.min.x, stage_rect.max.y),
+                            stage_rect.min,
+                        ];
+                        for shape in egui::Shape::dashed_line(
+                            &corners,
+                            egui::Stroke::new(1.0, ACCENT),
+                            5.0,
+                            4.0,
+                        ) {
+                            painter.add(shape);
+                        }
+                    }
+                    // The ghost: the first page's real
+                    // thumbnail, alpha 205, 1.5px accent
+                    // stroke — the #31 wall's ghost verbatim
+                    // (drag design §7), with the group count
+                    // as a corner chip.
+                    if let Some(first) = set.first() {
+                        let size = press
+                            .as_ref()
+                            .map(|p| p.size)
+                            .unwrap_or(egui::vec2(180.0, 101.0));
+                        let grab = press
+                            .as_ref()
+                            .map(|p| p.grab)
+                            .unwrap_or(size * 0.5);
+                        let ghost =
+                            egui::Rect::from_min_size(pos - grab, size);
+                        if let Some(tex) =
+                            self.thumb(&first.version_id, first.slot)
+                        {
+                            painter.image(
+                                tex.id(),
+                                ghost,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::from_rgba_unmultiplied(
+                                    255, 255, 255, 205,
+                                ),
+                            );
+                        } else {
+                            painter.rect_filled(
+                                ghost,
+                                0.0,
+                                palette_color(HOVER_BG),
+                            );
+                        }
+                        painter.rect_stroke(
+                            ghost,
+                            0.0,
+                            egui::Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Middle,
+                        );
+                        if set.len() > 1 {
+                            let font = egui::FontId::new(
+                                12.5,
+                                egui::FontFamily::Proportional,
+                            );
+                            let galley = painter.layout_no_wrap(
+                                format!("共 {} 页", set.len()),
+                                font,
+                                palette_color(ACCENT),
+                            );
+                            let chip_size =
+                                galley.size() + egui::vec2(16.0, 8.0);
+                            let chip_rect = egui::Rect::from_min_max(
+                                ghost.max - chip_size,
+                                ghost.max,
+                            );
+                            painter.rect_filled(
+                                chip_rect,
+                                6.0,
+                                palette_color(PANEL_BG),
+                            );
+                            painter.galley(
+                                chip_rect.min + egui::vec2(8.0, 4.0),
+                                galley,
+                                palette_color(ACCENT),
+                            );
+                        }
+                    }
+                    if ui.input(|i| i.pointer.primary_released()) {
+                        if over_stage {
+                            drawer_bind.extend(set);
+                        }
+                        if let Some(d) = &mut self.bind_drawer {
+                            d.drag = None;
+                            d.press = None;
+                        }
+                    }
+                }
+                None => {
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        if let Some(d) = &mut self.bind_drawer {
+                            d.drag = None;
+                            d.press = None;
+                        }
+                    }
+                }
+            }
+        }
+        if !drawer_bind.is_empty() {
+            // Every bind lands on the drawer's anchor snapshot
+            // (drag design §3.2), never on a page the light
+            // may have moved to in the meantime.
+            let (from_version_id, from_slot) = self
+                .bind_drawer
+                .as_ref()
+                .map(|d| (d.from_version_id.clone(), d.from_slot))
+                .unwrap_or_else(|| (s(&light.version, "id"), light.slot as i64));
+            let mut landed = 0usize;
+            for page in &drawer_bind {
+                let request = CrossBindingRequest {
+                    unit_id: light.unit_id.clone(),
+                    from_version_id: from_version_id.clone(),
+                    from_slot,
+                    to_version_id: page.version_id.clone(),
+                    to_slot: page.slot as i64,
+                    to_page_id: page.page_id.clone(),
+                    to_lang: page.lang.clone(),
+                    to_unit_name: page.unit_name.clone(),
+                };
+                if self.apply_cross_page_binding(&request) {
+                    landed += 1;
+                }
+            }
+            if landed > 1 {
+                self.msg = format!("已绑定 {landed} 页到当前页。");
+            }
+            if landed > 0 {
+                // Refresh the light's own binding rows from
+                // the store (the Unit-frame backfill below
+                // only speaks for the frame's unit face; the
+                // drawer also serves Plain lights).
+                if let Ok(v) = self.call_work(
+                    "GET",
+                    &format!("/v1/units/{}/page-bindings", light.unit_id),
+                    None,
+                ) {
+                    light.bindings =
+                        v["bindings"].as_array().cloned().unwrap_or_default();
+                }
+                if let Some(d) = &mut self.bind_drawer {
+                    d.selected.clear();
+                    d.anchor = None;
+                }
+            }
+        }
+
         if let Some(binding) = unbind {
             self.delete_page_binding(&light.unit_id, &s(&binding, "id"));
-            if let ContentFrame::Unit(st) = self.content.stack.top() {
-                light.bindings = st.bindings.clone();
-                light.targets = binding_targets(&st.detail, &s(&light.version, "id"));
-            }
+            self.refresh_light_bindings(&mut light);
         }
         if let Some(request) = request {
             self.request_page_binding(request, &light.bindings);
-            if let ContentFrame::Unit(st) = self.content.stack.top() {
-                light.bindings = st.bindings.clone();
-                light.targets = binding_targets(&st.detail, &s(&light.version, "id"));
-            }
+            self.refresh_light_bindings(&mut light);
         }
-        if start_pick {
-            let Some(target) = light.targets.get(light.target_index).cloned() else {
-                return Some(Overlay::Light(light));
-            };
-            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                st.selected_rendition = Some(target.rendition_id);
-                st.bind_pick = Some(PageBindingPick {
-                    from_version_id: s(&light.version, "id"),
-                    from_slot: light.slot as i64,
-                    to_version_id: s(&target.version, "id"),
-                    target_lang: target.lang,
-                });
+        if let Some(request) = drag_request {
+            // Drag-bind lands directly (D8): no move-bind
+            // confirm — the hover copy promised the outcome,
+            // and the write entered the undo stack (D10).
+            self.apply_page_binding(request);
+            self.refresh_light_bindings(&mut light);
+        }
+        if let Some(name) = no_version_note {
+            self.msg = format!("该内容块尚无{name}版本");
+        }
+        if let Some(name) = add_lang {
+            if self.add_content_language(&name) {
+                light.lang_menu_open = false;
+                light.lang_input.clear();
             }
-            self.msg = format!("为第 {} 页挑对应页——单击缩略图完成绑定", light.slot + 1);
-            return None;
+            // On failure the panel stays open (its state is
+            // untouched) so the name can be corrected.
+        }
+        if let Some(target) = pick_target {
+            // Arm the #31 pick for the clicked module's
+            // language. The pick lives on the unit frame; with
+            // no matching frame underneath (a Plain light) it
+            // has nowhere to live — keep the light open and say
+            // where picking works, instead of closing into
+            // nothing (the old flow closed the light either
+            // way, arming a pick only when a frame happened to
+            // be on top).
+            let mut armed = false;
+            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                if st.unit_id == light.unit_id {
+                    st.selected_rendition = Some(target.rendition_id);
+                    st.bind_pick = Some(PageBindingPick {
+                        from_version_id: s(&light.version, "id"),
+                        from_slot: light.slot as i64,
+                        to_version_id: s(&target.version, "id"),
+                        target_lang: target.lang.clone(),
+                    });
+                    armed = true;
+                }
+            }
+            if armed {
+                self.msg = format!("为第 {} 页挑对应页——单击缩略图完成绑定", light.slot + 1);
+                return None;
+            }
+            self.msg = "请在内容块详情里为这一页挑选绑定页".into();
         }
         if launch_present {
             match &light.ctx {

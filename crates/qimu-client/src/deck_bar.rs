@@ -2766,6 +2766,19 @@ impl App {
         if self.card_press.is_some() || self.folder_press.is_some() {
             return true;
         }
+        // The #105 bind drawer (phase 2): while it matches the
+        // open light's page, Esc belongs to it — an armed or
+        // pending drag cancels, a bare drawer closes — and
+        // must not fall through to closing the light itself
+        // (the drawer face settles the key in its own pass).
+        if let Some(drawer) = &self.bind_drawer {
+            if self.overlays.iter().any(|o| match o {
+                Overlay::Light(l) => drawer.matches(l),
+                _ => false,
+            }) {
+                return true;
+            }
+        }
         if let ContentFrame::Unit(st) = self.content.stack.top() {
             if st.page_press.is_some()
                 || st.page_drag.is_some()

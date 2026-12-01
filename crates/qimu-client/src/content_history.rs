@@ -31,6 +31,20 @@ fn added_pages(version: &Value, head: Option<&Value>) -> usize {
 }
 
 /// Shared context for one history line's rendering.
+/// Right-click language marking on a version card's page
+/// strip (user ruling 2026-12-01): the line the card's
+/// version belongs to, plus every line of the block for the
+/// collision pre-check. Only the WORKING card's strip
+/// carries one — its pages hold the #31 page selection;
+/// numbered cards' pages are inert snapshots, no menu.
+#[derive(Clone)]
+struct HistMarkCtx {
+    rendition_id: String,
+    form: String,
+    lang: String,
+    rows: Vec<RendRow>,
+}
+
 struct HistCtx {
     row: RendRow,
     /// The version the line is using (USE_SEL ?? the current
@@ -112,15 +126,15 @@ impl App {
         acts: &mut Vec<DetailAct>,
     ) {
         ui.add_space(20.0);
-        // Section title at 1.5x line height (user ruling
-        // 2026-12-01): 16px text on a 24px line box.
-        ui.label(
-            egui::RichText::new("版本管理")
-                .strong()
-                .size(16.0)
-                .line_height(Some(24.0)),
-        );
-        ui.add_space(4.0);
+        // Section title (16px strong, plain line box) + the
+        // standard section gap add_space(10) below it — the
+        // settings section_title construction. A RichText
+        // line_height does not create this distance (the
+        // layouter centers the glyphs in the taller line box);
+        // the 2026-12-01 line-height attempt is replaced by
+        // this direct spacing.
+        ui.label(egui::RichText::new("版本管理").strong().size(16.0));
+        ui.add_space(10.0);
         let rows = rendition_rows(&st.detail);
         let Some(row) = rows
             .iter()
@@ -350,6 +364,12 @@ impl App {
                         );
                     });
                 // Thumbs: the working page set.
+                let mark_ctx = HistMarkCtx {
+                    rendition_id: ctx.row.rendition_id.clone(),
+                    form: ctx.row.form.clone(),
+                    lang: ctx.row.lang.clone(),
+                    rows: rows.clone(),
+                };
                 self.hist_thumbs_ui(
                     ui,
                     st,
@@ -360,6 +380,8 @@ impl App {
                     ctx.row.working.as_ref().map(|w| s(w, "id")),
                     &mut hots,
                     Some(wp_rects),
+                    acts,
+                    Some(&mark_ctx),
                 );
                 ui.add_space(8.0);
                 let meta = if ctx.my_name.is_empty() {
@@ -579,17 +601,28 @@ impl App {
                                         palette_color(TEXT_FAINT),
                                     ),
                                 };
+                                // Display-only language labels
+                                // (user ruling 2026-12-01): the
+                                // chip states the mount state and
+                                // nothing more — no click, no
+                                // action wording in the tooltip.
+                                // The mount toggle that used to
+                                // live on this click is gone
+                                // with it; the ruling is recorded
+                                // in the line's REPORT (the data
+                                // layer's set_lang_mount API
+                                // remains, UI-less).
                                 let tip = match state {
                                     "synced" => format!(
-                                        "{} · 已挂译文到该版 · 点击解除",
+                                        "{} · 已挂译文到该版",
                                         lang_display_name(lang)
                                     ),
                                     "stale" => format!(
-                                        "{} · 译文落后于该版 · 点击更新到该版",
+                                        "{} · 译文落后于该版",
                                         lang_display_name(lang)
                                     ),
                                     _ => format!(
-                                        "{} · 该版未挂译文 · 点击挂上（基于该版）",
+                                        "{} · 该版未挂译文",
                                         lang_display_name(lang)
                                     ),
                                 };
@@ -612,7 +645,7 @@ impl App {
                                 let chip_w = (galley.size().x + 16.0).max(32.0);
                                 let (rect, resp) = ui.allocate_exact_size(
                                     egui::vec2(chip_w, VH_TAG_H),
-                                    egui::Sense::click(),
+                                    egui::Sense::hover(),
                                 );
                                 match state {
                                     "synced" => {
@@ -620,12 +653,7 @@ impl App {
                                     }
                                     "stale" => {}
                                     _ => {
-                                        let f = if resp.hovered() {
-                                            palette_color(PRESSED_BG)
-                                        } else {
-                                            fill
-                                        };
-                                        ui.painter().rect_filled(rect, 6.0, f);
+                                        ui.painter().rect_filled(rect, 6.0, fill);
                                         ui.painter().rect_stroke(
                                             rect,
                                             6.0,
@@ -647,41 +675,6 @@ impl App {
                                         palette_color(CHIP_ORANGE_FG),
                                         1.0,
                                     );
-                                }
-                                hots.push(resp.rect);
-                                if resp.clicked() {
-                                    let (next, toast) = match state {
-                                        "missing" => (
-                                            "synced",
-                                            format!(
-                                                "{}译文已挂到 {}。",
-                                                lang_display_name(lang),
-                                                s(version, "semver")
-                                            ),
-                                        ),
-                                        "stale" => (
-                                            "synced",
-                                            format!(
-                                                "{}译文已更新到 {}。",
-                                                lang_display_name(lang),
-                                                s(version, "semver")
-                                            ),
-                                        ),
-                                        _ => (
-                                            "missing",
-                                            format!(
-                                                "已解除 {} 的{}绑定。",
-                                                s(version, "semver"),
-                                                lang_display_name(lang)
-                                            ),
-                                        ),
-                                    };
-                                    acts.push(DetailAct::LangMount {
-                                        version_id: vid.clone(),
-                                        lang: lang.clone(),
-                                        state: next,
-                                        toast,
-                                    });
                                 }
                             }
                         });
@@ -764,6 +757,8 @@ impl App {
                     false,
                     Some(vid.clone()),
                     &mut hots,
+                    None,
+                    acts,
                     None,
                 );
                 // ---- caption ----
@@ -890,6 +885,8 @@ impl App {
         select_version_id: Option<String>,
         hots: &mut Vec<egui::Rect>,
         mut page_rects: Option<&mut Vec<(usize, egui::Rect)>>,
+        acts: &mut Vec<DetailAct>,
+        mark: Option<&HistMarkCtx>,
     ) {
         let page_count = i(version, "page_count").max(0) as usize;
         if page_count == 0 {
@@ -990,6 +987,85 @@ impl App {
                     if resp.double_clicked() {
                         let v = version.clone();
                         self.open_light(st, &v, p);
+                    }
+                    if let Some(mark) = mark {
+                        // Right-click language marking (user
+                        // ruling 2026-12-01), working card
+                        // only: a secondary click on an
+                        // unselected page single-selects it
+                        // first (the click branch's selection
+                        // fields, plain form); the menu marks
+                        // the working version's effective page
+                        // selection — full set relabels the
+                        // line, a subset migrates.
+                        if resp.secondary_clicked() && !unit_page_is_selected(st, p) {
+                            st.selected_working_card = true;
+                            st.selected_version = select_version_id.clone();
+                            st.bind_pick = None;
+                            unit_page_note_click(st, p, false, false);
+                            st.selected_page = Some(p);
+                            st.visual_sel = Some(UnitVisualSel::WorkingCard);
+                        }
+                        let mark_options = self.mark_lang_options();
+                        let mark_targets = unit_page_targets(st, page_count);
+                        resp.context_menu(|ui| {
+                            ui.menu_button("标记语言", |ui| {
+                                ui.set_min_width(140.0);
+                                for (code, label) in &mark_options {
+                                    let current = mark.lang == *code;
+                                    let text = if current {
+                                        format!("✓ {label}")
+                                    } else {
+                                        label.clone()
+                                    };
+                                    if ui
+                                        .add_enabled(!current, egui::Button::new(text))
+                                        .clicked()
+                                    {
+                                        let page_ids: Vec<String> = mark_targets
+                                            .iter()
+                                            .filter_map(|&t| {
+                                                version
+                                                    .get("pages")
+                                                    .and_then(|ps| ps.get(t))
+                                                    .map(|pg| s(pg, "id"))
+                                            })
+                                            .filter(|x| !x.is_empty())
+                                            .collect();
+                                        let all_page_ids: Vec<String> = version
+                                            .get("pages")
+                                            .and_then(|ps| ps.as_array())
+                                            .map(|ps| {
+                                                ps.iter()
+                                                    .map(|pg| s(pg, "id"))
+                                                    .filter(|x| !x.is_empty())
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        if !page_ids.is_empty() {
+                                            let collides = mark.rows.iter().any(|r| {
+                                                r.rendition_id != mark.rendition_id
+                                                    && r.form == mark.form
+                                                    && r.lang == *code
+                                            });
+                                            acts.push(DetailAct::MarkLangPages {
+                                                version_id: thumb_version_id
+                                                    .to_string(),
+                                                rendition_id: mark
+                                                    .rendition_id
+                                                    .clone(),
+                                                page_ids,
+                                                all_page_ids,
+                                                cur_lang: mark.lang.clone(),
+                                                lang: code.clone(),
+                                                collides,
+                                            });
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
                     }
                     hots.push(resp.rect);
                 }

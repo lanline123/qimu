@@ -132,9 +132,38 @@ impl App {
                                 ChromeIcon::Split,
                             );
                             ui.add_space(2.0);
-                            if self.tool_slot(ui, true, false, tr("导入 PPT"), ChromeIcon::Import) {
+                            // Single click imports in the
+                            // default language (Chinese), exactly
+                            // as before; a right-click offers
+                            // 导入为{语言} for every language of
+                            // the content-language set (user
+                            // ruling 2026-12-01) — the same picker
+                            // and pipeline, with the deck's
+                            // language chosen up front.
+                            let import_resp = self.tool_slot_sized(
+                                ui,
+                                true,
+                                false,
+                                tr("导入 PPT"),
+                                ChromeIcon::Import,
+                                24.0,
+                            );
+                            if import_resp.clicked() {
                                 self.act_import_ppt();
                             }
+                            let lang_options = self.mark_lang_options();
+                            import_resp.context_menu(|ui| {
+                                ui.set_min_width(140.0);
+                                for (code, label) in &lang_options {
+                                    if ui
+                                        .button(format!("导入为{label}"))
+                                        .clicked()
+                                    {
+                                        self.act_import_ppt_as(code);
+                                        ui.close();
+                                    }
+                                }
+                            });
                             ui.add_space(2.0);
                             if self.tool_slot(ui, true, false, tr("粘贴新建"), ChromeIcon::Clipboard)
                             {

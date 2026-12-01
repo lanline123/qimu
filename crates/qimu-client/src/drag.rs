@@ -141,6 +141,36 @@ pub(super) struct VhPress {
     pub(super) gate: LongPressGate,
 }
 
+/// One in-progress press on a #105 language-module page card
+/// (drag-bind design, 2026-12-01): the press must rest for
+/// LONG_PRESS_SECS within the shared tolerance before the drag
+/// arms — an unarmed release is the card's ordinary click
+/// (point-bind), exactly the #31 wall's press discipline. The
+/// anchor (from) is snapshotted at press time: paging is
+/// impossible while the pointer is held, and the drop must
+/// land on the anchor the drag started from even if the light
+/// state is refreshed mid-gesture. `bound` marks a press on an
+/// already-bound card — that drag's only live target is the
+/// unbind zone at the rail's foot; an unbound card's drag
+/// targets the stage and its own language's module. `occupied`
+/// rides along so the hover copy can promise a re-bind
+/// (改绑) instead of a fresh bind. `grab` / `cover_size` shape
+/// the thumbnail ghost, which wears the source cover's size
+/// and grip (the #31 wall ghost's form).
+#[derive(Clone)]
+pub(super) struct BindPress {
+    pub(super) from_version_id: String,
+    pub(super) from_slot: i64,
+    pub(super) to_version_id: String,
+    pub(super) to_slot: i64,
+    pub(super) lang: String,
+    pub(super) bound: bool,
+    pub(super) occupied: bool,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) cover_size: egui::Vec2,
+}
+
 /// THE long-press duration of the whole client (user ruling
 /// 2026-11-30: one site-wide value — it began as the folder
 /// tree's 0.4s, which felt too long on #7c, so every gate now

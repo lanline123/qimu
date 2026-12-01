@@ -375,6 +375,30 @@ pub(super) fn lang_display_name(code: &str) -> String {
     }
 }
 
+/// The rendition code a content-language NAME addresses
+/// (language module D2, user ruling 2026-12-01): the preset
+/// names carry real codes, any custom name is its own code —
+/// the same table the server's `lang_code_of`
+/// (qimu-server routes_ai.rs) and the local dispatcher's
+/// languages route use, kept in step by hand. The settings
+/// list stores names; codes are always derived, never stored.
+pub(super) fn lang_code_of(name: &str) -> String {
+    match name.trim() {
+        "中文" | "简体中文" => "zh".to_string(),
+        "英语" | "英文" => "en".to_string(),
+        "日语" | "日文" => "ja".to_string(),
+        "法语" => "fr".to_string(),
+        "德语" => "de".to_string(),
+        "韩语" => "ko".to_string(),
+        "西班牙语" => "es".to_string(),
+        "葡萄牙语" => "pt".to_string(),
+        "俄语" => "ru".to_string(),
+        "阿拉伯语" => "ar".to_string(),
+        "越南语" => "vi".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub(super) fn page_note(version: &Value, slot: usize) -> String {
     version
         .get("scripts")
@@ -636,6 +660,24 @@ pub(crate) enum DetailAct {
         version_id: String,
         from: String,
         to: String,
+    },
+    /// Language marking on selected pages (user ruling
+    /// 2026-12-01): `page_ids` are the picked pages of the
+    /// shown version; when they equal `all_page_ids` (the
+    /// shown version's full page set) the run relabels the
+    /// whole rendition, otherwise it migrates the subset into
+    /// the target-language line. `collides` is the menu-side
+    /// pre-check (another line of the same form already wears
+    /// `lang`) — the whole-line form refuses on it, core
+    /// re-checks as the backstop.
+    MarkLangPages {
+        version_id: String,
+        rendition_id: String,
+        page_ids: Vec<String>,
+        all_page_ids: Vec<String>,
+        cur_lang: String,
+        lang: String,
+        collides: bool,
     },
     /// Version-use marker set / clear (USE_SEL).
     UseSel {
@@ -913,6 +955,88 @@ impl App {
                         self.changed(Change::Units);
                     }
                     Err(e) => self.msg = format!("调整页序失败：{e}"),
+                }
+            }
+            DetailAct::MarkLangPages {
+                version_id,
+                rendition_id,
+                page_ids,
+                all_page_ids,
+                cur_lang,
+                lang,
+                collides,
+            } => {
+                // Language marking inside #31 (user ruling
+                // 2026-12-01): the pick IS the shown line's
+                // whole page set → the whole-line relabel, the
+                // same operation the #30 wall runs; a proper
+                // subset → the pages migrate into the
+                // target-language line (core decides move vs
+                // copy by the source version's status and
+                // refuses an emptying move).
+                let label = lang_display_name(&lang);
+                let mut pick_sorted = page_ids.clone();
+                pick_sorted.sort();
+                let mut all_sorted = all_page_ids.clone();
+                all_sorted.sort();
+                if pick_sorted == all_sorted {
+                    if collides {
+                        self.msg = format!("该内容块已有{label}版本线，未改。");
+                    } else if cur_lang == lang {
+                        self.msg = format!("所选页已是{label}。");
+                    } else {
+                        match self.call_work(
+                            "POST",
+                            &format!("/v1/renditions/{rendition_id}/language"),
+                            Some(json!({ "lang": lang })),
+                        ) {
+                            Ok(_) => {
+                                self.push_undo(
+                                    format!("标记语言为{label}"),
+                                    UndoAction::RenditionLang {
+                                        entries: vec![RendLangSnap {
+                                            unit_id: unit_id.to_string(),
+                                            rendition_id: rendition_id.clone(),
+                                            from_lang: cur_lang.clone(),
+                                            to_lang: lang.clone(),
+                                        }],
+                                    },
+                                );
+                                self.msg = format!("已标记为{label}。");
+                                self.reload_unit_detail(unit_id);
+                                self.changed(Change::Units);
+                            }
+                            Err(e) => self.msg = format!("标记语言失败：{e}"),
+                        }
+                    }
+                } else {
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/units/{unit_id}/move-pages-to-language"),
+                        Some(json!({
+                            "from_version_id": version_id,
+                            "page_ids": page_ids,
+                            "lang": lang,
+                        })),
+                    ) {
+                        Ok(resp) => {
+                            let moved = i(&resp, "moved");
+                            let copied = resp
+                                .get("copied")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            self.msg = if copied {
+                                format!(
+                                    "已复制 {moved} 页到{label}版本线，原页保留。"
+                                )
+                            } else {
+                                format!("已将 {moved} 页移到{label}版本线。")
+                            };
+                            self.reload_unit_detail(unit_id);
+                            self.changed(Change::Units);
+                        }
+                        Err(e) => self.msg = format!("标记语言失败：{e}"),
+                    }
                 }
             }
             DetailAct::RenumberVersion { version_id, from, to } => {
@@ -1608,14 +1732,15 @@ impl App {
         let targets = binding_targets(&st.detail, &version_id);
         let lang_codes = self.bind_lang_codes(&shown.lang, &targets);
         ui.horizontal(|ui| {
-            // Section title at 1.5x line height (user ruling
-            // 2026-12-01): 16px text on a 24px line box.
-            ui.label(
-                egui::RichText::new("页面缩略图")
-                    .strong()
-                    .size(16.0)
-                    .line_height(Some(24.0)),
-            );
+            // Section title (16px strong, plain line box): the
+            // title-to-grid distance is carried by the explicit
+            // add_space(10) after this row — the settings
+            // section_title construction. A RichText line_height
+            // does NOT create that distance: the egui layouter
+            // centers the glyphs in the taller line box, so half
+            // the gain lands above the text (the failed
+            // 2026-12-01 line-height attempt).
+            ui.label(egui::RichText::new("页面缩略图").strong().size(16.0));
             if let Some(pick) = &st.bind_pick {
                 ui.label(
                     egui::RichText::new(format!(
@@ -1670,12 +1795,14 @@ impl App {
                 });
             }
         });
-        // No spacer under the section title (top-height
-        // unification, user ruling 2026-11-28): the title row
-        // is followed directly by the thumb grid — the caller
-        // zeroes the item spacing for the first row's junction
-        // below, so the title-to-grid gap carries neither the
-        // old add_space(4) nor the two item spacings around it.
+        // Section gap under the title row: the standard
+        // section construction — the ambient item spacing (5)
+        // plus this add_space(10), the same 15 the settings
+        // section_title leaves under its title. The
+        // item-spacing zeroing for the first row's junction
+        // below is unchanged; this space rides on top of it
+        // via the cursor.
+        ui.add_space(10.0);
         let picking = st.bind_pick.is_some();
         // Wall page drag (user ruling 2026-11-25 21:22): EVERY
         // shown version's wall is draggable — drafts and the
@@ -1792,6 +1919,100 @@ impl App {
                                     if response.double_clicked() && st.page_drag.is_none() {
                                         self.open_light(st, &shown.version, slot);
                                     }
+                                    // Right-click language marking
+                                    // (user ruling 2026-12-01): a
+                                    // secondary click on an
+                                    // unselected tile
+                                    // single-selects it first
+                                    // (Explorer discipline, same
+                                    // as the #30 wall); the menu
+                                    // marks the whole effective
+                                    // page selection — the full
+                                    // line relabels, a subset
+                                    // migrates (run_detail_act
+                                    // decides by the pick's size).
+                                    if response.secondary_clicked()
+                                        && !unit_page_is_selected(st, slot)
+                                    {
+                                        unit_page_note_click(st, slot, false, false);
+                                        st.selected_page = Some(slot);
+                                        st.visual_sel =
+                                            Some(UnitVisualSel::Page(slot));
+                                    }
+                                    let mark_options = self.mark_lang_options();
+                                    let mark_targets =
+                                        unit_page_targets(st, page_count);
+                                    response.context_menu(|ui| {
+                                        ui.menu_button("标记语言", |ui| {
+                                            ui.set_min_width(140.0);
+                                            for (code, label) in &mark_options {
+                                                let current = shown.lang == *code;
+                                                let text = if current {
+                                                    format!("✓ {label}")
+                                                } else {
+                                                    label.clone()
+                                                };
+                                                if ui
+                                                    .add_enabled(
+                                                        !current,
+                                                        egui::Button::new(text),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    let page_ids: Vec<String> =
+                                                        mark_targets
+                                                            .iter()
+                                                            .filter_map(|&t| {
+                                                                shown
+                                                                    .version
+                                                                    .pages
+                                                                    .get(t)
+                                                                    .map(|p| {
+                                                                        p.id.clone()
+                                                                    })
+                                                            })
+                                                            .collect();
+                                                    let all_page_ids: Vec<String> =
+                                                        shown
+                                                            .version
+                                                            .pages
+                                                            .iter()
+                                                            .map(|p| p.id.clone())
+                                                            .collect();
+                                                    if !page_ids.is_empty() {
+                                                        let collides =
+                                                            rows.iter().any(|r| {
+                                                                r.rendition_id
+                                                                    != shown
+                                                                        .rendition_id
+                                                                    && r.form
+                                                                        == shown.form
+                                                                    && r.lang == *code
+                                                            });
+                                                        acts.push(
+                                                            DetailAct::MarkLangPages {
+                                                                version_id: shown
+                                                                    .version
+                                                                    .id
+                                                                    .clone(),
+                                                                rendition_id: shown
+                                                                    .rendition_id
+                                                                    .clone(),
+                                                                page_ids,
+                                                                all_page_ids,
+                                                                cur_lang: shown
+                                                                    .lang
+                                                                    .clone(),
+                                                                lang: code.clone(),
+                                                                collides,
+                                                            },
+                                                        );
+                                                    }
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    });
                                 }
                                 // .tb: 8 top / 10 sides / 10 bottom.
                                 // Wrap chips cleanly within inner_w - 20.
@@ -1807,6 +2028,21 @@ impl App {
                                                 ui,
                                                 &shown_tag_label,
                                                 shown_tag_accent,
+                                            );
+                                            // Language label (user
+                                            // ruling 2026-12-01):
+                                            // the shown line's
+                                            // language as a plain
+                                            // display chip — chip()
+                                            // takes no clicks, so
+                                            // the label shows the
+                                            // marking result and
+                                            // never acts.
+                                            chip(
+                                                ui,
+                                                &lang_display_name(&shown.lang),
+                                                palette_color(CHIP_GRAY_FG),
+                                                CHIP_GRAY_BG,
                                             );
                                             self.bind_bar_ui(
                                                 ui,
@@ -2318,7 +2554,9 @@ impl App {
         };
         ui.add_space(20.0);
         ui.label(egui::RichText::new("内嵌内容块").strong().size(16.0));
-        ui.add_space(4.0);
+        // Section gap: the standard add_space(10) under a
+        // section title (settings section_title construction).
+        ui.add_space(10.0);
         // Width standard (user ruling 2026-11-30): the
         // kid cards' covers follow #6 too — showroom_columns
         // at the 280 minimum, replacing this wall's own
@@ -2696,12 +2934,31 @@ pub(super) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, 
             }
         }
     } else if ctrl {
+        // Seed the set with the anchor's implicit membership
+        // before toggling: a plain click leaves the selection
+        // in the anchor alone (set empty), and toggling
+        // against the bare set dropped that page from the
+        // effective selection — a Ctrl+click read as a plain
+        // click (user report 2026-12-01; same fix as
+        // select.rs).
+        if st.page_sel.is_empty() {
+            if let Some(a) = st.page_anchor {
+                st.page_sel.push(a);
+            }
+        }
         if let Some(pos) = st.page_sel.iter().position(|&s| s == slot) {
             st.page_sel.remove(pos);
         } else {
             st.page_sel.push(slot);
         }
-        st.page_anchor = Some(slot);
+        // Toggling the last selected page off empties the
+        // selection — the anchor goes too, or the
+        // unit_page_targets fallback would resurrect it.
+        st.page_anchor = if st.page_sel.is_empty() {
+            None
+        } else {
+            Some(slot)
+        };
     } else {
         st.page_sel.clear();
         st.page_anchor = Some(slot);

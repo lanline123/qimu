@@ -2554,6 +2554,10 @@ impl App {
             my_note_key: None,
             variants: None,
             variants_for: None,
+            cur_lang: String::new(),
+            bind_press: None,
+            lang_menu_open: false,
+            lang_input: String::new(),
         };
         light.sync_to(index);
         self.overlays.push(Overlay::Light(light));
@@ -2643,6 +2647,10 @@ impl App {
                 my_note_key: None,
                 variants: None,
                 variants_for: None,
+                cur_lang: String::new(),
+                bind_press: None,
+                lang_menu_open: false,
+                lang_input: String::new(),
             };
             light.sync_to(index);
             self.overlays.push(Overlay::Light(light));
@@ -2655,6 +2663,12 @@ impl App {
             let (unit_id, version) = (unit_id.clone(), version.clone());
             let slot = page.slot;
             let pages = light_pages_of(&version);
+            // Plain lights carry their bind data from the
+            // start (language module phase 1, PLAN §2.6): the
+            // sidebar's language modules read it, and an empty
+            // ride is what used to claim 暂无其他语言版本 here.
+            let (bindings, targets, cur_lang) =
+                self.light_bind_data(&unit_id, &s(&version, "id"));
             self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
             self.overlays.push(Overlay::Light(LightState {
                 unit_id,
@@ -2663,8 +2677,8 @@ impl App {
                 pages,
                 index: slot,
                 ctx: LightCtx::Plain,
-                bindings: Vec::new(),
-                targets: Vec::new(),
+                bindings,
+                targets,
                 target_index: 0,
                 note_edit: None,
                 note_edit_focus: false,
@@ -2673,6 +2687,10 @@ impl App {
                 my_note_key: None,
                 variants: None,
                 variants_for: None,
+                cur_lang,
+                bind_press: None,
+                lang_menu_open: false,
+                lang_input: String::new(),
             }));
         }
     }

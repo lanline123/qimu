@@ -614,8 +614,11 @@ impl App {
                 self.product_folder_name(&fid)
             }
         };
-        let selected = self.products.selected.as_deref() == Some(id.as_str())
-            || self.products.multi.contains(&id);
+        let selected = if self.products.multi.is_empty() {
+            self.products.selected.as_deref() == Some(id.as_str())
+        } else {
+            self.products.multi.contains(&id)
+        };
         let resp = self.std_card(
             ui,
             StdCard {

@@ -382,6 +382,28 @@ impl App {
         }
     }
 
+    /// reload_unit_detail for callers whose unit frame may not
+    /// be open at all — the page-binding writes exercised from
+    /// a #105 light floating over another page (language module
+    /// phase 1): when the block's own detail frame is not the
+    /// stack top, a plain reload would NAVIGATE the content
+    /// stack to that block (open_unit_detail), resetting the
+    /// user's drill path behind the light. Those callers
+    /// refresh their own surface instead (the light re-reads
+    /// its bindings directly), so this variant simply stands
+    /// down. Frame-open callers see reload_unit_detail verbatim.
+    pub(super) fn reload_unit_detail_if_open(&mut self, unit_id: &str) {
+        if self.rendering_unit.as_deref() == Some(unit_id) {
+            self.pending_unit_reload = Some(unit_id.to_string());
+            return;
+        }
+        let same_unit =
+            matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id);
+        if same_unit {
+            self.reload_unit_detail(unit_id);
+        }
+    }
+
     /// Close the block drill-down (the former detail = None):
     /// pop the content stack back to the wall and clear the wall
     /// selection, exactly what the old field pair did.
@@ -1478,6 +1500,13 @@ impl App {
                                 egui::StrokeKind::Middle,
                             );
                             let mut do_import = false;
+                            // The placeholder's import button
+                            // takes the same right-click as the
+                            // toolbar's (user ruling 2026-12-01):
+                            // 导入为{语言} for the one folder this
+                            // placeholder stands in.
+                            let mut import_lang: Option<String> = None;
+                            let lang_options = self.mark_lang_options();
                             ui.scope_builder(
                                 egui::UiBuilder::new().max_rect(rect),
                                 |ui| {
@@ -1520,21 +1549,34 @@ impl App {
                                             // fill, white 12.5 label,
                                             // radius 6, 28 high) at
                                             // the measured width.
-                                            if ui
-                                                .add_sized(
-                                                    [import_w, 28.0],
-                                                    egui::Button::new(
-                                                        egui::RichText::new(import_label)
-                                                            .size(12.5)
-                                                            .color(egui::Color32::WHITE),
-                                                    )
-                                                    .fill(ACCENT)
-                                                    .corner_radius(6),
+                                            let import_resp = ui.add_sized(
+                                                [import_w, 28.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new(import_label)
+                                                        .size(12.5)
+                                                        .color(egui::Color32::WHITE),
                                                 )
-                                                .clicked()
-                                            {
+                                                .fill(ACCENT)
+                                                .corner_radius(6),
+                                            );
+                                            if import_resp.clicked() {
                                                 do_import = true;
                                             }
+                                            import_resp.context_menu(|ui| {
+                                                ui.set_min_width(140.0);
+                                                for (code, label) in &lang_options {
+                                                    if ui
+                                                        .button(format!(
+                                                            "导入为{label}"
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        import_lang =
+                                                            Some(code.clone());
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
                                             ui.add_space(8.0);
                                             let (srect, sresp) = ui.allocate_exact_size(
                                                 egui::vec2(smart_w, 28.0),
@@ -1577,7 +1619,12 @@ impl App {
                             // the plain and virtualized paths alike
                             // (this branch always builds for real).
                             ui.advance_cursor_after_rect(rect);
-                            if do_import {
+                            if let Some(code) = import_lang {
+                                self.act_import_ppt_into_lang(
+                                    Some(fid.clone()),
+                                    Some(code),
+                                );
+                            } else if do_import {
                                 self.act_import_ppt_into(Some(fid.clone()));
                             }
                         } else if virt {
@@ -2829,7 +2876,16 @@ impl App {
                     && if matches!(self.pick, Some(PickState::Insert { .. })) {
                         self.insert_pick_selected(&uid)
                     } else {
-                        w.selected.as_deref() == Some(uid.as_str()) || w.multi.contains(&uid)
+                        // The effective-set rule, rendered:
+                        // the multi set decides when it holds
+                        // anything, else the anchor alone (a
+                        // Ctrl-toggled-off anchor must not
+                        // keep its ring while out of the set).
+                        if w.multi.is_empty() {
+                            w.selected.as_deref() == Some(uid.as_str())
+                        } else {
+                            w.multi.contains(&uid)
+                        }
                     },
                 scope: None,
                 variant: if !my_name.is_empty() && s(&unit, "maintainer") == my_name {
@@ -2855,6 +2911,27 @@ impl App {
                             palette_color(ACCENT_DEEP),
                             CHIP_BLUE_BG,
                         );
+                        // Language label (user ruling
+                        // 2026-12-01): the lead rendition's
+                        // language — the language this card's
+                        // displayed version is in, and the one
+                        // the right-click marking rewrites. A
+                        // plain display chip (chip() takes no
+                        // clicks), so a marking shows on the
+                        // card as soon as the wall reloads.
+                        if let Some(lead_lang) = rends
+                            .first()
+                            .and_then(|r| r.get("rendition"))
+                            .map(|r| s(r, "lang"))
+                            .filter(|l| !l.is_empty())
+                        {
+                            chip(
+                                ui,
+                                &lang_display_name(&lead_lang),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            );
+                        }
                         // Page count only on multi-page cards
                         // (user ruling 2026-12-01): a 1-page
                         // block's card shows no "{n} 页" text.
@@ -3039,11 +3116,38 @@ impl App {
                 // Range applied; the anchor stays put.
             } else {
                 if multi_key {
+                    // Seed the set with the anchor's implicit
+                    // membership before toggling: a plain
+                    // click leaves the selection in the anchor
+                    // alone (multi empty), and toggling
+                    // against the bare set dropped that card
+                    // from the effective selection — a
+                    // Ctrl+click read as a plain click
+                    // (user report 2026-12-01). The shared
+                    // helper (select.rs) carries the same
+                    // fix. A stale anchor outside the display
+                    // order is not seeded.
+                    if w.multi.is_empty() {
+                        if let Some(a) = w.selected.clone() {
+                            if self.wall_display_order().iter().any(|x| x == &a) {
+                                w.multi.push(a);
+                            }
+                        }
+                    }
                     if let Some(pos) = w.multi.iter().position(|u| u == &uid) {
                         w.multi.remove(pos);
                     } else {
                         w.multi.push(uid.clone());
                     }
+                    // Toggling the last selected card off
+                    // empties the selection — the anchor
+                    // goes too, or the effective-set
+                    // fallback would resurrect the card.
+                    w.selected = if w.multi.is_empty() {
+                        None
+                    } else {
+                        Some(uid.clone())
+                    };
                 } else {
                     // A plain click drops the multi-selection
                     // (user ruling 2026-11-26): until now only
@@ -3057,19 +3161,33 @@ impl App {
                     // a batch drag keeps its set intact and only
                     // a true click converges to one card.
                     w.multi.clear();
+                    w.selected = Some(uid.clone());
                 }
-                w.selected = Some(uid.clone());
             }
         }
-        // Page-merge entry (fingerprint dedup phase 2,
-        // design §5.5): the wall card's context menu carries
-        // it — the bottom bar's action set is a settled
-        // ruling and stays untouched. The item exists only
-        // when the effective selection is exactly two
-        // single-page, entity-backed units with this card
-        // among them; anything else is not a mergeable pair,
-        // so no menu shows at all.
+        // Right-click on the wall card (user ruling
+        // 2026-12-01): the context menu carries the
+        // page-merge entry (fingerprint dedup phase 2, design
+        // §5.5 — the bottom bar's action set is a settled
+        // ruling and stays untouched) and the 标记语言 group.
+        // Selection follows the Explorer discipline: a
+        // secondary click on a card OUTSIDE the effective
+        // selection converges the selection onto this card
+        // before the menu reads it; on a card inside the
+        // selection the multi-selection stands, and the
+        // marking lands on every selected block.
         if !unsplit && !import_locked && self.pick.is_none() {
+            if click.secondary_clicked() {
+                let in_selection = if !w.multi.is_empty() {
+                    w.multi.iter().any(|id| id == &uid)
+                } else {
+                    w.selected.as_deref() == Some(uid.as_str())
+                };
+                if !in_selection {
+                    w.multi.clear();
+                    w.selected = Some(uid.clone());
+                }
+            }
             let effective: Vec<String> = if !w.multi.is_empty() {
                 w.multi.clone()
             } else if let Some(sel) = &w.selected {
@@ -3077,43 +3195,206 @@ impl App {
             } else {
                 Vec::new()
             };
-            if effective.len() == 2 && effective.iter().any(|id| id == &uid) {
-                let page_of = |unit_id: &str| -> Option<String> {
-                    let it = self.units.iter().find(|it| {
-                        it.get("unit")
-                            .map(|u| s(u, "id") == unit_id)
-                            .unwrap_or(false)
-                    })?;
-                    let latest = it
-                        .get("renditions")
-                        .and_then(|r| r.get(0))
-                        .and_then(|r| r.get("latest"))?;
-                    if i(latest, "page_count") != 1 {
-                        return None;
+            // The merge item exists only when the effective
+            // selection is exactly two single-page,
+            // entity-backed units with this card among them;
+            // anything else is not a mergeable pair.
+            let merge_pair: Option<(String, String)> =
+                if effective.len() == 2 && effective.iter().any(|id| id == &uid) {
+                    let page_of = |unit_id: &str| -> Option<String> {
+                        let it = self.units.iter().find(|it| {
+                            it.get("unit")
+                                .map(|u| s(u, "id") == unit_id)
+                                .unwrap_or(false)
+                        })?;
+                        let latest = it
+                            .get("renditions")
+                            .and_then(|r| r.get(0))
+                            .and_then(|r| r.get("latest"))?;
+                        if i(latest, "page_count") != 1 {
+                            return None;
+                        }
+                        let pid = latest
+                            .get("pages")
+                            .and_then(|p| p.get(0))
+                            .map(|p| s(p, "id"))
+                            .unwrap_or_default();
+                        if pid.is_empty() {
+                            None
+                        } else {
+                            Some(pid)
+                        }
+                    };
+                    match (page_of(&effective[0]), page_of(&effective[1])) {
+                        (Some(pa), Some(pb)) if pa != pb => Some((pa, pb)),
+                        _ => None,
                     }
-                    let pid = latest
-                        .get("pages")
-                        .and_then(|p| p.get(0))
-                        .map(|p| s(p, "id"))
-                        .unwrap_or_default();
-                    if pid.is_empty() {
-                        None
-                    } else {
-                        Some(pid)
-                    }
+                } else {
+                    None
                 };
-                if let (Some(pa), Some(pb)) = (page_of(&effective[0]), page_of(&effective[1])) {
-                    if pa != pb {
-                        click.context_menu(|ui| {
-                            if ui.button("将所选两页合并为同一页").clicked() {
-                                self.open_page_merge(&pa, &pb);
-                                ui.close();
-                            }
-                        });
-                    }
+            // The marking group's current-language tick: the
+            // language every selected block's lead line wears,
+            // when they all agree; a mixed selection ticks
+            // nothing (the pick still applies to all of them).
+            let uniform_lang: Option<String> = {
+                let mut it = effective.iter().filter_map(|id| {
+                    self.unit_lead_rendition_info(id).map(|(_, _, l)| l)
+                });
+                match it.next() {
+                    Some(first) if it.all(|l| l == first) => Some(first),
+                    _ => None,
                 }
+            };
+            let lang_options = self.mark_lang_options();
+            click.context_menu(|ui| {
+                if let Some((pa, pb)) = &merge_pair {
+                    if ui.button("将所选两页合并为同一页").clicked() {
+                        self.open_page_merge(pa, pb);
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                ui.menu_button("标记语言", |ui| {
+                    ui.set_min_width(140.0);
+                    for (code, label) in &lang_options {
+                        let current = uniform_lang.as_deref() == Some(code.as_str());
+                        let text = if current {
+                            format!("✓ {label}")
+                        } else {
+                            label.clone()
+                        };
+                        if ui
+                            .add_enabled(!current, egui::Button::new(text))
+                            .clicked()
+                        {
+                            self.mark_wall_units_lang(&effective, code);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    /// One wall block's lead rendition — the rendition of the
+    /// version its wall card displays (the list row's first
+    /// rendition, the same lead `unit_lead_rendition` reads):
+    /// (rendition id, form, language).
+    pub(super) fn unit_lead_rendition_info(
+        &self,
+        uid: &str,
+    ) -> Option<(String, String, String)> {
+        for item in &self.units {
+            let Some(unit) = item.get("unit") else {
+                continue;
+            };
+            if s(unit, "id") != uid {
+                continue;
+            }
+            let rends = item.get("renditions")?.as_array()?;
+            let rend = rends.first()?.get("rendition")?;
+            let id = s(rend, "id");
+            if id.is_empty() {
+                return None;
+            }
+            return Some((id, s(rend, "form"), s(rend, "lang")));
+        }
+        None
+    }
+
+    /// Whether the block holds a rendition of `form` in
+    /// `lang` — the marking collision test (another line of
+    /// the same form already wearing the target language).
+    pub(super) fn unit_has_rendition(&self, uid: &str, form: &str, lang: &str) -> bool {
+        for item in &self.units {
+            let Some(unit) = item.get("unit") else {
+                continue;
+            };
+            if s(unit, "id") != uid {
+                continue;
+            }
+            let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) else {
+                return false;
+            };
+            return rends.iter().any(|row| {
+                let rend = row.get("rendition").cloned().unwrap_or(Value::Null);
+                s(&rend, "form") == form && s(&rend, "lang") == lang
+            });
+        }
+        false
+    }
+
+    /// 标记语言 on the #30 wall (user ruling 2026-12-01):
+    /// relabel every named block's lead rendition to `lang`,
+    /// block by block, through the rendition-language
+    /// endpoint. A block whose lead line already wears the
+    /// language counts as already; one holding ANOTHER
+    /// rendition of the same form in the target language
+    /// refuses (the two lines would collide — core refuses
+    /// too, as the backstop); a block with no rendition to
+    /// mark counts as failed. The batch lands on the undo
+    /// stack as ONE entry (a relabel is its own inverse), and
+    /// the outcome is summarized in a single toast of counts.
+    pub(super) fn mark_wall_units_lang(&mut self, unit_ids: &[String], lang: &str) {
+        let label = lang_display_name(lang);
+        let mut changed: Vec<RendLangSnap> = Vec::new();
+        let mut already = 0usize;
+        let mut refused = 0usize;
+        let mut failed = 0usize;
+        for uid in unit_ids {
+            let Some((rendition_id, form, cur_lang)) = self.unit_lead_rendition_info(uid)
+            else {
+                failed += 1;
+                continue;
+            };
+            if cur_lang == lang {
+                already += 1;
+                continue;
+            }
+            if self.unit_has_rendition(uid, &form, lang) {
+                refused += 1;
+                continue;
+            }
+            match self.call_work(
+                "POST",
+                &format!("/v1/renditions/{rendition_id}/language"),
+                Some(json!({ "lang": lang })),
+            ) {
+                Ok(_) => changed.push(RendLangSnap {
+                    unit_id: uid.clone(),
+                    rendition_id,
+                    from_lang: cur_lang,
+                    to_lang: lang.to_string(),
+                }),
+                Err(_) => failed += 1,
             }
         }
+        if !changed.is_empty() {
+            self.push_undo(
+                format!("标记语言为{label}"),
+                UndoAction::RenditionLang {
+                    entries: changed.clone(),
+                },
+            );
+            self.changed(Change::Units);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !changed.is_empty() {
+            parts.push(format!("已标记 {} 个为{}", changed.len(), label));
+        }
+        if already > 0 {
+            parts.push(format!("{already} 个已是{label}"));
+        }
+        if refused > 0 {
+            parts.push(format!("{refused} 个已有{label}版本线，未改"));
+        }
+        if failed > 0 {
+            parts.push(format!("{failed} 个未成功"));
+        }
+        if parts.is_empty() {
+            parts.push("没有可标记的内容块".to_string());
+        }
+        self.say(parts.join("；"));
     }
 
     /// The content wall's card ids in display order: the

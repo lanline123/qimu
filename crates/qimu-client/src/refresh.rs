@@ -679,6 +679,59 @@ impl App {
 
     /// O11 part 2: /v1/me + company profile + languages + AI
     /// status (their original position at the sweep's tail).
+    /// The content-language list (the `languages` setting):
+    /// the organization server's copy while a session is
+    /// attached; with no session, the local library's own copy
+    /// (language module D1, user ruling 2026-12-01 — a purely
+    /// local user reads and extends the very list #105's
+    /// language modules are built from, through the local
+    /// dispatcher's languages route).
+    pub(super) fn load_content_languages(&mut self) {
+        if let Ok(v) = self.call("GET", "/v1/settings/languages", None) {
+            self.apply_languages_payload(&v);
+        } else if self.token.is_none() {
+            if let Ok(v) = self.call_work("GET", "/v1/settings/languages", None) {
+                self.apply_languages_payload(&v);
+            }
+        }
+    }
+
+    /// Fold one languages payload ({languages: [names],
+    /// codes: [codes]}) into the settings text and the
+    /// (code, name) options the bind surfaces consume.
+    pub(super) fn apply_languages_payload(&mut self, v: &Value) {
+        if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
+            self.settings.languages_text = l
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let codes: Vec<String> = v
+                .get("codes")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !codes.is_empty() {
+                self.lang_options = codes
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, code)| {
+                        let label = l
+                            .get(idx)
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(code.as_str())
+                            .to_string();
+                        (code.clone(), label)
+                    })
+                    .collect();
+            }
+        }
+    }
+
     pub(super) fn reread_profile_tail(&mut self) {
         if let Ok(v) = self.call("GET", "/v1/me", None) {
             if let Some(u) = v.get("user") {
@@ -699,38 +752,7 @@ impl App {
                     .collect();
             }
         }
-        if let Ok(v) = self.call("GET", "/v1/settings/languages", None) {
-            if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
-                self.settings.languages_text = l
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let codes: Vec<String> = v
-                    .get("codes")
-                    .and_then(|p| p.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !codes.is_empty() {
-                    self.lang_options = codes
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, code)| {
-                            let label = l
-                                .get(idx)
-                                .and_then(|x| x.as_str())
-                                .unwrap_or(code.as_str())
-                                .to_string();
-                            (code.clone(), label)
-                        })
-                        .collect();
-                }
-            }
-        }
+        self.load_content_languages();
         if let Ok(v) = self.call("GET", "/v1/ai/status", None) {
             self.ai_status = Some(v);
         }
@@ -881,38 +903,7 @@ impl App {
                     .collect();
             }
         }
-        if let Ok(v) = self.call("GET", "/v1/settings/languages", None) {
-            if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
-                self.settings.languages_text = l
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let codes: Vec<String> = v
-                    .get("codes")
-                    .and_then(|p| p.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !codes.is_empty() {
-                    self.lang_options = codes
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, code)| {
-                            let label = l
-                                .get(idx)
-                                .and_then(|x| x.as_str())
-                                .unwrap_or(code.as_str())
-                                .to_string();
-                            (code.clone(), label)
-                        })
-                        .collect();
-                }
-            }
-        }
+        self.load_content_languages();
         if let Ok(v) = self.call("GET", "/v1/ai/status", None) {
             self.ai_status = Some(v);
         }

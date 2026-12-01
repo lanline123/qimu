@@ -2107,6 +2107,292 @@ impl Store {
         Ok(())
     }
 
+    // ---------------- language marking (user ruling 2026-12-01) ----------------
+
+    /// The configured content-language codes: the `languages`
+    /// setting stores display names (["中文", "英语", "日语"] by
+    /// default); rendition `lang` values are codes, normalized
+    /// with the same table the import path uses (import.rs's
+    /// file-private `lang_code_of`, mirrored here the way the
+    /// server keeps its own copy in routes_ai.rs). This list is
+    /// the ONLY legal target set for language marking — the
+    /// same list #105's language modules are built from.
+    pub(crate) fn configured_lang_codes(&self) -> Vec<String> {
+        let raw = self
+            .get_setting("languages")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
+        let mut codes: Vec<String> = Vec::new();
+        for name in &raw {
+            let code = match name.trim() {
+                "中文" | "简体中文" => "zh".to_string(),
+                "英语" | "英文" => "en".to_string(),
+                "日语" | "日文" => "ja".to_string(),
+                other => other.to_string(),
+            };
+            if !code.is_empty() && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        codes
+    }
+
+    /// Language marking, whole-line form (user ruling
+    /// 2026-12-01): relabel one rendition's language. The
+    /// rendition row IS the language of every version and page
+    /// under it — #105's language modules, the page-binding
+    /// targets, the #31 language chips and the cross-source
+    /// drawer all derive a page's language from this field at
+    /// read time, so the relabel takes effect everywhere at
+    /// once and nothing else needs rewriting. Refusals: a
+    /// target outside the configured list, and a collision —
+    /// the unit already holding a rendition of the SAME form
+    /// in the target language (two lines of one form ×
+    /// language would make every language derivation
+    /// ambiguous; merging lines is a human decision, never a
+    /// silent side effect of a marking).
+    pub fn set_rendition_language(
+        &self,
+        rendition_id: &str,
+        new_lang: &str,
+    ) -> SResult<RenditionRec> {
+        let target = new_lang.trim().to_string();
+        let codes = self.configured_lang_codes();
+        if !codes.iter().any(|c| c == &target) {
+            return Err(format!(
+                "目标语言不在内容语言清单中（当前清单：{}）",
+                codes.join("、")
+            ));
+        }
+        let rend = self.get_rendition(rendition_id)?;
+        if rend.lang == target {
+            return Ok(rend);
+        }
+        let clash = self
+            .list_renditions(&rend.unit_id)?
+            .into_iter()
+            .any(|r| r.id != rend.id && r.form == rend.form && r.lang == target);
+        if clash {
+            return Err(format!(
+                "该内容块已有「{} · {}」版本线，未改动",
+                rend.form,
+                crate::store::badge_lang_name(&target)
+            ));
+        }
+        self.conn
+            .execute(
+                "UPDATE renditions SET lang=?2 WHERE id=?1",
+                params![rendition_id, target],
+            )
+            .map_err(db_err)?;
+        self.get_rendition(rendition_id)
+    }
+
+    /// Language marking, subset form (user ruling 2026-12-01,
+    /// 16:34 expansion): move (or copy) SOME pages of one
+    /// version into the unit's rendition line for another
+    /// language, where they land in that line's working draft.
+    /// - The target line is the unit's rendition of the SAME
+    ///   form in the target language: an existing line is
+    ///   reused — its working draft, seeded from its head when
+    ///   it has none (a numbered draft head serves as the
+    ///   working surface when seeding is refused for exactly
+    ///   that reason) — and a second line of one form ×
+    ///   language is never born here; without a line, one is
+    ///   created with a working draft holding exactly the
+    ///   moved pages (seed_working_draft's row shape).
+    /// - A DRAFT / WORKING source gives its pages up (a move,
+    ///   through the governed `remove_draft_pages`, bindings
+    ///   remapped by its discipline); a PUBLISHED source keeps
+    ///   them (a copy — published history is never rewritten).
+    /// - Taking EVERY page is refused: that is the whole-line
+    ///   relabel's job (`set_rendition_language`), and the
+    ///   remove path's own never-empty guard backs it.
+    /// Everything byte-facing is built BEFORE any row is
+    /// touched (the draft-edit discipline): both the moved and
+    /// the surviving fragments are reassembled up front, and a
+    /// failure after the source removal re-inserts the pages
+    /// into the source before the error surfaces.
+    pub fn move_pages_to_language(
+        &self,
+        unit_id: &str,
+        from_version_id: &str,
+        page_ids: &[String],
+        target_lang: &str,
+        author: &str,
+    ) -> SResult<LangMoveOutcome> {
+        let target = target_lang.trim().to_string();
+        let codes = self.configured_lang_codes();
+        if !codes.iter().any(|c| c == &target) {
+            return Err(format!(
+                "目标语言不在内容语言清单中（当前清单：{}）",
+                codes.join("、")
+            ));
+        }
+        let src = self.get_version(from_version_id)?;
+        let src_rend = self.get_rendition(&src.rendition_id)?;
+        if src_rend.unit_id != unit_id {
+            return Err("版本不属于该内容块".into());
+        }
+        if src_rend.lang == target {
+            return Err(format!(
+                "所选页已是{}，未改动",
+                crate::store::badge_lang_name(&target)
+            ));
+        }
+        if !matches!(src.status.as_str(), "draft" | "working" | "normal") {
+            return Err("该版本不可标记页面".into());
+        }
+        // Occurrence-stable resolution of the picked set (the
+        // remove path's discipline): an id the version does
+        // not hold refuses the whole move, untouched.
+        let cur: Vec<String> = src.pages.iter().map(|p| p.id.clone()).collect();
+        if cur.iter().any(|id| id.is_empty()) {
+            return Err("该版本的页面尚未实体化，无法标记".into());
+        }
+        let mut used = vec![false; cur.len()];
+        let mut picked: Vec<usize> = Vec::with_capacity(page_ids.len());
+        for id in page_ids {
+            match cur.iter().enumerate().find(|(i, c)| !used[*i] && c == id) {
+                Some((i, _)) => {
+                    used[i] = true;
+                    picked.push(i);
+                }
+                None => return Err("页序与版本页面不一致，请刷新后重试".into()),
+            }
+        }
+        if picked.is_empty() {
+            return Err("未选择页面".into());
+        }
+        if picked.len() >= cur.len() {
+            return Err("所选页是该版本的全部页面，请对整条版本线改语言".into());
+        }
+        picked.sort_unstable();
+        let moving = src.status == "draft" || src.status == "working";
+        // Build BOTH fragments before touching any row: the
+        // moved pages' (the insert payload) and, for a move,
+        // the survivors' (the remove path rebuilds exactly
+        // this; a failure here refuses with everything intact).
+        let singles = self.version_page_packages(&src)?;
+        if singles.len() != cur.len() {
+            return Err("版本页面组包数量不一致，无法标记".into());
+        }
+        let moved_pkgs: Vec<Package> =
+            picked.iter().map(|&old| singles[old].clone()).collect();
+        let frag_bytes = crate::pptx::reassemble(&moved_pkgs)?.to_bytes()?;
+        if moving {
+            let keep: Vec<Package> = (0..cur.len())
+                .filter(|i| !picked.contains(i))
+                .map(|i| singles[i].clone())
+                .collect();
+            crate::pptx::reassemble(&keep)?;
+        }
+        let moved_pages: Vec<PageInfo> =
+            picked.iter().map(|&old| src.pages[old].clone()).collect();
+        let moved_scripts: Vec<String> = picked
+            .iter()
+            .map(|&old| src.scripts.get(old).cloned().unwrap_or_default())
+            .collect();
+        let moved_ids: Vec<String> = moved_pages.iter().map(|p| p.id.clone()).collect();
+        // Resolve the target line and, for an existing line,
+        // its working surface — reads and the seed only; the
+        // newborn line's rows are written in the mutation
+        // phase below, after the source removal, so a refused
+        // move births nothing.
+        let existing = self
+            .list_renditions(unit_id)?
+            .into_iter()
+            .find(|r| r.form == src_rend.form && r.lang == target);
+        let existing_surface = match &existing {
+            Some(r) => {
+                let w = match self.working_version(&r.id)? {
+                    Some(w) => Some(w),
+                    None => match self.seed_working_draft(&r.id, author) {
+                        Ok(w) => Some(w),
+                        Err(_) => self
+                            .list_versions(&r.id)?
+                            .into_iter()
+                            .filter(|v| v.status == "draft")
+                            .max_by_key(|v| v.created_ms),
+                    },
+                };
+                Some(w.ok_or_else(|| {
+                    "目标语言版本线没有可用的工作版本，未改动".to_string()
+                })?)
+            }
+            None => None,
+        };
+        // Mutations, in an order whose every step was
+        // pre-validated above: a move takes the pages out of
+        // the source first (the remove path re-checks the same
+        // invariants), then lands them in the target; if the
+        // landing fails, the pages go back into the source
+        // before the error surfaces, so a refused move never
+        // strands pages between lines.
+        if moving {
+            self.remove_draft_pages(&src.id, &moved_ids)?;
+        }
+        let landed = match (&existing, &existing_surface) {
+            (Some(r), Some(w)) => self
+                .insert_draft_pages(&w.id, w.pages.len(), &frag_bytes)
+                .map(|v| (r.id.clone(), v)),
+            _ => {
+                let r = self.get_or_create_rendition(unit_id, &src_rend.form, &target)?;
+                let texts: Vec<String> = moved_pkgs
+                    .iter()
+                    .map(|pkg| -> String {
+                        crate::pptx::slides(pkg)
+                            .ok()
+                            .and_then(|ss| ss.into_iter().next())
+                            .and_then(|s| pkg.get_text(&s.part).ok())
+                            .map(|xml| crate::text::slide_full_text(&xml))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let hash = self.file_put(&frag_bytes)?;
+                let id = new_id("ver");
+                self.conn
+                    .execute(
+                        "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10)",
+                        params![
+                            id,
+                            r.id,
+                            src.basis_revision,
+                            author,
+                            now_ms(),
+                            hash,
+                            moved_pages.len() as i64,
+                            serde_json::to_string(&moved_pages).unwrap_or_default(),
+                            texts.join("\n"),
+                            serde_json::to_string(&moved_scripts).unwrap_or_default()
+                        ],
+                    )
+                    .map_err(db_err)?;
+                self.get_version(&id).map(|v| (r.id.clone(), v))
+            }
+        };
+        match landed {
+            Ok((rendition_id, v)) => Ok(LangMoveOutcome {
+                rendition_id,
+                version_id: v.id.clone(),
+                copied: !moving,
+                moved: moved_pages.len(),
+            }),
+            Err(e) => {
+                if moving {
+                    let _ = self.insert_draft_pages(
+                        &src.id,
+                        picked[0],
+                        &frag_bytes,
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// The header status badges of a unit, derived at assembly
     /// (the prototype's real.status): the head rendition's
     /// published freshness, multi-form availability, and
@@ -2506,6 +2792,130 @@ impl Store {
         Ok(rec)
     }
 
+    /// Cross-unit page binding (#105 language modules phase 2,
+    /// plan A): bind one page (slot) of a version of THIS unit
+    /// to a page of a version of ANOTHER unit — the cross-source
+    /// correspondence the #105 drawer creates (a page from
+    /// another content block, or a page-wall single-page unit).
+    /// The row is owned by the SOURCE unit (`unit_id` names it,
+    /// so list/delete keep their existing per-unit shape) and
+    /// carries kind "manual".
+    ///
+    /// Controlled branch, deliberately narrower than
+    /// `add_page_binding` in one way and wider in another:
+    /// wider — the target version may live in a different unit;
+    /// narrower — the caller MUST name the target page entity
+    /// (`to_page_id`) and the core verifies it is exactly the
+    /// page sitting at (to_version_id, to_slot), so a stale
+    /// picker snapshot can never bind the wrong page. Versions
+    /// are immutable, so the (version, slot) snapshot in the row
+    /// stays true forever; relocation across versions (the
+    /// target rendition's newer latest) is a read-side concern
+    /// resolved by page id. No occupation rule: a cross-unit
+    /// target page may serve many source pages (a shared
+    /// reference, not an exclusive pairing), and no row is ever
+    /// displaced by a cross bind. Idempotent per tuple, like
+    /// `add_page_binding`.
+    pub fn add_cross_page_binding(
+        &self,
+        unit_id: &str,
+        from_version_id: &str,
+        from_slot: i64,
+        to_version_id: &str,
+        to_slot: i64,
+        to_page_id: &str,
+        author: &str,
+    ) -> SResult<PageBindingRec> {
+        if to_page_id.is_empty() {
+            return Err("跨块绑定必须指定目标页".into());
+        }
+        if from_slot < 0 || to_slot < 0 {
+            return Err("页位不能为负".into());
+        }
+        // The source version must belong to the row's owner.
+        let from_rendition = {
+            let v = self.get_version(from_version_id)?;
+            self.get_rendition(&v.rendition_id)?
+        };
+        if from_rendition.unit_id != unit_id {
+            return Err("版本不属于该内容块".into());
+        }
+        // The target version must belong to a DIFFERENT unit —
+        // same-unit correspondence keeps the exclusive
+        // `add_page_binding` path and its occupation semantics.
+        let to_rendition = {
+            let v = self.get_version(to_version_id)?;
+            self.get_rendition(&v.rendition_id)?
+        };
+        if to_rendition.unit_id == unit_id {
+            return Err("同块绑定请走逐页绑定".into());
+        }
+        // Page-id addressing, the same resolution
+        // `add_page_binding` performs — plus the cross branch's
+        // entity check on the target side.
+        let page_id_at = |vid: &str, slot: i64| -> String {
+            if slot < 0 {
+                return String::new();
+            }
+            self.get_version(vid)
+                .ok()
+                .and_then(|v| v.pages.get(slot as usize).map(|p| p.id.clone()))
+                .unwrap_or_default()
+        };
+        let from_page_id = page_id_at(from_version_id, from_slot);
+        if from_page_id.is_empty() {
+            return Err("源页位不存在".into());
+        }
+        let actual_to_page_id = page_id_at(to_version_id, to_slot);
+        if actual_to_page_id.is_empty() {
+            return Err("目标页位不存在".into());
+        }
+        if actual_to_page_id != to_page_id {
+            return Err("目标页与页位不一致".into());
+        }
+        let existing = self.list_page_bindings(unit_id)?.into_iter().find(|b| {
+            b.from_version_id == from_version_id
+                && b.from_slot == from_slot
+                && b.to_version_id == to_version_id
+                && b.to_slot == to_slot
+        });
+        if let Some(b) = existing {
+            return Ok(b);
+        }
+        let rec = PageBindingRec {
+            id: new_id("bnd"),
+            unit_id: unit_id.into(),
+            from_version_id: from_version_id.into(),
+            from_slot,
+            to_version_id: to_version_id.into(),
+            to_slot,
+            kind: "manual".into(),
+            author: author.into(),
+            created_ms: now_ms(),
+            from_page_id,
+            to_page_id: to_page_id.into(),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    rec.id,
+                    rec.unit_id,
+                    rec.from_version_id,
+                    rec.from_slot,
+                    rec.to_version_id,
+                    rec.to_slot,
+                    rec.kind,
+                    rec.author,
+                    rec.created_ms,
+                    rec.from_page_id,
+                    rec.to_page_id
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(rec)
+    }
+
     pub fn list_page_bindings(&self, unit_id: &str) -> SResult<Vec<PageBindingRec>> {
         let mut stmt = self
             .conn
@@ -2582,4 +2992,17 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// The result of `Store::move_pages_to_language`: the target
+/// rendition line and the working draft that now holds the
+/// pages, whether the source kept its pages (a copy off a
+/// published version) or gave them up (a move off a draft /
+/// working version), and how many pages landed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LangMoveOutcome {
+    pub rendition_id: String,
+    pub version_id: String,
+    pub copied: bool,
+    pub moved: usize,
 }

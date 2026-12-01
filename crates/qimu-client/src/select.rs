@@ -60,10 +60,33 @@ pub(super) fn apply_wall_select(
         return;
     }
     if multi_key {
+        // Materialize the anchor's implicit membership
+        // before toggling: with an empty multi set the
+        // selection IS the anchor (see `targets`), and
+        // toggling against the bare set would silently
+        // drop that card — the first Ctrl+click after a
+        // plain click then read as a plain click, clearing
+        // the earlier selection (user report 2026-12-01).
+        // A stale anchor outside the display order is
+        // not seeded.
+        if multi.is_empty() {
+            if let Some(a) = anchor.clone() {
+                if order.iter().any(|x| x == &a) {
+                    multi.push(a);
+                }
+            }
+        }
         if let Some(pos) = multi.iter().position(|x| x == id) {
             multi.remove(pos);
         } else {
             multi.push(id.to_string());
+        }
+        // Toggling the last selected card off empties the
+        // selection: the anchor must go too, or the
+        // `targets` fallback would resurrect the card.
+        if multi.is_empty() {
+            *anchor = None;
+            return;
         }
     } else {
         multi.clear();

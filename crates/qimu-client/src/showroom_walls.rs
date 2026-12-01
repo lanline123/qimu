@@ -378,9 +378,12 @@ impl App {
                         |app, ui, e, width| {
                             let item_id = s(e, "item_id");
                             let cover = app.library_cover(&item_id);
-                            let selected = app.showroom.selected_card.as_deref()
-                                == Some(item_id.as_str())
-                                || app.showroom.multi.contains(&item_id);
+                            let selected = if app.showroom.multi.is_empty() {
+                                app.showroom.selected_card.as_deref()
+                                    == Some(item_id.as_str())
+                            } else {
+                                app.showroom.multi.contains(&item_id)
+                            };
                             let cover_rect = app.showroom_card(
                                 ui,
                                 width,
@@ -649,8 +652,11 @@ impl App {
                     .unwrap_or_default()
             });
         let lid = s(e, "id");
-        let selected = self.showroom.selected_card.as_deref() == Some(lid.as_str())
-            || self.showroom.multi.contains(&lid);
+        let selected = if self.showroom.multi.is_empty() {
+            self.showroom.selected_card.as_deref() == Some(lid.as_str())
+        } else {
+            self.showroom.multi.contains(&lid)
+        };
         let cover_rect = self.showroom_card(
             ui,
             width,
@@ -785,8 +791,11 @@ impl App {
             width,
             &title,
             &cover,
-            self.showroom.selected_card.as_deref() == Some(id.as_str())
-                || self.showroom.multi.contains(&id),
+            if self.showroom.multi.is_empty() {
+                self.showroom.selected_card.as_deref() == Some(id.as_str())
+            } else {
+                self.showroom.multi.contains(&id)
+            },
             CardVariant::Normal,
             |app, ui| {
                 ui.label(
@@ -1554,8 +1563,11 @@ impl App {
         let id = s(item, "id");
         let title = s(item, "title");
         let cover = self.showroom_cover(&id);
-        let selected = self.showroom.selected_card.as_deref() == Some(id.as_str())
-            || self.showroom.multi.contains(&id);
+        let selected = if self.showroom.multi.is_empty() {
+            self.showroom.selected_card.as_deref() == Some(id.as_str())
+        } else {
+            self.showroom.multi.contains(&id)
+        };
         let cover_rect = self.showroom_card(
             ui,
             width,

@@ -33,15 +33,53 @@ pub(super) fn init_i18n() {
     // Audit2 X14: the in-app language choice wins; QIMU_LOCALE is
     // only the default for a profile that has never chosen (an env
     // var set machine-wide used to override the user's own pick on
-    // every single launch).
+    // every single launch). Below the env override, a profile that
+    // has never chosen follows the OS user language (user ruling
+    // 2026-12-01: first launch follows the system language): an
+    // English system opens in English; anything else — zh, other
+    // languages with no catalog, or no readable system language —
+    // opens in the Chinese source UI.
     let chosen = s(&settings, "locale");
     let locale = if !chosen.is_empty() {
         chosen
     } else {
-        std::env::var("QIMU_LOCALE").unwrap_or_default()
+        match std::env::var("QIMU_LOCALE") {
+            Ok(env_locale) if !env_locale.is_empty() => env_locale,
+            _ => system_locale_name().unwrap_or_default(),
+        }
     };
     ENGLISH_UI.set(locale.to_ascii_lowercase().starts_with("en"));
     LIGHT_THEME.set(settings["theme"] == "light");
+}
+
+/// The OS user's default locale as a BCP-47 name ("en-US",
+/// "zh-CN", "ja-JP", …), via Win32 `GetUserDefaultLocaleName`.
+/// windows-sys sits in the dependency graph only transitively
+/// (through the winit fork), so naming it from here would take a
+/// Cargo.toml + Cargo.lock change; the call is instead declared
+/// directly against kernel32, which every Windows binary links.
+/// `None` when the call fails, and on every non-Windows build —
+/// callers fall back to the Chinese source UI.
+#[cfg(windows)]
+fn system_locale_name() -> Option<String> {
+    extern "system" {
+        fn GetUserDefaultLocaleName(lpLocaleName: *mut u16, cchLocaleName: i32) -> i32;
+    }
+    // LOCALE_NAME_MAX_LENGTH (85) bounds every name the API
+    // returns, so a fixed buffer of that size never truncates.
+    let mut buf = [0u16; 85];
+    let written = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if written <= 0 {
+        return None;
+    }
+    // The returned count includes the terminating NUL.
+    let len = (written as usize).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(not(windows))]
+fn system_locale_name() -> Option<String> {
+    None
 }
 
 /// Translate a UI string through the embedded catalogs.

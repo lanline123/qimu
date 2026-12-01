@@ -790,6 +790,14 @@ async fn main() {
             post(seed_working),
         )
         .route("/v1/units/:id/use-sel", post(set_use_sel))
+        .route(
+            "/v1/renditions/:id/language",
+            post(set_rendition_language),
+        )
+        .route(
+            "/v1/units/:id/move-pages-to-language",
+            post(move_pages_to_language),
+        )
         .route("/v1/units/:id/lang-mount", post(set_lang_mount))
         .route("/v1/units/:id/line-order", post(set_line_order))
         .route(

@@ -502,6 +502,14 @@ pub struct PendingImportRec {
     pub sections: Option<Vec<crate::pptx::SectionSpan>>,
     pub pages: Vec<PendingPage>,
     pub blocks: Option<Vec<crate::import::ImportBlockSpec>>,
+    /// The deck-level import language (user ruling 2026-12-01:
+    /// the import button's right-click「导入为{语言}」), recorded
+    /// at lazy_open so the split's folds land on the same
+    /// language the wrappers were opened with. Absent on every
+    /// record written before the field existed, and on every
+    /// default (single-click) import.
+    #[serde(default)]
+    pub lang: Option<String>,
     pub grouped: Vec<usize>,
     pub verified: Option<bool>,
     pub state: String,
