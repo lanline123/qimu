@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::content_history::VH_TAG_H;
+
 // ----------------------------------------------------------------
 // #101 内容块详情页 — rebuild2 (user order 2026-11-25 21:09/21:22:
 // 推倒重构 + 发布治理数据模型一起建). Written field-by-field
