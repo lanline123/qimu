@@ -521,6 +521,7 @@ impl App {
                 my_note_key: None,
                 variants: None,
                 variants_for: None,
+                main_lang: None,
                 cur_lang,
                 bind_press: None,
                 lang_menu_open: false,

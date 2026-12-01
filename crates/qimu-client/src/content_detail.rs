@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::content_history::VH_TAG_H;
+use crate::content_history::{Bind31Strip, HistAddPress, VH_TAG_H};
 
 // ----------------------------------------------------------------
 // #101 内容块详情页 — rebuild2 (user order 2026-11-25 21:09/21:22:

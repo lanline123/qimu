@@ -1326,7 +1326,7 @@ impl App {
     /// counting).
     pub(super) fn create_index_pick_selected(&self, unit_id: &str) -> bool {
         match &self.pick {
-            Some(PickState::CreateIndex { anchor, selected }) => {
+            Some(PickState::CreateIndex { anchor, selected, .. }) => {
                 if selected.is_empty() {
                     anchor.as_deref() == Some(unit_id)
                 } else {
