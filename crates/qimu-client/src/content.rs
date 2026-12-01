@@ -2016,6 +2016,7 @@ impl App {
                             anchor,
                             selected,
                             versions,
+                            ..
                         }) = &mut self.pick
                         {
                             *anchor = None;
