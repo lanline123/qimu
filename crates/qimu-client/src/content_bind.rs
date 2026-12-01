@@ -1180,9 +1180,15 @@ mod tests {
             to_version_id: "v-en".into(),
             to_slot: 1,
         };
+        // "Occupied" means another SOURCE VERSION already holds this
+        // target page — rebinding a page of the same source version is a
+        // move, not a takeover, and must not raise the cross-version
+        // confirmation. The row below therefore names a different
+        // source version; with the same one the function correctly
+        // returns None (which is what this test used to feed it).
         let bindings = vec![json!({
             "id": "b",
-            "from_version_id": "v-zh",
+            "from_version_id": "v-zh-2",
             "from_slot": 1,
             "to_version_id": "v-en",
             "to_slot": 1
@@ -1191,6 +1197,15 @@ mod tests {
             s(&occupied_binding(&bindings, &request).unwrap(), "id"),
             "b"
         );
+        // Same source version: not an occupation.
+        let same_version = vec![json!({
+            "id": "b",
+            "from_version_id": "v-zh",
+            "from_slot": 1,
+            "to_version_id": "v-en",
+            "to_slot": 1
+        })];
+        assert!(occupied_binding(&same_version, &request).is_none());
     }
 
     #[test]
@@ -1214,10 +1229,22 @@ mod tests {
             to_slot: 0,
         };
         assert!(exact_binding(&bindings, &request).is_none());
-        assert!(occupied_binding(&bindings, &request).is_none());
         assert!(matches!(
             page_bind_state(&bindings, "v-zh", 0, "v-en"),
             PageBindState::Missing(_)
         ));
+        // A mark left by a DIFFERENT source version on that same target
+        // page: `kind` is the only thing that can rule it out here (the
+        // version and slot both match), so this pins the rule that a
+        // missing mark never occupies anything.
+        let foreign_mark = vec![json!({
+            "id": "m2",
+            "from_version_id": "v-zh-2",
+            "from_slot": 0,
+            "to_version_id": "v-en",
+            "to_slot": 0,
+            "kind": "missing"
+        })];
+        assert!(occupied_binding(&foreign_mark, &request).is_none());
     }
 }

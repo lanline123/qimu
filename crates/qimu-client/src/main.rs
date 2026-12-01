@@ -3009,8 +3009,21 @@ mod insert_order_tests {
     #[test]
     fn dragging_moves_a_card_before_the_target() {
         let mut state = InsertOrderState::new(vec![pick("a"), pick("b"), pick("c")]);
+        // Forwards: a lands immediately before c (the card at `before`).
         state.move_card(0, 2);
         assert_eq!(state.picks(), vec![pick("b"), pick("a"), pick("c")]);
+        // Backwards: c lands immediately before a. `move_card` takes the
+        // dragged card's stable id and the index it drops *before*, so a
+        // backwards drag lands at `before`, not after it — the old
+        // expectation here ([c, b, a]) described dropping c at the very
+        // front, which is a different target index.
+        state.move_card(2, 1);
+        assert_eq!(state.picks(), vec![pick("b"), pick("c"), pick("a")]);
+        // To the very front.
+        state.move_card(2, 0);
+        assert_eq!(state.picks(), vec![pick("c"), pick("b"), pick("a")]);
+        // Dropping onto the slot the card already sits in is a no-op,
+        // not a shift.
         state.move_card(2, 1);
         assert_eq!(state.picks(), vec![pick("c"), pick("b"), pick("a")]);
     }
