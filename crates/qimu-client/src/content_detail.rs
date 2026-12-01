@@ -1572,10 +1572,11 @@ impl App {
                                     // inside the same budget. A long note
                                     // scrolls inside its box; the box itself
                                     // never grows past the slide height.
-                                    // drag_to_scroll is off so drags stay with
-                                    // text selection. The salt is per version
-                                    // and page, so rows never share a scroll
-                                    // state.
+                                    // Drag scrolling stays at the egui
+                                    // default (touch only), so mouse drags
+                                    // stay with text selection. The salt is
+                                    // per version and page, so rows never
+                                    // share a scroll state.
                                     let body_h = ui.available_height().max(0.0);
                                     let edit_rows =
                                         ((body_h / 19.0).floor() as usize).clamp(2, 5);
@@ -1587,7 +1588,6 @@ impl App {
                                         ))
                                         .max_height(body_h)
                                         .auto_shrink([false, false])
-                                        .drag_to_scroll(false)
                                         .show(ui, |ui| {
                                         if is_editing {
                                             // The editor binds the
