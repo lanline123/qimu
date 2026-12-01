@@ -3184,15 +3184,32 @@ impl App {
                                                         - 2.0 * ui.spacing().item_spacing.x
                                                         - 24.0)
                                                         .max(0.0);
-                                                    ui.add_sized(
-                                                        [title_w, 24.0],
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&title)
-                                                                .size(12.0)
-                                                                .color(palette_color(TEXT_WEAK)),
-                                                        )
-                                                        .truncate(),
+                                                    // Left-anchored like the
+                                                    // page-number label before
+                                                    // it: add_sized would
+                                                    // center a short title
+                                                    // inside this box (its
+                                                    // built-in layout is
+                                                    // centered_and_justified),
+                                                    // so the title would drift
+                                                    // away from the number by
+                                                    // an amount that depends
+                                                    // on the title's length.
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(title_w, 24.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&title)
+                                                                        .size(12.0)
+                                                                        .color(palette_color(TEXT_WEAK)),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
                                                     )
+                                                    .response
                                                     .on_hover_text(&title);
                                                 }
                                                 ui.add_space(8.0);

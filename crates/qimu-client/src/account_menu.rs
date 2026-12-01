@@ -118,23 +118,42 @@ impl AccountMenu {
                     continue;
                 }
                 ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [58.0, 22.0],
-                        egui::Label::new(
-                            egui::RichText::new(label)
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
-                        ),
+                    // Caption + value are plain left-aligned text: the
+                    // caption sits in a fixed 58px column so every
+                    // value starts on the same left edge. add_sized
+                    // must not carry these Labels — its built-in
+                    // centered_and_justified layout centers any text
+                    // narrower than its box, which would ragged-edge
+                    // the captions and float short values mid-row;
+                    // left-to-right containers keep both left.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(58.0, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(label)
+                                        .size(11.5)
+                                        .color(palette_color(TEXT_WEAK)),
+                                ),
+                            );
+                        },
                     );
-                    ui.add_sized(
-                        [ui.available_width(), 22.0],
-                        egui::Label::new(
-                            egui::RichText::new(value)
-                                .size(12.0)
-                                .color(palette_color(TEXT_MAIN)),
-                        )
-                        .truncate(),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(value)
+                                        .size(12.0)
+                                        .color(palette_color(TEXT_MAIN)),
+                                )
+                                .truncate(),
+                            );
+                        },
                     )
+                    .response
                     .on_hover_text(value);
                 });
             }

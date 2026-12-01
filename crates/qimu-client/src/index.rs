@@ -3129,21 +3129,31 @@ impl App {
                                 );
                                 let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
                                 // 标题显式左对齐（用户裁定 2026-12-01）：
-                                // 不随外层布局的对齐口径漂移。
-                                ui.add_sized(
-                                    [title_w, 20.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(
-                                            re.get("unit_name")
-                                                .and_then(|x| x.as_str())
-                                                .unwrap_or(""),
-                                        )
-                                        .strong()
-                                        .size(13.5)
-                                        .color(palette_color(TEXT_MAIN)),
-                                    )
-                                    .truncate()
-                                    .halign(egui::Align::LEFT),
+                                // 不随外层布局的对齐口径漂移。容器不能用
+                                // add_sized：它内部写死 centered_and_justified
+                                // 布局，文字比盒窄时被整体居中，Label 的 halign
+                                // 管不到这一层（bf2b7108 的外层 vertical 与
+                                // halign 两处旧改因此全部落空）；这里用左对齐
+                                // 布局的定宽容器承 Label，盒宽预算不变。
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(
+                                                    re.get("unit_name")
+                                                        .and_then(|x| x.as_str())
+                                                        .unwrap_or(""),
+                                                )
+                                                .strong()
+                                                .size(13.5)
+                                                .color(palette_color(TEXT_MAIN)),
+                                            )
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                        );
+                                    },
                                 );
                                 if locked {
                                     // 用户裁定 2026-11-30：版本锁定标签
