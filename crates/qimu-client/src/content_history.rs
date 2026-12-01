@@ -112,7 +112,14 @@ impl App {
         acts: &mut Vec<DetailAct>,
     ) {
         ui.add_space(20.0);
-        ui.label(egui::RichText::new("版本管理").strong().size(16.0));
+        // Section title at 1.5x line height (user ruling
+        // 2026-12-01): 16px text on a 24px line box.
+        ui.label(
+            egui::RichText::new("版本管理")
+                .strong()
+                .size(16.0)
+                .line_height(Some(24.0)),
+        );
         ui.add_space(4.0);
         let rows = rendition_rows(&st.detail);
         let Some(row) = rows
@@ -209,13 +216,16 @@ impl App {
             .fold(0.0f32, f32::max);
         let mut card_rects: Vec<(String, egui::Rect)> = Vec::new();
         let mut hot_rects: Vec<egui::Rect> = Vec::new();
+        // The working card's thumbnail rects (slot order),
+        // the working-page drag's hit geometry.
+        let mut wp_rects: Vec<(usize, egui::Rect)> = Vec::new();
         for row_start in (0..keys.len()).step_by(cols) {
             let row_keys = &keys[row_start..(row_start + cols).min(keys.len())];
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for key in row_keys {
                     let (rect, hots) = if key == "working" {
-                        self.hist_working_card_ui(ui, st, &ctx, card_w, target_h, acts)
+                        self.hist_working_card_ui(ui, st, &ctx, card_w, target_h, &mut wp_rects, acts)
                     } else {
                         let version = versions
                             .iter()
@@ -239,11 +249,13 @@ impl App {
             ui.add_space(12.0);
         }
         self.hist_drag_resolve(ui, st, &ctx, &versions, &card_rects, &hot_rects, acts);
+        self.wp_drag_resolve(ui, st, &ctx, &wp_rects, acts);
     }
 
     /// The unnumbered working-draft card. It exists only while
     /// the rendition has a real working row; publishing opens the
     /// version-type dialog instead of expanding the card.
+    #[allow(clippy::too_many_arguments)]
     fn hist_working_card_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -251,6 +263,7 @@ impl App {
         ctx: &HistCtx,
         card_w: f32,
         target_h: f32,
+        wp_rects: &mut Vec<(usize, egui::Rect)>,
         acts: &mut Vec<DetailAct>,
     ) -> (egui::Rect, Vec<egui::Rect>) {
         let mut hots: Vec<egui::Rect> = Vec::new();
@@ -346,6 +359,7 @@ impl App {
                     true,
                     ctx.row.working.as_ref().map(|w| s(w, "id")),
                     &mut hots,
+                    Some(wp_rects),
                 );
                 ui.add_space(8.0);
                 let meta = if ctx.my_name.is_empty() {
@@ -750,6 +764,7 @@ impl App {
                     false,
                     Some(vid.clone()),
                     &mut hots,
+                    None,
                 );
                 // ---- caption ----
                 ui.add_space(8.0);
@@ -814,7 +829,11 @@ impl App {
     /// exactly (user ruling 2026-11-30), and the label is
     /// ink-centred by paint_tag_text — box centring left the
     /// digits visibly off-centre in the Monospace face.
-    fn bigver_chip(&self, ui: &mut egui::Ui, text: &str, accent_fill: bool) {
+    /// Also the #101 thumb wall's per-card version tag
+    /// (unit_thumbs_ui): the same chip under the same
+    /// in-use accent rule, so a version number reads the
+    /// same on both surfaces of the page.
+    pub(super) fn bigver_chip(&self, ui: &mut egui::Ui, text: &str, accent_fill: bool) {
         // The prototype's bigver uses a monospace numeric stack
         // with tabular figures （差 35): the client's closest
         // face is egui's Monospace family.
@@ -852,7 +871,13 @@ impl App {
     /// that stood here is removed; the fraction survives in
     /// the no-thumbnail art placeholder's eyebrow (T2). A
     /// single click selects the thumbnail and its card; a
-    /// double-click opens #406 at that page.
+    /// double-click opens #406 at that page. On the WORKING
+    /// card the click also notes the page in the #31
+    /// multi-selection (the wall model — Ctrl toggles,
+    /// Shift ranges), selected pages wear a translucent
+    /// accent wash, and the thumbs' rects are collected for
+    /// the working-page drag; numbered cards' pages stay
+    /// inert snapshots.
     #[allow(clippy::too_many_arguments)]
     fn hist_thumbs_ui(
         &mut self,
@@ -864,6 +889,7 @@ impl App {
         working_card: bool,
         select_version_id: Option<String>,
         hots: &mut Vec<egui::Rect>,
+        page_rects: Option<&mut Vec<(usize, egui::Rect)>>,
     ) {
         let page_count = i(version, "page_count").max(0) as usize;
         if page_count == 0 {
@@ -903,7 +929,10 @@ impl App {
                     // no line around it. A click still picks
                     // the CONTAINING card (the selection
                     // fields below); the thumbnail itself
-                    // carries no marker.
+                    // carries no border marker in any state —
+                    // on the working card a selected page
+                    // wears a translucent accent WASH over
+                    // the art (fill, never an outline).
                     let resp = self.thumb_response_art_flat(
                         ui,
                         thumb_version_id,
@@ -913,11 +942,45 @@ impl App {
                         &format!("{} / {}", p + 1, page_count),
                         &page_title(version, p),
                     );
+                    if working_card {
+                        if let Some(rects) = page_rects.as_mut() {
+                            rects.push((p, resp.rect));
+                        }
+                        if unit_page_is_selected(st, p) {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    ACCENT.r(),
+                                    ACCENT.g(),
+                                    ACCENT.b(),
+                                    64,
+                                ),
+                            );
+                        }
+                    }
                     if resp.clicked() {
                         st.selected_working_card = working_card;
                         st.selected_version = select_version_id.clone();
-                        st.selected_page = None;
                         st.bind_pick = None;
+                        if working_card && st.wp_drag.is_none() {
+                            // The working card's pages carry
+                            // the #31 multi-selection (the
+                            // wall model); a plain/Ctrl click
+                            // also moves selected_page, so
+                            // the paste seam and the page ops
+                            // address the clicked page. While
+                            // a page drag is armed the release
+                            // belongs to the drop, not the
+                            // click (the page wall's rule).
+                            let mods = ui.input(|i| i.modifiers);
+                            unit_page_note_click(st, p, mods.ctrl, mods.shift);
+                            if !mods.shift {
+                                st.selected_page = Some(p);
+                            }
+                        } else {
+                            st.selected_page = None;
+                        }
                         st.visual_sel = if working_card {
                             Some(UnitVisualSel::WorkingCard)
                         } else {
@@ -931,6 +994,179 @@ impl App {
                     hots.push(resp.rect);
                 }
             });
+        }
+    }
+
+    /// Working-card page drag resolution (the page wall's
+    /// drag, transplanted onto the version wall): a press on
+    /// a working thumbnail arms through the shared
+    /// long-press gate, the insertion seam paints at the
+    /// target thumb, the dragged page floats with the
+    /// pointer, and the drop lands through the governed
+    /// DetailAct::ReorderPages on the WORKING version — the
+    /// draft reorders in place, published history is never
+    /// touched. Escape cancels. Numbered cards never enter:
+    /// their pages are snapshots, and only the working
+    /// card's rects are collected.
+    #[allow(clippy::too_many_arguments)]
+    fn wp_drag_resolve(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut UnitState,
+        ctx: &HistCtx,
+        wp_rects: &[(usize, egui::Rect)],
+        acts: &mut Vec<DetailAct>,
+    ) {
+        let Some(working) = ctx.row.working.clone() else {
+            st.wp_press = None;
+            st.wp_drag = None;
+            return;
+        };
+        let working_id = s(&working, "id");
+        let page_count = i(&working, "page_count").max(0) as usize;
+        let pages = working
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let draggable = page_count >= 2
+            && wp_rects.len() == page_count
+            && pages.len() == page_count
+            && pages.iter().all(|p| !s(p, "id").is_empty());
+        if !draggable {
+            st.wp_press = None;
+            st.wp_drag = None;
+            return;
+        }
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let primary_released = ui.input(|i| i.pointer.primary_released());
+        let now = ui.input(|i| i.time);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            st.wp_press = None;
+            st.wp_drag = None;
+        }
+        if let Some(pos) = pointer {
+            if primary_down && st.wp_drag.is_none() {
+                if st.wp_press.is_none() && ui.input(|i| i.pointer.primary_pressed()) {
+                    if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                        if let Some((idx, _)) =
+                            wp_rects.iter().find(|(_, r)| r.contains(origin))
+                        {
+                            st.wp_press = Some(PagePress {
+                                slot: *idx,
+                                gate: LongPressGate::start(now, origin),
+                            });
+                        }
+                    }
+                }
+                let mut cancel = false;
+                let mut arm = None;
+                if let Some(press) = &mut st.wp_press {
+                    match press.gate.update(ui.ctx()) {
+                        LongPressStep::Keep => {}
+                        LongPressStep::Cancel => cancel = true,
+                        LongPressStep::Arm => arm = Some(press.slot),
+                    }
+                }
+                if cancel {
+                    st.wp_press = None;
+                }
+                if let Some(slot) = arm {
+                    st.wp_drag = Some(slot);
+                }
+            }
+            if let Some(from) = st.wp_drag {
+                let target = deck_drag_target(wp_rects, pos);
+                let painter = ui.painter();
+                // Insertion seam at the target thumb's left
+                // edge (or the last thumb's right), the page
+                // wall's geometry at this strip's 6px gap.
+                if let Some((_, r)) = wp_rects.get(target) {
+                    let x = r.left() - 3.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        egui::Stroke::new(2.5, ACCENT),
+                    );
+                } else if let Some((_, r)) = wp_rects.last() {
+                    let x = r.right() + 3.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        egui::Stroke::new(2.5, ACCENT),
+                    );
+                }
+                // The dragged page floats with the pointer.
+                let tw = wp_rects
+                    .iter()
+                    .find(|(slot, _)| *slot == from)
+                    .map(|(_, r)| r.width())
+                    .unwrap_or(120.0);
+                let ghost = egui::Rect::from_min_size(
+                    pos - egui::vec2(tw / 2.0, 10.0),
+                    egui::vec2(tw, tw * 9.0 / 16.0),
+                );
+                if let Some(tex) = self.thumb(&working_id, from) {
+                    painter.image(
+                        tex.id(),
+                        ghost,
+                        egui::Rect::from_min_max(
+                            egui::pos2(0.0, 0.0),
+                            egui::pos2(1.0, 1.0),
+                        ),
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                    );
+                } else {
+                    painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
+                }
+                painter.rect_stroke(
+                    ghost,
+                    0.0,
+                    egui::Stroke::new(1.5, ACCENT),
+                    egui::StrokeKind::Middle,
+                );
+            }
+            if primary_released {
+                if let Some(from) = st.wp_drag.take() {
+                    let target = deck_drag_target(wp_rects, pos);
+                    // Move semantics mirror the page wall:
+                    // the seam indexes the pre-move sequence.
+                    let mut order: Vec<usize> = (0..page_count).collect();
+                    if from < order.len() {
+                        let moved = order.remove(from);
+                        let mut at = target;
+                        if at > from {
+                            at -= 1;
+                        }
+                        at = at.min(order.len());
+                        order.insert(at, moved);
+                        if order.iter().enumerate().any(|(n, o)| n != *o) {
+                            let page_ids: Vec<String> = order
+                                .iter()
+                                .map(|&old| {
+                                    pages.get(old).map(|p| s(p, "id")).unwrap_or_default()
+                                })
+                                .collect();
+                            let old_page_ids: Vec<String> =
+                                pages.iter().map(|p| s(p, "id")).collect();
+                            st.selected_page = Some(at);
+                            // The drop renumbers the slots
+                            // behind it: the multi-selection
+                            // clears with the commit.
+                            st.page_anchor = None;
+                            st.page_sel.clear();
+                            acts.push(DetailAct::ReorderPages {
+                                version_id: working_id.clone(),
+                                page_ids,
+                                old_page_ids,
+                            });
+                        }
+                    }
+                }
+                st.wp_press = None;
+            }
+        } else if !primary_down {
+            st.wp_press = None;
+            st.wp_drag = None;
         }
     }
 

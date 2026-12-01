@@ -1282,6 +1282,33 @@ pub(crate) async fn insert_version_pages(
     Ok(Json(json!({ "version": ver })))
 }
 
+/// POST /v1/versions/:id/remove-pages — the #31 working-page
+/// cut (core `Store::remove_draft_pages`): the named pages
+/// leave a DRAFT or WORKING version in place; published
+/// versions refuse — their pages leave only through a draft,
+/// so published history is never rewritten. The response's
+/// version is the draft that now holds the surviving pages.
+/// Same capability shape as reorder-pages; the request body
+/// is reorder's (the page ids to remove).
+pub(crate) async fn remove_version_pages(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReorderPagesReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        version_unit(&store, &id)?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let ver = store
+        .remove_draft_pages(&id, &req.page_ids)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": ver })))
+}
+
 pub(crate) async fn delete_version(
     State(st): State<St>,
     headers: HeaderMap,

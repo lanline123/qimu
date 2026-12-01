@@ -1569,8 +1569,6 @@ impl App {
             .collect();
 
         let mut toggle: Option<String> = None;
-        let mut restore: Option<String> = None;
-        let mut purge: Option<(String, String)> = None;
         let mut preview: Option<Value> = None;
         let mut batch: Option<&'static str> = None;
         let mut retry = false;
@@ -1637,78 +1635,101 @@ impl App {
                 });
                 ui.add_space(10.0);
             }
-            for t in &shown {
-                let tid = s(t, "id");
-                let kind = s(t, "kind");
-                let checked = selected.contains(&tid);
-                let cover_vid = s(t, "cover_version_id");
-                let tex = if cover_vid.is_empty() {
-                    None
-                } else {
-                    self.thumb(&cover_vid, 0)
-                };
-                let (kind_label, tone) = match kind.as_str() {
-                    "index" => (tr("索引"), BadgeTone::Info),
-                    "unit" => (tr("内容块"), BadgeTone::Info),
-                    "version" => (tr("历史版本"), BadgeTone::Info),
-                    _ => (tr("演示稿"), BadgeTone::Neutral),
-                };
-                let title = s(t, "title");
-                let origin = s(t, "origin");
-                let by = s(t, "deleted_by");
-                let at = fmt_time(i(t, "deleted_ms"));
-                let mut check_change = false;
-                std_list_card(ui, checked, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut c = checked;
-                        if ui.checkbox(&mut c, "").changed() {
-                            check_change = true;
-                        }
-                        slide_cover(ui, tex, kind_label, &title, "", 84.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(&title)
-                                    .size(13.0)
-                                    .color(palette_color(TEXT_MAIN)),
-                            );
-                            ui.horizontal(|ui| {
-                                badge(ui, kind_label, tone);
-                            });
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            ui.vertical(|ui| {
-                                if btn_danger(ui, tr("彻底删除")).clicked() {
-                                    purge = Some((tid.clone(), title.clone()));
-                                }
-                                if btn_default(ui, tr("恢复")).clicked() {
-                                    restore = Some(tid.clone());
-                                }
-                                if !cover_vid.is_empty() && btn_default(ui, tr("预览")).clicked()
-                                {
-                                    preview = Some(t.clone());
-                                }
-                            });
-                        });
-                    });
-                    std_list_card_meta(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}「{}」 · {} {} · {}",
-                                tr("原位置"),
-                                origin,
-                                by,
-                                tr("删除"),
-                                at
-                            ))
-                            .size(11.0)
-                            .color(palette_color(TEXT_FAINT)),
+            // The wall form (user ruling 2026-12-01): the
+            // trash wall renders the standard card (std_card)
+            // in the shared wall layout, like the deck / index
+            // / content walls — cover on top, title, tag row.
+            // The trash's own facts ride the card body, in the
+            // standard slots only: the kind chip sits in the
+            // tag row behind the page-count chip, and the old
+            // list card's meta line （原位置 / 删除人 / 删除
+            // 时间） runs verbatim under it — no trash-specific
+            // field is added to the card itself. Selection is
+            // this page's own batch set, unchanged: a click
+            // toggles the row in the set (the list form's
+            // checkbox carried onto the whole card, shown by
+            // the card's selected stroke), and a double click
+            // opens the preview the list form's 预览 button
+            // opened. Restore / purge keep their existing
+            // entries — the batch bar above for the selection,
+            // the preview frame for a single item — the
+            // standard card carries no action row.
+            let (columns, card_w) = showroom_columns(ui, 280.0);
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+            for row in shown.chunks(columns) {
+                ui.horizontal_top(|ui| {
+                    for t in row {
+                        let tid = s(t, "id");
+                        let kind = s(t, "kind");
+                        let checked = selected.contains(&tid);
+                        let cover_vid = s(t, "cover_version_id");
+                        let kind_label = match kind.as_str() {
+                            "index" => tr("索引"),
+                            "unit" => tr("内容块"),
+                            "version" => tr("历史版本"),
+                            _ => tr("演示稿"),
+                        };
+                        let title = s(t, "title");
+                        let origin = s(t, "origin");
+                        let by = s(t, "deleted_by");
+                        let at = fmt_time(i(t, "deleted_ms"));
+                        let page_count = i(t, "page_count");
+                        let resp = self.std_card(
+                            ui,
+                            StdCard {
+                                width: card_w,
+                                // Cover + the one body height +
+                                // one line for the meta row under
+                                // the tag row.
+                                min_height: card_w * 9.0 / 16.0 + CARD_BODY_H + 18.0,
+                                title: &title,
+                                cover: &cover_vid,
+                                selected: checked,
+                                scope: None,
+                                variant: CardVariant::Normal,
+                            },
+                            |_app, ui| {
+                                card_tag_row(ui, Some(page_count), |ui| {
+                                    chip(
+                                        ui,
+                                        kind_label,
+                                        palette_color(TEXT_WEAK),
+                                        palette_color(CHIP_GRAY_BG),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}「{}」 · {} {} · {}",
+                                        tr("原位置"),
+                                        origin,
+                                        by,
+                                        tr("删除"),
+                                        at
+                                    ))
+                                    .size(10.5)
+                                    .color(palette_color(TEXT_FAINT)),
+                                );
+                            },
                         );
-                    });
+                        let click = ui.interact(
+                            resp.response.rect,
+                            ui.scope_id().with(("trash_card", &tid)),
+                            egui::Sense::click(),
+                        );
+                        let click = if cover_vid.is_empty() {
+                            click
+                        } else {
+                            click.on_hover_text("双击预览")
+                        };
+                        if click.double_clicked() {
+                            if !cover_vid.is_empty() {
+                                preview = Some(t.clone());
+                            }
+                        } else if click.clicked() {
+                            toggle = Some(tid.clone());
+                        }
+                    }
                 });
-                if check_change {
-                    toggle = Some(tid.clone());
-                }
-                ui.add_space(8.0);
             }
             ui.add_space(14.0);
         });
@@ -1723,22 +1744,6 @@ impl App {
                     ls.selected.insert(tid);
                 }
             }
-        }
-        if let Some(tid) = restore {
-            self.trash_restore(&tid);
-        }
-        if let Some((tid, title)) = purge {
-            self.overlays.push(Overlay::Confirm(ConfirmState {
-                title: tr("彻底删除").to_string(),
-                body: format!(
-                    "「{}」{}",
-                    title,
-                    tr("将被永久删除（全部版本与绑定），不可恢复。")
-                ),
-                confirm_label: tr("彻底删除").to_string(),
-                danger: true,
-                action: ConfirmAction::PurgeTrash(tid),
-            }));
         }
         if let Some(t) = preview {
             self.trash

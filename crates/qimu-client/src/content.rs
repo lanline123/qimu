@@ -2855,11 +2855,19 @@ impl App {
                             palette_color(ACCENT_DEEP),
                             CHIP_BLUE_BG,
                         );
-                        ui.label(
-                            egui::RichText::new(format!("{} 页", i(&latest, "page_count")))
+                        // Page count only on multi-page cards
+                        // (user ruling 2026-12-01): a 1-page
+                        // block's card shows no "{n} 页" text.
+                        if i(&latest, "page_count") > 1 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} 页",
+                                    i(&latest, "page_count")
+                                ))
                                 .small()
                                 .color(palette_color(TEXT_WEAK)),
-                        );
+                            );
+                        }
                     } else {
                         ui.label(
                             egui::RichText::new("暂无版本")

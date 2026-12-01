@@ -560,6 +560,37 @@ impl App {
         } else {
             Vec::new()
         };
+        // #31 page selection (the detail's two page faces —
+        // the page wall and the version wall's working
+        // card): while a unit detail is the open frame, its
+        // page multi-selection is a deck-bar target set of
+        // its own. Copy takes the SHOWN version's pages (the
+        // page wall's working ?? latest); cut additionally
+        // requires that version to be a draft / working one.
+        let (unit_page_targets, unit_page_shown): (Vec<usize>, Option<Value>) =
+            if self.page == Page::Content {
+                match self.content.stack.top() {
+                    ContentFrame::Unit(st) => {
+                        let shown = crate::content_detail::unit_wall_shown_version(st);
+                        let pc = shown
+                            .as_ref()
+                            .map(|v| i(v, "page_count").max(0) as usize)
+                            .unwrap_or(0);
+                        (crate::content_detail::unit_page_targets(st, pc), shown)
+                    }
+                    _ => (Vec::new(), None),
+                }
+            } else {
+                (Vec::new(), None)
+            };
+        let unit_page_cut_ok = !unit_page_targets.is_empty()
+            && unit_page_shown
+                .as_ref()
+                .map(|v| {
+                    let status = s(v, "status");
+                    status == "draft" || status == "working"
+                })
+                .unwrap_or(false);
         // The two walls that gained the shared selection
         // model (user ruling 2026-11-30): the index
         // overview's and the showroom wall's multi sets —
@@ -1051,6 +1082,12 @@ impl App {
                 // 2026-12-01 00:30): unified with #212 in
                 // implementation and shape, never a slot
                 // occupant.
+                // From the #105 light over this frame the
+                // switch must land visibly: the light closes
+                // first (an open note editor on it commits
+                // on the way out), or the face flips under
+                // the light and the click reads as dead.
+                self.close_light();
                 self.open_unit_deck_view(UnitDeckView::Notes);
             } else if let Some(target) = &page_view_target {
                 // The notes view is a view slot now (view
@@ -1065,6 +1102,12 @@ impl App {
                 // button through the hosted / external chain
                 // (the five views never jump out, user
                 // ruling 2026-12-01).
+                // A light open over the host page closes as
+                // part of the switch: the slot installs
+                // either way, but left open the light is
+                // what the notes body renders instead of
+                // the rows, and the switch never shows.
+                self.close_light();
                 self.open_view(ui, ViewKind::Notes, target);
             }
         }
@@ -1094,6 +1137,10 @@ impl App {
                 // A content block's thumbnails view is
                 // native to the #101 detail body (same
                 // disposition as the notes view above).
+                // From the #105 light over this frame, the
+                // light closes first (same disposition as
+                // the notes view above).
+                self.close_light();
                 self.open_unit_deck_view(UnitDeckView::Thumbnails);
             } else if let Some(target) = &page_view_target {
                 // The thumbnails view is a view slot now
@@ -1104,6 +1151,14 @@ impl App {
                 // onto the deck (the deck_chain_switch route
                 // and the deck-first target both retired for
                 // this button).
+                // A light open over the host page closes as
+                // part of the switch — the close-first the
+                // selected-state comment above this button
+                // describes: left open, the thumbnails body
+                // renders the light instead of the wall and
+                // the deck arm below returns onto a screen
+                // that never changed.
+                self.close_light();
                 self.open_view(ui, ViewKind::Thumbnails, target);
             }
         }
@@ -1129,6 +1184,17 @@ impl App {
                 // target both retired for this button), and
                 // no route here is hosted or jumps externally
                 // (ruling 2026-12-01 00:43).
+                // A light open over the host page closes as
+                // part of the switch: the normal body renders
+                // an open light instead of the view, and the
+                // opener's same-deck early return never
+                // reached the one close (close_deck_light)
+                // the rebuild path had. The unit arm below
+                // reopens the light as its own landing —
+                // from inside #105 that click restates the
+                // landing, at the page the light's paging
+                // wrote back to the host frame.
+                self.close_light();
                 match target {
                     BarViewTarget::Unit { .. } => {
                         // The content block's landing: the
@@ -1307,7 +1373,10 @@ impl App {
                 ui,
                 ChromeIcon::CopyPpt,
                 "复制到 PPT 剪贴板",
-                !wall_targets.is_empty() || copy_deck.is_some() || !entry_targets.is_empty(),
+                !wall_targets.is_empty()
+                    || copy_deck.is_some()
+                    || !entry_targets.is_empty()
+                    || !unit_page_targets.is_empty(),
                 false,
                 true,
             )
@@ -1315,6 +1384,20 @@ impl App {
         {
             if !entry_targets.is_empty() {
                 self.clip_copy_entries(&entry_targets, false);
+            } else if !unit_page_targets.is_empty() {
+                // #31 page copy: the shown version's picked
+                // pages land on the clipboard. Any version
+                // serves — copying OUT of a published
+                // snapshot is a read; draft governance is
+                // untouched.
+                if let Some(shown) = &unit_page_shown {
+                    let vid = s(shown, "id");
+                    let source = match self.content.stack.top() {
+                        ContentFrame::Unit(st) => self.unit_name(&st.unit_id),
+                        _ => String::new(),
+                    };
+                    self.clip_copy_pages(&vid, &unit_page_targets, &source);
+                }
             } else if !wall_targets.is_empty() {
                 self.clip_copy_units(&wall_targets, false);
             } else if let Some(deck) = &copy_deck {
@@ -1326,13 +1409,42 @@ impl App {
                 ui,
                 ChromeIcon::Cut,
                 "剪切到 PPT 剪贴板",
-                !wall_targets.is_empty() || !entry_targets.is_empty(),
+                !wall_targets.is_empty() || !entry_targets.is_empty() || unit_page_cut_ok,
                 false,
                 true,
             )
             .clicked()
         {
-            if !entry_targets.is_empty() {
+            if !unit_page_targets.is_empty() {
+                // #31 page cut: only a draft / working shown
+                // version gives its pages up here — published
+                // history is a snapshot, and its pages leave
+                // only through a draft, so with a published
+                // selection the button explains instead of
+                // falling through to the whole-unit cut. On
+                // success the selection clears: the slots
+                // behind the cut now address other pages.
+                if unit_page_cut_ok {
+                    let (uid, vid) = match self.content.stack.top() {
+                        ContentFrame::Unit(st) => (
+                            st.unit_id.clone(),
+                            unit_page_shown
+                                .as_ref()
+                                .map(|v| s(v, "id"))
+                                .unwrap_or_default(),
+                        ),
+                        _ => (String::new(), String::new()),
+                    };
+                    if self.clip_cut_working_pages(&uid, &vid, &unit_page_targets) {
+                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                            st.page_anchor = None;
+                            st.page_sel.clear();
+                        }
+                    }
+                } else {
+                    self.say("已发布版本的页面不能剪切（请在草稿中操作）");
+                }
+            } else if !entry_targets.is_empty() {
                 // Entry cut: the fragment lands in the
                 // clipboard first, then the entries leave the
                 // source index (clip_copy_entries commits the
@@ -1490,7 +1602,8 @@ impl App {
                 !wall_multi.is_empty()
                     || !entry_targets.is_empty()
                     || !ov_multi.is_empty()
-                    || !sr_multi.is_empty(),
+                    || !sr_multi.is_empty()
+                    || !unit_page_targets.is_empty(),
                 false,
                 true,
             )
@@ -1498,6 +1611,10 @@ impl App {
         {
             if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
                 w.multi.clear();
+            }
+            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                st.page_anchor = None;
+                st.page_sel.clear();
             }
             if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
                 d.entry_anchor = None;
@@ -2652,6 +2769,8 @@ impl App {
         if let ContentFrame::Unit(st) = self.content.stack.top() {
             if st.page_press.is_some()
                 || st.page_drag.is_some()
+                || st.wp_press.is_some()
+                || st.wp_drag.is_some()
                 || st.vh_press.is_some()
                 || st.vh_drag.is_some()
                 || st.bind_pick.is_some()
@@ -3406,6 +3525,25 @@ impl App {
                         match self.content.stack.top() {
                             ContentFrame::Wall(w) if !w.multi.is_empty() => {
                                 Some(format!("已选 {} 个内容块", w.multi.len()))
+                            }
+                            ContentFrame::Unit(st) => {
+                                // #31 page faces: the page
+                                // multi-selection counts here
+                                // too, resolved against the
+                                // shown version.
+                                let shown =
+                                    crate::content_detail::unit_wall_shown_version(st);
+                                let pc = shown
+                                    .as_ref()
+                                    .map(|v| i(v, "page_count").max(0) as usize)
+                                    .unwrap_or(0);
+                                let targets =
+                                    crate::content_detail::unit_page_targets(st, pc);
+                                if targets.is_empty() {
+                                    None
+                                } else {
+                                    Some(format!("已选 {} 页", targets.len()))
+                                }
                             }
                             _ => None,
                         }

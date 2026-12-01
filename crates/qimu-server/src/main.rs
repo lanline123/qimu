@@ -800,6 +800,10 @@ async fn main() {
             "/v1/versions/:id/insert-pages",
             post(insert_version_pages),
         )
+        .route(
+            "/v1/versions/:id/remove-pages",
+            post(remove_version_pages),
+        )
         .route("/v1/versions/:id/delete", post(delete_version))
         .route("/v1/versions/:id/fragment", get(version_fragment))
         .route("/v1/versions/:id/thumb/:page", get(version_thumb))

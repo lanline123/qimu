@@ -28,6 +28,7 @@ fn heavy_arm(method: &str, path: &str) -> bool {
         && p.starts_with("/v1/versions/")
         && (p.ends_with("/edit-pages")
             || p.ends_with("/reorder-pages")
+            || p.ends_with("/remove-pages")
             || p.ends_with("/insert-pages")))
         || (method == "POST"
             && p.starts_with("/v1/renditions/")
@@ -736,6 +737,32 @@ impl LocalStore {
                         &bytes,
                         &self.owner.display_name,
                     )?;
+                    Ok(json!({
+                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
+                    }))
+                }
+                ("POST", ["v1", "versions", id, "remove-pages"]) => {
+                    // #31 working-page cut, governed (server
+                    // remove_version_pages): draft and working
+                    // versions remove in place; published
+                    // versions refuse — their pages leave only
+                    // through a draft. Like the reorder arm, a
+                    // version this library does not hold falls
+                    // through to REST.
+                    let store = self.store.lock().unwrap();
+                    if store.get_version(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let page_ids: Vec<String> = body
+                        .get("page_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|x| x.as_str().unwrap_or("").to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let ver = store.remove_draft_pages(id, &page_ids)?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                     }))

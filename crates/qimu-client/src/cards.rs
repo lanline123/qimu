@@ -11,9 +11,9 @@ use super::*;
 /// 名字 + 标签行；本体是 App::std_card（规格 StdCard），骨
 /// 架 standard_card_v、帧 card_frame、封面槽 std_card_cover、
 /// 标签行 card_tag_row 都在本节一处定义。页面墙（30）/ 索
-/// 引（20）/ 演示（10）/ 产品（40）与演示厅各区墙都调用这一
-/// 张。列表形态（回收站、审批队列）走 std_list_card，不属
-/// 于标准卡。
+/// 引（20）/ 演示（10）/ 产品（40）/ 回收站（91）与演示厅各
+/// 区墙都调用这一张。列表形态（审批队列）走 std_list_card，
+/// 不属于标准卡。
 /// ============================================================
 
 /// The one standard card: a raised dark surface over the --bg
@@ -315,7 +315,7 @@ impl App {
     /// the plain rounded ground (slide_cover's empty art). This
     /// slot is the only flush use of the two older painters:
     /// slide_cover's remaining call sites are the inset 84px
-    /// faces in the trash / review rows, thumb_ui's are
+    /// faces in the review rows, thumb_ui's are
     /// standalone previews — neither touches a card's corners.
     pub(super) fn std_card_cover(&mut self, ui: &mut egui::Ui, cover: &str, width: f32) {
         let h = width * 9.0 / 16.0;

@@ -101,9 +101,45 @@ pub(super) fn rendition_rows(detail: &Value) -> Vec<RendRow> {
         .collect()
 }
 
+/// The version of one rendition row that is IN USE, in
+/// the version line's own terms (the history line's
+/// using_id derivation): the user's explicit use marker
+/// (`use_sel`, set by the line's use button) when it names
+/// a version of the row, else the head published version
+/// — the first `normal` in the payload's semver-descending
+/// order. None when the line has neither (only drafts, or
+/// only the working draft). A marker naming no version of
+/// the row (stale) counts as no marker.
+pub(super) fn row_using_version(row: &RendRow) -> Option<Value> {
+    if let Some(sel) = &row.use_sel {
+        if let Some(v) = row.versions.iter().find(|v| s(v, "id") == *sel) {
+            return Some(v.clone());
+        }
+    }
+    row.versions
+        .iter()
+        .find(|v| s(v, "status") == "normal")
+        .cloned()
+}
+
+/// The version the #101 page wall shows for one rendition
+/// row (user ruling 2026-12-01: the wall follows the
+/// version IN USE in the version line, not the newest):
+/// the working draft while one exists — it is the edit
+/// head, and a governed wall edit (drag, paste) lands in
+/// it, so the wall must follow it or the edit would read
+/// as lost — else the in-use version (row_using_version),
+/// else the latest version, the last resort for a line
+/// with nothing published and no draft.
+pub(super) fn row_shown_version(row: &RendRow) -> Option<Value> {
+    row.working
+        .clone()
+        .or_else(|| row_using_version(row))
+        .or_else(|| row.latest.clone())
+}
+
 /// The version the #101 page wall shows: the selected
-/// rendition's working head (the working draft when one
-/// exists, else the latest version) — unit_101_body's
+/// rendition's row_shown_version — unit_101_body's
 /// derivation, shared with the paste landing so the two can
 /// never disagree about which sequence a paste enters.
 pub(super) fn unit_wall_shown_version(st: &UnitState) -> Option<Value> {
@@ -113,7 +149,7 @@ pub(super) fn unit_wall_shown_version(st: &UnitState) -> Option<Value> {
         .as_ref()
         .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
         .or_else(|| rows.first())?;
-    row.working.clone().or_else(|| row.latest.clone())
+    row_shown_version(row)
 }
 
 /// The history line's display order for one rendition. When
@@ -219,8 +255,8 @@ pub(super) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, b
 
 /// The #101 share resolution (user ruling 2026-11-30):
 /// a selected page shares that page of the wall's SHOWN
-/// version — the selected rendition's working head, the
-/// version st.selected_page indexes (unit_101_body's
+/// version — the selected rendition's row_shown_version,
+/// the version st.selected_page indexes (unit_101_body's
 /// shown version; a version-card pick clears the page
 /// selection, so the two never disagree) — and with no
 /// page selected the share takes the bar version whole:
@@ -235,7 +271,7 @@ pub(super) fn resolve_unit_share(st: &UnitState) -> Option<(Value, Option<usize>
             .as_ref()
             .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
             .or_else(|| rows.first())?;
-        let shown = row.working.clone().or_else(|| row.latest.clone())?;
+        let shown = row_shown_version(row)?;
         if slot < i(&shown, "page_count").max(0) as usize {
             return Some((shown, Some(slot), false));
         }
@@ -1449,6 +1485,11 @@ impl App {
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             st.pinned_seam = None;
             st.seam_press = None;
+            // The insert shifts every slot at and after the
+            // landing: the page multi-selection clears with
+            // the paste (the entry wall's commit discipline).
+            st.page_anchor = None;
+            st.page_sel.clear();
         }
         match self.call_work(
             "POST",
@@ -1491,7 +1532,7 @@ impl App {
         let Some(row) = rows.iter().find(|r| r.rendition_id == selected_id) else {
             return;
         };
-        let shown_version = row.working.clone().or_else(|| row.latest.clone());
+        let shown_version = row_shown_version(row);
         let Some(shown_version) = shown_version else {
             return;
         };
@@ -1543,10 +1584,38 @@ impl App {
     ) {
         let version_id = s(&shown.version, "id");
         let page_count = i(&shown.version, "page_count").max(0) as usize;
+        // Version tag for every card of the wall (user
+        // ruling 2026-12-01): the shown version's number in
+        // the version line's bigver chip form, worn at the
+        // head of the card's tag row — now that the wall
+        // follows the in-use version rather than always the
+        // newest, the card itself says which version its
+        // pages belong to. Accent-filled while the shown
+        // version IS the in-use one (the bigver chip's own
+        // accent rule); the working draft wears the working
+        // card's label, unfilled.
+        let shown_semver = s(&shown.version, "semver");
+        let shown_tag_label = if shown_semver.is_empty() {
+            "未定号".to_string()
+        } else {
+            format!("v{shown_semver}")
+        };
+        let shown_tag_accent = rows
+            .iter()
+            .find(|r| r.rendition_id == shown.rendition_id)
+            .and_then(|r| row_using_version(r))
+            .is_some_and(|v| s(&v, "id") == version_id);
         let targets = binding_targets(&st.detail, &version_id);
         let lang_codes = self.bind_lang_codes(&shown.lang, &targets);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("页面缩略图").strong().size(16.0));
+            // Section title at 1.5x line height (user ruling
+            // 2026-12-01): 16px text on a 24px line box.
+            ui.label(
+                egui::RichText::new("页面缩略图")
+                    .strong()
+                    .size(16.0)
+                    .line_height(Some(24.0)),
+            );
             if let Some(pick) = &st.bind_pick {
                 ui.label(
                     egui::RichText::new(format!(
@@ -1579,6 +1648,10 @@ impl App {
                         st.selected_version = None;
                         st.selected_working_card = false;
                         st.selected_page = None;
+                        st.page_anchor = None;
+                        st.page_sel.clear();
+                        st.wp_press = None;
+                        st.wp_drag = None;
                         // The switch kills the version and
                         // page lights with their functional
                         // fields; a lit kid card survives it,
@@ -1671,7 +1744,9 @@ impl App {
                         // only border the tile ever wears.
                         .stroke(egui::Stroke::new(
                             1.5,
-                            if matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot) {
+                            if matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot)
+                                || unit_page_is_selected(st, slot)
+                            {
                                 ACCENT
                             } else {
                                 palette_color(LINE_34)
@@ -1709,6 +1784,8 @@ impl App {
                                     // release belongs to the drop, not
                                     // to the click (N4's rule).
                                     if response.clicked() && st.page_drag.is_none() {
+                                        let mods = ui.input(|i| i.modifiers);
+                                        unit_page_note_click(st, slot, mods.ctrl, mods.shift);
                                         st.selected_page = Some(slot);
                                         st.visual_sel = Some(UnitVisualSel::Page(slot));
                                     }
@@ -1726,6 +1803,11 @@ impl App {
                                         ui.set_width(tb_w);
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                            self.bigver_chip(
+                                                ui,
+                                                &shown_tag_label,
+                                                shown_tag_accent,
+                                            );
                                             self.bind_bar_ui(
                                                 ui,
                                                 st,
@@ -1906,6 +1988,13 @@ impl App {
                                     .collect();
                                 st.selected_page = Some(at);
                                 st.visual_sel = Some(UnitVisualSel::Page(at));
+                                // The drop renumbers the slots
+                                // behind it: the page
+                                // multi-selection clears with
+                                // the commit (the entry wall's
+                                // discipline).
+                                st.page_anchor = None;
+                                st.page_sel.clear();
                                 // The panel addresses pages of
                                 // the pre-reorder sequence; it
                                 // closes with the drop.
@@ -2548,6 +2637,77 @@ pub(super) enum UnitVisualSel {
     Kid(String),
 }
 
+/// The #31 page faces' effective page targets, mirroring
+/// the index entry wall's entry_targets (20.1.1): the
+/// multi-selection when it holds anything, else the anchor
+/// alone; validated against the version's page count,
+/// sorted and deduplicated.
+pub(super) fn unit_page_targets(st: &UnitState, page_count: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = if st.page_sel.is_empty() {
+        st.page_anchor.into_iter().collect()
+    } else {
+        st.page_sel.clone()
+    };
+    out.retain(|&slot| slot < page_count);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether a page slot carries the #31 multi-selection on
+/// either face: in the set, or the anchor while the set is
+/// empty (entry_is_selected's shape).
+pub(super) fn unit_page_is_selected(st: &UnitState, slot: usize) -> bool {
+    if st.page_sel.is_empty() {
+        st.page_anchor == Some(slot)
+    } else {
+        st.page_sel.contains(&slot)
+    }
+}
+
+/// One page-face click under the wall selection model
+/// (#6's model, the entry wall's inline semantics): a
+/// plain click re-anchors and clears the set, Ctrl toggles
+/// the slot in the set and re-anchors, Shift replaces the
+/// set with the anchor-to-slot range (Ctrl+Shift appends
+/// instead), Shift never moves the anchor, and Shift with
+/// no live anchor falls back to a plain click.
+pub(super) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, shift: bool) {
+    if shift {
+        match st.page_anchor {
+            Some(anchor) => {
+                let (lo, hi) = if anchor <= slot {
+                    (anchor, slot)
+                } else {
+                    (slot, anchor)
+                };
+                if !ctrl {
+                    st.page_sel.clear();
+                }
+                for s in lo..=hi {
+                    if !st.page_sel.contains(&s) {
+                        st.page_sel.push(s);
+                    }
+                }
+            }
+            None => {
+                st.page_sel.clear();
+                st.page_anchor = Some(slot);
+            }
+        }
+    } else if ctrl {
+        if let Some(pos) = st.page_sel.iter().position(|&s| s == slot) {
+            st.page_sel.remove(pos);
+        } else {
+            st.page_sel.push(slot);
+        }
+        st.page_anchor = Some(slot);
+    } else {
+        st.page_sel.clear();
+        st.page_anchor = Some(slot);
+    }
+}
+
 pub(super) struct UnitState {
     pub(super) unit_id: String,
     pub(super) detail: Value,
@@ -2593,6 +2753,23 @@ pub(super) struct UnitState {
     /// itself is always draggable.
     pub(super) page_press: Option<PagePress>,
     pub(super) page_drag: Option<usize>,
+    /// Page multi-selection on #31's two page faces (the
+    /// page wall above and the version wall's working
+    /// card), mirroring the index entry wall's anchor + set
+    /// (20.1.1): the anchor is the last plain/Ctrl-clicked
+    /// slot, the set the extra Ctrl/Shift picks, and
+    /// unit_page_targets() resolves the pair. The slots
+    /// address the shown / working version's page sequence;
+    /// any commit that renumbers pages clears both fields.
+    pub(super) page_anchor: Option<usize>,
+    pub(super) page_sel: Vec<usize>,
+    /// Working-card page drag (the version wall's twin of
+    /// page_press / page_drag): the candidate press on a
+    /// working-card thumbnail and the slot being dragged
+    /// once the long-press gate arms. A drop lands through
+    /// DetailAct::ReorderPages on the working version.
+    pub(super) wp_press: Option<PagePress>,
+    pub(super) wp_drag: Option<usize>,
     /// The pinned insertion seam of the page wall (paste plan
     /// §2.2 — the content wall's state machine in this wall's
     /// indexing): a clean click in a cell gap pins the
@@ -2718,6 +2895,10 @@ impl UnitState {
             visual_sel: None,
             page_press: None,
             page_drag: None,
+            page_anchor: None,
+            page_sel: Vec::new(),
+            wp_press: None,
+            wp_drag: None,
             pinned_seam: None,
             seam_press: None,
             bind_pick: None,

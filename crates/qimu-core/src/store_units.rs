@@ -975,6 +975,134 @@ impl Store {
         self.get_version(version_id)
     }
 
+    /// Remove pages from a DRAFT / WORKING version in place
+    /// (the #31 working-page cut): the surviving pages keep
+    /// their order, the fragment is rebuilt from their
+    /// packages BEFORE the row is touched (the reorder path's
+    /// discipline), and binding slots that address this
+    /// version's pages follow the survivors — a slot whose
+    /// page was removed lands on the survivor that followed
+    /// it (its page-id column still names the removed page).
+    /// Published history is closed to this entry — a draft is
+    /// the only editable face — and a version never empties:
+    /// the last page stays.
+    pub fn remove_draft_pages(
+        &self,
+        version_id: &str,
+        page_ids: &[String],
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        if ver.status != "draft" && ver.status != "working" {
+            return Err("只有草稿版本可以移除页面".into());
+        }
+        let cur: Vec<String> = ver.pages.iter().map(|p| p.id.clone()).collect();
+        if cur.iter().any(|id| id.is_empty()) {
+            return Err("该草稿的页面尚未实体化，无法移除页面".into());
+        }
+        // Occurrence-stable resolution of the removal set,
+        // the reorder path's discipline: an id the draft does
+        // not hold refuses the whole removal, untouched.
+        let mut used = vec![false; cur.len()];
+        let mut removed: Vec<usize> = Vec::with_capacity(page_ids.len());
+        for id in page_ids {
+            match cur.iter().enumerate().find(|(i, c)| !used[*i] && *c == id) {
+                Some((i, _)) => {
+                    used[i] = true;
+                    removed.push(i);
+                }
+                None => return Err("页序与草稿页面不一致，请刷新后重试".into()),
+            }
+        }
+        if removed.is_empty() {
+            return Ok(ver);
+        }
+        if removed.len() >= cur.len() {
+            return Err("不能移除全部页面（至少保留一页）".into());
+        }
+        removed.sort_unstable();
+        let keep: Vec<usize> = (0..cur.len()).filter(|i| !removed.contains(i)).collect();
+        // Rebuild the fragment in the surviving order BEFORE
+        // touching the row: any failure here leaves the draft
+        // exactly as it was.
+        let singles = self.version_page_packages(&ver)?;
+        if singles.len() != cur.len() {
+            return Err("草稿页面组包数量不一致，无法移除页面".into());
+        }
+        let ordered: Vec<Package> = keep.iter().map(|&old| singles[old].clone()).collect();
+        let frag = crate::pptx::reassemble(&ordered)?;
+        let hash = self.file_put(&frag.to_bytes()?)?;
+        let pages: Vec<PageInfo> = keep.iter().map(|&old| ver.pages[old].clone()).collect();
+        let scripts: Vec<String> = keep
+            .iter()
+            .map(|&old| ver.scripts.get(old).cloned().unwrap_or_default())
+            .collect();
+        // text_all rebuilt like the reorder path: only when
+        // every surviving page re-reads cleanly.
+        let text_all = ordered
+            .iter()
+            .map(|pkg| -> Option<String> {
+                let slide = crate::pptx::slides(pkg).ok()?.into_iter().next()?;
+                let xml = pkg.get_text(&slide.part).ok()?;
+                Some(crate::text::slide_full_text(&xml))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|texts| texts.join("\n"));
+        let pages_json = serde_json::to_string(&pages).unwrap_or_default();
+        let scripts_json = serde_json::to_string(&scripts).unwrap_or_default();
+        match text_all {
+            Some(text_all) => {
+                self.conn
+                    .execute(
+                        "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4, text_all=?5, page_count=?6 WHERE id=?1",
+                        params![version_id, pages_json, scripts_json, hash, text_all, pages.len() as i64],
+                    )
+                    .map_err(db_err)?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4, page_count=?5 WHERE id=?1",
+                        params![version_id, pages_json, scripts_json, hash, pages.len() as i64],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        // Binding slots that address this version's pages
+        // follow the survivors (the reorder path's remap
+        // discipline); a removed page's slot lands on the
+        // survivor that followed it — the last survivor when
+        // the removed page was last.
+        let rend = self.get_rendition(&ver.rendition_id)?;
+        let new_pos_of = |old: usize| -> i64 {
+            if removed.contains(&old) {
+                let before = keep.iter().filter(|&&k| k < old).count();
+                before.min(keep.len() - 1) as i64
+            } else {
+                keep.iter().position(|&k| k == old).unwrap_or(0) as i64
+            }
+        };
+        for b in self.list_page_bindings(&rend.unit_id)? {
+            let remap = |slot: i64, hit: bool| -> i64 {
+                if hit && slot >= 0 && (slot as usize) < cur.len() {
+                    new_pos_of(slot as usize)
+                } else {
+                    slot
+                }
+            };
+            let from_slot = remap(b.from_slot, b.from_version_id == version_id);
+            let to_slot = remap(b.to_slot, b.to_version_id == version_id);
+            if from_slot != b.from_slot || to_slot != b.to_slot {
+                self.conn
+                    .execute(
+                        "UPDATE page_bindings SET from_slot=?2, to_slot=?3 WHERE id=?1",
+                        params![b.id, from_slot, to_slot],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        self.get_version(version_id)
+    }
+
     /// Replace a draft / working version's WHOLE content in
     /// place with a new fragment (the normal view's overwrite
     /// save, publish governance): the row keeps its identity,

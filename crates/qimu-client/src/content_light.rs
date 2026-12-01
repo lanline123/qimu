@@ -1132,6 +1132,38 @@ impl App {
         }
     }
 
+    /// Close the open light, whichever context it carries
+    /// (Unit / Plain / Deck) — the bottom-bar view
+    /// switches' close-first. #105 is an overlay that every
+    /// view body renders in its own place (the substitution
+    /// in the content / index / showroom bodies and in
+    /// seq_thumbs_body / notes_body / normal_slot_body), so
+    /// a switch that leaves it open installs its view where
+    /// nobody can see it: the slot lands, the lit state
+    /// follows, and the screen stays on the light. The
+    /// close runs the same note commit as close_deck_light
+    /// — an editor still open on the light files first, a
+    /// close never eats an unsaved script. No-op when no
+    /// light is open.
+    pub(super) fn close_light(&mut self) {
+        let Some(pos) = self
+            .overlays
+            .iter()
+            .rposition(|o| matches!(o, Overlay::Light(_)))
+        else {
+            return;
+        };
+        if let Overlay::Light(mut light) = self.overlays.remove(pos) {
+            if light.note_edit.is_some() {
+                if self.org_attached() && light.note_mine {
+                    self.save_my_note(&mut light);
+                } else {
+                    self.save_light_note(&mut light);
+                }
+            }
+        }
+    }
+
     /// Whether this light is the Deck-context light of the
     /// deck frame currently on top of the showroom stack —
     /// the gate both the showroom host (showroom_body) and
