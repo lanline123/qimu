@@ -952,6 +952,75 @@ impl App {
     }
 
     /// Import one PPTX from a known path: the body the
+    /// Ctrl+V whole-file channel (paste plan §4): the files a
+    /// CF_HDROP copy put on the clipboard, validated one by
+    /// one — a moved/deleted or non-.pptx path is named and
+    /// skipped, never a batch rollback — and fed into the
+    /// standing import pipeline unchanged (no second import
+    /// road): the first starts at once when no import is
+    /// running, the rest queue on `paste_import_queue` and
+    /// drain one at a time (the pipeline's one-at-a-time
+    /// latch is `importing` itself).
+    pub(super) fn paste_import_files(
+        &mut self,
+        files: Vec<std::path::PathBuf>,
+        folder_id: Option<String>,
+    ) {
+        if !self.need_identity_local("粘贴导入") {
+            return;
+        }
+        let mut bad: Vec<String> = Vec::new();
+        let mut good: Vec<std::path::PathBuf> = Vec::new();
+        for f in files {
+            let ok = f
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
+                && f.is_file();
+            if ok {
+                good.push(f);
+            } else {
+                bad.push(
+                    f.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        if good.is_empty() {
+            if !bad.is_empty() {
+                self.msg =
+                    format!("{} 不是可导入的 PPT 文件，已跳过", bad.join("、"));
+            }
+            return;
+        }
+        let mut it = good.into_iter();
+        if self.importing.is_none() {
+            if let Some(first) = it.next() {
+                self.import_ppt_path(first, folder_id.clone());
+            }
+        }
+        for rest in it {
+            self.paste_import_queue.push((rest, folder_id.clone()));
+        }
+        if !bad.is_empty() {
+            self.say(format!(
+                "{} 不是可导入的 PPT 文件，已跳过",
+                bad.join("、")
+            ));
+        }
+    }
+
+    /// Drain one queued paste-import when the pipeline is
+    /// idle (called every frame from the app update, next to
+    /// the import event drain).
+    pub(super) fn paste_import_drain(&mut self) {
+        if self.importing.is_some() || self.paste_import_queue.is_empty() {
+            return;
+        }
+        let (path, folder_id) = self.paste_import_queue.remove(0);
+        self.import_ppt_path(path, folder_id);
+    }
+
     /// file picker's selection lands in, shared with the
     /// showroom sidebar's merged 粘贴链接 / 分享码 dialog
     /// (user ruling 2026-11-30) — the link channel's

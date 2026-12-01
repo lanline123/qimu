@@ -135,6 +135,17 @@ pub trait PowerPointBridge {
     ) -> Result<bool, String> {
         Ok(false)
     }
+
+    /// Read the file paths on the system clipboard (CF_HDROP —
+    /// the user copied one or more files in Explorer). An empty
+    /// vec means "no files on the clipboard" (or the platform
+    /// has no bridge): callers treat it as one more empty source,
+    /// never as an error worth reporting on its own. The Windows
+    /// implementation overrides this; the default reports no
+    /// files.
+    fn read_clipboard_files(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]

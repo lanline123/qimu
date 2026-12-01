@@ -253,6 +253,21 @@ fn rendition_rows(detail: &Value) -> Vec<RendRow> {
         .collect()
 }
 
+/// The version the #101 page wall shows: the selected
+/// rendition's working head (the working draft when one
+/// exists, else the latest version) — unit_101_body's
+/// derivation, shared with the paste landing so the two can
+/// never disagree about which sequence a paste enters.
+pub(super) fn unit_wall_shown_version(st: &UnitState) -> Option<Value> {
+    let rows = rendition_rows(&st.detail);
+    let row = st
+        .selected_rendition
+        .as_ref()
+        .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
+        .or_else(|| rows.first())?;
+    row.working.clone().or_else(|| row.latest.clone())
+}
+
 /// The history line's display order for one rendition. When
 /// the user has arranged the line (any version carries a
 /// line_pos), the payload's `line_order` rules as-is. Otherwise
@@ -2592,6 +2607,69 @@ impl App {
     // the unnumbered draft when one exists, else its latest
     // version. A history selection never moves the wall.
     // ------------------------------------------------------------
+    /// Ctrl+V landing on the block detail (paste plan §3
+    /// #101): the pages land in the DRAFT sequence — the
+    /// governed insert channel decides where they actually
+    /// file (the shown version in place when it is a draft /
+    /// the working draft; a freshly seeded working draft when
+    /// the shown version is published), so a paste on a
+    /// published version's wall is announced with the reorder
+    /// drop's exact words. The seat is the pinned seam, else
+    /// just after the selected page, else the end. No undo
+    /// entry: the insert is a version-content write like the
+    /// governed reorder's own drop, which records none either
+    /// (its undo lives in the version history itself).
+    pub(super) fn paste_into_unit_detail(&mut self, bytes: &[u8]) {
+        let Some((unit_id, version_id, at)) = (|| {
+            let ContentFrame::Unit(st) = self.content.stack.top() else {
+                return None;
+            };
+            let shown = unit_wall_shown_version(st)?;
+            let version_id = s(&shown, "id");
+            if version_id.is_empty() {
+                return None;
+            }
+            let page_count = i(&shown, "page_count").max(0) as usize;
+            let at = st
+                .pinned_seam
+                .map(|seat| seat.min(page_count))
+                .or_else(|| {
+                    st.selected_page.map(|sel| (sel + 1).min(page_count))
+                })
+                .unwrap_or(page_count);
+            Some((st.unit_id.clone(), version_id, at))
+        })() else {
+            return;
+        };
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            st.pinned_seam = None;
+            st.seam_press = None;
+        }
+        match self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/insert-pages"),
+            Some(json!({ "at": at, "data_base64": b64e(bytes) })),
+        ) {
+            Ok(resp) => {
+                let held_id = resp
+                    .get("version")
+                    .map(|v| s(v, "id"))
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| version_id.clone());
+                self.msg = if held_id != version_id {
+                    "已插入页面 · 已存入未定号草稿，发布时定号".into()
+                } else {
+                    format!("已插入到草稿第 {} 页之前", at + 1)
+                };
+                self.reload_unit_detail(&unit_id);
+                self.changed(Change::Units);
+            }
+            Err(e) => {
+                self.msg = format!("插入页面失败：{e}");
+            }
+        }
+    }
+
     pub(super) fn unit_101_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         let rows = rendition_rows(&st.detail);
         let Some(first) = rows.first() else {
@@ -2696,6 +2774,8 @@ impl App {
                         st.selected_version = None;
                         st.selected_working_card = false;
                         st.selected_page = None;
+                        st.pinned_seam = None;
+                        st.seam_press = None;
                         st.bind_pick = None;
                         st.bind_panel = None;
                         st.thumb_cell_h.clear();
@@ -3028,6 +3108,106 @@ impl App {
             } else if !primary_down {
                 st.page_press = None;
                 st.page_drag = None;
+            }
+        }
+        // Click-to-pin seam (paste plan §2.2): the page wall's
+        // gaps take a clean click the way the content wall's
+        // do — the bands are this frame's cell gaps (the grid's
+        // own 12px spacing), the seat an insertion index in
+        // the shown sequence. Esc retires the pin (the
+        // app-level back key stands down for it:
+        // esc_interaction_active) — deliberately NOT gated by
+        // `draggable`, whose Esc above only serves the drag;
+        // an arming page drag retires the pin too, the drag's
+        // own seam taking over the gesture. While a bind pick
+        // runs, the wall's clicks belong to the pick, so the
+        // seam stands down with it.
+        if !picking {
+            if let Some(seat) = st.pinned_seam {
+                if seat > page_count {
+                    st.pinned_seam = None;
+                }
+            }
+            if ui.ctx().memory(|m| m.focused().is_none())
+                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                st.pinned_seam = None;
+                st.seam_press = None;
+            }
+            if st.page_drag.is_some() {
+                st.pinned_seam = None;
+                st.seam_press = None;
+            }
+            let mut bands: Vec<(egui::Rect, usize)> = Vec::new();
+            for (slot, r) in &cell_rects {
+                bands.push((
+                    egui::Rect::from_min_max(
+                        egui::pos2(r.left() - 12.0, r.top()),
+                        egui::pos2(r.left(), r.bottom()),
+                    ),
+                    *slot,
+                ));
+            }
+            if let Some((_, r)) = cell_rects.last() {
+                bands.push((
+                    egui::Rect::from_min_max(
+                        egui::pos2(r.right(), r.top()),
+                        egui::pos2(r.right() + 12.0, r.bottom()),
+                    ),
+                    page_count,
+                ));
+            }
+            let seam_at = |p: egui::Pos2| {
+                bands
+                    .iter()
+                    .find(|(r, _)| r.contains(p))
+                    .map(|(_, seat)| *seat)
+            };
+            let paint_seat = |ui: &egui::Ui, seat: usize, stroke: egui::Stroke| {
+                let painter = ui.painter();
+                if let Some((_, r)) = cell_rects.get(seat) {
+                    let x = r.left() - 6.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        stroke,
+                    );
+                } else if let Some((_, r)) = cell_rects.last() {
+                    let x = r.right() + 6.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        stroke,
+                    );
+                }
+            };
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            if ui.input(|i| i.pointer.primary_pressed()) {
+                st.seam_press =
+                    pointer.and_then(|p| seam_at(p).map(|seat| (p, seat)));
+            }
+            if ui.input(|i| i.pointer.primary_released()) {
+                if let Some((origin, seat)) = st.seam_press.take() {
+                    let still = pointer.is_some_and(|p| {
+                        p.distance(origin) <= BLANK_CLICK_TRAVEL
+                            && seam_at(p) == Some(seat)
+                    });
+                    if still {
+                        st.pinned_seam = Some(seat);
+                    }
+                }
+            }
+            if let Some(p) = pointer {
+                if let Some(seat) = seam_at(p) {
+                    if st.pinned_seam != Some(seat) {
+                        paint_seat(
+                            ui,
+                            seat,
+                            egui::Stroke::new(2.0, palette_color(TEXT_WEAK)),
+                        );
+                    }
+                }
+            }
+            if let Some(seat) = st.pinned_seam {
+                paint_seat(ui, seat, egui::Stroke::new(2.5, ACCENT));
             }
         }
         // The bind panel renders directly after the wall
@@ -6978,6 +7158,17 @@ pub(super) struct UnitState {
     /// itself is always draggable.
     pub(super) page_press: Option<PagePress>,
     pub(super) page_drag: Option<usize>,
+    /// The pinned insertion seam of the page wall (paste plan
+    /// §2.2 — the content wall's state machine in this wall's
+    /// indexing): a clean click in a cell gap pins the
+    /// insertion index a Ctrl+V lands at. One-shot: a paste
+    /// consumes it; Esc / an arming page drag / a rendition
+    /// switch clears it.
+    pub(super) pinned_seam: Option<usize>,
+    /// A primary press that landed in a seam band of the page
+    /// wall, remembered until the release (the content wall's
+    /// seam_press pattern): (press origin, insertion index).
+    pub(super) seam_press: Option<(egui::Pos2, usize)>,
     pub(super) bind_pick: Option<PageBindingPick>,
     /// The #101 bind panel's open state (prototype bindPanel):
     /// which page of the shown version it serves, and the target
@@ -7091,6 +7282,8 @@ impl UnitState {
             selected_page: None,
             page_press: None,
             page_drag: None,
+            pinned_seam: None,
+            seam_press: None,
             bind_pick: None,
             bind_panel: None,
             meta_edit: None,

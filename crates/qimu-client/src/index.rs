@@ -43,6 +43,13 @@ pub(super) enum IndexDetailAction {
     Export(&'static str),
     Commit(Vec<Value>, &'static str),
     Insert(usize),
+    /// 粘贴到此位 (paste plan §2.3): the insert strip's
+    /// two-way choice resolved to the clipboard — paste the
+    /// clipboard's pages as entries at this position.
+    PasteAt(usize),
+    /// Arm (Some) or cancel (None) the insert strip's two-way
+    /// choice at a position (paste plan §2.3).
+    ArmInsertChoice(Option<usize>),
     /// 重选页面 (prototype #idxRePickBtn, restored as a real
     /// feature by user ruling 2026-11-27): re-pick the pages of
     /// the one selected entry through the insert pick channel
@@ -127,6 +134,13 @@ pub(super) struct IndexDetailState {
     /// inline 删除 confirmation is armed. The card's × only
     /// arms it; the removal commits from the pop's 确认删除.
     pub(super) confirm_remove_entry: Option<usize>,
+    /// Insert-strip choice (paste plan §2.3): the strip
+    /// position whose click found in-app clipboard pages
+    /// waiting — the strip renders its two-way choice
+    /// （从页面库选 / 粘贴剪贴板页到此位） in place until the
+    /// user picks one or cancels. Any entry commit clears it
+    /// (positions may have shifted under it).
+    pub(super) insert_choice: Option<usize>,
     /// Entry-wall selection (user ruling 2026-11-27): the SAME
     /// model as the content wall — `entry_anchor` is the range
     /// anchor every plain/Ctrl click moves, `entry_sel` is the
@@ -181,6 +195,7 @@ impl IndexDetailState {
             view: IndexDetailView::Wall,
             selected_commit: None,
             confirm_remove_entry: None,
+            insert_choice: None,
             entry_anchor: None,
             entry_sel: Vec::new(),
             entry_press: None,
@@ -580,6 +595,12 @@ impl App {
         match r {
             Ok(_) => {
                 self.msg = "已提交".into();
+                // An armed insert-strip choice refers to
+                // pre-commit positions; any entry commit
+                // retires it (paste plan §2.3).
+                if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                    st.insert_choice = None;
+                }
                 self.load_index_detail();
             }
             Err(e) => self.msg = format!("提交失败：{e}"),
@@ -1135,7 +1156,35 @@ impl App {
     /// Like the insert confirm, this records no undo entry:
     /// entry commits carry their own history in the index's
     /// commit graph.
+    /// Paste into the open index at the plan's landing
+    /// (paste plan §2.4 — the #7c caliber change): just after
+    /// the effective selection, else the end. The append this
+    /// used to be survives only as the no-selection default.
     pub(super) fn clip_paste_into_index(&mut self, split_into_blocks: bool) {
+        let at = self
+            .idx_entry_targets()
+            .into_iter()
+            .max()
+            .map(|m| m + 1);
+        self.clip_paste_into_index_inner(split_into_blocks, at);
+    }
+
+    /// Paste into the open index at an explicit entry
+    /// position — the insert strip's 粘贴到此位 (paste plan
+    /// §2.3).
+    pub(super) fn clip_paste_into_index_at(
+        &mut self,
+        at: usize,
+        split_into_blocks: bool,
+    ) {
+        self.clip_paste_into_index_inner(split_into_blocks, Some(at));
+    }
+
+    fn clip_paste_into_index_inner(
+        &mut self,
+        split_into_blocks: bool,
+        at: Option<usize>,
+    ) {
         let Some(bytes) = self.clip_source_bytes() else {
             return;
         };
@@ -1208,6 +1257,7 @@ impl App {
             .cloned()
             .unwrap_or_default();
         let mut es = self.current_entries();
+        let mut seat = at.map(|a| a.min(es.len())).unwrap_or(es.len());
         let mut inserted = 0usize;
         for uid in &created {
             let Some(item) = items.iter().find(|it| {
@@ -1218,13 +1268,17 @@ impl App {
                 continue;
             };
             if let Some(pick) = self.insert_pick_for_item(item) {
-                es.push(json!({
-                    "unit_id": pick.unit_id,
-                    "rendition_id": pick.rendition_id,
-                    "policy": "follow_latest",
-                    "locked_semver": Value::Null,
-                    "excerpt_slots": Value::Null,
-                }));
+                es.insert(
+                    seat,
+                    json!({
+                        "unit_id": pick.unit_id,
+                        "rendition_id": pick.rendition_id,
+                        "policy": "follow_latest",
+                        "locked_semver": Value::Null,
+                        "excerpt_slots": Value::Null,
+                    }),
+                );
+                seat += 1;
                 inserted += 1;
             }
         }
@@ -1233,6 +1287,119 @@ impl App {
             return;
         }
         self.commit_entries(es, "粘贴条目");
+    }
+
+    /// Ctrl+V landing on the index overview (paste plan §3
+    /// #7): the overview has no page sequence of its own, so
+    /// a paste is always a creation — every clipboard page
+    /// becomes a block homed in 未分类， and the blocks become
+    /// a NEW index in page order: entries follow-latest, the
+    /// index itself homed in the index tree's 未分类
+    /// (folder_id None — the plan's §5.4 caliber), scoped
+    /// company like the combine path's creation. The name
+    /// takes the clipboard's source label when it names one
+    /// (a bridge capture reads 「PowerPoint 剪贴板」).
+    pub(super) fn paste_into_index_overview(&mut self, bytes: &[u8]) {
+        let source = self
+            .ppt_clip
+            .as_ref()
+            .map(|m| s(m, "source"))
+            .unwrap_or_default();
+        let (created, total, failed) =
+            self.paste_pages_as_blocks(bytes, None);
+        if created.is_empty() {
+            if total > 0 {
+                self.say(format!("粘贴失败：{total} 页均未能成块"));
+            }
+            return;
+        }
+        // Resolve the new blocks' list items into entries (the
+        // same derivation clip_paste_into_index uses).
+        let list = match self.call_work("GET", "/v1/units", None) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("粘贴失败：{e}");
+                return;
+            }
+        };
+        let items = list
+            .get("units")
+            .and_then(|u| u.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for uid in &created {
+            let Some(item) = items.iter().find(|it| {
+                it.get("unit")
+                    .map(|u| s(u, "id") == *uid)
+                    .unwrap_or(false)
+            }) else {
+                continue;
+            };
+            if let Some(pick) = self.insert_pick_for_item(item) {
+                entries.push(json!({
+                    "unit_id": pick.unit_id,
+                    "rendition_id": pick.rendition_id,
+                    "policy": "follow_latest",
+                    "locked_semver": Value::Null,
+                    "excerpt_slots": Value::Null,
+                }));
+            }
+        }
+        if entries.is_empty() {
+            self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+            return;
+        }
+        let name = if source.is_empty() || source.contains("剪贴板") {
+            "剪贴板索引".to_string()
+        } else {
+            format!("{source} 剪贴板")
+        };
+        let group_id =
+            self.groups.first().map(|g| s(g, "id")).unwrap_or_default();
+        match self.call_work(
+            "POST",
+            "/v1/indexes",
+            Some(json!({
+                "name": name,
+                "group_id": group_id,
+                "folder_id": Value::Null,
+                "scope": "company",
+                "entries": entries,
+            })),
+        ) {
+            Ok(v) => {
+                let new_id = s(&v, "id");
+                if !new_id.is_empty() {
+                    self.push_undo(
+                        format!("粘贴新建索引「{name}」"),
+                        UndoAction::CreatedIndex { id: new_id.clone() },
+                    );
+                }
+                self.mark(Change::Units);
+                self.mark(Change::Indexes);
+                if new_id.is_empty() {
+                    self.mark(Change::IndexMeta);
+                } else {
+                    self.mark_index_meta(&new_id);
+                }
+                self.flush_dirty_now();
+                if failed > 0 {
+                    self.say(format!(
+                        "已新建索引「{name}」（{} 个条目，另有 {failed} 页成块失败）",
+                        entries.len()
+                    ));
+                } else {
+                    self.say(format!(
+                        "已新建索引「{name}」（{} 个条目）",
+                        entries.len()
+                    ));
+                }
+            }
+            Err(e) => {
+                self.msg = format!("新建索引失败：{e}");
+            }
+        }
     }
 
     pub(super) fn ix_nav_body(&mut self, ui: &mut egui::Ui) {
@@ -1875,6 +2042,9 @@ impl App {
                     self.commit_entries(entries, message);
                 }
                 Some(IndexDetailAction::Insert(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                    }
                     self.pick = Some(PickState::Insert {
                         index_name: self.current_index_name(),
                         at,
@@ -1883,6 +2053,17 @@ impl App {
                     });
                     self.close_unit_detail();
                     self.page = Page::Content;
+                }
+                Some(IndexDetailAction::PasteAt(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                    }
+                    self.clip_paste_into_index_at(at, true);
+                }
+                Some(IndexDetailAction::ArmInsertChoice(choice)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = choice;
+                    }
                 }
                 Some(IndexDetailAction::RePick(pos)) => {
                     self.pick = Some(PickState::Insert {
@@ -2684,18 +2865,63 @@ impl App {
                 st.confirm_remove_entry = None;
             }
         }
-        let insert_bar =
-            |ui: &mut egui::Ui, at: usize, action: &mut Option<IndexDetailAction>| -> egui::Rect {
-                let width = ui.available_width();
-                let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
-                paint_insert_affordance(ui, rect, resp.hovered());
-                if resp.clicked() {
-                    *action = Some(IndexDetailAction::Insert(at));
-                }
-                resp.on_hover_text("插入条目");
-                rect
-            };
+        // Insert strip (paste plan §2.3): with in-app
+        // clipboard pages waiting, a strip click no longer
+        // commits to the page-library pick at once — it arms
+        // the strip's two-way choice in place （从页面库选 /
+        // 粘贴剪贴板页到此位）, rendered in the strip's own
+        // 28px row until the user picks or cancels. With an
+        // empty clipboard the strip keeps its original
+        // one-click behavior. (Only the in-app clipboard arms
+        // the choice: probing the bridge capture would grab
+        // PowerPoint's clipboard as a side effect of a mere
+        // strip click.)
+        let has_clip = self.ppt_clip.is_some();
+        let insert_bar = |ui: &mut egui::Ui,
+                          at: usize,
+                          action: &mut Option<IndexDetailAction>,
+                          choice: Option<usize>|
+         -> egui::Rect {
+            let width = ui.available_width();
+            if choice == Some(at) {
+                let (rect, _) = ui
+                    .allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(rect),
+                    |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label("插入条目：");
+                            if ui.button("从页面库选").clicked() {
+                                *action =
+                                    Some(IndexDetailAction::Insert(at));
+                            }
+                            if ui.button("粘贴剪贴板页到此位").clicked() {
+                                *action =
+                                    Some(IndexDetailAction::PasteAt(at));
+                            }
+                            if ui.button("取消").clicked() {
+                                *action = Some(
+                                    IndexDetailAction::ArmInsertChoice(None),
+                                );
+                            }
+                        });
+                    },
+                );
+                return rect;
+            }
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+            paint_insert_affordance(ui, rect, resp.hovered());
+            if resp.clicked() {
+                *action = Some(if has_clip {
+                    IndexDetailAction::ArmInsertChoice(Some(at))
+                } else {
+                    IndexDetailAction::Insert(at)
+                });
+            }
+            resp.on_hover_text("插入条目");
+            rect
+        };
         // Card rects of this frame (display order) and every
         // content rect (cards + insert bars): the drag and
         // blank-click resolution after the loop reads them, the
@@ -2723,7 +2949,7 @@ impl App {
             // 计算 columns_width，set_min_width/set_width 直接用
             // card_inner_width。
             let thumb_gap = ui.spacing().item_spacing.x;
-            let first_insert = insert_bar(ui, 0, action);
+            let first_insert = insert_bar(ui, 0, action, st.insert_choice);
             insert_rects.push((0, first_insert));
             content_rects.push(first_insert);
             for (pos, re) in resolved.iter().enumerate() {
@@ -3204,7 +3430,7 @@ impl App {
                     }
                 }
                 ui.add_space(4.0);
-                let next_insert = insert_bar(ui, pos + 1, action);
+                let next_insert = insert_bar(ui, pos + 1, action, st.insert_choice);
                 insert_rects.push((pos + 1, next_insert));
                 content_rects.push(next_insert);
                 ui.add_space(4.0);

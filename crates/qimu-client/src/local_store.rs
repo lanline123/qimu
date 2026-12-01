@@ -1324,7 +1324,9 @@ fn heavy_arm(method: &str, path: &str) -> bool {
             | ("GET", "/v1/trash")
     ) || (method == "POST"
         && p.starts_with("/v1/versions/")
-        && (p.ends_with("/edit-pages") || p.ends_with("/reorder-pages")))
+        && (p.ends_with("/edit-pages")
+            || p.ends_with("/reorder-pages")
+            || p.ends_with("/insert-pages")))
         || (method == "POST"
             && p.starts_with("/v1/renditions/")
             && p.ends_with("/seed-working"))
@@ -3290,6 +3292,33 @@ impl LocalStore {
                     let ver = store.reorder_version_pages(
                         id,
                         &page_ids,
+                        &self.owner.display_name,
+                    )?;
+                    Ok(json!({
+                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
+                    }))
+                }
+                ("POST", ["v1", "versions", id, "insert-pages"]) => {
+                    // #101 paste landing, governed (server
+                    // insert_version_pages): drafts and the
+                    // working draft insert in place; a
+                    // published version seeds the working draft
+                    // and lands the pages there. Like the
+                    // reorder arm, a version this library does
+                    // not hold falls through to REST.
+                    let store = self.store.lock().unwrap();
+                    if store.get_version(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let at = body
+                        .get("at")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let bytes = b64_field(&body, "data_base64")?;
+                    let ver = store.insert_version_pages(
+                        id,
+                        at,
+                        &bytes,
                         &self.owner.display_name,
                     )?;
                     Ok(json!({

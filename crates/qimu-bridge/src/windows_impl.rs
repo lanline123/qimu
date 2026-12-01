@@ -15,6 +15,72 @@
 //! only when the user saves in PowerPoint, exactly like a manual edit.
 
 use windows::core::{Interface, BSTR, GUID, PCWSTR, VARIANT};
+
+// CF_HDROP clipboard reads go through raw user32 / shell32
+// FFI rather than the windows crate's DataExchange surface:
+// the three calls are stable ABI, and this keeps the bridge's
+// feature set (and its generated-binding spellings) untouched.
+// The clipboard is a global lock: OpenClipboard can fail
+// transiently while another process holds it, so the open
+// retries once before giving up (paste plan §7).
+const CF_HDROP: u32 = 15;
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn DragQueryFileW(
+        hdrop: *mut std::ffi::c_void,
+        file: u32,
+        buf: *mut u16,
+        cch: u32,
+    ) -> u32;
+}
+
+/// The paths a CF_HDROP clipboard payload names, in clipboard
+/// order. Empty when the clipboard holds no files or cannot be
+/// opened — the paste channel reads that as "no file source",
+/// never as an error.
+fn clipboard_files() -> Vec<std::path::PathBuf> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+            return Vec::new();
+        }
+        let mut opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        if !opened {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        }
+        if !opened {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let hdrop = GetClipboardData(CF_HDROP);
+        if !hdrop.is_null() {
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), (len + 1) as u32);
+                if got > 0 {
+                    buf.truncate(got as usize);
+                    out.push(std::path::PathBuf::from(String::from_utf16_lossy(&buf)));
+                }
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
 use windows::Win32::System::Com::{
     CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch,
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
@@ -425,6 +491,14 @@ impl PowerPointBridge for WindowsBridge {
     /// copied slides stay pasteable after the throwaway presentation
     /// closes is PowerPoint's own clipboard behaviour and is part of
     /// that first check.
+    /// CF_HDROP read (paste plan §4.1): the files the user
+    /// copied in Explorer, handed to the client's whole-deck
+    /// import channel unchanged — the bridge only reads paths,
+    /// it never opens the files themselves.
+    fn read_clipboard_files(&self) -> Vec<std::path::PathBuf> {
+        clipboard_files()
+    }
+
     fn publish_slides_to_clipboard(
         &self,
         fragment_path: &std::path::Path,

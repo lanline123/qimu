@@ -214,10 +214,25 @@ impl App {
         true
     }
 
-    /// The clipboard bytes, adopting whatever PowerPoint last put on
-    /// the system clipboard when the in-app clipboard is empty (the
-    /// same capture path 粘贴新建 uses).
-    pub(super) fn clip_source_bytes(&mut self) -> Option<Vec<u8>> {
+    /// The three outcomes of taking paste content from the
+    /// fragment sources, kept distinct for the Ctrl+V dispatch
+    /// (paste plan §2.4): `Empty` is the one outcome that may
+    /// fall through to the CF_HDROP file channel; `Failed` has
+    /// already reported itself and must not fall through — a
+    /// whole-deck import starting right after a clipboard read
+    /// error would bury the real failure under a second flow.
+    pub(super) enum ClipTake {
+        Bytes(Vec<u8>),
+        Empty,
+        Failed,
+    }
+
+    /// Take the fragment source: the in-app clipboard first,
+    /// adopting whatever PowerPoint last put on the system
+    /// clipboard when the in-app clipboard is empty (the same
+    /// capture path 粘贴新建 uses; a capture is stored into
+    /// the in-app clipboard the moment it lands).
+    pub(super) fn clip_take(&mut self) -> ClipTake {
         if self.ppt_clip.is_some() {
             // The badge says the clipboard holds pages; if the
             // fragment behind it cannot be read, say exactly that
@@ -225,10 +240,10 @@ impl App {
             // PowerPoint capture and ending at "剪贴板是空的" —
             // a message that contradicts the badge.
             match std::fs::read(clip_fragment_path()) {
-                Ok(bytes) => return Some(bytes),
+                Ok(bytes) => return ClipTake::Bytes(bytes),
                 Err(e) => {
                     self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
-                    return None;
+                    return ClipTake::Failed;
                 }
             }
         }
@@ -241,21 +256,163 @@ impl App {
                 match read {
                     Ok(bytes) => {
                         self.clip_store(&bytes, "PowerPoint", false);
-                        Some(bytes)
+                        ClipTake::Bytes(bytes)
                     }
                     Err(e) => {
                         self.msg = format!("读取 PowerPoint 剪贴板失败：{e}");
-                        None
+                        ClipTake::Failed
                     }
                 }
             }
-            Ok(None) => {
+            Ok(None) => ClipTake::Empty,
+            Err(e) => {
+                self.msg = format!("读取 PowerPoint 剪贴板失败：{e}");
+                ClipTake::Failed
+            }
+        }
+    }
+
+    /// The clipboard bytes (the button paths' spelling of
+    /// clip_take): reports its own failures; None means
+    /// "nothing usable".
+    pub(super) fn clip_source_bytes(&mut self) -> Option<Vec<u8>> {
+        match self.clip_take() {
+            ClipTake::Bytes(b) => Some(b),
+            ClipTake::Empty => {
                 self.msg = "PPT 剪贴板是空的".into();
                 None
             }
+            ClipTake::Failed => None,
+        }
+    }
+
+    /// Split a fragment and publish every page as its own
+    /// single-page block homed in `folder` (None = the library
+    /// root), in page order — the shared engine of the #6 and
+    /// #7 paste landings. Returns (created unit ids in page
+    /// order, pages in the fragment, pages that failed): a
+    /// failed page is counted for the caller's summary, never
+    /// silently skipped (clip_paste's accounting discipline);
+    /// the publish call itself leaves the failure detail in
+    /// self.msg.
+    pub(super) fn paste_pages_as_blocks(
+        &mut self,
+        bytes: &[u8],
+        folder: Option<String>,
+    ) -> (Vec<String>, usize, usize) {
+        let pkg = match qimu_core::pptx::Package::load(bytes) {
+            Ok(p) => p,
             Err(e) => {
-                self.msg = format!("读取 PowerPoint 剪贴板失败：{e}");
-                None
+                self.msg = format!("粘贴失败：{e}");
+                return (Vec::new(), 0, 1);
+            }
+        };
+        let singles = match qimu_core::pptx::split(&pkg) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("粘贴失败：{e}");
+                return (Vec::new(), 0, 1);
+            }
+        };
+        let total = singles.len();
+        let mut created = Vec::new();
+        let mut failed = 0usize;
+        for (idx, one) in singles.iter().enumerate() {
+            let name = clip_page_name(one, idx);
+            let Ok(b) = one.to_bytes() else {
+                failed += 1;
+                continue;
+            };
+            match self.publish_bytes_as_unit_to(
+                &b,
+                &name,
+                "剪贴板逐页成块",
+                folder.clone(),
+            ) {
+                Some(nid) => created.push(nid),
+                None => failed += 1,
+            }
+        }
+        (created, total, failed)
+    }
+
+    /// Ctrl+V landing dispatch (paste plan §2.4): the current
+    /// page decides the landing, and a page without one never
+    /// touches the clipboard at all (silent no-op — no capture
+    /// side effects on a page that cannot take a paste).
+    /// Source priority: the in-app fragment, then the bridge's
+    /// PowerPoint capture (both inside clip_take), then
+    /// CF_HDROP files into the whole-deck import channel — the
+    /// file channel opens only where the plan gives it a
+    /// landing (#6 / #7); on #101 / #7c a file-only clipboard
+    /// earns the plan's redirect line. Ctrl+V is always the
+    /// per-page form (the whole-form stays on the deck-bar
+    /// button, the plan's pending-item ruling).
+    pub(super) fn paste_dispatch(&mut self) {
+        // A view slot covering the current page owns the
+        // surface (the plan's matrix: the hosted #211 / #212
+        // never take a paste) — the wall behind it is not a
+        // landing either.
+        if self.seq_thumbs_here() || self.notes_here() {
+            return;
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Landing {
+            Wall,
+            Unit,
+            IndexDetail,
+            IndexOverview,
+        }
+        let landing = match self.page {
+            Page::Content => match self.content.stack.top() {
+                ContentFrame::Unit(st) => {
+                    // The block's own in-page deck views (its
+                    // #211 / #212 faces) take no paste — only
+                    // the detail's page wall does.
+                    if st.deck_view != crate::content_detail::UnitDeckView::Detail {
+                        return;
+                    }
+                    Landing::Unit
+                }
+                ContentFrame::Wall(_) => Landing::Wall,
+            },
+            Page::Index => match self.index.stack.top() {
+                IndexFrame::Detail(_) => Landing::IndexDetail,
+                IndexFrame::Overview(_) => Landing::IndexOverview,
+                IndexFrame::Create(_) => return,
+            },
+            _ => return,
+        };
+        if !self.need_identity_local("粘贴") {
+            return;
+        }
+        match self.clip_take() {
+            ClipTake::Bytes(bytes) => match landing {
+                Landing::Wall => self.paste_into_content_wall(&bytes),
+                Landing::Unit => self.paste_into_unit_detail(&bytes),
+                Landing::IndexDetail => self.clip_paste_into_index(true),
+                Landing::IndexOverview => self.paste_into_index_overview(&bytes),
+            },
+            ClipTake::Failed => {}
+            ClipTake::Empty => {
+                let files =
+                    qimu_bridge::platform_bridge().read_clipboard_files();
+                if files.is_empty() {
+                    self.msg = "PPT 剪贴板是空的".into();
+                    return;
+                }
+                match landing {
+                    Landing::Wall => {
+                        let folder = self.content.folder_filter.clone();
+                        self.paste_import_files(files, folder);
+                    }
+                    Landing::IndexOverview => {
+                        self.paste_import_files(files, None);
+                    }
+                    Landing::Unit | Landing::IndexDetail => {
+                        self.msg = "整份 PPT 请到页面或索引页粘贴".into();
+                    }
+                }
             }
         }
     }

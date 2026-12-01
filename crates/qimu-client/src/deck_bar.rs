@@ -2543,6 +2543,75 @@ impl App {
         self.do_redo();
     }
 
+    /// Keyboard Ctrl+V → the PPT paste dispatch (paste plan
+    /// §2.4). Gates are `undo_key`'s three verbatim, plus the
+    /// paste-specific ones the plan names:
+    /// - a plain Ctrl+V press, first press only (repeats
+    ///   ignored), no Shift/Alt/Cmd;
+    /// - no widget holds focus — a focused TextEdit keeps
+    ///   Ctrl+V for system text, and the page editor's / notes
+    ///   editor's own text paste is never hijacked;
+    /// - no overlay or dialog (`delete_key_dialog_open`), and
+    ///   none of the import follow-up windows either (the
+    ///   whole-deck duplicate prompt, the page-merge and
+    ///   suspected-duplicate dialogs are modal in effect but
+    ///   live outside that gate's list);
+    /// - the embedded DeckCraft editor is not open — its focus
+    ///   lives outside egui's widget tree, so the focus gate
+    ///   cannot see it, and while it is up Ctrl+V is the
+    ///   editor's own;
+    /// - no insert pick is in flight (the pick owns its wall
+    ///   until it lands or cancels).
+    /// The hosted show never reaches here: the app update
+    /// returns before the key handlers while a show is live.
+    /// On a hit the press is consumed and the dispatch decides
+    /// the landing — silently where the current page has none.
+    pub(super) fn paste_key(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|i| {
+            i.events.iter().any(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    *key == egui::Key::V
+                        && *pressed
+                        && !*repeat
+                        && modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.command
+                }
+                _ => false,
+            })
+        });
+        if !pressed {
+            return;
+        }
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        if self.delete_key_dialog_open() {
+            return;
+        }
+        if self.import_dup_prompt.is_some()
+            || self.page_merge.is_some()
+            || self.suspected_prompt.is_some()
+        {
+            return;
+        }
+        if self.embedded_normal.is_some() {
+            return;
+        }
+        if self.pick.is_some() {
+            return;
+        }
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+        self.paste_dispatch();
+    }
+
     /// Whether an in-progress pointer/keyboard interaction owns
     /// Escape this frame: a press or armed drag on a wall or in a
     /// detail wall, or a page-binding pick in flight. Each of
@@ -2563,7 +2632,15 @@ impl App {
                 || st.bind_pick.is_some()
                 || st.renum_edit.is_some()
                 || st.meta_edit.is_some()
+                || st.pinned_seam.is_some()
             {
+                return true;
+            }
+        }
+        // A pinned paste seam on the content wall retires with
+        // this same press in the render pass (paste plan §2.2).
+        if let ContentFrame::Wall(st) = self.content.stack.top() {
+            if st.pinned_seam.is_some() {
                 return true;
             }
         }

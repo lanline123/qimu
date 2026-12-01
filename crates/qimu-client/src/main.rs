@@ -666,6 +666,12 @@ struct App {
     import_tx: std::sync::mpsc::Sender<ImportEvent>,
     import_rx: std::sync::mpsc::Receiver<ImportEvent>,
     importing: Option<String>,
+    /// Whole-file paste queue (paste plan §4.1): CF_HDROP
+    /// files beyond the one the import pipeline is currently
+    /// running, each with the folder context of its paste,
+    /// drained one at a time by `paste_import_drain` whenever
+    /// the pipeline is idle.
+    paste_import_queue: Vec<(std::path::PathBuf, Option<String>)>,
     /// Lazy import (2026-11-25): decks still splitting, by
     /// pending id; wrapper unit id -> (pending id, page index)
     /// for every page not yet split (the map IS the "unusable"
@@ -1059,6 +1065,7 @@ impl App {
             import_tx,
             import_rx,
             importing: None,
+            paste_import_queue: Vec::new(),
             lazy_pendings: std::collections::HashMap::new(),
             lazy_unit_page: std::collections::HashMap::new(),
             lazy_cmd_tx: None,
@@ -2045,6 +2052,10 @@ impl eframe::App for App {
             }
             ctx.request_repaint();
         }
+        // Whole-file paste queue (paste plan §4.1): start the
+        // next queued CF_HDROP file whenever the import
+        // pipeline is idle.
+        self.paste_import_drain();
         // Phase-1 consumption point (design §2.3/§2.5): every
         // frame, after all channel drains and before drawing,
         // consume the dirty set once. The open_refresh_pending
@@ -2156,6 +2167,12 @@ impl eframe::App for App {
         // from Ctrl+Z's (undo_key excludes Shift and never sees
         // Y), so the two handlers can run back to back.
         self.redo_key(ui.ctx());
+
+        // Keyboard Ctrl+V → the PPT paste dispatch (gates and
+        // landing live in deck_bar.rs::paste_key /
+        // clipboard.rs::paste_dispatch). Same placement as the
+        // other app-level keys, for the same reasons.
+        self.paste_key(ui.ctx());
 
         // Keyboard Escape → the deckbar sdClose path (gates and
         // execution live in shell.rs::deckbar_back_key). Same

@@ -1222,6 +1222,40 @@ pub(crate) async fn reorder_version_pages(
     Ok(Json(json!({ "version": ver })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct InsertPagesReq {
+    at: usize,
+    data_base64: String,
+}
+
+/// POST /v1/versions/:id/insert-pages — the #101 paste
+/// landing (core `Store::insert_version_pages`): the
+/// fragment's pages are inserted into the version's page
+/// sequence at `at`; drafts and the working draft insert in
+/// place, a published version seeds the working draft and
+/// lands the pages there — published history is never
+/// rewritten. The response's version is the one that now
+/// holds the pages. Same capability shape as reorder-pages.
+pub(crate) async fn insert_version_pages(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<InsertPagesReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        version_unit(&store, &id)?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let bytes = b64d(&req.data_base64)?;
+    let store = st.store.lock().unwrap();
+    let ver = store
+        .insert_version_pages(&id, req.at, &bytes, &user.display_name)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": ver })))
+}
+
 pub(crate) async fn delete_version(
     State(st): State<St>,
     headers: HeaderMap,

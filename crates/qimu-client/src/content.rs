@@ -133,6 +133,21 @@ pub(super) struct WallState {
     /// blank click and clears the selection (user ruling
     /// 2026-11-26). Any other release consumes it silently.
     pub(super) blank_press: Option<egui::Pos2>,
+    /// The pinned insertion seam (paste plan §2.2): a clean
+    /// click in a card gap pins the wall's one paste landing —
+    /// (home folder, seat-before unit id; a None id seats at
+    /// the folder group's end). The drag's seam and this pin
+    /// are one seat shape with two triggers — the same
+    /// (folder, before) `card_drag_move` consumes. One-shot: a
+    /// paste consumes it; Esc / a blank click / an arming drag
+    /// / a page switch clears it.
+    pub(super) pinned_seam: Option<(Option<String>, Option<String>)>,
+    /// A primary press that landed in a seam band, remembered
+    /// until the release (the blank_press pattern): a release
+    /// within BLANK_CLICK_TRAVEL, still in the same band, pins
+    /// the seam; any other release consumes it silently.
+    pub(super) seam_press:
+        Option<(egui::Pos2, Option<String>, Option<String>)>,
 }
 
 /// Card count at which the content wall's folder flow switches
@@ -940,6 +955,167 @@ impl App {
             && !w.empty_rects.iter().any(|(_, r)| r.contains(p))
     }
 
+    /// The wall's clickable seam bands for this frame (paste
+    /// plan §2.2), from the frame's card geometry: for every
+    /// card the gap band at its left edge (seat = in front of
+    /// that card); the trailing band after each row's last
+    /// card (seat = the next row's first card of the same
+    /// folder, else the folder group's end); and the band
+    /// between two rows of one folder (seat = the lower row's
+    /// first card). Bands live inside the gaps only — they
+    /// never overlap a card rect — and the blank-click hit
+    /// test yields them.
+    pub(super) fn wall_seam_bands(
+        w: &WallState,
+    ) -> Vec<(egui::Rect, Option<String>, Option<String>)> {
+        let mut bands = Vec::new();
+        let rects = &w.card_rects;
+        let mut row_start = 0;
+        while row_start < rects.len() {
+            let mut row_end = row_start + 1;
+            while row_end < rects.len()
+                && (rects[row_end].2.top() - rects[row_start].2.top()).abs()
+                    <= 1.0
+                && rects[row_end].1 == rects[row_start].1
+            {
+                row_end += 1;
+            }
+            let folder = rects[row_start].1.clone();
+            // The row's inter-card gap (for the edge bands);
+            // the flow's own spacing when the row holds one
+            // card.
+            let gap = if row_end - row_start > 1 {
+                rects[row_start + 1].2.left() - rects[row_start].2.right()
+            } else {
+                12.0
+            };
+            for i in row_start..row_end {
+                let r = rects[i].2;
+                bands.push((
+                    egui::Rect::from_min_max(
+                        egui::pos2(r.left() - gap, r.top()),
+                        egui::pos2(r.left(), r.bottom()),
+                    ),
+                    folder.clone(),
+                    Some(rects[i].0.clone()),
+                ));
+            }
+            // Trailing band after the row's last card.
+            let last = rects[row_end - 1].2;
+            let seat = if row_end < rects.len()
+                && rects[row_end].1 == folder
+            {
+                Some(rects[row_end].0.clone())
+            } else {
+                None
+            };
+            bands.push((
+                egui::Rect::from_min_max(
+                    egui::pos2(last.right(), last.top()),
+                    egui::pos2(last.right() + gap, last.bottom()),
+                ),
+                folder.clone(),
+                seat,
+            ));
+            // Horizontal band between this row and the next
+            // (same folder only — between folder blocks the
+            // header owns the space).
+            if row_end < rects.len() && rects[row_end].1 == folder {
+                let lower = rects[row_end].2;
+                bands.push((
+                    egui::Rect::from_min_max(
+                        egui::pos2(rects[row_start].2.left() - gap, last.bottom()),
+                        egui::pos2(last.right() + gap, lower.top()),
+                    ),
+                    folder.clone(),
+                    Some(rects[row_end].0.clone()),
+                ));
+            }
+            row_start = row_end;
+        }
+        bands
+    }
+
+    /// The seam band under `p`, as its (folder, before) seat.
+    pub(super) fn wall_seam_at(
+        bands: &[(egui::Rect, Option<String>, Option<String>)],
+        p: egui::Pos2,
+    ) -> Option<(Option<String>, Option<String>)> {
+        bands
+            .iter()
+            .find(|(r, _, _)| r.contains(p))
+            .map(|(_, f, b)| (f.clone(), b.clone()))
+    }
+
+    /// Paint one wall seam in the drag seam's own geometry
+    /// (card_drag_resolve's paint, shared with the click-pin):
+    /// a 2pt line in the gap in front of the seat card; after
+    /// the folder's last card for an end seat — under the row
+    /// when the row is full; the empty placeholder's frame
+    /// when the folder holds no cards.
+    pub(super) fn paint_wall_seam(
+        ui: &mut egui::Ui,
+        w: &WallState,
+        clip: egui::Rect,
+        folder: &Option<String>,
+        before: &Option<String>,
+        stroke: egui::Stroke,
+    ) {
+        match before {
+            Some(bid) => {
+                if let Some((_, _, r)) =
+                    w.card_rects.iter().find(|(id, _, _)| id == bid)
+                {
+                    let x = (r.left() - 6.0).max(clip.left() + 1.0);
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(x, r.top() + 2.0),
+                            egui::pos2(x, r.bottom() - 2.0),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+            None => {
+                let last_in = w
+                    .card_rects
+                    .iter()
+                    .filter(|(_, f, _)| f == folder)
+                    .last();
+                if let Some((_, _, r)) = last_in {
+                    if r.right() + 12.0 < clip.right() {
+                        let x = r.right() + 6.0;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(x, r.top() + 2.0),
+                                egui::pos2(x, r.bottom() - 2.0),
+                            ],
+                            stroke,
+                        );
+                    } else {
+                        let y = r.bottom() + 6.0;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(clip.left() + 4.0, y),
+                                egui::pos2(clip.right() - 4.0, y),
+                            ],
+                            stroke,
+                        );
+                    }
+                } else if let Some((_, r)) =
+                    w.empty_rects.iter().find(|(f, _)| f == folder)
+                {
+                    ui.painter().rect_stroke(
+                        *r,
+                        6.0,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn content_wall(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
         // Card drag long-press gate (user ruling 2026-11-25):
         // the folder tree's gate in the same shape — a press on
@@ -1521,6 +1697,114 @@ impl App {
             // folder tree, which renders before this panel and
             // cleared the press.
             self.card_drag_resolve(ui, w);
+            // Click-to-pin seam (paste plan §2.2): the drag's
+            // seam, pinned by a clean click in a card gap. The
+            // bands come from this frame's card geometry; the
+            // blank-click handling below yields them (its hit
+            // test subtracts the bands), so a seam click never
+            // clears the selection, and a blank click anywhere
+            // else retires the pin along with the selection. A
+            // press that travels is a scroll: no pin, exactly
+            // the blank click's rule. Pick mode, an open dialog
+            // and an arming drag all stand the seam down — the
+            // drag's own seam takes over the gesture, and Esc
+            // retires the pin (the app-level back key stands
+            // down for it: esc_interaction_active).
+            let seam_bands = Self::wall_seam_bands(w);
+            let drag_armed =
+                matches!(&self.card_press, Some(p) if p.gate.armed);
+            if drag_armed {
+                w.pinned_seam = None;
+                w.seam_press = None;
+            }
+            let seam_live = self.pick.is_none()
+                && !self.delete_key_dialog_open()
+                && !drag_armed;
+            if seam_live
+                && w.pinned_seam.is_some()
+                && ui.ctx().memory(|m| m.focused().is_none())
+                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                w.pinned_seam = None;
+                w.seam_press = None;
+            }
+            if seam_live {
+                let (sm_pressed, sm_released, sm_pos) = ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_released(),
+                        i.pointer.interact_pos(),
+                    )
+                });
+                if sm_pressed {
+                    w.seam_press = sm_pos.and_then(|p| {
+                        Self::wall_seam_at(&seam_bands, p)
+                            .map(|(f, b)| (p, f, b))
+                    });
+                }
+                if sm_released {
+                    if let Some((origin, f, b)) = w.seam_press.take() {
+                        let still = sm_pos.is_some_and(|p| {
+                            p.distance(origin) <= BLANK_CLICK_TRAVEL
+                                && Self::wall_seam_at(&seam_bands, p)
+                                    .is_some_and(|(f2, b2)| f2 == f && b2 == b)
+                        });
+                        if still {
+                            w.pinned_seam = Some((f, b));
+                        }
+                    }
+                }
+                // Hover affordance: the seam in the band under
+                // the pointer, weak — the drag seam's line in
+                // its inactive state.
+                if let Some(p) = sm_pos {
+                    if let Some((f, b)) = Self::wall_seam_at(&seam_bands, p) {
+                        if w.pinned_seam.as_ref() != Some(&(f.clone(), b.clone())) {
+                            Self::paint_wall_seam(
+                                ui,
+                                w,
+                                wall_viewport,
+                                &f,
+                                &b,
+                                egui::Stroke::new(
+                                    2.0,
+                                    palette_color(TEXT_WEAK),
+                                ),
+                            );
+                        }
+                    }
+                }
+            } else {
+                w.seam_press = None;
+            }
+            // The pinned seam paints in the drag seam's own
+            // geometry, accent-strong.
+            if let Some((f, b)) = w.pinned_seam.clone() {
+                Self::paint_wall_seam(
+                    ui,
+                    w,
+                    wall_viewport,
+                    &f,
+                    &b,
+                    egui::Stroke::new(2.0, palette_color(ACCENT)),
+                );
+            }
+            // Pin validation: a seat whose before-card no
+            // longer exists (deleted / dissolved) retires
+            // rather than pasting into a stale seat. The unit
+            // list is the test, not the frame's rects — a
+            // scrolled-out card keeps its pin.
+            if let Some((_, Some(b))) = &w.pinned_seam {
+                let alive = self.units.iter().any(|it| {
+                    it.get("unit")
+                        .and_then(|u| u.get("id"))
+                        .and_then(|v| v.as_str())
+                        == Some(b.as_str())
+                });
+                if !alive {
+                    w.pinned_seam = None;
+                }
+            }
             // Blank-background click clears the selection (user
             // ruling 2026-11-26): a primary press inside the
             // viewport that lands on background is remembered in
@@ -1545,8 +1829,13 @@ impl App {
                 )
             });
             if bg_pressed {
-                let hit = bg_pos
-                    .is_some_and(|p| Self::wall_blank_hit(w, wall_viewport, p));
+                // Seam bands are not background: a press in a
+                // gap belongs to the seam machine above, never
+                // to the blank click (paste plan §2.2).
+                let hit = bg_pos.is_some_and(|p| {
+                    Self::wall_blank_hit(w, wall_viewport, p)
+                        && Self::wall_seam_at(&seam_bands, p).is_none()
+                });
                 w.blank_press =
                     if hit && self.pick.is_none() && !self.delete_key_dialog_open() {
                         bg_pos
@@ -1559,6 +1848,7 @@ impl App {
                     let on_blank = bg_pos.is_some_and(|p| {
                         p.distance(origin) <= BLANK_CLICK_TRAVEL
                             && Self::wall_blank_hit(w, wall_viewport, p)
+                            && Self::wall_seam_at(&seam_bands, p).is_none()
                     });
                     if on_blank
                         && self.pick.is_none()
@@ -1566,6 +1856,7 @@ impl App {
                     {
                         w.selected = None;
                         w.multi.clear();
+                        w.pinned_seam = None;
                     }
                 }
             }
@@ -1784,6 +2075,89 @@ impl App {
                 }
                 None => {}
             }
+        }
+    }
+
+    /// The content wall's paste seat (paste plan §2.4):
+    /// (home folder, seat-before unit id) — the pinned seam
+    /// first (the read consumes it: a pin is a one-shot
+    /// landing), then just after the anchor card in display
+    /// order, then the current folder filter's end. An end
+    /// seat needs no move after creation: a fresh unit's seat
+    /// already orders it last inside its home folder's group.
+    pub(super) fn wall_paste_seat(&mut self) -> (Option<String>, Option<String>) {
+        let ContentFrame::Wall(w) = self.content.stack.top_mut() else {
+            return (self.content.folder_filter.clone(), None);
+        };
+        if let Some(seat) = w.pinned_seam.take() {
+            return seat;
+        }
+        if let Some(anchor) = &w.selected {
+            if let Some(pos) =
+                w.card_rects.iter().position(|(id, _, _)| id == anchor)
+            {
+                let folder = w.card_rects[pos].1.clone();
+                let next = w
+                    .card_rects
+                    .iter()
+                    .skip(pos + 1)
+                    .find(|(_, f, _)| *f == folder)
+                    .map(|(id, _, _)| id.clone());
+                return (folder, next);
+            }
+        }
+        (self.content.folder_filter.clone(), None)
+    }
+
+    /// Ctrl+V landing on the content wall (paste plan §3 #6):
+    /// every clipboard page becomes its own block, seated by
+    /// the wall's paste seat. Creation homes the blocks in the
+    /// seat's folder; a seat in front of an existing card then
+    /// lands through the drag's own move channel, so a pasted
+    /// batch orders exactly like a dragged one. The summary
+    /// keeps clip_paste's {made}/{total} accounting.
+    pub(super) fn paste_into_content_wall(&mut self, bytes: &[u8]) {
+        let (folder, before) = self.wall_paste_seat();
+        let (created, total, failed) =
+            self.paste_pages_as_blocks(bytes, folder.clone());
+        if created.is_empty() {
+            if total > 0 {
+                self.say(format!("粘贴失败：{total} 页均未能成块"));
+            }
+            return;
+        }
+        let mut move_failed = false;
+        if before.is_some() {
+            move_failed = self
+                .call_work(
+                    "POST",
+                    "/v1/units/move",
+                    Some(json!({
+                        "ids": created.clone(),
+                        "folder_id": folder,
+                        "before_id": before,
+                    })),
+                )
+                .is_err();
+        }
+        let made = created.len();
+        let label = if made == 1 {
+            "粘贴成块".to_string()
+        } else {
+            format!("粘贴成块（{made} 个）")
+        };
+        self.push_undo(label, UndoAction::CreatedUnits { ids: created });
+        self.changed(Change::Units);
+        if move_failed {
+            self.say(format!(
+                "已逐页成块：新建 {made} 个内容块（落座失败，已留在文件夹末尾）"
+            ));
+        } else if failed == 0 {
+            self.say(format!("已逐页成块：新建 {made} 个内容块"));
+        } else {
+            self.say(format!(
+                "逐页成块未全部完成：新建 {made}/{total} 个内容块，{failed} 页失败"
+            ));
         }
     }
 
