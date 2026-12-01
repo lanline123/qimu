@@ -948,6 +948,7 @@ impl App {
         let bindings = st.bindings.clone();
         let targets = binding_targets(&st.detail, &version_id);
         st.selected_page = Some(slot);
+        st.visual_sel = Some(UnitVisualSel::Page(slot));
         st.bind_pick = None;
         self.overlays
             .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
@@ -1012,6 +1013,7 @@ impl App {
                     bindings = st.bindings.clone();
                     targets = binding_targets(&st.detail, &version_id);
                     st.selected_page = Some(slot);
+                    st.visual_sel = Some(UnitVisualSel::Page(slot));
                     st.bind_pick = None;
                 }
             }
@@ -1337,7 +1339,7 @@ impl App {
                         .fill(palette_color(PANEL_BG))
                         .stroke(egui::Stroke::new(
                             1.5,
-                            if st.selected_page == Some(slot) {
+                            if matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot) {
                                 ACCENT
                             } else {
                                 palette_color(LINE_34)
@@ -1358,6 +1360,7 @@ impl App {
                                 );
                                 if response.clicked() {
                                     st.selected_page = Some(slot);
+                                    st.visual_sel = Some(UnitVisualSel::Page(slot));
                                 }
                                 if response.double_clicked() {
                                     open_slot = Some(slot);
@@ -2896,6 +2899,14 @@ impl App {
                         st.selected_version = None;
                         st.selected_working_card = false;
                         st.selected_page = None;
+                        // The switch kills the version and
+                        // page lights with their functional
+                        // fields; a lit kid card survives it,
+                        // exactly as the kid selection was
+                        // never cleared here.
+                        if !matches!(st.visual_sel, Some(UnitVisualSel::Kid(_))) {
+                            st.visual_sel = None;
+                        }
                         st.pinned_seam = None;
                         st.seam_press = None;
                         st.bind_pick = None;
@@ -2980,7 +2991,7 @@ impl App {
                         // only border the tile ever wears.
                         .stroke(egui::Stroke::new(
                             1.5,
-                            if st.selected_page == Some(slot) {
+                            if matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot) {
                                 ACCENT
                             } else {
                                 palette_color(LINE_34)
@@ -3019,6 +3030,7 @@ impl App {
                                     // to the click (N4's rule).
                                     if response.clicked() && st.page_drag.is_none() {
                                         st.selected_page = Some(slot);
+                                        st.visual_sel = Some(UnitVisualSel::Page(slot));
                                     }
                                     if response.double_clicked() && st.page_drag.is_none() {
                                         self.open_light(st, &shown.version, slot);
@@ -3213,6 +3225,7 @@ impl App {
                                     .map(|p| s(p, "id"))
                                     .collect();
                                 st.selected_page = Some(at);
+                                st.visual_sel = Some(UnitVisualSel::Page(at));
                                 // The panel addresses pages of
                                 // the pre-reorder sequence; it
                                 // closes with the drop.
@@ -3991,7 +4004,10 @@ impl App {
                         .and_then(Value::as_array)
                         .map(|a| a.len())
                         .unwrap_or(0);
-                    let selected = st.kid_sel.as_deref() == Some(child_id.as_str());
+                    let selected = matches!(
+                        &st.visual_sel,
+                        Some(UnitVisualSel::Kid(id)) if id == &child_id
+                    );
                     let own_natural = st.kid_card_h.get(&child_id).copied().unwrap_or(0.0);
                     let pad = (row_target - own_natural).max(0.0);
                     let mut action_rect = egui::Rect::NOTHING;
@@ -4020,6 +4036,8 @@ impl App {
                                 );
                                 if resp.clicked() {
                                     st.kid_sel = Some(child_id.clone());
+                                    st.visual_sel =
+                                        Some(UnitVisualSel::Kid(child_id.clone()));
                                 }
                                 if resp.double_clicked() {
                                     drill = Some(child_id.clone());
@@ -4043,6 +4061,9 @@ impl App {
                                         );
                                         if title.clicked() {
                                             st.kid_sel = Some(child_id.clone());
+                                            st.visual_sel = Some(UnitVisualSel::Kid(
+                                                child_id.clone(),
+                                            ));
                                         }
                                         // .badges row: the 内含
                                         // chip rides directly
@@ -4152,6 +4173,8 @@ impl App {
                             if frame_resp.response.rect.contains(pos) && !action_rect.contains(pos)
                             {
                                 st.kid_sel = Some(child_id.clone());
+                                st.visual_sel =
+                                    Some(UnitVisualSel::Kid(child_id.clone()));
                             }
                         }
                     }
@@ -4300,6 +4323,13 @@ impl App {
         };
         if ctx.row.working.is_none() {
             st.selected_working_card = false;
+            // The visual source follows the functional
+            // flag: a working card that no longer exists
+            // cannot stay lit, nor light up again if one
+            // reappears.
+            if matches!(st.visual_sel, Some(UnitVisualSel::WorkingCard)) {
+                st.visual_sel = None;
+            }
         }
         let versions = display_versions(&ctx.row);
         let mut keys: Vec<String> = if ctx.row.working.is_some() {
@@ -4404,7 +4434,7 @@ impl App {
                     .map(|v| s(v, "semver"))
             })
             .unwrap_or_default();
-        let selected = st.selected_working_card;
+        let selected = matches!(&st.visual_sel, Some(UnitVisualSel::WorkingCard));
         let inner_w = (card_w - 22.0).max(160.0);
         // Card border (user ruling 2026-11-27, superseding
         // 2026-11-26): a constant 1.5px in every state — the
@@ -4520,8 +4550,15 @@ impl App {
         let is_recalled = status == "recalled";
         let is_cur = ctx.head_normal.as_ref().is_some_and(|h| s(h, "id") == vid);
         let is_using = ctx.using_id.as_deref() == Some(vid.as_str());
-        let selected =
-            !st.selected_working_card && st.selected_version.as_deref() == Some(vid.as_str());
+        // The visual selection is a single source, so the
+        // old mirror guard (a numbered card mirroring the
+        // working card must not light alongside it) is
+        // subsumed: the working card and its mirror can
+        // never be the visual selection at the same time.
+        let selected = matches!(
+            &st.visual_sel,
+            Some(UnitVisualSel::VersionCard(id)) if id == &vid
+        );
         let inner_w = (card_w - 22.0).max(160.0);
         // H2: the stretch pad for this card (see the working
         // card's note).
@@ -5041,6 +5078,11 @@ impl App {
                         st.selected_version = select_version_id.clone();
                         st.selected_page = None;
                         st.bind_pick = None;
+                        st.visual_sel = if working_card {
+                            Some(UnitVisualSel::WorkingCard)
+                        } else {
+                            select_version_id.clone().map(UnitVisualSel::VersionCard)
+                        };
                     }
                     if resp.double_clicked() {
                         let v = version.clone();
@@ -5388,6 +5430,11 @@ impl App {
                             }
                             st.selected_page = None;
                             st.bind_pick = None;
+                            st.visual_sel = Some(if key == "working" {
+                                UnitVisualSel::WorkingCard
+                            } else {
+                                UnitVisualSel::VersionCard(key.clone())
+                            });
                             // Double-click opens #406 at page 0
                             // with the card's own version.
                             let now = ui.input(|i| i.time);
@@ -6055,6 +6102,7 @@ impl App {
                     if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                         if st.unit_id == light.unit_id {
                             st.selected_page = Some(light.slot);
+                            st.visual_sel = Some(UnitVisualSel::Page(light.slot));
                         }
                     }
                     if let LightCtx::Deck { item } = &light.ctx {
@@ -7264,6 +7312,29 @@ pub(super) enum UnitDeckView {
     Notes,
 }
 
+/// The one card of the 31 detail page that wears the
+/// selection frame (visual selection single source, user
+/// ruling 2026-12-01, direction 2): whichever card — page
+/// tile, embedded kid card, working card or numbered
+/// version card — was clicked last. The functional
+/// selection fields (selected_version /
+/// selected_working_card / selected_page / kid_sel) keep
+/// their own semantics and are never cleared by clicks in
+/// another zone; only this field decides who is lit, so
+/// at most one card is framed at any time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UnitVisualSel {
+    /// The unnumbered working card in the version wall.
+    WorkingCard,
+    /// A numbered version card, by version id.
+    VersionCard(String),
+    /// A page tile of the shown (working head) version,
+    /// by slot.
+    Page(usize),
+    /// An embedded child block card, by child unit id.
+    Kid(String),
+}
+
 pub(super) struct UnitState {
     pub(super) unit_id: String,
     pub(super) detail: Value,
@@ -7294,6 +7365,13 @@ pub(super) struct UnitState {
     /// highlight the numbered `latest` card).
     pub(super) selected_working_card: bool,
     pub(super) selected_page: Option<usize>,
+    /// The visual selection (see UnitVisualSel): the last
+    /// card clicked on this page, and the only one framed.
+    /// Written alongside the functional selection fields
+    /// at every card click (and wherever the frame's page
+    /// selection is synced from the light); read by every
+    /// card frame painter in their place.
+    pub(super) visual_sel: Option<UnitVisualSel>,
     /// #101 wall page drag (mirrors DeckState's N4 fields):
     /// the candidate press (slot + long-press gate) and the
     /// slot being dragged once the gate arms. The governed
@@ -7424,6 +7502,7 @@ impl UnitState {
             selected_version: None,
             selected_working_card: false,
             selected_page: None,
+            visual_sel: None,
             page_press: None,
             page_drag: None,
             pinned_seam: None,
