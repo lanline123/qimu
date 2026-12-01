@@ -971,6 +971,83 @@ impl App {
         }));
     }
 
+    /// The rerouted content-block view entry (user ruling
+    /// 2026-12-01 13:36): the 内容块视图 31.1 is abolished —
+    /// what used to open it (the bottom bar's 普通视图 button
+    /// on a unit target, from the block detail 31, the pages
+    /// wall or an index detail's single entry) now opens the
+    /// 大图预览 105 on the same version at the same page.
+    /// The light carries the Unit context: over the block's
+    /// own detail frame it takes the frame's bindings /
+    /// targets and syncs the frame's page selection, exactly
+    /// like open_light; from the wall or an index entry no
+    /// unit frame stands underneath, so bindings / targets
+    /// ride empty (the Plain construction's values) while
+    /// the context stays Unit — a light never survives page
+    /// navigation (navigate_to drops it), so the editor
+    /// door's own frame check (open_light_editor) can only
+    /// ever pair this light with the frame it was opened
+    /// over, and the 106 path 详情 → 105 → 编辑这一页 stays
+    /// whole. A single-page target holds just its page —
+    /// the retired view's single-page form, one page in the
+    /// sequence, not the whole version at that page.
+    pub(super) fn open_unit_light(
+        &mut self,
+        unit_id: &str,
+        version: &Value,
+        from: usize,
+        single_page: bool,
+    ) {
+        let page_count = i(version, "page_count").max(0) as usize;
+        if page_count == 0 {
+            return;
+        }
+        let slot = from.min(page_count - 1);
+        let version_id = s(version, "id");
+        let mut bindings: Vec<Value> = Vec::new();
+        let mut targets: Vec<UnitVersion> = Vec::new();
+        if self.page == Page::Content {
+            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                if st.unit_id == unit_id {
+                    bindings = st.bindings.clone();
+                    targets = binding_targets(&st.detail, &version_id);
+                    st.selected_page = Some(slot);
+                    st.bind_pick = None;
+                }
+            }
+        }
+        let pages = if single_page {
+            vec![LightPage {
+                version: version.clone(),
+                slot,
+                note: page_note(version, slot),
+            }]
+        } else {
+            light_pages_of(version)
+        };
+        let index = if single_page { 0 } else { slot };
+        self.overlays
+            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
+        self.overlays.push(Overlay::Light(LightState {
+            unit_id: unit_id.to_string(),
+            version: version.clone(),
+            slot,
+            pages,
+            index,
+            ctx: LightCtx::Unit,
+            bindings,
+            targets,
+            target_index: 0,
+            note_edit: None,
+            note_edit_focus: false,
+            note_mine: false,
+            my_note: None,
+            my_note_key: None,
+            variants: None,
+            variants_for: None,
+        }));
+    }
+
     /// Commit the #406 note editor (user ruling 2026-11-30):
     /// fold the buffer into the version's FULL scripts array
     /// and PUT it — the exact path save_present_script uses;

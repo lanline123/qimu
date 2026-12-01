@@ -62,15 +62,45 @@ impl App {
                         if page == Page::Products && !super::settings_ui::products_enabled() {
                             continue;
                         }
-                        let tab = ChromeIcons.tool(
-                            ui,
-                            page.icon(),
-                            page.label(),
-                            true,
-                            self.page == page,
-                            false,
-                        );
-                        if tab.clicked() {
+                        // The module tabs carry their
+                        // double-click semantics in the hover
+                        // text (user ruling 2026-12-01): a
+                        // double-click lands on the module's
+                        // home (navigate_home), a single click
+                        // keeps today's restore-as-left switch.
+                        // The 主页 tab is its own home, so it
+                        // keeps the plain name-only hover.
+                        let tab = if page == Page::Home {
+                            ChromeIcons.tool(
+                                ui,
+                                page.icon(),
+                                page.label(),
+                                true,
+                                self.page == page,
+                                false,
+                            )
+                        } else {
+                            ChromeIcons.tool_with_tip(
+                                ui,
+                                page.icon(),
+                                page.label(),
+                                &format!("{} · 双击回首页", page.label()),
+                                true,
+                                self.page == page,
+                                false,
+                            )
+                        };
+                        // The second click of a double-click
+                        // reports clicked() as well, so the
+                        // double form is tested first and the
+                        // single form is its else: a
+                        // double-click runs exactly one
+                        // navigate_to (inside navigate_home),
+                        // never two, and the first click's
+                        // switch is idempotent under it.
+                        if tab.double_clicked() {
+                            self.navigate_home(page);
+                        } else if tab.clicked() {
                             self.navigate_to(page);
                         }
                     }

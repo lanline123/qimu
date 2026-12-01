@@ -50,6 +50,14 @@
 //! 作用域、互不关闭。至此五类视图全部入槽，open_view 五
 //! 臂全走槽位路径。
 //!
+//! 改道（用户裁定 2026-12-01 13:36）：内容块视图 31.1
+//! 废止——open_unit_view 不再构造 UnitNormalState，而是
+//! 把单位目标改道到大图预览 105（content_detail.rs 的
+//! open_unit_light，Unit 上下文）。UnitView 槽自此无入口
+//! 填充：槽字段、UnitNormalState 本体与嵌入式编辑器一系
+//! 代码本期只断入口、不删本体，改道后不可达的范围清单见
+//! 本线报告，供清理线另行处置。
+//!
 //! 永不外跳（用户裁定 2026-12-01 00:43）：五视图不走任何
 //! 外部打开路径，「放映打开方式」设置对五视图按钮的作用
 //! 域作废。open_view 骨架自身不读该设置、不直调外部打开
@@ -77,7 +85,11 @@ pub(super) enum ViewKind {
     Thumbnails,
     /// 备注视图 (101, the script / notes view).
     Notes,
-    /// 内容块视图 (31.1, the unit view hosted on 31).
+    /// 内容块视图 (31.1, the unit view hosted on 31) —
+    /// ABOLISHED (ruling 2026-12-01 13:36): the kind stays
+    /// as the bar dispatch's unit arm, but its slot path
+    /// now opens the 大图预览 105 (see open_unit_view);
+    /// nothing fills the unit slot any more.
     UnitView,
     /// 放映 (Play 102 / Presenter 103, one shared slot).
     Show,
@@ -505,29 +517,27 @@ impl App {
         }
     }
 
-    /// Open the content block's view for a bar target —
-    /// the phase-4 unit slot path. A unit target builds
-    /// the view into its own slot (present.rs'
-    /// constructor, repointed at the slot): from any entry
+    /// The bar's unit-target landing — since the 31.1
+    /// abolition (user ruling 2026-12-01 13:36) this no
+    /// longer opens the content block's own view: a unit
+    /// target opens the 大图预览 105 on the target's
+    /// version at its page (content_detail.rs'
+    /// open_unit_light, the Unit context), from any entry
     /// (31, an index-detail single entry, the pages wall)
-    /// the view lands in the slot and renders on its home
-    /// page — the embedded_normal orphan (state set,
-    /// rendered only inside 31) is retired with the field.
-    /// The
-    /// slot is the unit view's own: opening it never
-    /// touches the normal slot, and the normal view never
-    /// touches this one (ruling 2026-12-01 00:29). Any
-    /// other target kind is the normal view's; reroute.
+    /// alike. The unit slot keeps its payload code but no
+    /// entry fills it any more (the cleanup inventory is
+    /// this line's report). Any other target kind is the
+    /// normal view's; reroute.
     fn open_unit_view(&mut self, target: &BarViewTarget) {
         match target {
             BarViewTarget::Unit {
                 unit_id,
-                title,
+                title: _,
                 version,
                 from,
                 single_page,
             } => {
-                self.open_embedded_unit_normal(unit_id, title, version, *from, *single_page);
+                self.open_unit_light(unit_id, version, *from, *single_page);
             }
             _ => self.open_normal_view(target),
         }

@@ -2929,7 +2929,24 @@ impl App {
                             // thumbnail; its 1.7 / 2.7 share
                             // was this row's stage-sized
                             // pre-cleanup caliber.)
-                            ((avail - gap) * (0.55 / 1.55)).max(200.0)
+                            ((avail - gap) * (0.55 / 1.55))
+                                .max(200.0)
+                                // Row-height floor (user ruling
+                                // 2026-12-01): the row stands at
+                                // least as tall as an index-detail
+                                // entry card (20.1.1) — that card
+                                // guarantees 220 of content
+                                // height plus its 9 + 9 frame
+                                // margins, 238 in all. The floor
+                                // is applied to the width,
+                                // converted back through the
+                                // 9 / 16 ratio, so the slide keeps
+                                // its exact shape and the note box
+                                // keeps the slide's height; the
+                                // note column absorbs the
+                                // difference (its own 160 floor
+                                // below still applies).
+                                .max(238.0 * 16.0 / 9.0)
                         } else {
                             avail
                         };

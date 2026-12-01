@@ -1110,12 +1110,18 @@ impl App {
                 // (ruling 2026-12-01 00:43).
                 match target {
                     BarViewTarget::Unit { .. } => {
-                        // Opening the unit view folds any
-                        // native deck view back to the detail
-                        // face first (the notes view commits
-                        // on the way out); a sequence
-                        // thumbnails view over the wall folds
-                        // away on the same switch.
+                        // The content block's landing: the
+                        // 31.1 unit view is abolished (ruling
+                        // 2026-12-01 13:36) — the dispatch
+                        // below lands on the 大图预览 105 over
+                        // the target's version at its page
+                        // (open_unit_view's reroute). The
+                        // folds stay as they were for the view:
+                        // any native deck view returns to the
+                        // detail face first (the notes view
+                        // commits on the way out), and a
+                        // sequence thumbnails view over the
+                        // wall folds away on the same switch.
                         self.view_slots.thumbnails = None;
                         self.close_top_unit_deck_view();
                         self.open_view(ui, ViewKind::UnitView, target);
@@ -1138,36 +1144,6 @@ impl App {
         {
             let item = item.clone().unwrap();
             self.export_showroom_pptx(&item);
-        }
-        // sdPreview — the #212 script screen (prototype
-        // presentDlg): the full-page 讲稿视图 page (#212)
-        // over the deck. Since the view-pages convergence
-        // (user ruling 2026-11-30) this is the same page the
-        // 备注视图 button and the detail's segmented control
-        // switch to — the deck no longer carries an
-        // in-detail 讲稿 tier of its own; since the view
-        // slots phase 2 it is the notes slot, opened through
-        // the unified opener like the 备注视图 button (this
-        // button keeps its showroom scope: it names the open
-        // deck's own 讲稿）. The view carries its own header
-        // actions, so this button has no mode-selected state
-        // of its own.
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::Eye,
-                "预览 / 讲稿视图",
-                deck_open,
-                false,
-                true,
-            )
-            .clicked()
-        {
-            if self.page == Page::Showroom {
-                if let Some(target) = &page_view_target {
-                    self.open_view(ui, ViewKind::Notes, target);
-                }
-            }
         }
         tool_vsep(ui);
         if editing {

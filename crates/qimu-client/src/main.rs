@@ -158,7 +158,7 @@ fn entry_label(e: &Value) -> String {
         return "（无此条目）".into();
     }
     let pol = e.get("policy").cloned().unwrap_or(Value::Null);
-    let mut base = if pol.get("locked").is_some() {
+    let base = if pol.get("locked").is_some() {
         format!(
             "锁定 v{}",
             e.get("locked_semver")
@@ -168,9 +168,8 @@ fn entry_label(e: &Value) -> String {
     } else {
         "跟随最新".to_string()
     };
-    if let Some(slots) = e.get("excerpt_slots").and_then(|x| x.as_array()) {
-        base += &format!(" · 摘录 {} 页", slots.len());
-    }
+    // 用户裁定 2026-12-01：不再拼「 · 摘录 N 页」后缀
+    // （excerpt_slots 仍决定条目实际播放的页，只是不打标签）。
     base
 }
 

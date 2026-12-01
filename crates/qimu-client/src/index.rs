@@ -2974,7 +2974,12 @@ impl App {
                     // 用户 2026-11-30：内容占满卡内宽，左缩略图贴左内缘。
                     ui.set_min_width(card_inner_width);
                     ui.set_min_height(220.0);
-                    ui.vertical_centered(|ui| {
+                    // 用户裁定 2026-12-01：条目标题改左对齐。
+                    // vertical_centered 的横轴是 Center，会把卡身
+                    // 横轴往中间带；换成普通 vertical（横轴 Min =
+                    // 左），纵轴 main_align 两者同为 Center，卡内
+                    // 竖向居中不变，封面列排版不受影响。
+                    ui.vertical(|ui| {
                     ui.set_width(card_inner_width);
                     ui.horizontal(|ui| {
                         // LEFT — the current version's page
@@ -3068,6 +3073,8 @@ impl App {
                                     CHIP_BLUE_BG,
                                 );
                                 let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                                // 标题显式左对齐（用户裁定 2026-12-01）：
+                                // 不随外层布局的对齐口径漂移。
                                 ui.add_sized(
                                     [title_w, 20.0],
                                     egui::Label::new(
@@ -3080,7 +3087,8 @@ impl App {
                                         .size(13.5)
                                         .color(palette_color(TEXT_MAIN)),
                                     )
-                                    .truncate(),
+                                    .truncate()
+                                    .halign(egui::Align::LEFT),
                                 );
                                 if locked {
                                     // 用户裁定 2026-11-30：版本锁定标签
@@ -3194,16 +3202,10 @@ impl App {
                                 );
                             });
                             ui.horizontal_wrapped(|ui| {
-                                if let Some(slots) =
-                                    entry.get("excerpt_slots").and_then(|x| x.as_array())
-                                {
-                                    chip(
-                                        ui,
-                                        &format!("摘录 {} 页", slots.len()),
-                                        palette_color(ACCENT_DEEP),
-                                        CHIP_BLUE_BG,
-                                    );
-                                }
+                                // 用户裁定 2026-12-01：「摘录 N 页」标签
+                                // 完全移除，不再渲染。excerpt_slots 数据
+                                // 照常写入、照常决定条目播放哪些页，
+                                // 只是界面上不再打这个标签。
                                 if re.get("substituted").and_then(|x| x.as_bool()) == Some(true) {
                                     chip(ui, "原版已删 · 已替代", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
                                 }

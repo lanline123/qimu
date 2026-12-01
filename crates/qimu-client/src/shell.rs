@@ -224,6 +224,71 @@ impl App {
         }
     }
 
+    /// Double-click form of navigate_to (user ruling
+    /// 2026-12-01): land on the module's home — its drill
+    /// stack collapsed to the root frame and its root face
+    /// restored — instead of the state the module was left
+    /// in. The single-click path above is untouched: it
+    /// restores the module exactly as left, stack and zone
+    /// included, resetting only the sidebar selection. The
+    /// reset clears only the module's own navigation state:
+    /// frames above the root are destroyed by the pop, the
+    /// same close a breadcrumb jump to the root crumb
+    /// performs; view slots survive by their standing rule
+    /// and no data is touched.
+    pub(super) fn navigate_home(&mut self, page: Page) {
+        // The normal view's unsaved-edits block stops
+        // navigate_to itself, so it stops the reset too:
+        // popping a stack the navigation never left would
+        // strand the confirm strip over a page it no longer
+        // belongs to. The reset simply waits, exactly like
+        // the navigation it rides on.
+        if self.normal_view_blocks_navigation() {
+            self.navigate_to(page);
+            return;
+        }
+        self.navigate_to(page);
+        match page {
+            Page::Showroom => {
+                // The showroom home is the 全部 wall, the
+                // module's first zone: the zone-entry
+                // sequence sr_nav_body performs when 全部
+                // is picked, minus the segmented control
+                // (navigate_to above already reset the
+                // per-zone sidebar selections).
+                self.showroom.zone = "all".to_string();
+                self.showroom.inbox_unsaved_only = false;
+                self.showroom.selected_card = None;
+                self.showroom.multi.clear();
+                self.showroom.stack.pop_to(0);
+                self.showroom.all_filter = 0;
+            }
+            Page::Index => {
+                // The index home is the overview's 按目录
+                // face: the 派生关系 face is a view over the
+                // overview, not its root — the same field
+                // the 按目录 toolbar button sets.
+                self.index.overview_controls.relationships = false;
+                self.index.stack.pop_to(0);
+            }
+            Page::Content => {
+                // The wall under the 本地缓存 manager: the
+                // sidebar action's return performs the same
+                // two moves.
+                self.content.cache_open = false;
+                self.content.stack.pop_to(0);
+            }
+            Page::Products => {
+                self.products.create_open = false;
+                self.products.stack.pop_to(0);
+            }
+            Page::Trash => {
+                self.trash.stack.pop_to(0);
+            }
+            _ => {}
+        }
+    }
+
     fn shell_chrome(&mut self, ui: &mut egui::Ui) {
         // ==== Main-window chrome: menu bar 32 + toolbar 36 = 68px.
         // (User ruling 2026-11-24: no in-app title bar — the HTML
@@ -263,8 +328,10 @@ impl App {
     /// 32), products 40. Drill-down pages hang off their
     /// logical parent with dotted numbers: 索引详情
     /// 20.1 (its five faces registered
-    /// 20.1.1–20.1.5), 新建索引 20.2, 内容块视图 31.1 (the
-    /// block detail's in-page 缩略 / 备注 forms 31.2 /
+    /// 20.1.1–20.1.5), 新建索引 20.2, 内容块视图 31.1 已废止
+    /// (2026-12-01 13:36: its entries reroute to the
+    /// 大图预览 105; the block detail's in-page 缩略 / 备注
+    /// forms stay 31.2 /
     /// 31.3), 产品详情 40.1, 回收站预览 91.1, 审批详情
     /// 92.9.1 / 投稿查看 92.9.2. A drill-down page kind
     /// carries ONE number, whatever instance or entry
@@ -454,25 +521,6 @@ impl App {
                 );
             }
         }
-        // The content block's view on an index home (an
-        // index detail single entry's opening): the same
-        // view identity the Content arm below gives it on
-        // its own page — the 内容块视图 31.1 (renumber
-        // 2026-12-01; the view off a content block is NOT
-        // the 普通视图 104, ruling 2026-12-01 00:16). A
-        // Content home is claimed by the Content arm, which
-        // also keys the view to the open block's frame.
-        if self.page == Page::Index {
-            if let Some(st) = &self.view_slots.unit {
-                if st.home == Page::Index {
-                    return PageIdentity::new(
-                        Some("31.1"),
-                        format!("索引 · {} · 内容块视图", st.title),
-                        vec!["索引".into(), st.title.clone(), "内容块视图".into()],
-                    );
-                }
-            }
-        }
         match self.page {
             Page::Home => PageIdentity::new(Some("90"), "主页".into(), vec!["主页".into()]),
             Page::Showroom => match self.showroom.stack.top() {
@@ -590,40 +638,31 @@ impl App {
                     let mut identity =
                         PageIdentity::new(Some(&self.unit_page_no(&top.unit_id)), name, path);
                     // The number belongs to the view (user
-                    // ruling 2026-11-30): while a view form
-                    // is open on the block — the content
-                    // block's own view （内容块视图 31.1), or
-                    // the detail body's in-page 缩略 (31.2) /
-                    // 备注 (31.3) forms (renumber 2026-12-01:
-                    // the in-page forms hang off the block
-                    // detail 31, they are not the site-wide
-                    // view slots) — the badge takes the
-                    // form's number and name, and returning
-                    // to the detail face restores 31. The
+                    // ruling 2026-11-30): while one of the
+                    // detail body's in-page forms is open on
+                    // the block — 缩略 (31.2) / 备注 (31.3)
+                    // (renumber 2026-12-01: the in-page forms
+                    // hang off the block detail 31, they are
+                    // not the site-wide view slots) — the
+                    // badge takes the form's number and name,
+                    // and returning to the detail face
+                    // restores 31. (The 内容块视图 31.1 that
+                    // also rode this block is abolished,
+                    // ruling 2026-12-01 13:36: its entries
+                    // open the 大图预览 105 instead, and the
                     // overlay layer in page_identity resolves
-                    // after this and keeps its priority (a
-                    // 大图预览 105 light over a view still
-                    // reads 105).
-                    let view_label = if self
-                        .view_slots
-                        .unit
-                        .as_ref()
-                        .is_some_and(|state| state.unit_id == top.unit_id)
-                    {
-                        identity.no = Some("31.1".to_string());
-                        Some("内容块视图")
-                    } else {
-                        match top.deck_view {
-                            UnitDeckView::Thumbnails => {
-                                identity.no = Some("31.2".to_string());
-                                Some("缩略视图")
-                            }
-                            UnitDeckView::Notes => {
-                                identity.no = Some("31.3".to_string());
-                                Some("备注视图")
-                            }
-                            UnitDeckView::Detail => None,
+                    // after this and keeps its priority — a
+                    // light over the detail still reads 105.)
+                    let view_label = match top.deck_view {
+                        UnitDeckView::Thumbnails => {
+                            identity.no = Some("31.2".to_string());
+                            Some("缩略视图")
                         }
+                        UnitDeckView::Notes => {
+                            identity.no = Some("31.3".to_string());
+                            Some("备注视图")
+                        }
+                        UnitDeckView::Detail => None,
                     };
                     if let Some(label) = view_label {
                         identity.name = format!("内容块 · {top_name} · {label}");

@@ -336,7 +336,7 @@ impl ChromeIcons {
         selected: bool,
         editor: bool,
     ) -> egui::Response {
-        self.tool_tinted(ui, icon, label, enabled, selected, editor, None)
+        self.tool_tinted(ui, icon, label, enabled, selected, editor, None, None)
     }
 
     /// `tool` with the icon in the theme accent — used ONLY by
@@ -358,7 +358,26 @@ impl ChromeIcons {
         selected: bool,
         editor: bool,
     ) -> egui::Response {
-        self.tool_tinted(ui, icon, label, enabled, selected, editor, Some(ACCENT))
+        self.tool_tinted(ui, icon, label, enabled, selected, editor, Some(ACCENT), None)
+    }
+
+    /// `tool` with a hover text longer than the button's
+    /// name: the toolbar's module tabs carry their
+    /// double-click semantics next to the name (user ruling
+    /// 2026-12-01), while the button itself keeps the plain
+    /// label as its name. The tip replaces the label in BOTH
+    /// hover states, like the label does in `tool`.
+    pub(super) fn tool_with_tip(
+        self,
+        ui: &mut egui::Ui,
+        icon: ChromeIcon,
+        label: &str,
+        tip: &str,
+        enabled: bool,
+        selected: bool,
+        editor: bool,
+    ) -> egui::Response {
+        self.tool_tinted(ui, icon, label, enabled, selected, editor, None, Some(tip))
     }
 
     fn tool_tinted(
@@ -373,10 +392,12 @@ impl ChromeIcons {
         // so call sites keep their named form.
         _editor: bool,
         icon_tint: Option<egui::Color32>,
+        tip: Option<&str>,
     ) -> egui::Response {
         use craft_ui::buttons::IconButton;
         let style = bar_button_style(enabled, icon_tint);
         let label = tr(label);
+        let hover = tip.map(tr).unwrap_or(label);
         ui.add_enabled_ui(enabled, |ui| {
             // Shared fixed-bar geometry (user rulings 2026-11-30:
             // the bars' icons read as filling the whole row, so
@@ -401,7 +422,7 @@ impl ChromeIcons {
         // disabled scope swallows hover — so the fork's
         // disabled-hover twin carries the same label whenever
         // `enabled` greys this button out.
-        .on_hover_text(label)
-        .on_disabled_hover_text(label)
+        .on_hover_text(hover)
+        .on_disabled_hover_text(hover)
     }
 }
