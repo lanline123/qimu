@@ -53,6 +53,14 @@ jobs:
 
       - name: Install mingw + NSIS
         run: |
+          # The security pocket's default host (security.ubuntu.com)
+          # is unreachable from some runner placements (AWS EC2,
+          # 2026-12-01: two build failures at this step); point it at
+          # the same regional archive mirror the main pockets use.
+          MAIN_MIRROR=$(grep -rhoE 'https?://[a-z0-9.-]*archive\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | head -n 1)
+          if [ -n "$MAIN_MIRROR" ]; then
+            sudo sed -i "s|https\?://security\.ubuntu\.com|$MAIN_MIRROR|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          fi
           sudo apt-get update
           sudo apt-get install -y g++-mingw-w64-x86-64 nsis
 
