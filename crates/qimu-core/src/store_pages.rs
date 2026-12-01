@@ -908,6 +908,7 @@ impl Store {
             } else {
                 serde_json::from_str(&blocks_json).unwrap_or_default()
             },
+            lang: None,
             grouped: serde_json::from_str(&grouped_json).unwrap_or_default(),
             verified: verified.map(|v| v != 0),
             state: r.get(13)?,
