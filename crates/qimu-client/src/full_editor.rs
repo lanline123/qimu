@@ -80,8 +80,8 @@ impl PageEditState {
 
 /// The rendition row (form / lang / working draft) for a
 /// rendition id, from the unit detail payload — the read both
-/// save paths resolve through (normal_view.rs's
-/// normal_rendition_row, same shape).
+/// save paths resolve through (the retired unit view's
+/// rendition row, same shape).
 fn full_rendition_row(detail: &Value, rendition_id: &str) -> Option<Value> {
     detail
         .get("renditions")
@@ -255,7 +255,7 @@ impl App {
         Some(Overlay::PageEdit(pe))
     }
 
-    /// Post-save re-base (normal_view.rs's normal_after_save,
+    /// Post-save re-base (the retired unit view's after-save,
     /// same moves): the session reloads from exactly the bytes
     /// that landed, the version's cached renders are dropped
     /// (an overwrite keeps the version id, so without this the

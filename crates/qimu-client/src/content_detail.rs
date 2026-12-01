@@ -1109,34 +1109,13 @@ impl App {
 
     /// Open one of the detail's native deck views (缩略 /
     /// 备注) for the bar version, from the bottom bar's view
-    /// buttons. Leaving the normal view folds it away first
-    /// when it is clean; when it holds unsaved edits the
-    /// switch defers to its close guard (below). Leaving the
-    /// notes view folds its buffers back through the scripts
+    /// buttons. Leaving the notes view folds its buffers
+    /// back through the scripts
     /// PUT before the switch, so a view switch never drops
     /// an edit. The switch is view state only — the detail's
     /// governance state is not touched.
     pub(super) fn open_unit_deck_view(&mut self, view: UnitDeckView) {
         self.commit_top_unit_notes();
-        if self.view_slots.unit.is_some() {
-            // The converged normal view's edits are real
-            // (user ruling 2026-11-30): a view switch must
-            // not silently drop them the way it folded the
-            // old discard-on-close editor. A dirty view
-            // raises its close guard and the switch waits
-            // for the strip; a clean one folds away as
-            // before.
-            let dirty = self
-                .view_slots
-                .unit
-                .as_ref()
-                .is_some_and(|st| st.view_dirty());
-            if dirty {
-                self.close_embedded_normal();
-                return;
-            }
-            self.discard_embedded_normal();
-        }
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             // The commit above filed (or deliberately kept)
             // the buffers; an editor left marked open would
@@ -7330,9 +7309,9 @@ mod tests {
 /// the hosted show refuses editor views and the embedded
 /// editor's only embeddable entry is hardcoded to the
 /// Normal layout (see qimu-101views/DIAGNOSIS.md). Normal
-/// has no variant here: it is the unit view slot
-/// (App::view_slots.unit, view slots phase 4), a view
-/// covering the page body over the Detail face.
+/// has no variant here: a unit target's 普通视图 reroutes
+/// to the 大图预览 105 since the 31.1 abolition (the unit
+/// view slot itself has been removed).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum UnitDeckView {
     Detail,
@@ -7465,9 +7444,9 @@ pub(super) struct UnitState {
     /// Which of the block's deck views the detail body
     /// shows: the detail face itself, or the native 缩略
     /// (#211) / 备注 (#212) view of the bar version. 普通视图
-    /// (104) is NOT one of these — it is the content-block view
-    /// slot (App::view_slots.unit, view slots phase 4)
-    /// covering the page body. Switching views never
+    /// (104) is NOT one of these — a unit target's 普通视图
+    /// reroutes to the 大图预览 105 since the 31.1 abolition.
+    /// Switching views never
     /// touches the detail's governance state (selection,
     /// drag, publish form all keep their values
     /// underneath).

@@ -30,7 +30,6 @@ mod local_env;
 mod menu_bar;
 mod messages;
 mod migration;
-mod normal_view;
 mod full_editor;
 mod palette;
 mod present;
@@ -66,7 +65,6 @@ use index::*;
 use local_env::*;
 use messages::*;
 use migration::*;
-use normal_view::*;
 use full_editor::*;
 #[allow(dead_code)] // T2 spike: hosted-show shell, no call sites yet
 mod hosted_show;
@@ -1653,9 +1651,6 @@ impl eframe::App for App {
         if let Some(h) = &mut self.view_slots.show {
             h.logic(ctx);
         }
-        if let Some(editor) = &mut self.view_slots.unit {
-            editor.core.logic(ctx);
-        }
         // 106 full editor: while it is the topmost overlay its
         // guest logic drives its clocks, like the hosted show's.
         if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
@@ -1668,9 +1663,6 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(h) = &mut self.view_slots.show {
             h.raw_input_hook(ctx, raw);
-        }
-        if let Some(editor) = &mut self.view_slots.unit {
-            editor.core.raw_input_hook(ctx, raw);
         }
         if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
             pe.core.raw_input_hook(ctx, raw);

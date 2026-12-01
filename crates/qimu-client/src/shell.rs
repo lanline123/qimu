@@ -105,18 +105,11 @@ impl App {
                         self.notes_body(ui);
                         return;
                     }
-                    // The normal view (#104) and the content
-                    // block's view cover their home page's
-                    // body the same way (view slots phase 4)
-                    // — two separate slots (ruling 2026-12-01
-                    // 00:29), each checked on its own home
-                    // scope; neither covers the other's page.
+                    // The normal view (#104) covers its home
+                    // page's body the same way (view slots
+                    // phase 4), checked on its own home scope.
                     if self.normal_here() {
                         self.normal_slot_body(ui);
-                        return;
-                    }
-                    if self.unit_here() {
-                        self.unit_slot_body(ui);
                         return;
                     }
                     match self.page {
@@ -171,11 +164,6 @@ impl App {
         } else {
             page
         };
-        // The normal view's unsaved edits block the tear-down
-        // this navigation performs (its confirm strip speaks).
-        if self.normal_view_blocks_navigation() {
-            return;
-        }
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         // View slots are NOT torn down here (view-slots
         // definition, user ruling 2026-12-01): an open view
@@ -237,16 +225,6 @@ impl App {
     /// performs; view slots survive by their standing rule
     /// and no data is touched.
     pub(super) fn navigate_home(&mut self, page: Page) {
-        // The normal view's unsaved-edits block stops
-        // navigate_to itself, so it stops the reset too:
-        // popping a stack the navigation never left would
-        // strand the confirm strip over a page it no longer
-        // belongs to. The reset simply waits, exactly like
-        // the navigation it rides on.
-        if self.normal_view_blocks_navigation() {
-            self.navigate_to(page);
-            return;
-        }
         self.navigate_to(page);
         match page {
             Page::Showroom => {

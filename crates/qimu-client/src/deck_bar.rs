@@ -465,23 +465,6 @@ impl App {
         let view_target = self.bar_view_target(&item, &pages, from, false);
         let page_view_target = self.bar_view_target(&item, &pages, from, true);
         let views_open = view_target.is_some();
-        // The unit view session is slot state (phase 4),
-        // but it only reads as "the view is open" on the
-        // content page whose top unit frame it belongs
-        // to — and clicking the 普通视图 button there is
-        // the only place it toggles that editor (the
-        // button's enabled read and its click arm below).
-        // The view buttons' lit states are scoped to the
-        // page that actually shows the view by the same
-        // home discipline, inside lit_view (user report
-        // 2026-11-30: the 普通视图 button stayed lit on
-        // the index detail after the content block's view
-        // had been opened on a content block).
-        let normal_open = self.view_slots.unit.as_ref().is_some_and(|state| {
-            self.page == Page::Content
-                && state.home == Page::Content
-                && matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == state.unit_id)
-        });
         let unit_deck_view = self.top_unit_deck_view();
         // The native unit deck views live in the #101
         // detail body: their bar route applies only while
@@ -1129,15 +1112,13 @@ impl App {
                 ui,
                 ChromeIcon::Reading,
                 "普通视图",
-                page_view_target.is_some() || normal_open || self.normal_here(),
+                page_view_target.is_some() || self.normal_here(),
                 lit == Some(ViewKind::Normal),
                 true,
             )
             .clicked()
         {
-            if normal_open {
-                self.close_embedded_normal();
-            } else if let Some(target) = &page_view_target {
+            if let Some(target) = &page_view_target {
                 // The normal view and the content block's
                 // view are view slots now (phase 4): the
                 // unified opener, fed with the page-scoped
@@ -2155,9 +2136,7 @@ impl App {
                 SrFrame::Wall => Some("回主页"),
             },
             Page::Content => match self.content.stack.top() {
-                ContentFrame::Unit(_) => Some(if self.view_slots.unit.is_some() {
-                    "返回内容页"
-                } else if self.content_light_open() {
+                ContentFrame::Unit(_) => Some(if self.content_light_open() {
                     // Prototype updateBarAvail: while a full-page
                     // view (#406) tops the stack, sdClose reads
                     // 关闭当前整页视图 — the close still lands
@@ -2280,9 +2259,7 @@ impl App {
                 }
             }
             Page::Content => {
-                if self.view_slots.unit.is_some() {
-                    self.close_embedded_normal();
-                } else if let Some(pos) = self
+                if let Some(pos) = self
                     .overlays
                     .iter()
                     .rposition(|o| matches!(o, Overlay::Light(_)))
@@ -2346,12 +2323,6 @@ impl App {
                     // itself moves; its saved scripts fold
                     // into the open detail payload on the way
                     // out.
-                } else if self.unit_here() {
-                    // The content block's view opened from a
-                    // #7c single entry (phase 4): back closes
-                    // the view through its own guard, one
-                    // level, before the frame itself moves.
-                    self.close_embedded_normal();
                 } else if self.normal_here() {
                     // #216 opened on the index (phase 4):
                     // back closes the slot with its close-out,
@@ -2657,9 +2628,6 @@ impl App {
             || self.page_merge.is_some()
             || self.suspected_prompt.is_some()
         {
-            return;
-        }
-        if self.view_slots.unit.is_some() {
             return;
         }
         if self.pick.is_some() {

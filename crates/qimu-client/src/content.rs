@@ -298,12 +298,6 @@ impl App {
                 w.selected = Some(unit_id.to_string());
             }
         }
-        // Opening another block tears the normal view down —
-        // not with unsaved edits in it (its guard speaks).
-        if self.normal_view_blocks_navigation() {
-            return;
-        }
-        self.discard_embedded_normal();
         match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
             Ok(v) => {
                 let mut st = UnitState::new(unit_id, v.clone());
@@ -392,14 +386,8 @@ impl App {
     /// pop the content stack back to the wall and clear the wall
     /// selection, exactly what the old field pair did.
     pub(super) fn close_unit_detail(&mut self) {
-        // Closing the drill-down closes the normal view with
-        // it — not with unsaved edits in it (its guard speaks).
-        if self.normal_view_blocks_navigation() {
-            return;
-        }
         self.index_maintenance_return = None;
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
-        self.discard_embedded_normal();
         self.content.stack.pop_to(0);
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
             w.selected = None;
@@ -407,14 +395,10 @@ impl App {
     }
 
     pub(super) fn return_from_index_maintenance(&mut self) -> bool {
-        if self.normal_view_blocks_navigation() {
-            return false;
-        }
         let Some(ret) = self.index_maintenance_return.take() else {
             return false;
         };
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
-        self.discard_embedded_normal();
         self.content.stack.pop_to(0);
         self.page = Page::Index;
         self.open_index_detail_as(&ret.index_id, ret.branch);
@@ -3490,13 +3474,10 @@ impl App {
 
     pub(super) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if self.view_slots.unit.is_some() {
-                self.close_embedded_normal();
-            } else if st.deck_view != UnitDeckView::Detail {
+            if st.deck_view != UnitDeckView::Detail {
                 // Esc folds a native deck view (缩略 / 备注)
                 // back to the detail face, one level at a
-                // time — the embedded normal view's place in
-                // this order, right after it. The notes view
+                // time. The notes view
                 // commits on the way out. (This branch reads
                 // `st` directly: the frame is out of the
                 // stack while the body renders, so the
