@@ -94,9 +94,6 @@ pub(super) struct OverviewState {
     pub(super) card_rects: Vec<egui::Rect>,
     pub(super) graphs: Option<Result<IndexGraphs, String>>,
     pub(super) hist_open: std::collections::HashSet<String>,
-    /// 派生速览坞 state (derive_dock.rs; the whole feature
-    /// removes with that module).
-    pub(super) dock: derive_dock::DeriveDockState,
 }
 
 impl OverviewState {
@@ -2495,14 +2492,9 @@ impl App {
                 egui::StrokeKind::Inside,
             );
         }
-        // Derive dock (derive_dock.rs): this card's 派生结构
-        // button overlay + hover dwell. A click that lands on
-        // the button is swallowed so it never doubles as the
-        // card's own select / open.
-        let dock_swallow = self.derive_dock_card(ui, ov, &xid, rect, click.hovered());
-        if !dock_swallow && click.double_clicked() {
+        if click.double_clicked() {
             open = Some(xid);
-        } else if !dock_swallow && click.clicked() {
+        } else if click.clicked() {
             // The shared selection model (the content
             // wall's semantics): plain = fresh single,
             // Ctrl/⌘ toggles, Shift ranges over the grid's
@@ -2586,14 +2578,6 @@ impl App {
             ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
             return None;
         }
-        // Derive dock (derive_dock.rs): load the graph map
-        // once for this overview frame (the same slot the #21
-        // relationships face reads) and reserve the bottom
-        // strip while a preview / pin is up.
-        if ov.graphs.is_none() {
-            ov.graphs = Some(self.derive_dock_load_graphs());
-        }
-        let dock_h = ov.dock.reserved_height(ui.available_height());
         let active_only = self.index.overview_controls.is_active_only();
         // Display order for Shift+click ranges: the
         // sections' cards in render order, then the
@@ -2604,14 +2588,7 @@ impl App {
             .chain(unpub.iter().map(|x| s(x, "id")))
             .collect();
         let mut open = None;
-        // Derive dock (derive_dock.rs): the wall leaves the
-        // reserved strip below it while the dock is up.
-        let wall_h = if dock_h > 0.0 {
-            (ui.available_height() - dock_h).max(160.0)
-        } else {
-            f32::INFINITY
-        };
-        egui::ScrollArea::vertical().max_height(wall_h).show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
             // Column count follows the #211 standard (user
@@ -2771,17 +2748,6 @@ impl App {
                 ov.multi.clear();
             }
         });
-        // Derive dock (derive_dock.rs): draw the strip in the
-        // reserved space, run its per-frame timers, and clear
-        // it when an index opens (the prototype clears the
-        // dock in openIdxEditor).
-        if dock_h > 0.0 {
-            self.derive_dock_panel(ui, ov, action, dock_h);
-        }
-        self.derive_dock_tick(ui, ov);
-        if open.is_some() {
-            ov.dock.clear_all();
-        }
         open
     }
 

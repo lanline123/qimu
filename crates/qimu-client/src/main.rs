@@ -17,7 +17,6 @@ mod content_drawer;
 mod content_history;
 mod content_light;
 mod deck_bar;
-mod derive_dock;
 mod direct_show;
 mod drag;
 mod ext_open;

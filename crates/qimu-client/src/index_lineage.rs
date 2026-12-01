@@ -3,17 +3,17 @@ use super::*;
 
 pub(super) type IndexGraphs = BTreeMap<String, IndexGraph>;
 
-pub(super) struct GraphTarget {
-    pub(super) branch: String,
-    pub(super) commit: Option<String>,
+struct GraphTarget {
+    branch: String,
+    commit: Option<String>,
     /// Open the historical snapshot wall for this commit
     /// instead of focusing it (the vernode's 查看这个版本，
     /// whose prototype semantics are showOldPage — snapshot
     /// design §2.1).
-    pub(super) snapshot: bool,
+    snapshot: bool,
     /// A completed two-pick compare armed inside the graph
     /// (snapshot design §2.2): (first pick, second pick).
-    pub(super) compare: Option<(String, String)>,
+    compare: Option<(String, String)>,
 }
 
 /// What a click in the detail graph resolves to: a
@@ -880,7 +880,7 @@ fn lineage_row(
 /// the pinned version keeps its colour, later versions
 /// fade, and the pinned row wears a 定位 badge, until it
 /// is clicked again or the branch changes.
-pub(super) fn lineage_detail_graph(
+fn lineage_detail_graph(
     ui: &mut egui::Ui,
     index_id: &str,
     graph: &IndexGraph,

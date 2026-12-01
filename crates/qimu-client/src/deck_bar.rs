@@ -3022,11 +3022,6 @@ impl App {
     /// - no drag/press/pick interaction is live
     ///   (`esc_interaction_active`): those cancel themselves
     ///   with this same press in the render pass.
-    /// One claim sits between those gates and the back action
-    /// itself: the derive dock (derive_dock.rs), a wall panel
-    /// rather than an overlay — while a preview or a pin is up
-    /// on the index overview, the press retires the dock (its
-    /// own ✕ semantics) and never reaches the back chain.
     /// On a hit the press is consumed, so no later reader in
     /// the frame can re-interpret it.
     pub(super) fn deckbar_back_key(&mut self, ctx: &egui::Context) {
@@ -3062,38 +3057,11 @@ impl App {
         if self.esc_interaction_active() {
             return;
         }
-        if self.esc_close_derive_dock() {
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            return;
-        }
         if self.deckbar_back_label().is_none() {
             return;
         }
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         self.deckbar_back();
-    }
-
-    /// The derive dock's Esc claim (derive_dock.rs): while a
-    /// preview or a pin is up on the index overview, Escape
-    /// retires the dock — the panel's own ✕ semantics
-    /// (`clear_all`: pin and temp preview both go) — before
-    /// the back chain is consulted, so one press never both
-    /// closes the dock and pops the page behind it. Returns
-    /// true when the press was the dock's. The dock lives
-    /// only on the index overview: any other page, or the
-    /// overview covered by a detail frame, leaves the claim
-    /// cold even though the frame keeps its dock state.
-    fn esc_close_derive_dock(&mut self) -> bool {
-        if self.page != Page::Index {
-            return false;
-        }
-        if let IndexFrame::Overview(ov) = self.index.stack.top_mut() {
-            if ov.dock.active().is_some() {
-                ov.dock.clear_all();
-                return true;
-            }
-        }
-        false
     }
 
     /// Any overlay or standalone dialog that must shield the
