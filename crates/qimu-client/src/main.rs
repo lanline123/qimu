@@ -71,6 +71,8 @@ mod hosted_show;
 mod hosted_audio;
 mod local_render;
 mod lan_share;
+mod library_discovery;
+mod local_dispatch;
 mod local_store;
 mod modal_kit;
 use present::*;
