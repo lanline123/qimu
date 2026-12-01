@@ -508,33 +508,47 @@ fn rg_clone_pill(
 }
 
 /// A filled full-round canvas pill in the prototype's SVG
-/// form: flat lane-colour fill, white 11px text, no stroke.
-/// The prototype sets the text at 700; canvas text renders
-/// in the proportional font's regular weight — under the
-/// system-font policy egui has no bold face to hand the
-/// painter (widget text in the tree below does get a real
-/// strong weight).
-fn rg_canvas_pill(
+/// form: flat lane-colour fill, white 11px text, and optional
+/// active ring. Brightens slightly on hover like `.rg-pill:hover` /
+/// `.rg-tagdot:hover`. Returns `(clicked, hovered)`.
+fn rg_canvas_pill_ex(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     title: &str,
     color: egui::Color32,
+    active_ring: bool,
     hint: &str,
-) -> bool {
+) -> (bool, bool) {
     if !ui.is_rect_visible(rect) {
-        return false;
+        return (false, false);
     }
-    let response = ui.interact(rect, ui.make_persistent_id(id), egui::Sense::click());
+    let response = ui
+        .interact(rect, ui.make_persistent_id(id), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    let hovered = response.hovered();
+    let fill = if hovered {
+        color.lerp_to_gamma(egui::Color32::WHITE, 0.14)
+    } else {
+        color
+    };
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect(
         rect,
         rect.height() / 2.0,
-        color,
+        fill,
         egui::Stroke::NONE,
         egui::StrokeKind::Inside,
     );
+    if active_ring {
+        painter.rect_stroke(
+            rect,
+            rect.height() / 2.0,
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+            egui::StrokeKind::Inside,
+        );
+    }
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -542,9 +556,10 @@ fn rg_canvas_pill(
         egui::FontId::proportional(11.0),
         egui::Color32::WHITE,
     );
-    response
+    let clicked = response
         .on_hover_text(format!("{title} · {hint}"))
-        .clicked()
+        .clicked();
+    (clicked, hovered)
 }
 
 /// The prototype's .cur-badge: 10.5px / 800 white text on a
@@ -934,12 +949,6 @@ fn lineage_detail_graph(
     // reads: vernode rows stack oldest at the top, the
     // 当前发布版 badge belongs to the newest tag, and
     // rgPosition fades the versions AFTER the pinned one.
-    // graph.tags arrives newest-first (list_tags is rowid
-    // DESC — the version band's order), so re-sort by each
-    // tag's commit position in graph.commits (rowid ASC:
-    // the shared time axis itself). A tag whose commit is
-    // somehow absent sorts last, keeping its row. Single /
-    // zero-tag graphs come out exactly as before.
     let commit_pos: std::collections::HashMap<&str, usize> = graph
         .commits
         .iter()
@@ -972,6 +981,7 @@ fn lineage_detail_graph(
     const TOP_Y: f32 = 26.0;
     const LANE_HEIGHT: f32 = 34.0;
     const X0: f32 = 64.0;
+    const TAG_GAP: f32 = 112.0;
     const COLORS: [u32; 7] = [
         0x2f6bf5, 0x3fae74, 0x8b5cf6, 0xe0913a, 0xf2555a, 0x0ea5e9, 0xd946ef,
     ];
@@ -979,11 +989,27 @@ fn lineage_detail_graph(
         let rgb = COLORS[lane % COLORS.len()];
         egui::Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
     };
-    let lanes: BTreeMap<&str, usize> = graph
-        .branches
+    // Ensure "main" always occupies lane 0 at the top (prototype `topY`),
+    // followed by all non-main branches in order.
+    let Some(root_pos) = graph.branches.iter().position(|branch| branch.name == "main") else {
+        ui.label(
+            egui::RichText::new(tr("没有可显示的分支"))
+                .size(13.0)
+                .color(palette_color(TEXT_WEAK)),
+        );
+        return None;
+    };
+    let mut ordered_branches: Vec<usize> = Vec::with_capacity(graph.branches.len());
+    ordered_branches.push(root_pos);
+    for idx in 0..graph.branches.len() {
+        if idx != root_pos {
+            ordered_branches.push(idx);
+        }
+    }
+    let lane_of_branch: BTreeMap<&str, usize> = ordered_branches
         .iter()
         .enumerate()
-        .map(|(lane, branch)| (branch.name.as_str(), lane))
+        .map(|(lane, &b_idx)| (graph.branches[b_idx].name.as_str(), lane))
         .collect();
     let mut tags = BTreeMap::<(&str, &str), Vec<&str>>::new();
     for tag in &graph.tags {
@@ -1001,281 +1027,280 @@ fn lineage_detail_graph(
             .size()
             .x
     };
-    // Widest tag pill hanging on each commit (any lane): the
-    // shared time axis makes room for it.
-    let mut tag_w = BTreeMap::<&str, f32>::new();
-    for ((_, commit), names) in &tags {
-        let w = pill_text_w(ui, &names.join(" · ")) + 16.0;
-        tag_w
-            .entry(*commit)
-            .and_modify(|existing| *existing = (*existing).max(w))
-            .or_insert(w);
-    }
-    // Axis points, one per commit in graph order. A tagged
-    // point carries its pill centred on the point, so the
-    // axis steps by the pill's halves around it; plain points
-    // step 26 (the prototype's branch dots step 22 — the
-    // shared axis also carries main-line points, so it
-    // breathes a little wider).
-    let mut positions = BTreeMap::new();
-    let mut cursor = X0;
-    if let Some(first) = graph.commits.first() {
-        if let Some(w) = tag_w.get(first.id.as_str()) {
-            cursor -= w / 2.0;
+    // Prototype #20.1.5 (`repoGraphHtml`): the main lane plots ONLY
+    // tagged versions (never untagged raw commits), deduplicated by
+    // commit_id in chronological order.
+    let mut main_tagged: Vec<(&str, String, f32)> = Vec::new();
+    for &tag_pos in &main_tags {
+        let cid = graph.tags[tag_pos].commit_id.as_str();
+        if main_tagged.iter().any(|(existing, _, _)| *existing == cid) {
+            continue;
         }
+        let label = tags
+            .get(&("main", cid))
+            .map(|names| names.join(" · "))
+            .unwrap_or_else(|| graph.tags[tag_pos].name.clone());
+        let w = pill_text_w(ui, &label) + 16.0;
+        main_tagged.push((cid, label, w));
     }
-    for commit in &graph.commits {
-        if let Some(w) = tag_w.get(commit.id.as_str()) {
-            cursor += w / 2.0;
-            positions.insert(commit.id.as_str(), cursor);
-            cursor += w / 2.0 + 16.0;
+    let mut tag_x: BTreeMap<&str, f32> = BTreeMap::new();
+    let mut tag_w: BTreeMap<&str, f32> = BTreeMap::new();
+    let mut prev_x = X0;
+    let mut prev_w = 0.0_f32;
+    for (i, (cid, _, w)) in main_tagged.iter().enumerate() {
+        let x = if i == 0 {
+            X0
         } else {
-            positions.insert(commit.id.as_str(), cursor);
-            cursor += 26.0;
-        }
+            (prev_x + TAG_GAP).max(prev_x + prev_w / 2.0 + *w / 2.0 + 24.0)
+        };
+        tag_x.insert(*cid, x);
+        tag_w.insert(*cid, *w);
+        prev_x = x;
+        prev_w = *w;
     }
-    // Per-lane geometry.
-    struct LaneGeom {
-        line_from: f32,
-        line_to: f32,
-        synthetic_dot: Option<f32>,
+    let main_end_x = main_tagged
+        .last()
+        .map_or(X0, |(cid, _, w)| tag_x[cid] + *w / 2.0);
+    // Track hovered main tag commit from previous frame so curves & lanes
+    // can highlight cleanly (prototype `.rg-curve.rg-hot, .rg-lane.rg-hot`).
+    let hover_id = egui::Id::new(("lin-hover", index_id));
+    let hovered_tag: Option<String> = ui.data_mut(|data| data.get_temp(hover_id));
+
+    // Per-lane geometry for non-main branches (matching prototype `repoGraphHtml`).
+    struct BranchGeom<'a> {
+        branch_idx: usize,
+        lane: usize,
+        fork_lane: usize,
+        fork_commit: Option<&'a str>,
+        fork_x: f32,
+        fork_half: f32,
+        sx: f32,
+        last_x: f32,
         pill_x: f32,
         right: f32,
-        fork: Option<(usize, f32)>,
+        commits: Vec<&'a qimu_core::store::IndexGraphCommit>,
     }
-    let geoms: Vec<LaneGeom> = graph
-        .branches
-        .iter()
-        .map(|branch| {
-            let fork = branch
-                .source_branch
-                .as_deref()
-                .filter(|_| branch.source_index_id.as_deref() == Some(index_id))
-                .and_then(|name| lanes.get(name).copied())
-                .zip(
-                    branch
-                        .fork_commit_id
-                        .as_deref()
-                        .and_then(|id| positions.get(id).copied()),
-                );
-            let own: Vec<f32> = graph
-                .commits
-                .iter()
-                .filter(|commit| commit.branch == branch.name)
-                .filter_map(|commit| positions.get(commit.id.as_str()).copied())
-                .collect();
-            let line_from = match fork {
-                Some((_, fx)) => fx + 26.0,
-                None => own.first().copied().unwrap_or(X0),
-            };
-            let synthetic_dot = if own.is_empty() && branch.name != "main" {
-                Some(fork.map_or(line_from + 14.0, |(_, fx)| fx + 40.0))
-            } else {
-                None
-            };
-            let line_to = own
-                .last()
-                .copied()
-                .unwrap_or_else(|| synthetic_dot.unwrap_or(line_from));
-            let tag_right = graph
-                .commits
-                .iter()
-                .filter(|commit| commit.branch == branch.name)
-                .filter_map(|commit| {
-                    tag_w
-                        .get(commit.id.as_str())
-                        .map(|w| positions[commit.id.as_str()] + w / 2.0)
-                })
-                .fold(f32::MIN, f32::max);
-            let pill_x = line_to.max(tag_right) + 9.0;
-            let right = if branch.name == "main" {
-                line_to.max(tag_right)
-            } else {
-                pill_x + pill_text_w(ui, &branch.name) + 18.0
-            };
-            LaneGeom {
-                line_from,
-                line_to,
-                synthetic_dot,
-                pill_x,
-                right,
-                fork,
+    let mut branch_geoms: Vec<BranchGeom> = Vec::new();
+    for (lane, &b_idx) in ordered_branches.iter().enumerate().skip(1) {
+        let branch = &graph.branches[b_idx];
+        let mut fork_lane = 0usize;
+        let mut fork_x = X0;
+        let mut fork_half = 0.0_f32;
+        if branch.source_index_id.as_deref() == Some(index_id) {
+            let src_name = branch.source_branch.as_deref().unwrap_or("main");
+            if src_name == "main" {
+                if let Some(fid) = branch.fork_commit_id.as_deref() {
+                    if let (Some(&x), Some(&w)) = (tag_x.get(fid), tag_w.get(fid)) {
+                        fork_x = x;
+                        fork_half = w / 2.0;
+                    } else if let Some(&fpos) = commit_pos.get(fid) {
+                        if let Some((cid, _, w)) = main_tagged
+                            .iter()
+                            .rev()
+                            .find(|(cid, _, _)| commit_pos.get(*cid).copied().is_some_and(|p| p <= fpos))
+                        {
+                            fork_x = tag_x[cid];
+                            fork_half = *w / 2.0;
+                        }
+                    }
+                }
+            } else if let Some(&parent_lane) = lane_of_branch.get(src_name) {
+                if let Some(parent_geom) = branch_geoms.iter().find(|g| g.lane == parent_lane) {
+                    fork_lane = parent_lane;
+                    fork_x = parent_geom.last_x;
+                    if let Some(fid) = branch.fork_commit_id.as_deref() {
+                        if let Some(pos_in_parent) =
+                            parent_geom.commits.iter().position(|c| c.id == fid)
+                        {
+                            fork_x = parent_geom.sx + 14.0 + pos_in_parent as f32 * 22.0;
+                        }
+                    }
+                }
             }
-        })
-        .collect();
-    let total_width = geoms.iter().map(|g| g.right).fold(X0, f32::max) + 20.0;
+        }
+        let mut own: Vec<&qimu_core::store::IndexGraphCommit> = graph
+            .commits
+            .iter()
+            .filter(|commit| commit.branch == branch.name)
+            .collect();
+        if own.len() > 8 {
+            own = own.split_off(own.len() - 8);
+        }
+        let n = own.len().max(1);
+        let sx = fork_x + fork_half + 26.0;
+        let last_x = sx + 14.0 + (n - 1) as f32 * 22.0;
+        let pill_x = last_x + 9.0;
+        let pill_w = pill_text_w(ui, &branch.name) + 18.0;
+        branch_geoms.push(BranchGeom {
+            branch_idx: b_idx,
+            lane,
+            fork_lane,
+            fork_commit: branch.fork_commit_id.as_deref(),
+            fork_x,
+            fork_half,
+            sx,
+            last_x,
+            pill_x,
+            right: pill_x + pill_w,
+            commits: own,
+        });
+    }
+    let total_width = branch_geoms
+        .iter()
+        .map(|g| g.right)
+        .fold(main_end_x + 70.0, f32::max)
+        + 20.0;
 
     let mut selection = None;
-    // .rg-timebar: the hint sits at the right, above the graph.
+    let mut new_hovered_tag: Option<String> = None;
+    // .rg-timebar: 11px right-aligned muted hint above the graph.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         ui.label(
             egui::RichText::new(tr("时间 →"))
-                .size(13.0)
+                .size(11.0)
                 .color(palette_color(TEXT_WEAK)),
         );
     });
-    ui.add_space(12.0);
+    ui.add_space(4.0);
     egui::ScrollArea::horizontal()
         .id_salt(("index-graph-detail", index_id))
         .show(ui, |ui| {
-            let height = TOP_Y + LANE_HEIGHT * graph.branches.len() as f32 + 6.0;
+            let height = TOP_Y + LANE_HEIGHT * ordered_branches.len() as f32 + 6.0;
             let width = total_width.max(ui.available_width());
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
             let point =
                 |x: f32, lane: usize| rect.min + egui::vec2(x, TOP_Y + lane as f32 * LANE_HEIGHT);
-            // Lane lines (main at 45% opacity, branches at
-            // 50%, as in the prototype's SVG) and fork curves.
-            for (lane, branch) in graph.branches.iter().enumerate() {
-                let color = lane_color(lane);
-                let geom = &geoms[lane];
-                if geom.line_to > geom.line_from {
-                    let alpha = if branch.name == "main" { 115 } else { 128 };
+            // Main horizontal axis (drawn when 2+ tagged versions exist, matching prototype).
+            if let (Some((first_cid, _, _)), Some((last_cid, _, _))) =
+                (main_tagged.first(), main_tagged.last())
+            {
+                if main_tagged.len() > 1 {
+                    let c0 = lane_color(0);
+                    let main_line_color =
+                        egui::Color32::from_rgba_unmultiplied(c0.r(), c0.g(), c0.b(), 115);
+                    ui.painter().line_segment(
+                        [point(tag_x[first_cid], 0), point(tag_x[last_cid], 0)],
+                        egui::Stroke::new(2.0, main_line_color),
+                    );
+                }
+            }
+            // Branch fork curves and lane segments.
+            for geom in &branch_geoms {
+                let color = lane_color(geom.lane);
+                let is_hot = geom.fork_commit.is_some_and(|fc| {
+                    hovered_tag.as_deref() == Some(fc) || pos_commit.as_deref() == Some(fc)
+                });
+                let curve_stroke = if is_hot { 3.5 } else { 2.0 };
+                let lane_alpha = if is_hot { 255 } else { 128 };
+                let origin = point(geom.fork_x + geom.fork_half + 4.0, geom.fork_lane);
+                let end = point(geom.sx, geom.lane);
+                let c1 = point(geom.fork_x + geom.fork_half + 18.0, geom.fork_lane);
+                let c2 = point(geom.sx - 14.0, geom.lane);
+                ui.painter()
+                    .add(egui::epaint::CubicBezierShape::from_points_stroke(
+                        [origin, c1, c2, end],
+                        false,
+                        egui::Color32::TRANSPARENT,
+                        egui::Stroke::new(curve_stroke, color),
+                    ));
+                if geom.commits.len() > 1 {
                     let line_color = egui::Color32::from_rgba_unmultiplied(
                         color.r(),
                         color.g(),
                         color.b(),
-                        alpha,
+                        lane_alpha,
                     );
                     ui.painter().line_segment(
-                        [point(geom.line_from, lane), point(geom.line_to, lane)],
-                        egui::Stroke::new(2.0, line_color),
+                        [point(geom.sx, geom.lane), point(geom.last_x, geom.lane)],
+                        egui::Stroke::new(curve_stroke, line_color),
                     );
                 }
-                if let Some((source_lane, fx)) = geom.fork {
-                    let origin = point(fx, source_lane);
-                    let end = point(geom.line_from, lane);
-                    let control = egui::vec2(14.0, 0.0);
-                    ui.painter()
-                        .add(egui::epaint::CubicBezierShape::from_points_stroke(
-                            [origin, origin + control, end - control, end],
-                            false,
-                            egui::Color32::TRANSPARENT,
-                            egui::Stroke::new(2.0, color),
-                        ));
-                }
-                if let Some(x) = geom.synthetic_dot {
-                    ui.painter().circle_filled(point(x, lane), 4.0, color);
-                }
             }
-            // The main lane's text label, right-anchored above
-            // the axis start (the prototype's SVG <text>).
-            if let Some(main_lane) = lanes.get("main").copied() {
-                ui.painter().text(
-                    point(X0 - 10.0, main_lane) - egui::vec2(0.0, 9.0),
-                    egui::Align2::RIGHT_BOTTOM,
-                    "main",
-                    egui::FontId::proportional(11.0),
-                    palette_color(TEXT_WEAK),
-                );
-            }
-            // Commit dots; a tagged commit wears its version
-            // pill centred on the point instead of a dot.
-            for commit in &graph.commits {
-                let Some(lane) = lanes.get(commit.branch.as_str()).copied() else {
-                    continue;
-                };
-                let center = point(positions[commit.id.as_str()], lane);
-                let color = lane_color(lane);
-                if let Some(names) =
-                    tags.get(&(commit.branch.as_str(), commit.id.as_str()))
-                {
-                    let text = names.join(" · ");
-                    let w = pill_text_w(ui, &text) + 16.0;
-                    let pill = egui::Rect::from_center_size(center, egui::vec2(w, 18.0));
-                    let hint = format!("{} · {}", text, commit.id);
-                    if commit.branch == "main" {
-                        // A main-line version pill positions
-                        // the graph at its point in time (the
-                        // prototype's tag dots call
-                        // rgPosition); it never leaves the
-                        // face — the version's tree row below
-                        // carries the 查看这个版本 action. The
-                        // pinned pill keeps its colour (with
-                        // the prototype's .rg-cur ring) while
-                        // later pills fade.
-                        let order = main_order[commit.id.as_str()];
-                        let pinned = pos_order == Some(order);
-                        let pill_color = if pos_order.is_some_and(|p| order > p) {
-                            color.gamma_multiply(0.45)
-                        } else {
-                            color
-                        };
-                        if rg_canvas_pill(
-                            ui,
-                            pill,
-                            (index_id, "tag", commit.branch.as_str(), &commit.id),
-                            &text,
-                            pill_color,
-                            &hint,
-                        ) {
-                            if pinned {
-                                ui.data_mut(|data| data.remove_temp::<String>(pos_id));
-                                pos_commit = None;
-                            } else {
-                                ui.data_mut(|data| {
-                                    data.insert_temp(pos_id, commit.id.clone())
-                                });
-                                pos_commit = Some(commit.id.clone());
-                            }
-                        }
-                        if pinned {
-                            ui.painter().rect_stroke(
-                                pill,
-                                pill.height() / 2.0,
-                                egui::Stroke::new(1.5, egui::Color32::WHITE),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                    } else if rg_canvas_pill(
-                        ui,
-                        pill,
-                        (index_id, "tag", commit.branch.as_str(), &commit.id),
-                        &text,
-                        color,
-                        &hint,
-                    ) {
-                        selection = Some(GraphTarget {
-                            branch: commit.branch.clone(),
-                            commit: Some(commit.id.clone()),
-                            snapshot: false,
-                            compare: None,
-                        });
-                    }
+            // The main lane's text label, right-anchored above the axis start.
+            ui.painter().text(
+                point(X0 - 10.0, 0) - egui::vec2(0.0, 9.0),
+                egui::Align2::RIGHT_BOTTOM,
+                "main",
+                egui::FontId::proportional(11.0),
+                palette_color(TEXT_WEAK),
+            );
+            // Main lane: ONLY tagged version pills (no untagged commit dots).
+            for (cid, label, w) in &main_tagged {
+                let center = point(tag_x[cid], 0);
+                let pill = egui::Rect::from_center_size(center, egui::vec2(*w, 18.0));
+                let hint = format!("版本 {label} · 点击定位到该时点");
+                let order = main_order[*cid];
+                let pinned = pos_order == Some(order);
+                let pill_color = if pos_order.is_some_and(|p| order > p) {
+                    lane_color(0).gamma_multiply(0.35)
                 } else {
-                    let dot = egui::Rect::from_center_size(center, egui::Vec2::splat(14.0));
-                    if !ui.is_rect_visible(dot) {
-                        continue;
-                    }
-                    ui.painter().circle_filled(center, 4.0, color);
-                    let hint = format!("{} · {}", commit.id, commit.message);
-                    let clicked = ui
-                        .interact(
-                            dot,
-                            ui.make_persistent_id((index_id, "commit", &commit.id)),
-                            egui::Sense::click(),
-                        )
-                        .on_hover_text(&hint)
-                        .clicked();
-                    if clicked {
-                        selection = Some(GraphTarget {
-                            branch: commit.branch.clone(),
-                            commit: Some(commit.id.clone()),
-                            snapshot: false,
-                            compare: None,
-                        });
+                    lane_color(0)
+                };
+                let (clicked, hovered) = rg_canvas_pill_ex(
+                    ui,
+                    pill,
+                    (index_id, "tag", "main", *cid),
+                    label,
+                    pill_color,
+                    pinned,
+                    &hint,
+                );
+                if hovered {
+                    new_hovered_tag = Some((*cid).to_string());
+                }
+                if clicked {
+                    if pinned {
+                        ui.data_mut(|data| data.remove_temp::<String>(pos_id));
+                        pos_commit = None;
+                    } else {
+                        ui.data_mut(|data| data.insert_temp(pos_id, (*cid).to_string()));
+                        pos_commit = Some((*cid).to_string());
                     }
                 }
             }
-            // Branch name pills at the lane ends.
-            for (lane, branch) in graph.branches.iter().enumerate() {
-                if branch.name == "main" {
-                    continue;
+            // Non-main branch commit dots and end pills.
+            for geom in &branch_geoms {
+                let branch = &graph.branches[geom.branch_idx];
+                let color = lane_color(geom.lane);
+                if geom.commits.is_empty() {
+                    let center = point(geom.sx + 14.0, geom.lane);
+                    ui.painter().circle_filled(center, 4.0, color);
+                } else {
+                    for (d, commit) in geom.commits.iter().enumerate() {
+                        let center = point(geom.sx + 14.0 + d as f32 * 22.0, geom.lane);
+                        let dot = egui::Rect::from_center_size(center, egui::Vec2::splat(14.0));
+                        if !ui.is_rect_visible(dot) {
+                            continue;
+                        }
+                        ui.painter().circle_filled(center, 4.0, color);
+                        let tag_suffix = tags
+                            .get(&(branch.name.as_str(), commit.id.as_str()))
+                            .map(|names| format!(" [{}]", names.join(" · ")))
+                            .unwrap_or_default();
+                        let hint = format!("{}{} · {}", commit.id, tag_suffix, commit.message);
+                        let clicked = ui
+                            .interact(
+                                dot,
+                                ui.make_persistent_id((index_id, "commit", &commit.id)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&hint)
+                            .clicked();
+                        if clicked {
+                            selection = Some(GraphTarget {
+                                branch: branch.name.clone(),
+                                commit: Some(commit.id.clone()),
+                                snapshot: false,
+                                compare: None,
+                            });
+                        }
+                    }
                 }
-                let geom = &geoms[lane];
                 let w = pill_text_w(ui, &branch.name) + 18.0;
                 let pill = egui::Rect::from_min_size(
-                    point(geom.pill_x, lane) - egui::vec2(0.0, 9.5),
+                    point(geom.pill_x, geom.lane) - egui::vec2(0.0, 9.5),
                     egui::vec2(w, 19.0),
                 );
                 let description = if branch.source_branch.is_none() {
@@ -1292,14 +1317,17 @@ fn lineage_detail_graph(
                 } else {
                     tr("主线").to_owned()
                 };
-                if rg_canvas_pill(
+                let is_cur = current == Some(branch.name.as_str());
+                let (clicked, _) = rg_canvas_pill_ex(
                     ui,
                     pill,
-                    (index_id, "branch", lane),
+                    (index_id, "branch", geom.lane),
                     &branch.name,
-                    lane_color(lane),
+                    color,
+                    is_cur,
                     &description,
-                ) {
+                );
+                if clicked {
                     selection = Some(GraphTarget {
                         branch: branch.name.clone(),
                         commit: None,
@@ -1309,6 +1337,13 @@ fn lineage_detail_graph(
                 }
             }
         });
+    ui.data_mut(|data| {
+        if let Some(cid) = new_hovered_tag {
+            data.insert_temp(hover_id, cid);
+        } else {
+            data.remove_temp::<String>(hover_id);
+        }
+    });
 
     // Zero-tag hint (our addition, user ruling 2026-12-01
     // 19:21): with commits on the graph but not one tag,
@@ -1332,27 +1367,13 @@ fn lineage_detail_graph(
     // navigation selection; a frame reports at most one hit
     // and the derive (processed later in the tree) wins.
     let mut derive: Option<LineageHit> = None;
-    let Some(root_pos) = graph.branches.iter().position(|branch| branch.name == "main")
-    else {
-        return selection.map(LineageHit::Target);
-    };
-    let root_lane = lanes["main"];
-    // The main line's head commit: the main rows' 「从此
-    // 派生」 forks there (the create_branch_at Some path —
-    // a vernode derive's semantics at the line's tip).
-    // None while main carries no commit at all; the button
-    // greys then.
+    let root_lane = lane_of_branch["main"];
     let main_head = graph.branches[root_pos].head_commit.clone();
     let others: Vec<usize> = (0..graph.branches.len())
         .filter(|&lane| lane != root_pos)
         .collect();
-    if others.is_empty() {
+    if others.is_empty() && main_tags.is_empty() {
         ui.add_space(10.0);
-        // No vernode or branch row exists yet to carry a
-        // 「从此派生」, so the note row carries the main
-        // line's: the first branch forks from here instead
-        // of detouring through the commit graph (user
-        // ruling 2026-12-01).
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.label(
@@ -1491,10 +1512,12 @@ fn lineage_detail_graph(
             ui.make_persistent_id(("rg-treehead", index_id)),
             egui::Sense::click(),
         )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tr("切回 main 主线"))
         .clicked()
         && head_click_pos.map_or(true, |pos| !head_derive_rect.contains(pos))
     {
+        ui.data_mut(|data| data.remove_temp::<String>(pos_id));
         selection = Some(GraphTarget {
             branch: "main".into(),
             commit: None,
@@ -1563,7 +1586,7 @@ fn lineage_detail_graph(
                     Some(tr("查看这个版本 →")),
                     Some(tr("从此派生")),
                     Some(cmp_label),
-                    false,
+                    positioned,
                     dim,
                     true,
                 );
@@ -1645,7 +1668,7 @@ fn lineage_detail_graph(
                                 let out = lineage_row(
                                     ui,
                                     ("branchrow", branch.name.as_str()),
-                                    lane_color(lane),
+                                    lane_color(lane_of_branch[branch.name.as_str()]),
                                     &branch.name,
                                     &branch_meta(lane),
                                     badges,
@@ -1709,7 +1732,7 @@ fn lineage_detail_graph(
                             let out = lineage_row(
                                 ui,
                                 ("branchrow", branch.name.as_str()),
-                                lane_color(lane),
+                                lane_color(lane_of_branch[branch.name.as_str()]),
                                 &branch.name,
                                 &branch_meta(lane),
                                 badges,
@@ -1776,6 +1799,14 @@ fn lineage_detail_graph(
         if let Some(rect) = scroll_rect {
             ui.scroll_to_rect(rect, Some(egui::Align::Center));
         }
+    }
+    if others.is_empty() {
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(tr("暂无分支 · 独立主线"))
+                .size(13.0)
+                .color(palette_color(TEXT_WEAK)),
+        );
     }
     derive.or_else(|| selection.map(LineageHit::Target))
 }

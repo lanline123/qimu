@@ -294,6 +294,19 @@ fn diff_snapshots(a: &[SnapEntry], b: &[SnapEntry]) -> (Vec<DiffRow>, usize, usi
     (rows, unchanged, moved)
 }
 
+/// Summary of a fetched historical snapshot for #20.1.3 version cards:
+/// `(first_resolved_version_id, entry_count, total_page_count)`.
+pub(super) fn snapshot_summary(data: &Value) -> (String, usize, usize) {
+    let entries = snap_entries(data);
+    let cover = entries
+        .iter()
+        .find(|e| !e.resolved_id.is_empty())
+        .map(|e| e.resolved_id.clone())
+        .unwrap_or_default();
+    let total_pages = entries.iter().map(|e| e.page_count).sum();
+    (cover, entries.len(), total_pages)
+}
+
 impl App {
     /// Fetch one commit's snapshot payload through the
     /// working-data channel (local first, the data's own
@@ -896,17 +909,23 @@ impl App {
     /// file. The export registry records it under that
     /// commit, like any other export.
     pub(super) fn export_snapshot_file(&mut self) {
-        let (id, label, commit_id, include_notes, index_name) = match self.index.stack.top() {
+        let (commit_id, label) = match self.index.stack.top() {
             IndexFrame::Detail(d) => match &d.snapshot {
-                Some(sv) => (
-                    d.index_id.clone(),
-                    sv.label.clone(),
-                    sv.commit_id.clone(),
-                    d.include_notes,
-                    s(&d.detail["index"], "name"),
-                ),
+                Some(sv) => (sv.commit_id.clone(), sv.label.clone()),
                 None => return,
             },
+            _ => return,
+        };
+        self.export_commit_snapshot_file(&commit_id, &label);
+    }
+
+    pub(super) fn export_commit_snapshot_file(&mut self, commit_id: &str, label: &str) {
+        let (id, include_notes, index_name) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (
+                d.index_id.clone(),
+                d.include_notes,
+                s(&d.detail["index"], "name"),
+            ),
             _ => return,
         };
         let safe_label: String = label

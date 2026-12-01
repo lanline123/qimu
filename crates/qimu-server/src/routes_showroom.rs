@@ -124,6 +124,13 @@ pub(crate) struct ShowroomReq {
     /// older clients: the server then captures the resolution at
     /// submit time instead.
     pinned_versions: Option<Vec<String>>,
+    /// Showroom folder to file the item under (folders of scope
+    /// `showroom`), chosen in the publish dialog.
+    folder_id: Option<String>,
+    /// Publication scope (§7.8): `org_public` | `parent_org` |
+    /// `dept_sub` | `dept` | `private` | `group:<custom_group_id>`.
+    /// Absent (older clients) keeps the historical org_public.
+    scope: Option<String>,
 }
 
 pub(crate) fn showroom_source_commit(
@@ -241,6 +248,27 @@ pub(crate) async fn submit_showroom(
                 .collect::<Result<Vec<String>, _>>()?,
         }
     };
+    // Target folder and publication scope are the publish dialog's two
+    // choices; both are validated here rather than trusted, because
+    // either one silently mis-set publishes to the wrong place or the
+    // wrong audience.
+    let folder_id = match req.folder_id.as_deref() {
+        Some(f) if !f.is_empty() => {
+            if !store.showroom_folder_ok(f).map_err(bad)? {
+                return Err(bad("目标文件夹不存在（须为演示厅目录）".to_string()));
+            }
+            Some(f)
+        }
+        _ => None,
+    };
+    let scope = store
+        .validate_showroom_scope(
+            req.scope
+                .as_deref()
+                .unwrap_or(qimu_core::store::SCOPE_ORG_PUBLIC),
+            &user.id,
+        )
+        .map_err(bad)?;
     let rec = store
         .insert_showroom(
             &req.title,
@@ -249,6 +277,8 @@ pub(crate) async fn submit_showroom(
             (!commit_id.is_empty()).then_some(commit_id.as_str()),
             &user.id,
             "pending",
+            folder_id,
+            &scope,
         )
         .map_err(bad)?;
     if !pins.is_empty() {
@@ -267,6 +297,38 @@ pub(crate) async fn submit_showroom(
     value["submitted_by"] = json!(user.display_name);
     value["submitted_by_id"] = json!(user.id);
     Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ShowroomFolderReq {
+    /// Empty / null clears the assignment ("未分类").
+    folder_id: Option<String>,
+}
+
+/// POST /v1/showroom/:id/folder — re-file an item in the showroom
+/// folder tree. The plaza groups by this column, so it is shared state,
+/// not a local view preference: only the submitter or a super admin may
+/// move an item. Other callers get a 403 and keep their local
+/// assignment instead of moving the item for everyone.
+pub(crate) async fn set_showroom_folder(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ShowroomFolderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let item = store
+        .get_showroom_any(&id)
+        .map_err(bad)?
+        .ok_or_else(not_found)?;
+    if user.role != "super" && item.submitted_by != user.id {
+        return Err(bad("只有提交人或管理员可以调整演示条目所在文件夹".to_string()));
+    }
+    store
+        .set_showroom_folder(&id, req.folder_id.as_deref())
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub(crate) async fn list_showroom(

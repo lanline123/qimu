@@ -620,3 +620,5 @@
 	尚无此语言版本	No version in this language yet
 	未绑定	Not bound
 	暂无发布版本 · 在工具栏点「打 tag 发布新版本」，或到提交图（20.1.2）打 tag 后，这里会显示版本号	No published version yet · Tag the latest commit from the toolbar “Tag & publish new version” or in the commit graph (20.1.2), and version numbers will appear here
+	条目级三方合并	Entry-level three-way merge
+	确认合并	Confirm merge

@@ -1038,10 +1038,24 @@ impl App {
                     );
                     ui.add_space(10.0);
                     for sub in self.submissions_pending.clone() {
+                        // Landing + audience, resolved before the row
+                        // closure takes `self` mutably for its jumps.
+                        let landing = format!(
+                            "{} {} · {} {}",
+                            tr("发布到"),
+                            self.showroom_folder_label(&s(&sub, "folder_id")),
+                            tr("公开范围"),
+                            self.scope_label(&s(&sub, "scope"))
+                        );
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(s(&sub, "title")).strong());
                             ui.label(format!("提交人 {}", s(&sub, "submitter_name")));
                             ui.label(tr("提交包"));
+                            ui.label(
+                                egui::RichText::new(&landing)
+                                    .size(11.0)
+                                    .color(palette_color(TEXT_FAINT)),
+                            );
                             if ui.button(tr("查看内容")).clicked() {
                                 // F1: the package preview lives in
                                 // the approval queue as a detail
@@ -1088,9 +1102,21 @@ impl App {
                         });
                     }
                     for item in self.showroom_pending.clone() {
+                        let landing = format!(
+                            "{} {} · {} {}",
+                            tr("发布到"),
+                            self.showroom_folder_label(&s(&item, "folder_id")),
+                            tr("公开范围"),
+                            self.scope_label(&s(&item, "scope"))
+                        );
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(s(&item, "title")).strong());
                             ui.label(format!("提交人 {}", s(&item, "submitted_by")));
+                            ui.label(
+                                egui::RichText::new(&landing)
+                                    .size(11.0)
+                                    .color(palette_color(TEXT_FAINT)),
+                            );
                             if ui.button("通过").clicked() && self.need_identity("审批演示厅投稿")
                             {
                                 let _ = self.call(
@@ -1542,14 +1568,51 @@ impl App {
         // empty the wall. 全部 (None) passes everything;
         // unassigned items pass only there.
         let items = self.plaza_wall_items();
+        // Under 全部 the wall groups by folder with a counted heading, the
+        // way the index overview does — otherwise a folder is only ever
+        // visible by clicking it in the sidebar, and 「全部」 reads as an
+        // undifferentiated pile. Picking a folder in the sidebar keeps the
+        // flat wall (the heading would just repeat the selection).
+        let group_under_all = self.showroom.folder.is_none();
         egui::ScrollArea::vertical()
             .id_salt("showroom-plaza")
             .show(ui, |ui| {
-                self.showroom_cards(
-                    ui,
-                    &items,
-                    Self::showroom_plaza_card,
-                );
+                if group_under_all {
+                    let groups = self.plaza_folder_groups(&items);
+                    // Nothing is filed yet: one 「未分类」 heading over the
+                    // whole wall is pure noise, so keep the old flat wall.
+                    let all_unfiled = groups.len() <= 1
+                        && groups
+                            .first()
+                            .map(|(id, _, _)| id.is_empty())
+                            .unwrap_or(true);
+                    if all_unfiled {
+                        self.showroom_cards(ui, &items, Self::showroom_plaza_card);
+                    } else {
+                        for (gi, (_fid, label, list)) in groups.iter().enumerate() {
+                            if gi > 0 {
+                                ui.add_space(16.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette_color(TEXT_MAIN)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("· {} 份", list.len()))
+                                        .size(12.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            self.showroom_cards(ui, list, Self::showroom_plaza_card);
+                        }
+                    }
+                } else {
+                    self.showroom_cards(ui, &items, Self::showroom_plaza_card);
+                }
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {
@@ -1863,19 +1926,69 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// A showroom item's own plaza folder home (client-side
-    /// assignment; empty = unassigned, shows only under 全部).
+    /// A showroom item's plaza folder home. The item's own server-side
+    /// folder wins — that is the folder chosen in the publish dialog,
+    /// and it is the same answer on every client; the local
+    /// assignment map is the pre-column behavior, kept for items
+    /// published before folders existed and for a user's own
+    /// regrouping (empty = unassigned, shows only under 全部).
     pub(super) fn plaza_folder_of(&self, item_id: &str) -> String {
+        if let Some(server) = self
+            .showroom_live
+            .iter()
+            .find(|x| s(x, "id") == item_id)
+            .map(|x| s(x, "folder_id"))
+            .filter(|f| !f.is_empty())
+        {
+            return server;
+        }
         self.plaza_item_folders
             .get(item_id)
             .cloned()
             .unwrap_or_default()
     }
 
-    /// Set (or, with an empty folder id, clear) a showroom
-    /// item's plaza folder assignment and persist the mapping.
+    /// Set (or, with an empty folder id, clear) a showroom item's plaza
+    /// folder assignment. The server column is authoritative now, so
+    /// this writes through to it first; a caller who may not move the
+    /// item (it is someone else's) keeps a local assignment instead of
+    /// failing outright.
     pub(super) fn set_plaza_item_folder(&mut self, item_id: &str, folder_id: &str) {
         if item_id.is_empty() {
+            return;
+        }
+        let server = self.call_work(
+            "POST",
+            &format!("/v1/showroom/{item_id}/folder"),
+            Some(json!({
+                "folder_id": if folder_id.is_empty() {
+                    Value::Null
+                } else {
+                    json!(folder_id)
+                },
+            })),
+        );
+        if server.is_ok() {
+            if let Some(item) = self
+                .showroom_live
+                .iter_mut()
+                .find(|x| s(x, "id") == item_id)
+            {
+                item["folder_id"] = if folder_id.is_empty() {
+                    Value::Null
+                } else {
+                    json!(folder_id)
+                };
+            }
+            // The local mapping is the pre-column fallback; the server
+            // answer supersedes it, so drop any stale entry rather than
+            // leave a value that would resurface if the item ever lost
+            // its folder server-side.
+            if self.plaza_item_folders.remove(item_id).is_some() {
+                save_client_settings(json!({
+                    "plaza_item_folders": self.plaza_item_folders.clone(),
+                }));
+            }
             return;
         }
         let changed = if folder_id.is_empty() {
@@ -1935,6 +2048,56 @@ impl App {
             .iter()
             .map(|f| (s(f, "id"), s(f, "name"), depth_of(&folders, f)))
             .collect()
+    }
+
+    /// The plaza wall's items bucketed by their folder, in sidebar tree
+    /// order, with unassigned items collected last. Empty folders are
+    /// dropped — a 「0 份」 heading is noise, and the sidebar tree still
+    /// shows them. The label carries the folder's tree indentation so a
+    /// subfolder reads as one even without the sidebar beside it.
+    pub(super) fn plaza_folder_groups(
+        &self,
+        items: &[Value],
+    ) -> Vec<(String, String, Vec<Value>)> {
+        // Read the folder off the item itself rather than through
+        // `plaza_folder_of`, which would re-scan the whole live list per
+        // item — the same answer, one pass instead of a quadratic one.
+        let folder_of = |it: &Value| -> String {
+            let server = s(it, "folder_id");
+            if !server.is_empty() {
+                return server;
+            }
+            self.plaza_item_folders
+                .get(&s(it, "id"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut out: Vec<(String, String, Vec<Value>)> = Vec::new();
+        for (fid, name, depth) in self.plaza_folder_options() {
+            let list: Vec<Value> = items
+                .iter()
+                .filter(|it| folder_of(it) == fid)
+                .cloned()
+                .collect();
+            if list.is_empty() {
+                continue;
+            }
+            out.push((fid, format!("{}{name}", "　".repeat(depth)), list));
+        }
+        // Items whose folder is gone (deleted elsewhere) fall back here
+        // rather than disappear from the wall.
+        let rest: Vec<Value> = items
+            .iter()
+            .filter(|it| {
+                let f = folder_of(it);
+                f.is_empty() || !out.iter().any(|(id, _, _)| *id == f)
+            })
+            .cloned()
+            .collect();
+        if !rest.is_empty() {
+            out.push((String::new(), tr("未分类").to_string(), rest));
+        }
+        out
     }
 
     /// Folder-delete bookkeeping for plaza assignments, run on

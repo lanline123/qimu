@@ -425,7 +425,7 @@ pub(crate) async fn create_branch(
 pub(crate) struct MergeReq {
     from: String,
     into: Option<String>,
-    resolutions: Option<std::collections::HashMap<String, String>>,
+    resolutions: Option<std::collections::HashMap<String, qimu_core::store::MergeResolution>>,
 }
 
 pub(crate) async fn merge_preview(
@@ -459,10 +459,20 @@ pub(crate) async fn merge_execute(
         store.get_index(&id).map_err(|_| not_found())?
     };
     need_cap(&st, &user, &index.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
     let resolutions = req.resolutions.unwrap_or_default();
+    let manual_entries: Vec<IndexEntry> = resolutions
+        .values()
+        .filter_map(|r| match r {
+            qimu_core::store::MergeResolution::Entry(entry) => Some(entry.clone()),
+            qimu_core::store::MergeResolution::Side(_) => None,
+        })
+        .collect();
+    if !manual_entries.is_empty() {
+        validate_entries_visible(&st, &user, &manual_entries)?;
+    }
+    let store = st.store.lock().unwrap();
     let c = store
-        .execute_merge(
+        .execute_merge_resolved(
             &id,
             &req.from,
             req.into.as_deref().unwrap_or("main"),
@@ -473,13 +483,91 @@ pub(crate) async fn merge_execute(
     Ok(Json(json!({ "commit": c })))
 }
 
+/// Batch merge (§3.3): a queue of source branches merged one after
+/// another into `into`, like Git's serial merge queue. `from` is kept
+/// in queue order — the order is the semantics, not a set.
+#[derive(Deserialize)]
+pub(crate) struct MergeBatchReq {
+    from: Vec<String>,
+    into: Option<String>,
+    /// Per-source-branch resolutions: `{ "<branch>": { "<entry key>": res } }`,
+    /// so two branches conflicting on the same entry are adjudicated
+    /// independently.
+    resolutions: Option<
+        std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, qimu_core::store::MergeResolution>,
+        >,
+    >,
+}
+
+pub(crate) async fn merge_batch_preview(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MergeBatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    if req.from.is_empty() {
+        return Err(bad("合并队列为空".to_string()));
+    }
+    let store = st.store.lock().unwrap();
+    let p = store
+        .preview_merge_batch(&id, &req.from, req.into.as_deref().unwrap_or("main"))
+        .map_err(bad)?;
+    Ok(Json(json!(p)))
+}
+
+pub(crate) async fn merge_batch_execute(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MergeBatchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    if req.from.is_empty() {
+        return Err(bad("合并队列为空".to_string()));
+    }
+    let resolutions = req.resolutions.unwrap_or_default();
+    let manual_entries: Vec<IndexEntry> = resolutions
+        .values()
+        .flat_map(|m| m.values())
+        .filter_map(|r| match r {
+            qimu_core::store::MergeResolution::Entry(entry) => Some(entry.clone()),
+            qimu_core::store::MergeResolution::Side(_) => None,
+        })
+        .collect();
+    if !manual_entries.is_empty() {
+        validate_entries_visible(&st, &user, &manual_entries)?;
+    }
+    let store = st.store.lock().unwrap();
+    let out = store
+        .execute_merge_batch(
+            &id,
+            &req.from,
+            req.into.as_deref().unwrap_or("main"),
+            &user.display_name,
+            &resolutions,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!(out)))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct TagReq {
     branch: Option<String>,
     name: String,
-}
-
-pub(crate) async fn create_tag(
+}pub(crate) async fn create_tag(
     State(st): State<St>,
     headers: HeaderMap,
     Path(id): Path<String>,

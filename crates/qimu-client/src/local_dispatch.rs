@@ -1457,19 +1457,16 @@ impl LocalStore {
                     Ok(serde_json::to_value(&p).unwrap_or(Value::Null))
                 }
                 ("POST", ["v1", "indexes", id, "merge"]) => {
-                    let resolutions: std::collections::HashMap<String, String> = body
-                        .get("resolutions")
-                        .and_then(|r| r.as_object())
-                        .map(|m| {
-                            m.iter()
-                                .filter_map(|(k, v)| {
-                                    v.as_str().map(|s| (k.clone(), s.to_string()))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let resolutions: std::collections::HashMap<
+                        String,
+                        qimu_core::store::MergeResolution,
+                    > = match body.get("resolutions") {
+                        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                            .map_err(|e| format!("冲突裁决参数格式无效：{e}"))?,
+                        _ => Default::default(),
+                    };
                     let store = self.store.lock().unwrap();
-                    let c = store.execute_merge(
+                    let c = store.execute_merge_resolved(
                         id,
                         &str_field(&body, "from").unwrap_or_default(),
                         &str_field(&body, "into").unwrap_or_else(|| "main".to_string()),

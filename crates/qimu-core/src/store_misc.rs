@@ -2113,7 +2113,89 @@ impl Store {
         if source_visible {
             return Ok(true);
         }
+        if self.scope_reaches_user(user, &item.scope, &item.submitted_by)? {
+            return Ok(true);
+        }
         self.share_reaches_user(user, "showroom", &item.id)
+    }
+
+    /// Does a publication scope (§7.8) reach this user?
+    ///
+    /// Department tiers anchor on the **submitter's** department — the
+    /// same anchoring the index scope uses — so a submission from a
+    /// leaf department never accidentally covers the company. A
+    /// submitter with no department has no range to scope to; the
+    /// submission is rejected at submit time rather than silently
+    /// publishing to nobody.
+    ///
+    /// `private` never grants anything here: it means the pre-scope
+    /// behavior, where the source group and explicit shares decide.
+    pub fn scope_reaches_user(
+        &self,
+        user: &UserRec,
+        scope: &str,
+        owner_id: &str,
+    ) -> SResult<bool> {
+        if scope == SCOPE_ORG_PUBLIC {
+            return Ok(true);
+        }
+        if scope == "private" {
+            return Ok(false);
+        }
+        if let Some(gid) = scope.strip_prefix(SCOPE_GROUP_PREFIX) {
+            return Ok(self
+                .list_custom_groups_for(&user.id)?
+                .iter()
+                .any(|g| g["id"].as_str() == Some(gid)));
+        }
+        let owner_depts = self.user_dept_ids(owner_id)?;
+        let my_depts = self.user_dept_ids(&user.id)?;
+        if owner_depts.is_empty() || my_depts.is_empty() {
+            return Ok(false);
+        }
+        for anchor in &owner_depts {
+            match scope {
+                "dept" => {
+                    if my_depts.iter().any(|d| d == anchor) {
+                        return Ok(true);
+                    }
+                }
+                "dept_sub" => {
+                    for d in &my_depts {
+                        if self.dept_within(d, anchor)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                "parent_org" => {
+                    if let Some(parent) = self.dept_parent_of(anchor)? {
+                        for d in &my_depts {
+                            if self.dept_within(d, &parent)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// The direct parent of a department row (None at the root). The
+    /// `parent_org` tier means "one step up the submitter's chain,
+    /// including that node's own subtree", so this is the only
+    /// lookup that tier needs.
+    pub fn dept_parent_of(&self, dept_id: &str) -> SResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT parent_id FROM departments WHERE id=?1",
+                params![dept_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(db_err)
+            .map(Option::flatten)
     }
 
     /// Does a live share of (item_kind, item_id) reach this

@@ -356,6 +356,49 @@ impl App {
     /// frame (待审批 / 已处理记录 tabs) → Detail frame (source pages
     /// + approve / reject-with-reason). Governance settings are a
     /// later phase (route plan); this is the queue only.
+    /// Human text for a publication scope (§7.8). One place, so the
+    /// approval card and the publish dialog word the same tier the
+    /// same way — an approver must be able to read "who will see this"
+    /// off the card without opening anything.
+    pub(super) fn scope_label(&self, scope: &str) -> String {
+        let scope = if scope.is_empty() {
+            qimu_core::store::SCOPE_ORG_PUBLIC
+        } else {
+            scope
+        };
+        match scope {
+            "org_public" => tr("全公司").to_string(),
+            "parent_org" => tr("上级组织").to_string(),
+            "dept_sub" => tr("本部门及子部门").to_string(),
+            "dept" => tr("仅本部门").to_string(),
+            "private" => tr("未公开").to_string(),
+            other => match other.strip_prefix(qimu_core::store::SCOPE_GROUP_PREFIX) {
+                Some(gid) => {
+                    let name = self
+                        .my_teams
+                        .iter()
+                        .find(|g| s(g, "id") == gid)
+                        .map(|g| s(g, "name"))
+                        .unwrap_or_else(|| tr("群组").to_string());
+                    format!("{}：{name}", tr("群组"))
+                }
+                None => tr("未公开").to_string(),
+            },
+        }
+    }
+
+    /// The showroom folder an item is filed under, as a display name.
+    pub(super) fn showroom_folder_label(&self, folder_id: &str) -> String {
+        if folder_id.is_empty() {
+            return tr("未分类").to_string();
+        }
+        self.folders
+            .iter()
+            .find(|f| s(*f, "id") == folder_id)
+            .map(|f| s(f, "name"))
+            .unwrap_or_else(|| tr("未分类").to_string())
+    }
+
     pub(super) fn review_queue_body(&mut self, ui: &mut egui::Ui) {
         if matches!(self.review.stack.top(), ReviewFrame::Detail(_)) {
             self.review_detail_body(ui);
@@ -402,6 +445,13 @@ impl App {
             for sub in &subs {
                 let sid = s(sub, "id");
                 let title = s(sub, "title");
+                let landing = format!(
+                    "{} {} · {} {}",
+                    tr("发布到"),
+                    self.showroom_folder_label(&s(sub, "folder_id")),
+                    tr("公开范围"),
+                    self.scope_label(&s(sub, "scope"))
+                );
                 std_list_card(ui, false, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -441,6 +491,11 @@ impl App {
                             ))
                             .size(11.0)
                             .color(palette_color(TEXT_FAINT)),
+                        );
+                        ui.label(
+                            egui::RichText::new(&landing)
+                                .size(11.0)
+                                .color(palette_color(TEXT_FAINT)),
                         );
                     });
                     let note = s(sub, "note");
@@ -498,6 +553,13 @@ impl App {
                     .find(|x| s(x, "id") == s(item, "source_index_id"))
                     .map(|x| s(x, "name"))
                     .unwrap_or_else(|| s(item, "source_index_id"));
+                let landing = format!(
+                    "{} {} · {} {}",
+                    tr("发布到"),
+                    self.showroom_folder_label(&s(item, "folder_id")),
+                    tr("公开范围"),
+                    self.scope_label(&s(item, "scope"))
+                );
                 std_list_card(ui, false, |ui| {
                     ui.horizontal(|ui| {
                         slide_cover(ui, tex, tr("演示稿"), &title, "", 84.0);
@@ -537,6 +599,11 @@ impl App {
                             ))
                             .size(11.0)
                             .color(palette_color(TEXT_FAINT)),
+                        );
+                        ui.label(
+                            egui::RichText::new(&landing)
+                                .size(11.0)
+                                .color(palette_color(TEXT_FAINT)),
                         );
                     });
                 });
@@ -684,6 +751,18 @@ impl App {
         let mut open_reject = false;
         let mut cancel_reject = false;
         let mut confirm_reject = false;
+        // Resolved before the scroll closure borrows `self`: the
+        // approver decides here, so the two choices the submitter froze
+        // — where it lands and who sees it — belong on this card.
+        let landing: Option<String> = item.as_ref().map(|it| {
+            format!(
+                "{} {} · {} {}",
+                tr("发布到"),
+                self.showroom_folder_label(&s(it, "folder_id")),
+                tr("公开范围"),
+                self.scope_label(&s(it, "scope"))
+            )
+        });
         egui::ScrollArea::vertical().show(ui, |ui| {
             let title = item
                 .as_ref()
@@ -737,6 +816,13 @@ impl App {
                     .size(11.0)
                     .color(palette_color(TEXT_FAINT)),
                 );
+                if let Some(landing) = &landing {
+                    ui.label(
+                        egui::RichText::new(landing)
+                            .size(11.0)
+                            .color(palette_color(TEXT_FAINT)),
+                    );
+                }
                 if state != "pending" && i(it, "reviewed_ms") > 0 {
                     ui.label(
                         egui::RichText::new(format!(
@@ -911,6 +997,19 @@ impl App {
         let mut open_reject = false;
         let mut cancel_reject = false;
         let mut confirm_reject = false;
+        // Same two frozen choices as the reference-submission card, read
+        // off the package's own submission row before the scroll closure
+        // borrows `self`.
+        let landing: Option<String> = payload.as_ref().map(|p| {
+            let sub = &p["submission"];
+            format!(
+                "{} {} · {} {}",
+                tr("发布到"),
+                self.showroom_folder_label(&s(sub, "folder_id")),
+                tr("公开范围"),
+                self.scope_label(&s(sub, "scope"))
+            )
+        });
         egui::ScrollArea::vertical().show(ui, |ui| {
             let sub = payload
                 .as_ref()
@@ -1007,12 +1106,19 @@ impl App {
                         "{}：{} · {} {}",
                         tr("落地索引"),
                         s(manifest, "index_name"),
-                        tr("可见范围"),
+                        tr("索引公开范围"),
                         s(manifest, "index_scope")
                     ))
                     .size(11.5)
                     .color(palette_color(TEXT_WEAK)),
                 );
+                if let Some(landing) = &landing {
+                    ui.label(
+                        egui::RichText::new(landing)
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
             });
             ui.add_space(12.0);
             // The package's entries, in commit order, each with

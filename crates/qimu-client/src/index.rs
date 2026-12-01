@@ -66,6 +66,11 @@ pub(super) enum IndexDetailAction {
     CloseSnapshot,
     /// Export the open snapshot's deck as of its commit.
     ExportSnapshot,
+    /// Export a specific commit snapshot (from #20.1.3 version cards).
+    ExportCommitSnapshot {
+        commit_id: String,
+        label: String,
+    },
     /// Open the two-commit compare face (snapshot design
     /// §2.2); both payloads are fetched at dispatch.
     OpenCompare {
@@ -161,6 +166,12 @@ pub(super) struct IndexDetailState {
     pub(super) more_action: Option<IndexMoreAction>,
     pub(super) view: IndexDetailView,
     pub(super) selected_commit: Option<String>,
+    /// Selected tag card in #20.1.3 历史版本 (keyed by tag id or commit:name).
+    pub(super) selected_tag: Option<String>,
+    /// When true and multiple branches carry tags, #20.1.3 filters to `branch`.
+    pub(super) versions_branch_only: bool,
+    /// Lazily fetched snapshot payloads per `commit_id` for #20.1.3 cards & reuse.
+    pub(super) tag_snapshots: std::collections::HashMap<String, Result<Value, String>>,
     /// Commit-graph face (#20.1.2): the all-branch merged
     /// commit list, lazily loaded by the face itself as
     /// `{ "commits": [...], "heads": { branch: commit_id } }`
@@ -168,9 +179,6 @@ pub(super) struct IndexDetailState {
     /// current branch's own walk). None until the face first
     /// renders; reset with the other related loads.
     pub(super) commit_graph: Option<Result<Value, String>>,
-    /// Commit detail's new-branch name input (branch
-    /// creation lives in the commit detail).
-    pub(super) new_branch_name: String,
     /// Entry-wall remove confirmation (prototype .del-pop
     /// inrow, drill re-audit N2): the entry position whose
     /// inline 删除 confirmation is armed. The card's × only
@@ -213,12 +221,7 @@ pub(super) struct IndexDetailState {
     pub(super) idx_edit_focus: bool,
     /// rendition_id -> versions, semver desc（打开时预取）。
     pub(super) unit_versions: std::collections::HashMap<String, Vec<Value>>,
-    pub(super) tag_name: String,
-    pub(super) focus_tag: bool,
-    pub(super) merge_from: String,
-    pub(super) focus_merge: bool,
-    pub(super) merge_preview: Option<Value>,
-    pub(super) merge_resolutions: std::collections::HashMap<String, String>,
+    pub(super) merge_dialog: Option<index_merge::MergeDialogState>,
     pub(super) include_notes: bool,
     /// Set by in-frame close actions; the dispatcher pops.
     pub(super) closed: bool,
@@ -240,8 +243,10 @@ impl IndexDetailState {
             more_action: None,
             view: IndexDetailView::Wall,
             selected_commit: None,
+            selected_tag: None,
+            versions_branch_only: false,
+            tag_snapshots: Default::default(),
             commit_graph: None,
-            new_branch_name: String::new(),
             confirm_remove_entry: None,
             insert_choice: None,
             entry_anchor: None,
@@ -253,12 +258,7 @@ impl IndexDetailState {
             idx_edit: None,
             idx_edit_focus: false,
             unit_versions: Default::default(),
-            tag_name: String::new(),
-            focus_tag: false,
-            merge_from: String::new(),
-            focus_merge: false,
-            merge_preview: None,
-            merge_resolutions: Default::default(),
+            merge_dialog: None,
             include_notes: true,
             closed: false,
         }
@@ -572,11 +572,12 @@ impl App {
                     st.branch = branch;
                     st.detail = detail;
                     st.selected_commit = None;
+                    st.selected_tag = None;
+                    st.tag_snapshots.clear();
                     st.snapshot = None;
                     st.compare = None;
                     st.compare_pick = None;
-                    st.merge_preview = None;
-                    st.merge_resolutions.clear();
+                    st.merge_dialog = None;
                 }
                 self.load_index_related(&id);
             }
@@ -657,6 +658,7 @@ impl App {
             d.lineage = None;
             d.lineage_all = None;
             d.commit_graph = None;
+            d.tag_snapshots.clear();
         }
     }
 
@@ -2152,6 +2154,7 @@ impl App {
                     if !st.closed {
                         self.index_detail(ui, st, &mut action);
                         self.index_more_dialog(ui.ctx(), st, &mut action);
+                        self.index_merge_dialog(ui.ctx(), st, &mut action);
                     }
                     if st.closed {
                         outcome = Some(None);
@@ -2305,14 +2308,21 @@ impl App {
                     self.switch_entry_version(pos, &id, &semver, is_latest);
                 }
                 Some(IndexDetailAction::OpenSnapshot { commit_id, label }) => {
-                    let id = match self.index.stack.top() {
-                        IndexFrame::Detail(st) => st.index_id.clone(),
-                        _ => String::new(),
+                    let (id, cached) = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => (
+                            st.index_id.clone(),
+                            st.tag_snapshots.get(&commit_id).cloned(),
+                        ),
+                        _ => (String::new(), None),
                     };
                     if !id.is_empty() {
-                        let data = self.fetch_snapshot(&id, &commit_id);
+                        let data = match cached {
+                            Some(Ok(v)) => Ok(v),
+                            _ => self.fetch_snapshot(&id, &commit_id),
+                        };
                         if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                             if st.index_id == id {
+                                st.tag_snapshots.insert(commit_id.clone(), data.clone());
                                 st.snapshot = Some(SnapshotView {
                                     commit_id,
                                     label,
@@ -2330,6 +2340,9 @@ impl App {
                 }
                 Some(IndexDetailAction::ExportSnapshot) => {
                     self.export_snapshot_file();
+                }
+                Some(IndexDetailAction::ExportCommitSnapshot { commit_id, label }) => {
+                    self.export_commit_snapshot_file(&commit_id, &label);
                 }
                 Some(IndexDetailAction::OpenCompare { a, b }) => {
                     let id = match self.index.stack.top() {
@@ -3915,141 +3928,4 @@ impl App {
             }
         });
     }
-
-    pub(super) fn index_merge_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        st: &mut IndexDetailState,
-        action: &mut Option<IndexDetailAction>,
-    ) {
-        let resolved = st.detail["resolved_entries"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("分支合并").strong().size(16.0));
-        ui.horizontal(|ui| {
-            ui.label("来源分支");
-            let source = ui.text_edit_singleline(&mut st.merge_from);
-            if std::mem::take(&mut st.focus_merge) {
-                source.scroll_to_me(Some(egui::Align::Center));
-                source.request_focus();
-            }
-            if ui
-                .add_enabled(!st.merge_from.is_empty(), egui::Button::new("预览合并"))
-                .clicked()
-            {
-                let id = st.index_id.clone();
-                let into = st.branch.clone();
-                let from = st.merge_from.clone();
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/indexes/{id}/merge/preview"),
-                    Some(json!({ "from": from, "into": into })),
-                ) {
-                    Ok(v) => {
-                        st.merge_preview = Some(v);
-                        st.merge_resolutions.clear();
-                    }
-                    Err(e) => self.msg = format!("合并预览失败：{e}"),
-                }
-            }
-        });
-        if let Some(preview) = st.merge_preview.clone() {
-            let conflicts = preview
-                .get("conflicts")
-                .and_then(|c| c.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let mut names: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            for re in &resolved {
-                if let Some(en) = re.get("entry") {
-                    names.insert(
-                        s(en, "unit_id"),
-                        re.get("unit_name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                    );
-                }
-            }
-            if conflicts.is_empty() {
-                ui.label(
-                    egui::RichText::new("无冲突，可自动合并").color(palette_color(CHIP_GREEN_FG)),
-                );
-            } else {
-                ui.label(format!("{} 个条目冲突，逐条裁决：", conflicts.len()));
-                for c in &conflicts {
-                    let key = s(c, "key");
-                    let uname = names
-                        .get(&s(c, "unit_id"))
-                        .cloned()
-                        .unwrap_or_else(|| "条目".to_string());
-                    let ours = c.get("ours").cloned().unwrap_or(Value::Null);
-                    let theirs = c.get("theirs").cloned().unwrap_or(Value::Null);
-                    ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "{}：本分支「{}」 / 对方「{}」",
-                            uname,
-                            entry_label(&ours),
-                            entry_label(&theirs)
-                        ));
-                        let cur = st.merge_resolutions.get(&key).cloned();
-                        if ui
-                            .selectable_label(cur.as_deref() == Some("ours"), "用本分支")
-                            .clicked()
-                        {
-                            st.merge_resolutions.insert(key.clone(), "ours".to_string());
-                        }
-                        if ui
-                            .selectable_label(cur.as_deref() == Some("theirs"), "用对方")
-                            .clicked()
-                        {
-                            st.merge_resolutions
-                                .insert(key.clone(), "theirs".to_string());
-                        }
-                    });
-                }
-            }
-            let unresolved = conflicts
-                .iter()
-                .filter(|c| !st.merge_resolutions.contains_key(&s(c, "key")))
-                .count();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(unresolved == 0, egui::Button::new("执行合并"))
-                    .clicked()
-                {
-                    let id = st.index_id.clone();
-                    let resolutions: serde_json::Map<String, Value> = st
-                        .merge_resolutions
-                        .iter()
-                        .map(|(k, v)| (k.clone(), json!(v)))
-                        .collect();
-                    let r = self.call_work(
-                        "POST",
-                        &format!("/v1/indexes/{id}/merge"),
-                        Some(json!({
-                            "from": st.merge_from,
-                            "into": st.branch,
-                            "resolutions": resolutions,
-                        })),
-                    );
-                    match r {
-                        Ok(_) => {
-                            self.msg = "合并完成".into();
-                            st.merge_preview = None;
-                            *action = Some(IndexDetailAction::Reload);
-                        }
-                        Err(e) => self.msg = format!("合并失败：{e}"),
-                    }
-                }
-                if unresolved > 0 {
-                    ui.label(format!("还剩 {unresolved} 条未裁决"));
-                }
-            });
-        }
-    }
-
 }

@@ -389,6 +389,8 @@ impl Store {
         commit_id: Option<&str>,
         submitted_by: &str,
         state: &str,
+        folder_id: Option<&str>,
+        scope: &str,
     ) -> SResult<ShowroomRec> {
         let id = new_id("shr");
         let rec = ShowroomRec {
@@ -400,14 +402,15 @@ impl Store {
             submitted_by: submitted_by.into(),
             state: state.into(),
             created_ms: now_ms(),
-            scope: SCOPE_ORG_PUBLIC.to_string(),
+            scope: scope.to_string(),
+            folder_id: folder_id.map(|s| s.to_string()),
             review_note: String::new(),
             reviewed_by: String::new(),
             reviewed_ms: 0,
         };
         self.conn
             .execute(
-                "INSERT INTO showroom(id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO showroom(id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, folder_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     rec.id,
                     rec.title,
@@ -417,11 +420,77 @@ impl Store {
                     rec.submitted_by,
                     rec.state,
                     rec.created_ms,
-                    rec.scope
+                    rec.scope,
+                    rec.folder_id
                 ],
             )
             .map_err(db_err)?;
         Ok(rec)
+    }
+
+    /// Validate a publication scope (§7.8) for a submitter: the five
+    /// tiers are free-form, a `group:<id>` must name a custom group
+    /// the submitter actually belongs to (otherwise a typo would
+    /// publish to a group that does not exist — visible to nobody —
+    /// or, worse, to a group id guessed from a foreign row).
+    /// The department tiers additionally require the submitter to
+    /// sit in a department; with no department there is no range to
+    /// scope to and the submission must pick something else.
+    pub fn validate_showroom_scope(&self, scope: &str, submitter_id: &str) -> SResult<String> {
+        if crate::store::SHOWROOM_SCOPE_TIERS.contains(&scope) {
+            if scope != crate::store::SCOPE_ORG_PUBLIC
+                && scope != "private"
+                && self.user_dept_ids(submitter_id)?.is_empty()
+            {
+                return Err("你尚未归属任何部门，无法按部门范围公开".into());
+            }
+            return Ok(scope.to_string());
+        }
+        if let Some(gid) = scope.strip_prefix(crate::store::SCOPE_GROUP_PREFIX) {
+            if gid.is_empty() {
+                return Err("指定的群组为空".into());
+            }
+            let mine = self.list_custom_groups_for(submitter_id)?;
+            if !mine.iter().any(|g| g["id"].as_str() == Some(gid)) {
+                return Err("指定的群组不存在或你不在其中".into());
+            }
+            return Ok(format!("{}{}", crate::store::SCOPE_GROUP_PREFIX, gid));
+        }
+        Err("未知的公开范围".into())
+    }
+
+    /// Whether `folder_id` names a showroom-scope folder. A push may
+    /// only file into the showroom tree — pointing at an index or
+    /// library folder would put the item where no showroom face
+    /// lists it.
+    pub fn showroom_folder_ok(&self, folder_id: &str) -> SResult<bool> {
+        Ok(self
+            .list_folders_in("showroom")?
+            .iter()
+            .any(|f| f.id == folder_id))
+    }
+
+    /// Re-file an existing showroom item (`folder_id` empty clears it).
+    /// The plaza's folder grouping reads this column now, so a
+    /// client-side-only move would be overwritten on the next refresh.
+    pub fn set_showroom_folder(&self, id: &str, folder_id: Option<&str>) -> SResult<()> {
+        if let Some(f) = folder_id.filter(|f| !f.is_empty()) {
+            if !self.showroom_folder_ok(f)? {
+                return Err("目标文件夹不存在（须为演示厅目录）".into());
+            }
+        }
+        let value = folder_id.filter(|f| !f.is_empty());
+        let n = self
+            .conn
+            .execute(
+                "UPDATE showroom SET folder_id=?2 WHERE id=?1",
+                params![id, value],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("演示条目不存在".into());
+        }
+        Ok(())
     }
 
     /// Re-point a showroom row at a new source commit (a
@@ -469,7 +538,7 @@ impl Store {
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms FROM showroom ORDER BY created_ms DESC")
+            .prepare("SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id FROM showroom ORDER BY created_ms DESC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -486,6 +555,7 @@ impl Store {
                     review_note: r.get(9)?,
                     reviewed_by: r.get(10)?,
                     reviewed_ms: r.get(11)?,
+                    folder_id: r.get(12)?,
                 })
             })
             .map_err(db_err)?
@@ -649,6 +719,8 @@ impl Store {
                 Some(&commit_id),
                 submitted_by,
                 "live",
+                None,
+                SCOPE_ORG_PUBLIC,
             )?;
             self.set_showroom_pins(&rec.id, &commit_id, &pins)?;
             Ok(rec)
@@ -686,7 +758,7 @@ impl Store {
     // face (they all read only the landed tables). Approval runs
     // `land_submission`; rejection only stamps the row.
 
-    const SUBMISSION_COLS: &str = "id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error";
+    const SUBMISSION_COLS: &str = "id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error, folder_id, scope";
 
     fn row_to_submission(r: &rusqlite::Row) -> rusqlite::Result<SubmissionRec> {
         Ok(SubmissionRec {
@@ -708,6 +780,8 @@ impl Store {
             entry_count: r.get(15)?,
             page_count: r.get(16)?,
             land_error: r.get(17)?,
+            folder_id: r.get(18)?,
+            scope: r.get(19)?,
         })
     }
 
@@ -718,7 +792,7 @@ impl Store {
     ) -> SResult<SubmissionRec> {
         self.conn
             .execute(
-                "INSERT INTO submissions(id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error, manifest_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                "INSERT INTO submissions(id, title, intro, submitter_id, submitter_name, state, note, review_note, reviewed_by, reviewed_ms, created_ms, supersedes, source_index_id, landed_index_id, landed_showroom_id, entry_count, page_count, land_error, folder_id, scope, manifest_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![
                     rec.id,
                     rec.title,
@@ -738,6 +812,8 @@ impl Store {
                     rec.entry_count,
                     rec.page_count,
                     rec.land_error,
+                    rec.folder_id,
+                    rec.scope,
                     manifest_json
                 ],
             )

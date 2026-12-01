@@ -202,7 +202,16 @@ mod collaboration_tests {
         assert_eq!(denied.0, StatusCode::FORBIDDEN);
 
         let item = store
-            .insert_showroom("演示稿", "", None, None, "Alice", "live")
+            .insert_showroom(
+                "演示稿",
+                "",
+                None,
+                None,
+                "Alice",
+                "live",
+                None,
+                qimu_core::store::SCOPE_ORG_PUBLIC,
+            )
             .unwrap();
         store
             .create_share(
@@ -330,7 +339,16 @@ mod collaboration_tests {
         let group_id = store.create_custom_group(&alice.id, "项目组").unwrap();
         store.add_custom_group_member(&group_id, &bob.id).unwrap();
         let item = store
-            .insert_showroom("演示稿", "", None, None, "Alice", "live")
+            .insert_showroom(
+                "演示稿",
+                "",
+                None,
+                None,
+                "Alice",
+                "live",
+                None,
+                qimu_core::store::SCOPE_ORG_PUBLIC,
+            )
             .unwrap();
         let now = qimu_core::auth::now_ms();
 

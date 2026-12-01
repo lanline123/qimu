@@ -450,7 +450,7 @@ impl Store {
     pub fn get_showroom_any(&self, id: &str) -> SResult<Option<ShowroomRec>> {
         self.conn
             .query_row(
-                "SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms FROM showroom WHERE id=?1",
+                "SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id FROM showroom WHERE id=?1",
                 params![id],
                 |r| {
                     Ok(ShowroomRec {
@@ -466,6 +466,7 @@ impl Store {
                         review_note: r.get(9)?,
                         reviewed_by: r.get(10)?,
                         reviewed_ms: r.get(11)?,
+                        folder_id: r.get(12)?,
                     })
                 },
             )
@@ -939,6 +940,8 @@ impl Store {
                         Some(&commit.id),
                         &sub.submitter_id,
                         "live",
+                        sub.folder_id.as_deref(),
+                        &sub.scope,
                     )?;
                     self.set_showroom_pins(&rec.id, &commit.id, &landed_pins)?;
                     rec.id

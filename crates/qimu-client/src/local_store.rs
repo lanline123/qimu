@@ -466,6 +466,8 @@ impl LocalStore {
                     Some(&head),
                     &self.owner.display_name,
                     "live",
+                    None,
+                    qimu_core::store::SCOPE_ORG_PUBLIC,
                 )?;
                 store.set_showroom_pins(&rec.id, &head, &pins)?;
                 Ok(rec.id)

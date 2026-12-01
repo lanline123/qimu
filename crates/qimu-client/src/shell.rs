@@ -399,6 +399,11 @@ impl App {
             id.dialog("435", "合并页面");
         } else if self.suspected_prompt.is_some() {
             id.dialog("436", "疑似重复提示");
+        } else if matches!(
+            self.index.stack.top(),
+            IndexFrame::Detail(st) if self.page == Page::Index && st.merge_dialog.is_some()
+        ) {
+            id.dialog("405", "发起合并 · 条目级三方合并");
         }
         id
     }

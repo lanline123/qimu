@@ -196,33 +196,57 @@ pub(super) enum IndexMoreAction {
         from_commit: Option<String>,
         at: String,
     },
+    /// Prompt from the index toolbar or commit detail tag button:
+    /// pick major/minor/patch bump while preserving the `0.0.0` semver format.
+    PublishTag {
+        branch: String,
+        bump: usize,
+        recommended_bump: usize,
+        reason: String,
+    },
 }
 
 impl App {
     pub(super) fn index_toolbar(&mut self, ui: &mut egui::Ui) {
-        let editor =
-            self.page == Page::Index && matches!(self.index.stack.top(), IndexFrame::Detail(_));
-        let overview =
-            self.page == Page::Index && matches!(self.index.stack.top(), IndexFrame::Overview(_));
-        let push_target = if self.page == Page::Index {
+        let on_index = self.page == Page::Index;
+        let editor = on_index && matches!(self.index.stack.top(), IndexFrame::Detail(_));
+        let overview = on_index && matches!(self.index.stack.top(), IndexFrame::Overview(_));
+        let (merge_ready, merge_reason) = if on_index {
             match self.index.stack.top() {
-                IndexFrame::Detail(st) => {
-                    Some((st.index_id.clone(), s(&st.detail["index"], "name")))
+                IndexFrame::Detail(d) => {
+                    if d.detail["branches"]
+                        .as_array()
+                        .is_some_and(|branches| branches.len() > 1)
+                    {
+                        (true, "")
+                    } else {
+                        (false, "需要至少两个分支")
+                    }
                 }
-                IndexFrame::Overview(ov) => ov.selected.as_deref().and_then(|id| {
-                    self.indexes
-                        .iter()
-                        .find(|index| s(index, "id") == id)
-                        .map(|index| (id.to_string(), s(index, "name")))
-                }),
-                IndexFrame::Create(_) => None,
+                _ => (false, "先打开一个索引"),
             }
         } else {
-            None
+            (false, "")
         };
-        let can_merge = editor
-            && matches!(self.index.stack.top(), IndexFrame::Detail(st)
-            if st.detail["branches"].as_array().is_some_and(|branches| branches.len() > 1));
+        let (tag_ready, tag_reason) = if on_index {
+            match self.index.stack.top() {
+                IndexFrame::Detail(d) => {
+                    let head = s(&d.detail["head"], "id");
+                    if head.is_empty() {
+                        (false, "当前分支尚无提交")
+                    } else if d.detail["tags"].as_array().is_some_and(|tags| {
+                        tags.iter().any(|tag| s(tag, "commit_id") == head)
+                    }) {
+                        (false, "最新提交已有 tag")
+                    } else {
+                        (true, "")
+                    }
+                }
+                _ => (false, "先打开一个索引"),
+            }
+        } else {
+            (false, "")
+        };
         let icons = ChromeIcons;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let more = icons.tool(ui, ChromeIcon::More, "更多操作", editor, false, true);
@@ -247,21 +271,43 @@ impl App {
                     }
                 });
             }
-            let merge = icons
-                .tool(ui, ChromeIcon::Merge, "发起合并", can_merge, false, true)
-                .clicked();
-            let publish = icons
-                .tool(ui, ChromeIcon::Publish, "发布版本", editor, false, true)
-                .clicked();
-            let push = icons
-                .tool(
+            let merge = if merge_ready || !on_index {
+                icons.tool(ui, ChromeIcon::Merge, "发起合并", merge_ready, false, true)
+            } else {
+                icons.tool_with_tip(
                     ui,
-                    ChromeIcon::Push,
-                    "提交到演示",
-                    push_target.is_some(),
+                    ChromeIcon::Merge,
+                    "发起合并",
+                    merge_reason,
+                    false,
                     false,
                     true,
                 )
+            }
+            .clicked();
+            let publish = if tag_ready || !on_index {
+                icons.tool(
+                    ui,
+                    ChromeIcon::Publish,
+                    "打 tag 发布新版本",
+                    tag_ready,
+                    false,
+                    true,
+                )
+            } else {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Publish,
+                    "打 tag 发布新版本",
+                    tag_reason,
+                    false,
+                    false,
+                    true,
+                )
+            }
+            .clicked();
+            let push = icons
+                .tool(ui, ChromeIcon::Push, "提交到演示", on_index, false, true)
                 .clicked();
             if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                 if let Some(selected) = selected {
@@ -273,50 +319,74 @@ impl App {
                         _ => IndexMoreAction::Delete,
                     });
                 }
-                if merge {
-                    st.view = IndexDetailView::Commits;
-                    st.focus_merge = true;
-                }
                 if publish {
-                    st.focus_tag = true;
+                    let branch = if st.branch.is_empty() {
+                        "main".to_string()
+                    } else {
+                        st.branch.clone()
+                    };
+                    open_publish_tag_dialog(st, branch);
+                }
+            }
+            if merge {
+                let opened = match self.index.stack.top() {
+                    IndexFrame::Detail(st) => Some(self.build_merge_dialog(
+                        &st.index_id,
+                        &st.branch,
+                        &st.detail,
+                    )),
+                    _ => None,
+                };
+                if let Some(res) = opened {
+                    match res {
+                        Ok(dlg) => {
+                            if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                                st.merge_dialog = Some(dlg);
+                            }
+                        }
+                        Err(msg) => self.msg = tr(msg).into(),
+                    }
                 }
             }
             if push {
-                if let Some((id, title)) = push_target {
-                    // 提交到演示 (user ruling 2026-11-27): the
-                    // LOCAL submit — pin the index into this
-                    // library's own showroom list. The
-                    // organization chain that used to hang off
-                    // this button moved to the menu bar's
-                    // 申请公开 (the push dialog). A
-                    // multi-selection on the overview submits
-                    // every picked index at once (user ruling
-                    // 2026-11-27: 多选则一次发布多个 — the
-                    // overview now carries the shared
-                    // selection model).
-                    let targets: Vec<(String, String)> =
-                        match self.index.stack.top() {
-                            IndexFrame::Overview(ov) if !ov.multi.is_empty() => ov
-                                .targets()
-                                .into_iter()
-                                .map(|tid| {
-                                    let name = self
-                                        .indexes
-                                        .iter()
-                                        .find(|x| s(x, "id") == tid)
-                                        .map(|x| s(x, "name"))
-                                        .unwrap_or_default();
-                                    (tid, name)
-                                })
-                                .collect(),
-                            _ => vec![(id, title)],
-                        };
-                    self.submit_indexes_to_local_showroom(&targets);
-                }
+                self.submit_top_indexes_to_local_showroom();
             }
             tool_vsep(ui);
             self.index.overview_controls.ui(ui, icons, overview);
         });
+    }
+
+    /// Collect the open detail index or overview selection targets
+    /// (supporting both multi-select and single-select) and submit
+    /// them to the local showroom; an empty selection prompts inside
+    /// `submit_indexes_to_local_showroom`.
+    fn submit_top_indexes_to_local_showroom(&mut self) {
+        let targets: Vec<(String, String)> = match self.index.stack.top() {
+            IndexFrame::Detail(d) => {
+                let name = self
+                    .indexes
+                    .iter()
+                    .find(|x| s(x, "id") == d.index_id)
+                    .map(|x| s(x, "name"))
+                    .unwrap_or_else(|| s(&d.detail["index"], "name"));
+                vec![(d.index_id.clone(), name)]
+            }
+            IndexFrame::Overview(ov) => ov
+                .targets()
+                .into_iter()
+                .map(|id| {
+                    let name = self
+                        .indexes
+                        .iter()
+                        .find(|x| s(x, "id") == id)
+                        .map(|x| s(x, "name"))
+                        .unwrap_or_default();
+                    (id, name)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.submit_indexes_to_local_showroom(&targets);
     }
 
     /// Submit an index for showroom review (local-first P3,
@@ -337,6 +407,8 @@ impl App {
         published_tag_id: &str,
         pinned_versions: &[(IndexEntry, String)],
         note: &str,
+        folder_id: Option<&str>,
+        scope: &str,
     ) {
         if !self.require_org_online("申请公开") {
             return;
@@ -365,6 +437,10 @@ impl App {
                     body["intro"] = json!(note);
                     body["note"] = json!(note);
                     body["source_index_id"] = json!(id);
+                    if let Some(f) = folder_id {
+                        body["folder_id"] = json!(f);
+                    }
+                    body["scope"] = json!(scope);
                     if let Some(prev) = self.my_submissions.iter().find(|x| {
                         s(x, "source_index_id") == id
                             && matches!(s(x, "state").as_str(), "rejected" | "expired")
@@ -395,7 +471,11 @@ impl App {
             "intro": note,
             "source_index_id": id,
             "published_tag_id": published_tag_id,
+            "scope": scope,
         });
+        if let Some(f) = folder_id {
+            body["folder_id"] = json!(f);
+        }
         if !pinned_versions.is_empty() {
             body["pinned_versions"] = json!(pinned_versions
                 .iter()
@@ -423,6 +503,7 @@ impl App {
             IndexMoreAction::History => "转为历史",
             IndexMoreAction::Delete => "删除索引",
             IndexMoreAction::Branch { .. } => "从此派生",
+            IndexMoreAction::PublishTag { .. } => "打 tag 发布新版本",
         };
         let mut submit = false;
         let mut cancel = false;
@@ -474,8 +555,49 @@ impl App {
                     ui.label(format!(
                         "以{kind}「{at}」为分叉点拉出新分支，新分支从该时点的内容起步。"
                     ));
-                    ui.text_edit_singleline(name);
+                    ui.add(
+                        egui::TextEdit::singleline(name)
+                            .desired_width(240.0)
+                            .hint_text("新分支名"),
+                    );
                     !name.trim().is_empty()
+                }
+                IndexMoreAction::PublishTag {
+                    branch,
+                    bump,
+                    recommended_bump,
+                    reason,
+                } => {
+                    let (latest, _) = resolve_publish_tag_plan(&st.detail, branch, *bump);
+                    match latest {
+                        Some(v) => {
+                            ui.label(format!("当前最新 tag：V{v}，请选择发布版本类型："));
+                        }
+                        None => {
+                            ui.label("当前尚无 tag，请选择初始发布版本类型（保持 0.0.0 格式）：");
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if let Some(selected) =
+                        segmented(ui, &["大版本", "小版本", "修订"], *bump, SegStyle::Soft)
+                    {
+                        *bump = selected;
+                    }
+                    ui.add_space(6.0);
+                    let rec_name = ["大版本", "小版本", "修订"][(*recommended_bump).min(2)];
+                    ui.label(
+                        egui::RichText::new(format!("智能推荐：{rec_name} · {reason}"))
+                            .size(12.5)
+                            .color(palette_color(CHIP_GREEN_FG)),
+                    );
+                    ui.add_space(4.0);
+                    let (_, next_ver) = resolve_publish_tag_plan(&st.detail, branch, *bump);
+                    ui.label(
+                        egui::RichText::new(format!("发布后版本：V{next_ver}"))
+                            .strong()
+                            .color(palette_color(ACCENT_DEEP)),
+                    );
+                    true
                 }
                 IndexMoreAction::History => {
                     ui.label(tr("索引将移到「历史」筛选结果。"));
@@ -526,6 +648,30 @@ impl App {
                 &format!("/v1/indexes/{id}/branches"),
                 Some(json!({ "name": name.trim(), "from": from, "from_commit": from_commit })),
             ),
+            IndexMoreAction::PublishTag { branch, bump, .. } => {
+                let (_, next_ver) = resolve_publish_tag_plan(&st.detail, branch, *bump);
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/indexes/{id}/tags"),
+                    Some(json!({ "branch": branch, "name": next_ver })),
+                ) {
+                    Ok(res) => {
+                        let tagged_commit = s(&res, "commit_id");
+                        let short = if tagged_commit.is_empty() {
+                            super::index_history::commit_short_id(&s(&st.detail["head"], "id"))
+                        } else {
+                            super::index_history::commit_short_id(&tagged_commit)
+                        };
+                        self.msg = format!("已在提交 {short} 打 tag V{next_ver} 并发布。");
+                        *action = Some(IndexDetailAction::Reload);
+                    }
+                    Err(error) => {
+                        self.msg = format!("打 tag 失败：{error}");
+                        st.more_action = Some(pending);
+                    }
+                }
+                return;
+            }
             IndexMoreAction::History => self.call_work(
                 "POST",
                 &format!("/v1/indexes/{id}/lifecycle"),
@@ -560,6 +706,263 @@ impl App {
             }
         }
     }
+}
+
+/// Open the tag-publish modal on `st` for `branch`, preselecting the
+/// smart-recommended bump tier based on revision scope since the previous tag.
+pub(super) fn open_publish_tag_dialog(st: &mut IndexDetailState, branch: String) {
+    let (recommended_bump, reason) = recommend_tag_bump(st, &branch);
+    st.more_action = Some(IndexMoreAction::PublishTag {
+        branch,
+        bump: recommended_bump,
+        recommended_bump,
+        reason,
+    });
+}
+
+/// Infer `(bump_idx, reason)` from the revision scope between the previous tag
+/// on `branch` and its current HEAD (0 = Major, 1 = Minor, 2 = Patch).
+fn recommend_tag_bump(st: &IndexDetailState, branch: &str) -> (usize, String) {
+    let Some(latest_ver) = super::index_history::latest_branch_semver(&st.detail, branch) else {
+        return (0, "首次发布版本".to_string());
+    };
+    let latest_str = latest_ver.to_string();
+    let prev_tag_commit_id = st.detail["tags"]
+        .as_array()
+        .and_then(|tags| {
+            tags.iter()
+                .find(|t| s(t, "branch") == branch && s(t, "name") == latest_str)
+                .or_else(|| tags.iter().find(|t| s(t, "branch") == branch))
+        })
+        .map(|t| s(t, "commit_id"))
+        .unwrap_or_default();
+
+    let cur_branch = if st.branch.is_empty() {
+        "main"
+    } else {
+        st.branch.as_str()
+    };
+    let branch_commits: Vec<&Value> = if branch == cur_branch {
+        st.commits
+            .as_ref()
+            .and_then(|c| c["commits"].as_array())
+            .map(|arr| arr.iter().collect())
+            .unwrap_or_default()
+    } else {
+        st.commit_graph
+            .as_ref()
+            .and_then(|c| c.as_ref().ok())
+            .and_then(|c| c["commits"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| s(c, "branch") == branch)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let head_commit = branch_commits.first().copied().or_else(|| {
+        (branch == cur_branch && st.detail["head"].is_object()).then_some(&st.detail["head"])
+    });
+    let prev_commit = branch_commits
+        .iter()
+        .copied()
+        .find(|c| s(c, "id") == prev_tag_commit_id);
+
+    let (Some(head), Some(prev)) = (head_commit, prev_commit) else {
+        return (1, "按常规迭代推荐小版本".to_string());
+    };
+
+    let commits_since: Vec<&Value> = branch_commits
+        .iter()
+        .copied()
+        .take_while(|c| s(c, "id") != prev_tag_commit_id)
+        .collect();
+    let messages: Vec<String> = commits_since.iter().map(|c| s(c, "message")).collect();
+    let has_major_kw = messages.iter().any(|m| {
+        ["重构", "改版", "大改", "大版本", "全新"]
+            .iter()
+            .any(|kw| m.contains(kw))
+    });
+    let has_patch_kw = messages.iter().any(|m| {
+        [
+            "文字", "错别字", "错字", "文案", "微调", "改字", "修正", "修订", "细调", "备注",
+            "局部",
+        ]
+        .iter()
+        .any(|kw| m.contains(kw))
+    });
+
+    let prev_entries = prev["entries"].as_array().map_or(&[][..], Vec::as_slice);
+    let curr_entries = head["entries"].as_array().map_or(&[][..], Vec::as_slice);
+    let prev_units: Vec<String> = prev_entries.iter().map(|e| s(e, "unit_id")).collect();
+    let curr_units: Vec<String> = curr_entries.iter().map(|e| s(e, "unit_id")).collect();
+
+    let added = curr_units
+        .iter()
+        .filter(|uid| !prev_units.contains(uid))
+        .count();
+    let removed = prev_units
+        .iter()
+        .filter(|uid| !curr_units.contains(uid))
+        .count();
+    let common_prev: Vec<&str> = prev_units
+        .iter()
+        .filter(|uid| curr_units.contains(uid))
+        .map(String::as_str)
+        .collect();
+    let common_curr: Vec<&str> = curr_units
+        .iter()
+        .filter(|uid| prev_units.contains(uid))
+        .map(String::as_str)
+        .collect();
+    let reordered = common_prev != common_curr;
+
+    let mut modified = 0usize;
+    let mut locked_patch_only = false;
+    let mut excerpt_only_1 = false;
+    let mut max_block_bump: Option<usize> = None;
+    let mut note_bump = |b: usize| {
+        max_block_bump = Some(match max_block_bump {
+            Some(cur) => cur.min(b),
+            None => b,
+        });
+    };
+
+    for ce in curr_entries {
+        let uid = s(ce, "unit_id");
+        let Some(pe) = prev_entries.iter().find(|e| s(e, "unit_id") == uid) else {
+            continue;
+        };
+        if pe != ce {
+            modified += 1;
+            let same_rend = s(pe, "rendition_id") == s(ce, "rendition_id");
+            let same_policy = pe["policy"] == ce["policy"];
+            if same_rend && same_policy && pe["excerpt_slots"] != ce["excerpt_slots"] {
+                excerpt_only_1 = true;
+            } else if same_rend {
+                if let (Ok(pv), Ok(cv)) = (
+                    qimu_core::SemVer::parse(&s(pe, "locked_semver")),
+                    qimu_core::SemVer::parse(&s(ce, "locked_semver")),
+                ) {
+                    if cv.major > pv.major {
+                        note_bump(0);
+                    } else if cv.minor > pv.minor {
+                        note_bump(1);
+                    } else if cv.patch > pv.patch {
+                        note_bump(2);
+                        locked_patch_only = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Check FollowLatest entries for block-level version bumps since `prev["created_ms"]`.
+    let prev_ms = i(prev, "created_ms");
+    let mut updated_blocks = 0usize;
+    let mut page_count_changed = false;
+    for ce in curr_entries {
+        if ce["policy"].get("locked").is_some() {
+            continue;
+        }
+        let rid = s(ce, "rendition_id");
+        let Some(versions) = st.unit_versions.get(&rid) else {
+            continue;
+        };
+        let Some(curr_ver) = versions.first() else {
+            continue;
+        };
+        if i(curr_ver, "created_ms") <= prev_ms {
+            continue;
+        }
+        updated_blocks += 1;
+        if let Some(prev_ver) = versions.iter().find(|v| i(v, "created_ms") <= prev_ms) {
+            if i(curr_ver, "page_count") != i(prev_ver, "page_count") {
+                page_count_changed = true;
+            }
+            if let (Ok(pv), Ok(cv)) = (
+                qimu_core::SemVer::parse(&s(prev_ver, "semver")),
+                qimu_core::SemVer::parse(&s(curr_ver, "semver")),
+            ) {
+                if cv.major > pv.major {
+                    note_bump(0);
+                } else if cv.minor > pv.minor {
+                    note_bump(1);
+                } else if cv.patch > pv.patch {
+                    note_bump(2);
+                }
+            }
+        }
+    }
+
+    let total = curr_entries.len().max(prev_entries.len()).max(1);
+    if added + removed >= 3 || (added + removed) * 2 >= total {
+        return (
+            0,
+            format!("结构变动较大（新增 {added}、移除 {removed} 个条目）"),
+        );
+    }
+    if max_block_bump == Some(0) {
+        return (0, "包含内容块大版本更新".to_string());
+    }
+    if (added + removed > 0 || modified > 0) && has_major_kw {
+        return (0, "修订记录标注为大改版".to_string());
+    }
+
+    if added == 0 && removed == 0 && !reordered {
+        if modified == 0
+            && updated_blocks <= 1
+            && max_block_bump != Some(1)
+            && !page_count_changed
+        {
+            let reason = if updated_blocks == 1 {
+                "仅单个内容块有修订级更新（页数未变）"
+            } else if has_patch_kw {
+                "仅局部文字 / 细节修订"
+            } else {
+                "索引结构未变，仅小幅修订"
+            };
+            return (2, reason.to_string());
+        }
+        if modified == 1
+            && updated_blocks <= 1
+            && (locked_patch_only || excerpt_only_1)
+            && !page_count_changed
+        {
+            return (2, "仅调整 1 个条目的微调版本或摘页".to_string());
+        }
+        if modified <= 1 && has_patch_kw && !page_count_changed {
+            return (2, "仅局部文字 / 细节修订".to_string());
+        }
+    }
+
+    let minor_reason = if added > 0 || removed > 0 {
+        format!("条目结构小幅调整（新增 {added}、移除 {removed}）")
+    } else if reordered {
+        "调整了条目排列顺序".to_string()
+    } else if page_count_changed || max_block_bump == Some(1) {
+        "包含内容块小版本更新或页数变化".to_string()
+    } else {
+        "多处内容或条目策略更新".to_string()
+    };
+    (1, minor_reason)
+}
+
+/// Compute `(latest_semver, next_semver_0_0_0)` for the tag-publish prompt on `branch`.
+fn resolve_publish_tag_plan(
+    detail: &Value,
+    branch: &str,
+    bump: usize,
+) -> (Option<qimu_core::SemVer>, String) {
+    let latest = super::index_history::latest_branch_semver(detail, branch);
+    let base = latest.unwrap_or_else(|| qimu_core::SemVer::new(0, 0, 0));
+    let inc = match bump {
+        0 => qimu_core::Increment::Major,
+        1 => qimu_core::Increment::Minor,
+        _ => qimu_core::Increment::Patch,
+    };
+    (latest, base.bumped(inc).to_string())
 }
 
 pub(super) struct IndexFolderSection {

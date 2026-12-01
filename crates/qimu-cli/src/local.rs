@@ -2253,6 +2253,8 @@ fn showroom_cmd(ctx: &LibCtx, out: &Out, cmd: ShowroomCmd) -> Result<i32, String
                         Some(head.as_str()),
                         ctx.author(),
                         "live",
+                        None,
+                        qimu_core::store::SCOPE_ORG_PUBLIC,
                     )?;
                     store.set_showroom_pins(&rec.id, &head, &pins)?;
                     rec

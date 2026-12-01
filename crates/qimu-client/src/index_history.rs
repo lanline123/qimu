@@ -29,12 +29,8 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt((&st.index_id, st.view as usize))
             .show(ui, |ui| match st.view {
-                IndexDetailView::Commits => {
-                    self.index_commit_graph(ui, st, action);
-                    ui.separator();
-                    self.index_merge_ui(ui, st, action);
-                }
-                IndexDetailView::Versions => Self::index_published_versions(ui, st, action),
+                IndexDetailView::Commits => self.index_commit_graph(ui, st),
+                IndexDetailView::Versions => self.index_published_versions(ui, st, action),
                 IndexDetailView::Exports => Self::index_export_records(ui, st, action),
                 IndexDetailView::Lineage => self.index_detail_lineage(ui, st, action),
                 IndexDetailView::Wall => {}
@@ -110,15 +106,8 @@ impl App {
     /// lane in accent, branch lane in amber), tag and branch
     /// badges on the message line, a `{hash} · {author} ·
     /// {date} · {diff}` sub-line, and the selected commit's
-    /// detail card with 从此提交拉分支 / 打 tag 发布. Merges
-    /// are single-parent in the data, so no merge curves are
-    /// drawn — the lanes and badges carry the branch story.
-    fn index_commit_graph(
-        &mut self,
-        ui: &mut egui::Ui,
-        st: &mut IndexDetailState,
-        action: &mut Option<IndexDetailAction>,
-    ) {
+    /// detail card with 从此提交拉分支 / 打 tag 发布.
+    fn index_commit_graph(&mut self, ui: &mut egui::Ui, st: &mut IndexDetailState) {
         // Prototype section header (h2, 18px / 700) — the
         // same header shape the lineage face uses.
         ui.label(
@@ -168,8 +157,6 @@ impl App {
         }
         let by_id: std::collections::HashMap<String, &Value> =
             commits.iter().map(|c| (s(c, "id"), c)).collect();
-        // The detail's head is the current branch's tip.
-        let current_head = s(&st.detail["head"], "id");
         let selected_id = st
             .selected_commit
             .clone()
@@ -218,11 +205,13 @@ impl App {
                 (9.0 + msg_galley.size().y + 2.0 + sub_galley.size().y + 9.0).max(56.0);
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(avail, row_h), egui::Sense::hover());
-            let resp = ui.interact(
-                rect,
-                ui.make_persistent_id(("cg-row", &id)),
-                egui::Sense::click(),
-            );
+            let resp = ui
+                .interact(
+                    rect,
+                    ui.make_persistent_id(("cg-row", &id)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             let painter = ui.painter();
             if is_selected {
                 painter.rect_filled(rect, 6.0, palette_color(ACCENT_SOFT));
@@ -265,7 +254,8 @@ impl App {
                 );
                 branch_x
             };
-            let dot_center = egui::pos2(dot_x, rect.top() + 9.0 + 18.0);
+            // Prototype .cg-dot2: top 12px + radius 6px = top + 18px.
+            let dot_center = egui::pos2(dot_x, rect.top() + 18.0);
             painter.circle_filled(
                 dot_center,
                 6.0,
@@ -301,9 +291,6 @@ impl App {
                     if !is_main {
                         badge(ui, &format!("分支 {branch}"), BadgeTone::Warn);
                     }
-                    if id == current_head {
-                        badge(ui, "当前", BadgeTone::Info);
-                    }
                 });
                 ui.label(
                     egui::RichText::new(sub_text)
@@ -329,12 +316,11 @@ impl App {
             }
         }
         ui.spacing_mut().item_spacing.y = spacing_y;
-        // Detail card (prototype renderCommitDetail): the
-        // commit's diff and snapshot line, then the two
-        // actions. Both existing routes fork/tag a branch
-        // HEAD, so each button arms only on its branch's
-        // head commit — forking from an older commit is a
-        // recorded candidate, never a silent reroute.
+        // Detail card (prototype renderCommitDetail):
+        // 提交 {hash} · {msg}
+        // diff：{diff}
+        // 条目快照：{count} 条目 · 分支：{branch} · {tag状态}
+        // [从此提交拉分支] [打 tag 发布]
         let Some(commit) = by_id.get(&selected_id).copied() else {
             return;
         };
@@ -347,7 +333,6 @@ impl App {
             .and_then(|pid| by_id.get(pid).copied());
         let diff = commit_diff_text(commit, commit["parent_id"].as_str(), parent);
         let entry_count = commit["entries"].as_array().map_or(0, Vec::len);
-        let suggestion = next_tag_name(&st.detail, &branch);
         let tags_line = if commit_tags.is_empty() {
             "未打 tag".to_string()
         } else {
@@ -360,48 +345,26 @@ impl App {
                     .join("、")
             )
         };
-        let parent_line = match commit["parent_id"].as_str() {
-            Some(pid) => format!("父提交：{}", commit_short_id(pid)),
-            None => "父提交：无（初始提交）".to_string(),
-        };
-        let mut branch_intent: Option<String> = None;
-        let mut tag_intent: Option<String> = None;
-        // Snapshot + compare entries (snapshot design §2)
-        // are computed out of the borrowed commit before
-        // the card closure runs: the closure reports
-        // clicks into plain locals, and the state writes
-        // land after it.
-        let cid = id.clone();
-        let snap_label = super::index_snapshot::commit_label(
-            &st.detail,
-            &st.commits.clone().unwrap_or(Value::Null),
-            &cid,
-        );
-        let pick = st.compare_pick.clone();
-        let mut open_snapshot = false;
-        let mut open_compare_from: Option<String> = None;
-        let mut toggle_pick = false;
+        let short_id = commit_short_id(&id);
+        let mut open_branch_modal = false;
+        let mut open_tag_modal = false;
         ui.add_space(10.0);
         card_frame().show(ui, |ui| {
             ui.label(
-                egui::RichText::new(format!(
-                    "提交 {} · {}",
-                    commit_short_id(&id),
-                    s(commit, "message")
-                ))
-                .strong()
-                .size(13.5),
+                egui::RichText::new(format!("提交 {short_id} · {}", s(commit, "message")))
+                    .strong()
+                    .size(13.5),
             );
             ui.label(format!("diff：{diff}"));
             ui.label(format!(
                 "条目快照：{entry_count} 条目 · 分支：{branch} · {tags_line}"
             ));
-            ui.label(format!("提交 ID：{id}"));
-            ui.label(parent_line.clone());
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if ui
                     .add(
-                        egui::Button::new(egui::RichText::new("查看快照").size(12.5))
+                        egui::Button::new(egui::RichText::new("从此提交拉分支").size(12.5))
                             .fill(palette_color(BTN_BG))
                             .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
                             .corner_radius(6)
@@ -409,212 +372,412 @@ impl App {
                     )
                     .clicked()
                 {
-                    open_snapshot = true;
+                    open_branch_modal = true;
                 }
-                match pick.as_deref() {
-                    Some(p) if p != cid => {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("与起点对比").size(12.5))
-                                    .fill(palette_color(BTN_BG))
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        palette_color(FIELD_BORDER),
-                                    ))
-                                    .corner_radius(6)
-                                    .min_size(egui::vec2(0.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            open_compare_from = Some(p.to_string());
-                        }
-                    }
-                    _ => {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(if pick.as_deref() == Some(cid.as_str()) {
-                                        "已设为对比起点（点击取消）"
-                                    } else {
-                                        "设为对比起点"
-                                    })
-                                    .size(12.5),
-                                )
-                                .fill(palette_color(BTN_BG))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    palette_color(FIELD_BORDER),
-                                ))
-                                .corner_radius(6)
-                                .min_size(egui::vec2(0.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            toggle_pick = true;
-                        }
-                    }
-                }
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.new_branch_name)
-                        .desired_width(150.0)
-                        .hint_text("新分支名"),
-                );
-                let name_ok = !st.new_branch_name.trim().is_empty();
-                let clicked = ui
-                    .add_enabled(is_head && name_ok, egui::Button::new("从此提交拉分支"))
-                    .on_disabled_hover_text(if !is_head {
-                        "只能从分支的最新提交拉分支"
-                    } else {
-                        "先填写新分支名"
-                    })
-                    .clicked();
-                if clicked {
-                    branch_intent = Some(st.new_branch_name.trim().to_string());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.tag_name)
-                        .desired_width(150.0)
-                        .hint_text(format!("tag 名，如 {suggestion}")),
-                );
-                let clicked = ui
+                if ui
                     .add_enabled(
                         is_head && commit_tags.is_empty(),
-                        egui::Button::new("打 tag 发布"),
+                        egui::Button::new(egui::RichText::new("打 tag 发布").size(12.5))
+                            .fill(palette_color(BTN_BG))
+                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                            .corner_radius(6)
+                            .min_size(egui::vec2(0.0, 28.0)),
                     )
                     .on_disabled_hover_text(if !commit_tags.is_empty() {
                         "该提交已有 tag"
                     } else {
                         "只能给分支的最新提交打 tag"
                     })
-                    .clicked();
-                if clicked {
-                    let typed = st.tag_name.trim();
-                    tag_intent = Some(if typed.is_empty() {
-                        suggestion.clone()
-                    } else {
-                        typed.to_string()
-                    });
+                    .clicked()
+                {
+                    open_tag_modal = true;
                 }
             });
         });
-        if let Some(name) = branch_intent {
-            match self.call_work(
-                "POST",
-                &format!("/v1/indexes/{}/branches", st.index_id),
-                Some(json!({ "name": name, "from": branch })),
-            ) {
-                Ok(_) => {
-                    self.msg = format!(
-                        "已从提交 {} 拉出分支「{name}」。",
-                        commit_short_id(&id)
-                    );
-                    st.new_branch_name.clear();
-                    *action = Some(IndexDetailAction::Reload);
-                }
-                Err(e) => self.msg = format!("拉分支失败：{e}"),
-            }
-        }
-        if let Some(name) = tag_intent {
-            match self.call_work(
-                "POST",
-                &format!("/v1/indexes/{}/tags", st.index_id),
-                Some(json!({ "branch": branch, "name": name })),
-            ) {
-                Ok(_) => {
-                    self.msg = format!(
-                        "已在提交 {} 打 tag V{name} 并发布。",
-                        commit_short_id(&id)
-                    );
-                    st.tag_name.clear();
-                    *action = Some(IndexDetailAction::Reload);
-                }
-                Err(e) => self.msg = format!("打 tag 失败：{e}"),
-            }
-        }
-        if open_snapshot {
-            *action = Some(IndexDetailAction::OpenSnapshot {
-                commit_id: cid.clone(),
-                label: snap_label,
+        if open_branch_modal {
+            st.more_action = Some(IndexMoreAction::Branch {
+                name: String::new(),
+                from: branch,
+                from_commit: Some(id),
+                at: short_id,
             });
-        }
-        if let Some(p) = open_compare_from {
-            *action = Some(IndexDetailAction::OpenCompare {
-                a: p,
-                b: cid.clone(),
-            });
-        }
-        if toggle_pick {
-            st.compare_pick = if pick.as_deref() == Some(cid.as_str()) {
-                None
-            } else {
-                Some(cid)
-            };
+        } else if open_tag_modal {
+            super::index_controls::open_publish_tag_dialog(st, branch);
         }
     }
 
+    /// #20.1.3 历史版本 — 版本带 · 发布版本（tag），采用标准卡（std_card）网格呈现，
+    /// 对齐原型 #idxVerBandSec：封面缩略图、V版本号、当前发布版/历史版本·只读徽标、
+    /// 分支标签、发布时间·作者、提交哈希与条目/页数统计；单击选中、双击打开快照、
+    /// 右键及顶部选中动作栏支持查看快照/查看提交/与当前版对比/导出当时整稿。
     fn index_published_versions(
+        &mut self,
         ui: &mut egui::Ui,
-        st: &IndexDetailState,
+        st: &mut IndexDetailState,
         action: &mut Option<IndexDetailAction>,
     ) {
-        ui.heading("历史版本");
-        let tags = st.detail["tags"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if tags.is_empty() {
+        let tags: Vec<Value> = st.detail["tags"].as_array().cloned().unwrap_or_default();
+        // Reuse the all-branch commit graph so every tag carries author / time / message / entry count.
+        let mut commit_map: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
+        if !tags.is_empty() {
+            if let Ok(graph) = st.commit_graph.get_or_insert_with(|| {
+                self.load_commit_graph(&st.index_id, &st.detail, &st.branch)
+            }) {
+                if let Some(list) = graph["commits"].as_array() {
+                    for c in list {
+                        commit_map.insert(s(c, "id"), c.clone());
+                    }
+                }
+            }
+        }
+
+        let cur_branch = if st.branch.is_empty() {
+            "main".to_string()
+        } else {
+            st.branch.clone()
+        };
+        let mut branch_set: Vec<String> = Vec::new();
+        for tag in &tags {
+            let b = s(tag, "branch");
+            if !b.is_empty() && !branch_set.contains(&b) {
+                branch_set.push(b);
+            }
+        }
+        let multi_branch = branch_set.len() > 1;
+
+        #[derive(Clone)]
+        struct TagCardItem {
+            key: String,
+            name: String,
+            label: String,
+            branch: String,
+            commit_id: String,
+            is_branch_latest: bool,
+            is_cur_branch: bool,
+            created_ms: i64,
+            author: String,
+            message: String,
+            raw_entries: usize,
+        }
+
+        let mut latest_by_branch: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for b in &branch_set {
+            if let Some(sv) = latest_branch_semver(&st.detail, b) {
+                latest_by_branch.insert(b.clone(), sv.to_string());
+            }
+        }
+
+        let mut items: Vec<TagCardItem> = tags
+            .iter()
+            .filter_map(|tag| {
+                let name = s(tag, "name");
+                let branch = s(tag, "branch");
+                let commit_id = s(tag, "commit_id");
+                if st.versions_branch_only && multi_branch && branch != cur_branch {
+                    return None;
+                }
+                let id = s(tag, "id");
+                let key = if id.is_empty() {
+                    format!("{branch}:{name}:{commit_id}")
+                } else {
+                    id
+                };
+                let commit = commit_map.get(&commit_id);
+                let created_ms = commit.map_or(0, |c| i(c, "created_ms"));
+                let author = commit.map(|c| s(c, "author")).unwrap_or_default();
+                let message = commit.map(|c| s(c, "message")).unwrap_or_default();
+                let raw_entries = commit
+                    .and_then(|c| c["entries"].as_array())
+                    .map_or(0, Vec::len);
+                let is_branch_latest = latest_by_branch
+                    .get(&branch)
+                    .is_some_and(|top| top == &name);
+                Some(TagCardItem {
+                    key,
+                    label: format!("V{name}"),
+                    name,
+                    is_cur_branch: branch == cur_branch,
+                    branch,
+                    commit_id,
+                    is_branch_latest,
+                    created_ms,
+                    author,
+                    message,
+                    raw_entries,
+                })
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            let rank = |it: &TagCardItem| {
+                if it.branch == cur_branch {
+                    0u8
+                } else if it.branch == "main" {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.branch.cmp(&b.branch))
+                .then_with(|| semver_key(&b.name).cmp(&semver_key(&a.name)))
+                .then_with(|| b.created_ms.cmp(&a.created_ms))
+                .then_with(|| b.name.cmp(&a.name))
+        });
+
+        // Lazily fetch at most 2 tag snapshots per frame so cover thumbnails and
+        // exact entry/page counts populate smoothly without blocking the UI.
+        let mut fetched_now = 0usize;
+        let mut pending_more = false;
+        for it in &items {
+            if st.tag_snapshots.contains_key(&it.commit_id) {
+                continue;
+            }
+            if fetched_now < 2 {
+                let res = self.fetch_snapshot(&st.index_id, &it.commit_id);
+                st.tag_snapshots.insert(it.commit_id.clone(), res);
+                fetched_now += 1;
+            } else {
+                pending_more = true;
+                break;
+            }
+        }
+        if pending_more {
+            ui.ctx().request_repaint();
+        }
+
+        let head_id = s(&st.detail["head"], "id");
+        let selected_item = st
+            .selected_tag
+            .as_ref()
+            .and_then(|sel| items.iter().find(|it| &it.key == sel))
+            .cloned();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("版本带 · 发布版本（tag）")
+                    .size(18.0)
+                    .strong()
+                    .color(palette_color(TEXT_MAIN)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if multi_branch {
+                    let toggle_lbl = if st.versions_branch_only {
+                        format!("仅看分支 {cur_branch}")
+                    } else {
+                        "全部分支".to_string()
+                    };
+                    if hist_btn(ui, &toggle_lbl, false).clicked() {
+                        st.versions_branch_only = !st.versions_branch_only;
+                    }
+                }
+                if let Some(sel) = &selected_item {
+                    if hist_btn(ui, "导出当时整稿", false).clicked() {
+                        *action = Some(IndexDetailAction::ExportCommitSnapshot {
+                            commit_id: sel.commit_id.clone(),
+                            label: sel.label.clone(),
+                        });
+                    }
+                    if !head_id.is_empty()
+                        && head_id != sel.commit_id
+                        && hist_btn(ui, "与当前版对比", false).clicked()
+                    {
+                        *action = Some(IndexDetailAction::OpenCompare {
+                            a: sel.commit_id.clone(),
+                            b: head_id.clone(),
+                        });
+                    }
+                    if hist_btn(ui, "查看提交", false).clicked() {
+                        *action = Some(IndexDetailAction::FocusCommit {
+                            branch: sel.branch.clone(),
+                            id: sel.commit_id.clone(),
+                        });
+                    }
+                    if hist_btn(ui, "查看快照", true).clicked() {
+                        *action = Some(IndexDetailAction::OpenSnapshot {
+                            commit_id: sel.commit_id.clone(),
+                            label: sel.label.clone(),
+                        });
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        if items.is_empty() {
+            ui.label(
+                egui::RichText::new("暂无已发布版本（可在提交图或工具栏打 tag 发布）。")
+                    .color(palette_color(TEXT_WEAK)),
+            );
             return;
         }
-        for tag in tags {
-            card_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("V{}", s(tag, "name")))
-                            .strong()
-                            .color(palette_color(ACCENT_DEEP)),
+
+        let avail = ui.available_width();
+        let per_row = ((avail + 12.0) / 292.0).floor().max(1.0);
+        let per_row_n = (per_row as usize).max(1);
+        let card_w = ((avail + 12.0) / per_row - 15.0).floor().max(3.0);
+        let cover_h = card_w * 9.0 / 16.0;
+        let card_h = cover_h + CARD_BODY_H + 34.0;
+
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+        for row in items.chunks(per_row_n) {
+            ui.horizontal_top(|ui| {
+                for it in row {
+                    let (cover_vid, entry_count, page_count) = match st.tag_snapshots.get(&it.commit_id) {
+                        Some(Ok(data)) => super::index_snapshot::snapshot_summary(data),
+                        _ => (String::new(), it.raw_entries, 0),
+                    };
+                    let selected = st.selected_tag.as_deref() == Some(it.key.as_str());
+                    let short_commit = commit_short_id(&it.commit_id);
+                    let time_str = if it.created_ms > 0 {
+                        fmt_time(it.created_ms)
+                    } else {
+                        String::new()
+                    };
+                    let line1 = match (time_str.is_empty(), it.author.is_empty()) {
+                        (false, false) => format!("{time_str} · {}", it.author),
+                        (false, true) => time_str.clone(),
+                        (true, false) => it.author.clone(),
+                        (true, true) => format!("分支 {}", it.branch),
+                    };
+                    let line2 = format!("提交 {short_commit} · {entry_count} 条目");
+
+                    let resp = self.std_card(
+                        ui,
+                        StdCard {
+                            width: card_w,
+                            min_height: card_h,
+                            title: &it.label,
+                            cover: &cover_vid,
+                            selected,
+                            scope: None,
+                            variant: CardVariant::Normal,
+                        },
+                        |_app, ui| {
+                            card_tag_row(ui, (page_count > 0).then_some(page_count as i64), |ui| {
+                                if it.is_branch_latest && it.is_cur_branch {
+                                    chip(
+                                        ui,
+                                        "当前发布版",
+                                        palette_color(CHIP_GREEN_FG),
+                                        CHIP_GREEN_BG,
+                                    );
+                                } else if it.is_branch_latest {
+                                    chip(
+                                        ui,
+                                        "分支最新",
+                                        palette_color(ACCENT_DEEP),
+                                        CHIP_BLUE_BG,
+                                    );
+                                } else {
+                                    chip(
+                                        ui,
+                                        "历史版本 · 只读",
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                }
+                                if it.branch != "main" {
+                                    chip(
+                                        ui,
+                                        &format!("分支 {}", it.branch),
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&line1)
+                                        .size(11.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&line2)
+                                        .size(11.0)
+                                        .color(palette_color(TEXT_FAINT)),
+                                )
+                                .truncate(),
+                            );
+                        },
                     );
-                    ui.label(s(tag, "branch"));
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("查看提交").size(12.5))
-                                .fill(palette_color(BTN_BG))
-                                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                                .corner_radius(6)
-                                .min_size(egui::vec2(0.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        *action = Some(IndexDetailAction::FocusCommit {
-                            branch: s(tag, "branch"),
-                            id: s(tag, "commit_id"),
-                        });
+
+                    let mut tip_lines = vec![format!("{} · 分支 {}", it.label, it.branch)];
+                    if !it.message.is_empty() {
+                        tip_lines.push(format!("提交：{short_commit} · {}", it.message));
+                    } else {
+                        tip_lines.push(format!("提交：{short_commit}"));
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("查看快照").size(12.5))
-                                .fill(palette_color(BTN_BG))
-                                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                                .corner_radius(6)
-                                .min_size(egui::vec2(0.0, 28.0)),
+                    if !time_str.is_empty() || !it.author.is_empty() {
+                        tip_lines.push(format!("发布：{line1}"));
+                    }
+                    if page_count > 0 {
+                        tip_lines.push(format!("快照：{entry_count} 条目 · {page_count} 页"));
+                    } else {
+                        tip_lines.push(format!("快照：{entry_count} 条目"));
+                    }
+                    tip_lines.push("单击选中 · 双击查看当时整页图墙".to_string());
+
+                    let click = ui
+                        .interact(
+                            resp.response.rect,
+                            ui.make_persistent_id(("ver_band_card", &it.key)),
+                            egui::Sense::click(),
                         )
-                        .clicked()
-                    {
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip_lines.join("\n"));
+
+                    if click.double_clicked() {
+                        st.selected_tag = Some(it.key.clone());
                         *action = Some(IndexDetailAction::OpenSnapshot {
-                            commit_id: s(tag, "commit_id"),
-                            label: format!("V{}", s(tag, "name")),
+                            commit_id: it.commit_id.clone(),
+                            label: it.label.clone(),
                         });
+                    } else if click.clicked() {
+                        st.selected_tag = Some(it.key.clone());
                     }
-                });
-                ui.label(
-                    egui::RichText::new(s(tag, "commit_id"))
-                        .small()
-                        .color(palette_color(TEXT_WEAK)),
-                );
+
+                    click.context_menu(|ui| {
+                        if ui.button("查看快照").clicked() {
+                            *action = Some(IndexDetailAction::OpenSnapshot {
+                                commit_id: it.commit_id.clone(),
+                                label: it.label.clone(),
+                            });
+                            ui.close();
+                        }
+                        if ui.button("查看提交").clicked() {
+                            *action = Some(IndexDetailAction::FocusCommit {
+                                branch: it.branch.clone(),
+                                id: it.commit_id.clone(),
+                            });
+                            ui.close();
+                        }
+                        if !head_id.is_empty()
+                            && head_id != it.commit_id
+                            && ui.button("与当前版对比").clicked()
+                        {
+                            *action = Some(IndexDetailAction::OpenCompare {
+                                a: it.commit_id.clone(),
+                                b: head_id.clone(),
+                            });
+                            ui.close();
+                        }
+                        if ui.button("导出当时整稿").clicked() {
+                            *action = Some(IndexDetailAction::ExportCommitSnapshot {
+                                commit_id: it.commit_id.clone(),
+                                label: it.label.clone(),
+                            });
+                            ui.close();
+                        }
+                    });
+                }
             });
         }
     }
@@ -755,38 +918,30 @@ fn commit_diff_text(
     }
 }
 
-/// The tag name the detail's 打 tag button falls back to
-/// when its input is empty: the branch's highest existing
-/// version bumped one minor (the prototype auto-names the
-/// same way), or 1.0.0 when the branch has no tags yet.
-/// Shared with the deck bar's 打 tag 发布新版本 button,
-/// which always posts this suggestion (it has no name
-/// input of its own).
-pub(super) fn next_tag_name(detail: &Value, branch: &str) -> String {
-    let mut best: Option<(u64, u64, u64)> = None;
-    if let Some(tags) = detail["tags"].as_array() {
-        for tag in tags {
-            if s(tag, "branch") != branch {
-                continue;
-            }
-            let name = s(tag, "name");
-            let parts: Vec<&str> = name.split('.').collect();
-            if parts.len() == 3 {
-                if let (Ok(major), Ok(minor), Ok(patch)) = (
-                    parts[0].parse::<u64>(),
-                    parts[1].parse::<u64>(),
-                    parts[2].parse::<u64>(),
-                ) {
-                    let version = (major, minor, patch);
-                    if best.is_none_or(|current| version > current) {
-                        best = Some(version);
-                    }
-                }
-            }
-        }
-    }
-    match best {
-        Some((major, minor, _)) => format!("{major}.{}.0", minor + 1),
-        None => "1.0.0".to_string(),
-    }
+/// Highest valid `X.Y.Z` tag version on `branch` in an index detail payload.
+pub(super) fn latest_branch_semver(detail: &Value, branch: &str) -> Option<qimu_core::SemVer> {
+    detail["tags"]
+        .as_array()?
+        .iter()
+        .filter(|tag| s(tag, "branch") == branch)
+        .filter_map(|tag| qimu_core::SemVer::parse(&s(tag, "name")).ok())
+        .max()
+}
+
+fn hist_btn(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
+    let text = egui::RichText::new(label).size(12.5).color(if primary {
+        egui::Color32::WHITE
+    } else {
+        palette_color(TEXT_MAIN)
+    });
+    let btn = egui::Button::new(text)
+        .fill(if primary { ACCENT } else { palette_color(BTN_BG) })
+        .corner_radius(6)
+        .min_size(egui::vec2(0.0, 28.0));
+    let btn = if primary {
+        btn
+    } else {
+        btn.stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+    };
+    ui.add(btn)
 }

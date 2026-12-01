@@ -428,6 +428,25 @@ enum IndexCommand {
         #[arg(long = "resolve")]
         resolve: Vec<String>,
     },
+    /// Merge a queue of branches one after another (serial merge queue).
+    /// A conflict stops the queue at that branch; nothing lands unless
+    /// the whole queue is clean.
+    MergeBatch {
+        id: String,
+        /// Source branch, in queue order (repeat --from to add more).
+        #[arg(long = "from", required = true)]
+        from: Vec<String>,
+        #[arg(long)]
+        into: Option<String>,
+        /// Preview only; nothing is written.
+        #[arg(long)]
+        preview: bool,
+        /// Adjudicate a conflict: "<branch>|<entry key>=ours|theirs"
+        /// (repeatable). The branch prefix keeps two branches that
+        /// conflict on the same entry separately resolvable.
+        #[arg(long = "resolve")]
+        resolve: Vec<String>,
+    },
     Export {
         id: String,
         #[arg(long)]
@@ -1553,6 +1572,37 @@ fn run() -> Result<i32, String> {
                         &format!("/v1/indexes/{id}/merge"),
                         Some(json!({ "from": from, "into": into, "resolutions": resolutions })),
                     )?)
+                }
+                IndexCommand::MergeBatch {
+                    id,
+                    from,
+                    into,
+                    preview,
+                    resolve,
+                } => {
+                    let mut per_branch: std::collections::BTreeMap<
+                        String,
+                        serde_json::Map<String, Value>,
+                    > = std::collections::BTreeMap::new();
+                    for kv in &resolve {
+                        let (lhs, val) = kv.split_once('=').ok_or_else(|| {
+                            format!("--resolve 需要“分支|条目键=ours|theirs”格式，收到 {kv}")
+                        })?;
+                        let (branch, key) = lhs.split_once('|').ok_or_else(|| {
+                            format!("--resolve 需要“分支|条目键=…”格式，收到 {kv}")
+                        })?;
+                        per_branch
+                            .entry(branch.to_string())
+                            .or_default()
+                            .insert(key.to_string(), json!(val));
+                    }
+                    let body = json!({
+                        "from": from,
+                        "into": into,
+                        "resolutions": per_branch,
+                    });
+                    let path = if preview { "merge/batch/preview" } else { "merge/batch" };
+                    print(&ctx.call("POST", &format!("/v1/indexes/{id}/{path}"), Some(body))?)
                 }
                 IndexCommand::Export {
                     id,

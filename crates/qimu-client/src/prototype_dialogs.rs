@@ -380,6 +380,63 @@ pub(super) struct PushDialogState {
     rows: Vec<(String, Option<String>, String)>,
     initial: bool,
     note: String,
+    /// Showroom folders as (id, full path), tree-ordered — the
+    /// 「发布到」picker. Empty when the showroom tree has no folder
+    /// yet, which is a legitimate state: the item lands unfiled.
+    folders: Vec<(String, String)>,
+    /// Chosen folder id ("" = unfiled).
+    folder_id: String,
+    /// New-folder name being typed in the dialog.
+    new_folder: String,
+    /// The caller's custom groups as (id, name) — the 群组 tier.
+    groups: Vec<(String, String)>,
+    /// 「同时公开到组织」 — off means the pre-scope behavior
+    /// (source group / explicit shares only).
+    public: bool,
+    /// `org_public` | `parent_org` | `dept_sub` | `dept` | `group:<id>`.
+    scope: String,
+    /// Dialog-local failure (folder creation, mostly) shown inline
+    /// rather than in the status bar, which the modal covers.
+    error: Option<String>,
+}
+
+/// Flatten the showroom folder tree into (id, "父 / 子") pairs in
+/// tree order, so the 「发布到」picker can show full paths without the
+/// dialog having to build a widget tree of its own.
+fn showroom_folders_flat(folders: &[Value]) -> Vec<(String, String)> {
+    fn walk(folder: &Value, all: &[Value], prefix: &str, out: &mut Vec<(String, String)>) {
+        let name = s(folder, "name");
+        let id = s(folder, "id");
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix} / {name}")
+        };
+        out.push((id.clone(), path.clone()));
+        for child in all
+            .iter()
+            .filter(|c| c["parent_id"].as_str() == Some(id.as_str()))
+        {
+            walk(child, all, &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    for root in folders
+        .iter()
+        .filter(|f| f["parent_id"].as_str().is_none_or(str::is_empty))
+    {
+        walk(root, folders, "", &mut out);
+    }
+    // A folder whose parent was deleted — or any row the walk could
+    // not reach — still has to be pickable instead of silently
+    // vanishing from the list.
+    for f in folders {
+        let id = s(f, "id");
+        if !out.iter().any(|(oid, _)| *oid == id) {
+            out.push((id, s(f, "name")));
+        }
+    }
+    out
 }
 
 /// File-name stem for a generated share artifact: deck
@@ -955,18 +1012,12 @@ impl App {
                     ui.add_space(14.0);
                     super::modal_kit::section_label(ui, tr("附言（可选）"));
                     ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(palette_color(FIELD_BG))
-                        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.add_sized(
-                                [ui.available_width(), 62.0],
-                                egui::TextEdit::multiline(&mut state.note)
-                                    .hint_text(tr("给收件人补充说明")),
-                            );
-                        });
+                    ui.add_sized(
+                        [ui.available_width(), 74.0],
+                        egui::TextEdit::multiline(&mut state.note)
+                            .hint_text(tr("给收件人补充说明"))
+                            .margin(egui::vec2(10.0, 8.0)),
+                    );
                 }
                 let can_send = if state.mode == ShareMode::Link {
                     !state.link.is_empty()
@@ -2101,18 +2152,12 @@ Err(error) => {
                 ui.add_space(10.0);
                 super::modal_kit::section_label(ui, tr("或输入新目录"));
                 ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(palette_color(FIELD_BG))
-                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), 30.0],
-                            egui::TextEdit::singleline(&mut state.new_folder)
-                                .hint_text(tr("新目录名称")),
-                        );
-                    });
+                ui.add_sized(
+                    [ui.available_width(), 34.0],
+                    egui::TextEdit::singleline(&mut state.new_folder)
+                        .hint_text(tr("新目录名称"))
+                        .margin(egui::vec2(10.0, 7.0)),
+                );
                 submit = super::modal_kit::footer(ui, tr("保存到这个目录"), true);
             },
         );
@@ -2270,6 +2315,18 @@ Err(error) => {
                 )
             })
             .collect();
+        let folders = match self.call_work("GET", "/v1/folders?scope=showroom", None) {
+            Ok(v) => showroom_folders_flat(
+                v["folders"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            ),
+            Err(_) => Vec::new(),
+        };
+        let groups: Vec<(String, String)> = self
+            .my_teams
+            .iter()
+            .map(|g| (s(g, "id"), s(g, "name")))
+            .filter(|(id, _)| !id.is_empty())
+            .collect();
         self.push_dialog = Some(PushDialogState {
             index_id: id.to_string(),
             title: title.to_string(),
@@ -2279,97 +2336,284 @@ Err(error) => {
             rows,
             initial,
             note: String::new(),
+            folders,
+            folder_id: String::new(),
+            new_folder: String::new(),
+            groups,
+            // Pushing to the showroom has always meant org-wide since
+            // the scope column existed; the switch starts on so the
+            // dialog's default is the behavior it replaces.
+            public: true,
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            error: None,
         });
     }
 
+    /// The publish dialog (发布到演示). Two decisions live here and
+    /// nowhere else: which showroom folder the item is filed under, and
+    /// — when 「同时公开到组织」 is on — how wide the audience is
+    /// (§7.8 tiers, plus self-built groups). Both ride with the
+    /// submission so approval cannot silently re-file or re-scope it.
     fn push_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut state) = self.push_dialog.take() else {
             return;
         };
         let mut submit = false;
-        let dialog = egui::Modal::new(egui::Id::unique("push-index-check")).show(ctx, |ui| {
-            ui.set_width(580.0);
-            ui.heading(format!("{} · {}", tr("申请公开"), state.title));
-            match &state.published_version {
-                Some(version) => {
-                    ui.label(format!(
-                        "{} {version} · {}",
-                        tr("当前发布版"),
-                        tr("上架取当前发布版，管理员审核通过后生效")
-                    ));
-                }
-                None => {
-                    ui.label(
-                        egui::RichText::new(tr("尚未发布索引版本，请先发布后再申请。"))
-                            .color(palette_color(ROSE)),
+        let mut create_folder = false;
+        let can_publish = state.published_tag_id.is_some();
+        let subtitle = format!("{} · {}", state.title, tr("条目级内容随发布版上架"));
+        let folder_label = state
+            .folders
+            .iter()
+            .find(|(id, _)| *id == state.folder_id)
+            .map(|(_, path)| path.clone())
+            .unwrap_or_else(|| tr("未分类（演示厅根）").to_string());
+
+        let dialog = super::modal_kit::show(
+            ctx,
+            super::modal_kit::ModalSpec::new(
+                egui::Id::unique("push-index-check"),
+                tr("发布到演示"),
+                ChromeIcon::Push,
+            )
+            .subtitle(&subtitle)
+            .width(600.0),
+            |ui| {
+                // ── Where it lands ──
+                super::modal_kit::section_label(ui, tr("发布到文件夹"));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("push-folder")
+                        .width(270.0)
+                        .selected_text(folder_label.clone())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.folder_id,
+                                String::new(),
+                                tr("未分类（演示厅根）"),
+                            );
+                            for (id, path) in &state.folders {
+                                ui.selectable_value(&mut state.folder_id, id.clone(), path);
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_folder)
+                            .hint_text(tr("新建文件夹"))
+                            .desired_width(140.0),
                     );
-                }
-            }
-            ui.add_space(6.0);
-            if state.rows.is_empty() {
-                ui.label(tr("内容块版本没有变化 · 将按当前发布版重新申请。"));
-            } else {
-                ui.label(if state.initial {
-                    tr("初次上架 · 全部条目")
-                } else {
-                    tr("自上次发布以来的内容块变化")
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("push-change-rows")
-                    .max_height(230.0)
-                    .show(ui, |ui| {
-                        for (title, from, to) in &state.rows {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(title).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if let Some(from) = from {
-                                            ui.label(format!("{from} → {to}"));
-                                        } else {
-                                            ui.label(format!("{} {to}", tr("初次纳入")));
-                                        }
-                                    },
-                                );
-                            });
-                            ui.separator();
-                        }
-                    });
-            }
-            ui.add_space(6.0);
-            ui.label(tr("发布说明"));
-            ui.add_sized(
-                [ui.available_width(), 62.0],
-                egui::TextEdit::multiline(&mut state.note).hint_text(tr("本次申请说明")),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
-                            state.published_tag_id.is_some(),
-                            egui::Button::new(tr("确认申请")),
+                            !state.new_folder.trim().is_empty(),
+                            egui::Button::new(tr("新建并选用")),
                         )
                         .clicked()
                     {
-                        submit = true;
-                    }
-                    if btn_default(ui, tr("取消")).clicked() {
-                        ui.close();
+                        create_folder = true;
                     }
                 });
-            });
-        });
+                if state.folders.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("演示厅还没有文件夹，可直接新建一个。"))
+                            .size(11.5)
+                            .color(palette_color(TEXT_FAINT)),
+                    );
+                }
+                if let Some(err) = &state.error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .size(12.0)
+                            .color(palette_color(BADGE_BAD_FG)),
+                    );
+                }
+
+                ui.add_space(12.0);
+
+                // ── How wide ──
+                super::modal_kit::section_label(ui, tr("同时公开到组织"));
+                ui.add_space(4.0);
+                ui.checkbox(&mut state.public, tr("发布后立即向组织公开（否则仅来源分组与收到分享的人可见）"));
+                ui.add_space(6.0);
+                if state.public {
+                    for (value, title, hint) in [
+                        (
+                            "org_public",
+                            "全公司",
+                            "公司全体成员可见，游客亦可浏览",
+                        ),
+                        (
+                            "parent_org",
+                            "上级组织",
+                            "本人所在部门的上级节点及其子部门",
+                        ),
+                        (
+                            "dept_sub",
+                            "本部门及子部门",
+                            "本人所在部门与下级部门",
+                        ),
+                        ("dept", "仅本部门", "只给本人所在部门的直属成员"),
+                    ] {
+                        if super::modal_kit::choice_row(
+                            ui,
+                            tr(title),
+                            tr(hint),
+                            state.scope == value,
+                        ) {
+                            state.scope = value.to_string();
+                        }
+                    }
+                    if !state.groups.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr("或指定群组"))
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                            let group_label = state
+                                .scope
+                                .strip_prefix(qimu_core::store::SCOPE_GROUP_PREFIX)
+                                .and_then(|gid| {
+                                    state
+                                        .groups
+                                        .iter()
+                                        .find(|(id, _)| id == gid)
+                                        .map(|(_, name)| name.clone())
+                                })
+                                .unwrap_or_else(|| tr("选择群组").to_string());
+                            egui::ComboBox::from_id_salt("push-scope-group")
+                                .width(200.0)
+                                .selected_text(group_label)
+                                .show_ui(ui, |ui| {
+                                    for (id, name) in &state.groups {
+                                        ui.selectable_value(
+                                            &mut state.scope,
+                                            format!("{}{}", qimu_core::store::SCOPE_GROUP_PREFIX, id),
+                                            name,
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "不公开：条目仍在演示厅，但只有来源内容分组内的成员与收到你分享的人看得到。",
+                        ))
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+
+                ui.add_space(12.0);
+
+                // ── What changed since the last push ──
+                if state.published_version.is_none() {
+                    ui.label(
+                        egui::RichText::new(tr("尚未发布索引版本，请先发布后再推送。"))
+                            .color(palette_color(ROSE)),
+                    );
+                } else if state.rows.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("内容块版本没有变化 · 将按当前发布版重新推送。"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                } else {
+                    super::modal_kit::section_label(
+                        ui,
+                        if state.initial {
+                            tr("初次上架 · 全部条目")
+                        } else {
+                            tr("自上次发布以来的变化")
+                        },
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("push-change-rows")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for (title, from, to) in &state.rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(title).size(12.5));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(match from {
+                                                    Some(from) => {
+                                                        format!("{from} → {to}")
+                                                    }
+                                                    None => {
+                                                        format!("{} {to}", tr("初次纳入"))
+                                                    }
+                                                })
+                                                .size(11.5)
+                                                .color(palette_color(TEXT_WEAK)),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(10.0);
+                super::modal_kit::section_label(ui, tr("发布说明"));
+                ui.add_space(4.0);
+                ui.add_sized(
+                    [ui.available_width(), 58.0],
+                    egui::TextEdit::multiline(&mut state.note).hint_text(tr("本次发布说明")),
+                );
+
+                ui.add_space(10.0);
+                submit = super::modal_kit::footer(
+                    ui,
+                    tr("确认发布到演示"),
+                    can_publish && state.error.is_none(),
+                );
+            },
+        );
+
         if dialog.should_close() {
             return;
         }
+        if create_folder {
+            let name = state.new_folder.trim().to_string();
+            match self.call_work(
+                "POST",
+                "/v1/folders",
+                Some(json!({ "name": name, "scope": "showroom" })),
+            ) {
+                Ok(v) => {
+                    state.folder_id = s(&v, "id");
+                    state.new_folder.clear();
+                    state.error = None;
+                    if let Ok(list) = self.call_work("GET", "/v1/folders?scope=showroom", None) {
+                        state.folders = showroom_folders_flat(
+                            list["folders"].as_array().map(Vec::as_slice).unwrap_or_default(),
+                        );
+                    }
+                }
+                Err(e) => state.error = Some(format!("新建文件夹失败：{e}")),
+            }
+            self.push_dialog = Some(state);
+            return;
+        }
         if submit {
+            let scope = if state.public {
+                state.scope.clone()
+            } else {
+                "private".to_string()
+            };
+            let folder = (!state.folder_id.is_empty()).then_some(state.folder_id.as_str());
             self.push_index_to_showroom(
                 &state.index_id,
                 &state.title,
                 state.published_tag_id.as_deref().unwrap_or_default(),
                 &state.pinned_versions,
                 state.note.trim(),
+                folder,
+                &scope,
             );
             return;
         }

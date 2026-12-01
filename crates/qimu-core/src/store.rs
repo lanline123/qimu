@@ -6,7 +6,7 @@
 //! exist as far as queries are concerned.
 
 use crate::auth::{hash_password, new_id, new_share_code, new_token, now_ms, verify_password};
-use crate::model::IndexEntry;
+use crate::model::{EntryPolicy, IndexEntry};
 use crate::pptx::Package;
 use crate::semver::SemVer;
 use crate::text::{slide_desc, slide_full_text, slide_title};
@@ -638,6 +638,32 @@ pub struct IndexRec {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MergeAutoChange {
+    /// Entry key: "{unit_id}:{rendition_id}#{occurrence}".
+    pub key: String,
+    pub unit_id: String,
+    pub rendition_id: String,
+    /// `"theirs"` (source branch change auto-merged into target),
+    /// `"ours"` (target branch change kept), or
+    /// `"both"` (both sides converged to the same change).
+    pub side: String,
+    /// `"added"` | `"updated"` | `"removed"`
+    pub kind: String,
+    pub base: Option<IndexEntry>,
+    pub ours: Option<IndexEntry>,
+    pub theirs: Option<IndexEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MergeResolution {
+    /// `"ours"` or `"theirs"`
+    Side(String),
+    /// Manual selection of form (`rendition_id`) and version policy.
+    Entry(IndexEntry),
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MergeConflict {
     /// Entry key: "{unit_id}:{rendition_id}#{occurrence}".
     pub key: String,
@@ -656,7 +682,71 @@ pub struct MergePreview {
     pub clean: bool,
     /// Auto-merged entries (conflicts excluded until adjudicated).
     pub merged: Vec<IndexEntry>,
+    pub auto_changes: Vec<MergeAutoChange>,
     pub conflicts: Vec<MergeConflict>,
+    pub unit_names: std::collections::HashMap<String, String>,
+    pub rendition_labels: std::collections::HashMap<String, String>,
+}
+
+/// In-memory commit overlay used by the batch merge preview: virtual
+/// commit id -> its parents / its entries. A serial merge queue's
+/// intermediate states are commits that will never exist until the
+/// queue is executed, but the next step still has to trace them to
+/// find a true common base. Nothing here is ever persisted.
+#[derive(Default)]
+struct SimGraph {
+    parents: std::collections::HashMap<String, Vec<String>>,
+    entries: std::collections::HashMap<String, Vec<IndexEntry>>,
+}
+
+/// One branch in a merge queue that was not merged, with the reason
+/// (already merged, same head as the target, queue stopped earlier).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeBatchSkip {
+    pub branch: String,
+    pub reason: String,
+}
+
+/// One step of a serial merge queue. `into_head` is the target head
+/// this step merged into: the real target head for the first step, the
+/// previous step's simulated commit afterwards.
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeBatchStep {
+    pub from_branch: String,
+    pub from_head: String,
+    pub into_head: String,
+    pub base_commit: Option<String>,
+    pub clean: bool,
+    /// The target branch's entries after this step (conflict entries
+    /// excluded — they still await adjudication).
+    pub merged: Vec<IndexEntry>,
+    pub auto_changes: Vec<MergeAutoChange>,
+    pub conflicts: Vec<MergeConflict>,
+}
+
+/// Preview of a whole merge queue (§3.3 batch merge). `blocked_at` is
+/// the 0-based index of the first step that conflicts; the queue stops
+/// there, because every later step would be merging into a state that
+/// does not exist until the blocked one is adjudicated.
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeBatchPreview {
+    pub into_branch: String,
+    pub into_head: String,
+    pub steps: Vec<MergeBatchStep>,
+    pub blocked_at: Option<usize>,
+    pub clean: bool,
+    pub skipped: Vec<MergeBatchSkip>,
+    pub unit_names: std::collections::HashMap<String, String>,
+    pub rendition_labels: std::collections::HashMap<String, String>,
+}
+
+/// Result of executing a merge queue: the merge commits created, in
+/// queue order, plus the branches that were skipped.
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeBatchOutcome {
+    pub commits: Vec<CommitRec>,
+    pub into_head: String,
+    pub skipped: Vec<MergeBatchSkip>,
 }
 
 /// Resolve an index entry's excerpt selection to page positions
@@ -720,14 +810,34 @@ fn entry_keys(entries: &[IndexEntry]) -> Vec<String> {
         .collect()
 }
 
+fn split_entry_key(key: &str) -> (String, String) {
+    key.split_once(':')
+        .map(|(u, rest)| {
+            (
+                u.to_string(),
+                rest.split('#').next().unwrap_or("").to_string(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn change_kind(before: Option<&IndexEntry>, after: Option<&IndexEntry>) -> &'static str {
+    match (before, after) {
+        (None, Some(_)) => "added",
+        (Some(_), None) => "removed",
+        _ => "updated",
+    }
+}
+
 /// The three-way merge itself. `resolutions` maps a conflict key to
-/// "ours" or "theirs"; without a resolution the entry stays a conflict.
+/// `"ours"`, `"theirs"`, or a manually chosen `IndexEntry`; without a
+/// valid resolution the entry stays a conflict.
 fn compute_merge(
     base: &[IndexEntry],
     ours: &[IndexEntry],
     theirs: &[IndexEntry],
-    resolutions: Option<&std::collections::HashMap<String, String>>,
-) -> (Vec<IndexEntry>, Vec<MergeConflict>) {
+    resolutions: Option<&std::collections::HashMap<String, MergeResolution>>,
+) -> (Vec<IndexEntry>, Vec<MergeAutoChange>, Vec<MergeConflict>) {
     use std::collections::HashMap;
     let (bk, ok, tk) = (entry_keys(base), entry_keys(ours), entry_keys(theirs));
     let bmap: HashMap<&str, &IndexEntry> = bk.iter().map(|k| k.as_str()).zip(base.iter()).collect();
@@ -736,10 +846,14 @@ fn compute_merge(
         tk.iter().map(|k| k.as_str()).zip(theirs.iter()).collect();
 
     let mut decided: HashMap<String, Option<IndexEntry>> = HashMap::new();
+    let mut auto_changes: Vec<MergeAutoChange> = Vec::new();
     let mut conflicts: Vec<MergeConflict> = Vec::new();
     let mut all_keys: Vec<String> = ok.clone();
+    // Hash-based dedup: a merge queue replays this per branch, and the
+    // linear `contains` scan made a large index quadratic per step.
+    let mut seen_keys: HashSet<&str> = ok.iter().map(String::as_str).collect();
     for k in tk.iter().chain(bk.iter()) {
-        if !all_keys.contains(k) {
+        if seen_keys.insert(k.as_str()) {
             all_keys.push(k.clone());
         }
     }
@@ -749,29 +863,53 @@ fn compute_merge(
             omap.get(key.as_str()).copied(),
             tmap.get(key.as_str()).copied(),
         );
+        let (unit_id, rendition_id) = split_entry_key(key);
         let decision = if o == t {
+            if b != o {
+                auto_changes.push(MergeAutoChange {
+                    key: key.clone(),
+                    unit_id,
+                    rendition_id,
+                    side: "both".into(),
+                    kind: change_kind(b, o).into(),
+                    base: b.cloned(),
+                    ours: o.cloned(),
+                    theirs: t.cloned(),
+                });
+            }
             o.cloned()
         } else if b == o {
+            auto_changes.push(MergeAutoChange {
+                key: key.clone(),
+                unit_id,
+                rendition_id,
+                side: "theirs".into(),
+                kind: change_kind(b, t).into(),
+                base: b.cloned(),
+                ours: o.cloned(),
+                theirs: t.cloned(),
+            });
             t.cloned()
         } else if b == t {
+            auto_changes.push(MergeAutoChange {
+                key: key.clone(),
+                unit_id,
+                rendition_id,
+                side: "ours".into(),
+                kind: change_kind(b, o).into(),
+                base: b.cloned(),
+                ours: o.cloned(),
+                theirs: t.cloned(),
+            });
             o.cloned()
         } else {
-            match resolutions
-                .and_then(|r| r.get(key.as_str()))
-                .map(|s| s.as_str())
-            {
-                Some("ours") => o.cloned(),
-                Some("theirs") => t.cloned(),
+            match resolutions.and_then(|r| r.get(key.as_str())) {
+                Some(MergeResolution::Side(s)) if s == "ours" => o.cloned(),
+                Some(MergeResolution::Side(s)) if s == "theirs" => t.cloned(),
+                Some(MergeResolution::Entry(entry)) if entry.unit_id.0 == unit_id => {
+                    Some(entry.clone())
+                }
                 _ => {
-                    let (unit_id, rendition_id) = key
-                        .split_once(':')
-                        .map(|(u, rest)| {
-                            (
-                                u.to_string(),
-                                rest.split('#').next().unwrap_or("").to_string(),
-                            )
-                        })
-                        .unwrap_or_default();
                     conflicts.push(MergeConflict {
                         key: key.clone(),
                         unit_id,
@@ -797,7 +935,7 @@ fn compute_merge(
             }
         }
     }
-    (ordered, conflicts)
+    (ordered, auto_changes, conflicts)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,6 +944,8 @@ pub struct CommitRec {
     pub index_id: String,
     pub branch: String,
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub merge_parent_id: Option<String>,
     pub author: String,
     pub message: String,
     pub created_ms: i64,
@@ -1092,18 +1232,50 @@ pub struct ShowroomRec {
     pub reviewed_by: String,
     #[serde(default)]
     pub reviewed_ms: i64,
-    /// Visibility scope (org-model DESIGN §2.1). This phase only
-    /// 'org_public' is produced or consumed; the remaining tiers
-    /// are reserved vocabulary, not enabled behavior.
+    /// Visibility scope (org-model DESIGN §2.1). One of the §7.8
+    /// publication tiers — `org_public` (whole company),
+    /// `parent_org`, `dept_sub`, `dept` — the explicit
+    /// `private` (only the source group / submitter, the
+    /// pre-scope behavior), or `group:<custom_group_id>` for a
+    /// self-built group.
     pub scope: String,
+    /// The showroom folder the item is filed under (folders with
+    /// scope `showroom`), as chosen in the publish dialog. Empty
+    /// / absent for rows that predate folders — the client groups
+    /// those under 「未分类」.
+    #[serde(default)]
+    pub folder_id: Option<String>,
 }
 
-/// The one scope tier this phase enables (org-model DESIGN §2.1):
-/// content any connection of the organization — named or
-/// anonymous — may read. Reserved, not yet produced or consumed:
-/// `scoped:<dept_id>:<descendants>` (the subtree / node tiers),
-/// `users:<id,id,...>`, `private`.
+/// The tier every connection of the organization — named or
+/// anonymous — may read.
 pub const SCOPE_ORG_PUBLIC: &str = "org_public";
+
+/// The §7.8 publication tiers a showroom item may carry, using the
+/// same vocabulary the index scope already speaks (so one set of
+/// card colors and one set of approval routes covers both):
+///
+/// - `org_public` — 全公司
+/// - `parent_org` — 提交人组织链上的上级组织（含该节点及子部门）
+/// - `dept_sub`  — 本部门及子部门
+/// - `dept`      — 本部门（仅直属成员）
+/// - `private`   — 不公开，退回分组 / 提交人可见（发布前行为）
+///
+/// A sixth form, `group:<custom_group_id>`, names a self-built group
+/// and is validated against the membership table, so it cannot be a
+/// constant here.
+pub const SHOWROOM_SCOPE_TIERS: [&str; 5] =
+    ["org_public", "parent_org", "dept_sub", "dept", "private"];
+
+/// The custom-group scope prefix (`group:<id>`).
+pub const SCOPE_GROUP_PREFIX: &str = "group:";
+
+/// Serde default for `SubmissionRec::scope`: rows written before the
+/// column existed were all org_public, so a missing value means
+/// exactly that rather than an empty scope no consumer understands.
+pub(crate) fn default_org_public_scope() -> String {
+    SCOPE_ORG_PUBLIC.to_string()
+}
 
 /// Whether an anonymous (guest) session may read content carrying
 /// this scope. Only the explicit org_public tier — a guest's
@@ -1196,6 +1368,15 @@ pub struct SubmissionRec {
     /// transaction rolled back (the submission stays pending).
     #[serde(default)]
     pub land_error: String,
+    /// The showroom folder the submitter pointed at. Carried through
+    /// approval so the landed item files where they aimed, not in
+    /// 「未分类」.
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    /// The publication scope (§7.8) chosen at submit time; lands with
+    /// the item so approval does not silently downgrade it.
+    #[serde(default = "default_org_public_scope")]
+    pub scope: String,
 }
 
 /// One message-center row (full version, user ruling 2026-11-25).
@@ -1432,12 +1613,12 @@ CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id T
 CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
 CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', PRIMARY KEY(index_id, name));
-CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, merge_parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL, seq_fp TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public');
+CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT);
 CREATE TABLE IF NOT EXISTS showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
@@ -1573,6 +1754,10 @@ impl Store {
             ("index_branches", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("index_branches", "created_by", "TEXT NOT NULL DEFAULT ''"),
             ("index_tags", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
+            ("index_commits", "merge_parent_id", "TEXT"),
+            ("showroom", "folder_id", "TEXT"),
+            ("submissions", "folder_id", "TEXT"),
+            ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
             ("pending_imports", "index_id", "TEXT"),
         ] {
             let has: bool = conn
@@ -2135,6 +2320,18 @@ impl Store {
         message: &str,
         entries: Vec<IndexEntry>,
     ) -> SResult<CommitRec> {
+        self.create_commit_with_merge_parent(index_id, branch, author, message, entries, None)
+    }
+
+    fn create_commit_with_merge_parent(
+        &self,
+        index_id: &str,
+        branch: &str,
+        author: &str,
+        message: &str,
+        entries: Vec<IndexEntry>,
+        merge_parent_id: Option<&str>,
+    ) -> SResult<CommitRec> {
         // Existence first (audit M6): committing to an index or
         // branch that does not exist used to insert an orphan
         // commit, update zero branch rows and still report
@@ -2160,6 +2357,7 @@ impl Store {
             index_id: index_id.into(),
             branch: branch.into(),
             parent_id: parent.clone(),
+            merge_parent_id: merge_parent_id.map(str::to_string),
             author: author.into(),
             message: message.into(),
             created_ms: now_ms(),
@@ -2172,12 +2370,13 @@ impl Store {
         // a nested BEGIN would fail outright.
         let write = |conn: &Connection| -> SResult<()> {
             conn.execute(
-                "INSERT INTO index_commits(id, index_id, branch, parent_id, author, message, created_ms, entries_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO index_commits(id, index_id, branch, parent_id, merge_parent_id, author, message, created_ms, entries_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     rec.id,
                     rec.index_id,
                     rec.branch,
                     rec.parent_id,
+                    rec.merge_parent_id,
                     rec.author,
                     rec.message,
                     rec.created_ms,
@@ -2216,18 +2415,19 @@ impl Store {
     pub fn get_commit(&self, id: &str) -> SResult<CommitRec> {
         self.conn
             .query_row(
-                "SELECT id, index_id, branch, parent_id, author, message, created_ms, entries_json FROM index_commits WHERE id=?1",
+                "SELECT id, index_id, branch, parent_id, merge_parent_id, author, message, created_ms, entries_json FROM index_commits WHERE id=?1",
                 params![id],
                 |r| {
-                    let entries_json: String = r.get(7)?;
+                    let entries_json: String = r.get(8)?;
                     Ok(CommitRec {
                         id: r.get(0)?,
                         index_id: r.get(1)?,
                         branch: r.get(2)?,
                         parent_id: r.get(3)?,
-                        author: r.get(4)?,
-                        message: r.get(5)?,
-                        created_ms: r.get(6)?,
+                        merge_parent_id: r.get(4)?,
+                        author: r.get(5)?,
+                        message: r.get(6)?,
+                        created_ms: r.get(7)?,
                         entries: serde_json::from_str(&entries_json).unwrap_or_default(),
                     })
                 },
@@ -2235,21 +2435,45 @@ impl Store {
             .map_err(db_err)
     }
 
-    /// Ancestor commit IDs of `commit_id`, starting with itself and
-    /// walking the (single-parent) chain to the root.
+    /// Ancestor commit IDs of `commit_id` in BFS DAG order (following both
+    /// `parent_id` and `merge_parent_id`), starting with `commit_id` itself.
     pub fn ancestors(&self, commit_id: &str) -> SResult<Vec<String>> {
+        self.ancestors_with_amends(commit_id, &SimGraph::default())
+    }
+
+    /// `ancestors`, but commit ids unknown to the store may be answered
+    /// from `sim`. The batch merge preview replays a serial merge queue
+    /// in memory before anything is written, so the target head after
+    /// step N is a commit that does not exist yet; without this the
+    /// next step could not trace its way back to a real common base
+    /// and would fall back to the fork point of the whole queue,
+    /// re-raising conflicts already adjudicated one step earlier.
+    fn ancestors_with_amends(&self, commit_id: &str, sim: &SimGraph) -> SResult<Vec<String>> {
         let mut out = Vec::new();
-        let mut cur = Some(commit_id.to_string());
-        while let Some(cid) = cur {
-            let c = self.get_commit(&cid)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        seen.insert(commit_id.to_string());
+        queue.push_back(commit_id.to_string());
+        while let Some(cid) = queue.pop_front() {
+            let parents: Vec<String> = match sim.parents.get(&cid) {
+                Some(ps) => ps.clone(),
+                None => {
+                    let c = self.get_commit(&cid)?;
+                    [c.parent_id, c.merge_parent_id].into_iter().flatten().collect()
+                }
+            };
             out.push(cid);
-            cur = c.parent_id.clone();
-            if out.len() > 1000 {
+            for next in parents {
+                if seen.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+            if out.len() > 2000 {
                 // Silent truncation made merge_base quietly
                 // miss the true common ancestor and report a
                 // wall of phantom conflicts (audit L4); an
                 // explicit error is the honest failure mode.
-                return Err("提交祖先链超过 1000 层，无法完整遍历".into());
+                return Err("提交祖先链超过 2000 层，无法完整遍历".into());
             }
         }
         Ok(out)
@@ -2257,8 +2481,18 @@ impl Store {
 
     /// Nearest common ancestor of two commits (the fork point), if any.
     pub fn merge_base(&self, a: &str, b: &str) -> SResult<Option<String>> {
-        let b_set: std::collections::HashSet<String> = self.ancestors(b)?.into_iter().collect();
-        for cand in self.ancestors(a)? {
+        self.merge_base_with_amends(a, b, &SimGraph::default())
+    }
+
+    fn merge_base_with_amends(
+        &self,
+        a: &str,
+        b: &str,
+        sim: &SimGraph,
+    ) -> SResult<Option<String>> {
+        let b_set: std::collections::HashSet<String> =
+            self.ancestors_with_amends(b, sim)?.into_iter().collect();
+        for cand in self.ancestors_with_amends(a, sim)? {
             if b_set.contains(&cand) {
                 return Ok(Some(cand));
             }
@@ -2291,21 +2525,41 @@ impl Store {
         };
         let ours = self.get_commit(&into_head)?.entries;
         let theirs = self.get_commit(&from_head)?.entries;
-        let (merged, conflicts) = compute_merge(&base_entries, &ours, &theirs, None);
+        let (merged, auto_changes, conflicts) = compute_merge(&base_entries, &ours, &theirs, None);
+        let mut unit_names = std::collections::HashMap::new();
+        let mut rendition_labels = std::collections::HashMap::new();
+        for entry in base_entries.iter().chain(ours.iter()).chain(theirs.iter()) {
+            if !unit_names.contains_key(&entry.unit_id.0) {
+                if let Ok(u) = self.get_unit(&entry.unit_id.0) {
+                    unit_names.insert(entry.unit_id.0.clone(), u.name);
+                }
+            }
+            if !rendition_labels.contains_key(&entry.rendition_id.0) {
+                if let Ok(r) = self.get_rendition(&entry.rendition_id.0) {
+                    let label = if r.lang.is_empty() {
+                        r.form
+                    } else {
+                        format!("{} · {}", r.form, r.lang)
+                    };
+                    rendition_labels.insert(entry.rendition_id.0.clone(), label);
+                }
+            }
+        }
         Ok(MergePreview {
             base_commit: base_id,
             from_head,
             into_head,
             clean: conflicts.is_empty(),
             merged,
+            auto_changes,
             conflicts,
+            unit_names,
+            rendition_labels,
         })
     }
 
     /// Execute a merge: applies the three-way merge, filling conflicts
-    /// from `resolutions` (key -> "ours" | "theirs"). Fails listing any
-    /// conflict left unresolved. Creates the merge commit on the target
-    /// branch; the source head is recorded in the commit message.
+    /// from `resolutions` (key -> `"ours"` | `"theirs"`).
     pub fn execute_merge(
         &self,
         index_id: &str,
@@ -2314,9 +2568,53 @@ impl Store {
         author: &str,
         resolutions: &std::collections::HashMap<String, String>,
     ) -> SResult<CommitRec> {
+        let mapped: std::collections::HashMap<String, MergeResolution> = resolutions
+            .iter()
+            .map(|(k, v)| (k.clone(), MergeResolution::Side(v.clone())))
+            .collect();
+        self.execute_merge_resolved(index_id, from_branch, into_branch, author, &mapped)
+    }
+
+    /// Execute a merge supporting `"ours"`, `"theirs"`, or manual
+    /// per-entry `IndexEntry` resolutions. Fails listing any conflict
+    /// left unresolved or invalid. Creates the merge commit on the target
+    /// branch; the source head is recorded in the commit message.
+    pub fn execute_merge_resolved(
+        &self,
+        index_id: &str,
+        from_branch: &str,
+        into_branch: &str,
+        author: &str,
+        resolutions: &std::collections::HashMap<String, MergeResolution>,
+    ) -> SResult<CommitRec> {
         let preview = self.preview_merge(index_id, from_branch, into_branch)?;
         if preview.from_head == preview.into_head {
             return Err("两个分支指向同一提交，无需合并".into());
+        }
+        if preview.base_commit.as_deref() == Some(preview.from_head.as_str()) {
+            return Err("来源分支的提交已全部合入目标分支，无需重复合并".into());
+        }
+        let mut normalized = resolutions.clone();
+        for (key, res) in &mut normalized {
+            if let MergeResolution::Entry(entry) = res {
+                let rend = self.get_rendition(&entry.rendition_id.0)?;
+                if rend.unit_id != entry.unit_id.0 {
+                    return Err(format!("冲突条目 {key} 所选形态不属于该内容块"));
+                }
+                if let EntryPolicy::Locked { version_id } = &entry.policy {
+                    let ver = self.get_version(&version_id.0)?;
+                    if ver.rendition_id != entry.rendition_id.0 {
+                        return Err(format!("冲突条目 {key} 所选版本不属于所选形态"));
+                    }
+                    if entry
+                        .locked_semver
+                        .as_deref()
+                        .is_none_or(|s| s.is_empty())
+                    {
+                        entry.locked_semver = Some(ver.semver.clone());
+                    }
+                }
+            }
         }
         let base_entries = match &preview.base_commit {
             Some(b) => self.get_commit(b)?.entries,
@@ -2324,12 +2622,13 @@ impl Store {
         };
         let ours = self.get_commit(&preview.into_head)?.entries;
         let theirs = self.get_commit(&preview.from_head)?.entries;
-        let (merged, conflicts) = compute_merge(&base_entries, &ours, &theirs, Some(resolutions));
+        let (merged, _, conflicts) =
+            compute_merge(&base_entries, &ours, &theirs, Some(&normalized));
         if !conflicts.is_empty() {
             let keys: Vec<&str> = conflicts.iter().map(|c| c.key.as_str()).collect();
             return Err(format!("仍有未裁决的冲突条目：{}", keys.join("、")));
         }
-        self.create_commit(
+        self.create_commit_with_merge_parent(
             index_id,
             into_branch,
             author,
@@ -2338,7 +2637,236 @@ impl Store {
                 &preview.from_head[..preview.from_head.len().min(12)]
             ),
             merged,
+            Some(&preview.from_head),
         )
+    }
+
+    /// Entries of a commit id that may live only in the batch preview's
+    /// `sim` overlay.
+    fn entries_of_sim(&self, commit_id: &str, sim: &SimGraph) -> SResult<Vec<IndexEntry>> {
+        match sim.entries.get(commit_id) {
+            Some(e) => Ok(e.clone()),
+            None => Ok(self.get_commit(commit_id)?.entries),
+        }
+    }
+
+    /// Preview merging a queue of source branches into `into_branch`,
+    /// replayed serially (§3.3 batch merge): step N merges into the
+    /// result of step N−1, exactly like Git's serial merge queue. Two
+    /// branches touching different entries therefore merge clean one
+    /// after another; two branches touching the same entry stop the
+    /// queue at the later one instead of letting it silently overwrite
+    /// the earlier, already-accepted merge.
+    ///
+    /// Nothing is written: steps are simulated in memory, so the whole
+    /// queue can be shown ("branch 1 clean, branch 2 conflicts on X")
+    /// before a single commit exists.
+    pub fn preview_merge_batch(
+        &self,
+        index_id: &str,
+        from_branches: &[String],
+        into_branch: &str,
+    ) -> SResult<MergeBatchPreview> {
+        let into_head = self
+            .branch_head(index_id, into_branch)?
+            .ok_or_else(|| format!("分支 {into_branch} 尚无提交"))?;
+        let mut sim = SimGraph::default();
+        let mut sim_head = into_head.clone();
+        let mut sim_entries = self.get_commit(&into_head)?.entries;
+        let mut steps: Vec<MergeBatchStep> = Vec::new();
+        let mut skipped: Vec<MergeBatchSkip> = Vec::new();
+        let mut blocked_at: Option<usize> = None;
+        let mut broken = false;
+
+        for from in from_branches {
+            if broken {
+                let at = blocked_at.map(|i| i + 1).unwrap_or(0);
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: format!("队列在第 {at} 个分支处中断，尚未预览"),
+                });
+                continue;
+            }
+            if from == into_branch {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "与目标分支相同".into(),
+                });
+                continue;
+            }
+            let Some(from_head) = self.branch_head(index_id, from)? else {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "源分支尚无提交".into(),
+                });
+                continue;
+            };
+            if from_head == sim_head {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "与目标分支当前提交相同".into(),
+                });
+                continue;
+            }
+            let base_id = self.merge_base_with_amends(&from_head, &sim_head, &sim)?;
+            if base_id.as_deref() == Some(from_head.as_str()) {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "提交已全部合入目标分支".into(),
+                });
+                continue;
+            }
+            let base_entries = match &base_id {
+                Some(b) => self.entries_of_sim(b, &sim)?,
+                None => Vec::new(),
+            };
+            let theirs = self.get_commit(&from_head)?.entries;
+            let (merged, auto_changes, conflicts) =
+                compute_merge(&base_entries, &sim_entries, &theirs, None);
+            let clean = conflicts.is_empty();
+            steps.push(MergeBatchStep {
+                from_branch: from.clone(),
+                from_head: from_head.clone(),
+                into_head: sim_head.clone(),
+                base_commit: base_id,
+                clean,
+                merged: merged.clone(),
+                auto_changes,
+                conflicts,
+            });
+            if !clean {
+                blocked_at = Some(steps.len() - 1);
+                broken = true;
+                continue;
+            }
+            // The state a later step merges into: a virtual two-parent
+            // commit, so its ancestors stay traceable for merge_base.
+            let vid = format!("sim-merge-{}", steps.len());
+            sim.parents
+                .insert(vid.clone(), vec![sim_head.clone(), from_head.clone()]);
+            sim.entries.insert(vid.clone(), merged.clone());
+            sim_head = vid;
+            sim_entries = merged;
+        }
+
+        let mut unit_names = std::collections::HashMap::new();
+        let mut rendition_labels = std::collections::HashMap::new();
+        for step in &steps {
+            for entry in step
+                .merged
+                .iter()
+                .chain(step.auto_changes.iter().flat_map(|c| {
+                    [c.base.as_ref(), c.ours.as_ref(), c.theirs.as_ref()].into_iter().flatten()
+                }))
+                .chain(step.conflicts.iter().flat_map(|c| {
+                    [c.base.as_ref(), c.ours.as_ref(), c.theirs.as_ref()].into_iter().flatten()
+                }))
+            {
+                if !unit_names.contains_key(&entry.unit_id.0) {
+                    if let Ok(u) = self.get_unit(&entry.unit_id.0) {
+                        unit_names.insert(entry.unit_id.0.clone(), u.name);
+                    }
+                }
+                if !rendition_labels.contains_key(&entry.rendition_id.0) {
+                    if let Ok(r) = self.get_rendition(&entry.rendition_id.0) {
+                        let label = if r.lang.is_empty() {
+                            r.form
+                        } else {
+                            format!("{} · {}", r.form, r.lang)
+                        };
+                        rendition_labels.insert(entry.rendition_id.0.clone(), label);
+                    }
+                }
+            }
+        }
+
+        Ok(MergeBatchPreview {
+            into_branch: into_branch.to_string(),
+            into_head,
+            clean: blocked_at.is_none(),
+            steps,
+            blocked_at,
+            skipped,
+            unit_names,
+            rendition_labels,
+        })
+    }
+
+    /// Execute a serial merge queue: every source branch merges into the
+    /// result of the previous one, all inside a single transaction. A
+    /// conflict anywhere rolls the whole queue back — the target branch
+    /// either receives every clean merge or none of them, never a
+    /// half-landed queue whose base assumptions no longer hold.
+    ///
+    /// `resolutions` is keyed by source branch, then by conflict entry
+    /// key, so two branches conflicting on the same entry can be
+    /// adjudicated independently.
+    pub fn execute_merge_batch(
+        &self,
+        index_id: &str,
+        from_branches: &[String],
+        into_branch: &str,
+        author: &str,
+        resolutions: &std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, MergeResolution>,
+        >,
+    ) -> SResult<MergeBatchOutcome> {
+        if from_branches.is_empty() {
+            return Err("合并队列为空".into());
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let mut commits = Vec::new();
+        let mut skipped = Vec::new();
+        for from in from_branches {
+            if from == into_branch {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "与目标分支相同".into(),
+                });
+                continue;
+            }
+            let Some(from_head) = self.branch_head(index_id, from)? else {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "源分支尚无提交".into(),
+                });
+                continue;
+            };
+            // Re-read the target head every step: the previous merge
+            // advanced it, and that is exactly the state this step must
+            // merge into (serial queue, not parallel overlays).
+            let into_head = self
+                .branch_head(index_id, into_branch)?
+                .ok_or_else(|| format!("分支 {into_branch} 尚无提交"))?;
+            if from_head == into_head {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "与目标分支当前提交相同".into(),
+                });
+                continue;
+            }
+            if self.merge_base(&from_head, &into_head)?.as_deref() == Some(from_head.as_str()) {
+                skipped.push(MergeBatchSkip {
+                    branch: from.clone(),
+                    reason: "提交已全部合入目标分支".into(),
+                });
+                continue;
+            }
+            let empty = std::collections::HashMap::new();
+            let res = resolutions.get(from).unwrap_or(&empty);
+            let c = self
+                .execute_merge_resolved(index_id, from, into_branch, author, res)
+                .map_err(|e| format!("合入「{from}」失败：{e}"))?;
+            commits.push(c);
+        }
+        let into_head = self.branch_head(index_id, into_branch)?.unwrap_or_default();
+        tx.commit().map_err(db_err)?;
+        Ok(MergeBatchOutcome {
+            commits,
+            into_head,
+            skipped,
+        })
     }
 
     /// Commit history of a branch, newest first (walks the parent chain).

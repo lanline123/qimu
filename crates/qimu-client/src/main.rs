@@ -30,6 +30,7 @@ mod index;
 mod index_controls;
 mod index_history;
 mod index_lineage;
+mod index_merge;
 mod index_snapshot;
 mod local_env;
 mod menu_bar;

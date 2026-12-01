@@ -1272,89 +1272,6 @@ impl App {
                 }
             }
         }
-        if !editing && self.page == Page::Index {
-            // sdBlockPublish in the index context (user
-            // rulings 2026-11-27): while an index page is
-            // showing, the button is ALWAYS clickable here —
-            // it runs the LOCAL submit （提交到演示）: the
-            // detail submits its own index, the overview its
-            // selected index, and an overview with nothing
-            // selected prompts instead of greying
-            // (button-state standard: clickable + prompt beats
-            // disabled). The organization chain lives in
-            // 申请公开 (the index context's and the local-demo
-            // card's entries), not here.
-            if ChromeIcons
-                .tool(
-                    ui,
-                    ChromeIcon::BlockPublish,
-                    "提交到演示",
-                    true,
-                    false,
-                    true,
-                )
-                .clicked()
-            {
-                self.deckbar_submit_indexes();
-            }
-        }
-        if !editing && self.page == Page::Index {
-            // The prototype index toolbar's publishBtn
-            // （打 tag 发布新版本）, restored beside
-            // 提交到演示 (the bar lays out right-to-left, so
-            // this slot reads immediately LEFT of it; the
-            // glyph is the prototype's own tag icon, already
-            // in the icon set as ChromeIcon::Publish). One
-            // click tags the open index's current-branch HEAD
-            // with the suggested next name — the same
-            // next_tag_name rule and the same POST /tags the
-            // commit detail card uses. 提交到演示 above is a
-            // different act (pin into the local showroom) and
-            // stays untouched. The button greys, with the
-            // reason on hover, whenever there is nothing to
-            // publish: no index open, a branch with no
-            // commits, or a HEAD that already carries a tag
-            // (create_tag pins to the branch head, so a
-            // tagged head has nothing newer to release).
-            let (tag_ready, tag_reason) = match self.index.stack.top() {
-                IndexFrame::Detail(d) => {
-                    let head = s(&d.detail["head"], "id");
-                    if head.is_empty() {
-                        (false, "当前分支尚无提交")
-                    } else if d.detail["tags"].as_array().is_some_and(|tags| {
-                        tags.iter().any(|tag| s(tag, "commit_id") == head)
-                    }) {
-                        (false, "最新提交已有 tag")
-                    } else {
-                        (true, "")
-                    }
-                }
-                _ => (false, "先打开一个索引"),
-            };
-            let resp = if tag_ready {
-                ChromeIcons.tool(
-                    ui,
-                    ChromeIcon::Publish,
-                    "打 tag 发布新版本",
-                    true,
-                    false,
-                    true,
-                )
-            } else {
-                ChromeIcons.tool_with_tip(
-                    ui,
-                    ChromeIcon::Publish,
-                    "打 tag 发布新版本",
-                    tag_reason,
-                    false,
-                    false,
-                    true,
-                )
-            };
-            if resp.clicked() {
-                self.deckbar_publish_tag();
-            }
-        }
         // The selection / PPT-clipboard group (2026-11-25
         // consolidation ruling): the content wall's own
         // selection strip is gone — this group is the only
@@ -1978,91 +1895,9 @@ impl App {
         self.overlays.insert(pos, overlay);
     }
 
-    /// The deck bar's index-context submit (user rulings
-    /// 2026-11-27): builds the target set — the detail's own
-    /// index, or the overview's selected index — and runs the
-    /// shared LOCAL submit （提交到演示）. Always clickable
-    /// while an index page is showing; an empty target set
-    /// prompts inside the shared action.
-    /// 打 tag 发布新版本 (the prototype toolbar's
-    /// publishBtn, restored in the deck bar's index
-    /// context): tag the open index's current-branch HEAD
-    /// with the suggested next name — the same rule
-    /// (index_history::next_tag_name) and the same
-    /// POST /tags the commit detail card's 打 tag 发布
-    /// button uses; core pins the tag to the branch head.
-    /// Success reloads the detail (load_index_detail also
-    /// drops the commit-graph and lineage caches), so the
-    /// new version pill and vernode appear on 20.1.2 /
-    /// 20.1.5 at once. The bar greys the button whenever
-    /// this state cannot hold (see deckbar_actions), so
-    /// the early return here is only a race guard.
-    fn deckbar_publish_tag(&mut self) {
-        let (id, branch, detail) = match self.index.stack.top() {
-            IndexFrame::Detail(d) => (
-                d.index_id.clone(),
-                if d.branch.is_empty() {
-                    "main".to_string()
-                } else {
-                    d.branch.clone()
-                },
-                d.detail.clone(),
-            ),
-            _ => return,
-        };
-        let head = s(&detail["head"], "id");
-        if head.is_empty() {
-            return;
-        }
-        let name = super::index_history::next_tag_name(&detail, &branch);
-        match self.call_work(
-            "POST",
-            &format!("/v1/indexes/{id}/tags"),
-            Some(json!({ "branch": branch, "name": name })),
-        ) {
-            Ok(_) => {
-                self.msg = format!(
-                    "已在提交 {} 打 tag V{name} 并发布。",
-                    super::index_history::commit_short_id(&head)
-                );
-                self.load_index_detail();
-            }
-            Err(e) => self.msg = format!("打 tag 失败：{e}"),
-        }
-    }
-
-    fn deckbar_submit_indexes(&mut self) {
-        let targets: Vec<(String, String)> = match self.index.stack.top() {
-            IndexFrame::Detail(d) => {
-                let name = self
-                    .indexes
-                    .iter()
-                    .find(|x| s(x, "id") == d.index_id)
-                    .map(|x| s(x, "name"))
-                    .unwrap_or_default();
-                vec![(d.index_id.clone(), name)]
-            }
-            IndexFrame::Overview(ov) => ov
-                .targets()
-                .into_iter()
-                .map(|id| {
-                    let name = self
-                        .indexes
-                        .iter()
-                        .find(|x| s(x, "id") == id)
-                        .map(|x| s(x, "name"))
-                        .unwrap_or_default();
-                    (id, name)
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        self.submit_indexes_to_local_showroom(&targets);
-    }
-
     /// 提交到演示 (user ruling 2026-11-27): the shared LOCAL
-    /// submit action — the index tool row's Push button runs
-    /// it for its one target, the deck bar for its target set.
+    /// submit action — the top index toolbar's Push button runs
+    /// it for its target set.
     /// Each target is pinned into this library's own showroom
     /// list （本地演示） through LocalStore; no network, no
     /// login. Failures name their index and do not stop the
@@ -2276,7 +2111,15 @@ impl App {
                 return;
             }
         };
-        self.push_index_to_showroom(index_id, index_name, &tag_id, &pins, pe.note.trim());
+        self.push_index_to_showroom(
+            index_id,
+            index_name,
+            &tag_id,
+            &pins,
+            pe.note.trim(),
+            None,
+            qimu_core::store::SCOPE_ORG_PUBLIC,
+        );
         if self.msg == "已提交，等待审核" {
             self.msg = format!("{saved_msg}，并已申请公开，等待审核");
         } else {
@@ -3090,7 +2933,7 @@ impl App {
             return true;
         }
         match self.index.stack.top() {
-            IndexFrame::Detail(st) => st.more_action.is_some(),
+            IndexFrame::Detail(st) => st.more_action.is_some() || st.merge_dialog.is_some(),
             _ => false,
         }
     }

@@ -25,6 +25,10 @@ pub(crate) struct SubmissionReq {
     /// The submitter-side local index id (provenance for the
     /// submitter's own client; never resolved server-side).
     source_index_id: Option<String>,
+    /// Showroom folder to file the landed item under.
+    folder_id: Option<String>,
+    /// Publication scope (§7.8), carried to the landing item.
+    scope: Option<String>,
     manifest: SubmissionManifest,
     /// Fragment bytes by SHA-256 hash, base64 — the manifest's
     /// versions name the hashes they need.
@@ -159,6 +163,27 @@ pub(crate) async fn create_submission(
     }
     let id = qimu_core::auth::new_id("sub");
     let page_count: i64 = manifest.versions.iter().map(|v| v.page_count).sum();
+    // The publish dialog's two choices travel with the package: the
+    // approved landing then files the item where the submitter aimed
+    // and publishes it to the audience they picked, instead of
+    // defaulting both at approval time.
+    let folder_id = match req.folder_id.as_deref() {
+        Some(f) if !f.is_empty() => {
+            if !store.showroom_folder_ok(f).map_err(bad)? {
+                return Err(bad("目标文件夹不存在（须为演示厅目录）".to_string()));
+            }
+            Some(f.to_string())
+        }
+        _ => None,
+    };
+    let scope = store
+        .validate_showroom_scope(
+            req.scope
+                .as_deref()
+                .unwrap_or(qimu_core::store::SCOPE_ORG_PUBLIC),
+            &user.id,
+        )
+        .map_err(bad)?;
     let rec = SubmissionRec {
         id: id.clone(),
         title: req.title.clone(),
@@ -178,6 +203,8 @@ pub(crate) async fn create_submission(
         entry_count: manifest.commit.entries.len() as i64,
         page_count,
         land_error: String::new(),
+        folder_id,
+        scope,
     };
     let manifest_json =
         serde_json::to_string(manifest).map_err(|e| bad(e.to_string()))?;
