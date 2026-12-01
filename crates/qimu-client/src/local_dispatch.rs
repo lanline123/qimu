@@ -1372,7 +1372,7 @@ impl LocalStore {
                     }
                     let commit_id = query_param(q, "commit").unwrap_or_default();
                     let commit = store.get_commit(&commit_id)?;
-                    if commit.index_id != id {
+                    if commit.index_id != *id {
                         return Err(NOT_FOUND.to_string());
                     }
                     Ok(json!({
@@ -1576,7 +1576,7 @@ impl LocalStore {
                         // sits; a foreign commit id is a
                         // not-found, never another index's deck.
                         let commit = store.get_commit(&commit_id)?;
-                        if commit.index_id != id {
+                        if commit.index_id != *id {
                             return Err(NOT_FOUND.to_string());
                         }
                         commit
