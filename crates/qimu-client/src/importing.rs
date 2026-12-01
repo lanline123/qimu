@@ -285,6 +285,19 @@ pub(super) fn staged_import_thread(
         std::thread::spawn(move || {
             for pid in &page_ids {
                 let _ = local_render::page_thumb(&local_arc, pid);
+                // The thumbnail perceptual hash (fingerprint
+                // dedup, suspected duplicates): these pages
+                // are being rendered for their thumbnails
+                // anyway, so hash the page's own render and
+                // report it — the store keeps the first hash
+                // it sees, and the hash later lets text-less
+                // pages pair.
+                if let Some(bytes) = local_arc.page_package_bytes(pid) {
+                    if let Some(ph) = local_render::page_phash(&bytes) {
+                        let body = json!({ "page_id": pid, "phash": ph });
+                        let _ = local_arc.dispatch("POST", "/v1/pages/thumb-phash", Some(&body));
+                    }
+                }
             }
         });
     }
@@ -1534,7 +1547,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "发现 {} 组疑似同一页的不同版本：文字内容相同、版式比例相同，但内容并不完全一致。仅作提示，不会自动合并；确认是同一页时可点「合并」核对。",
+                        "发现 {} 组疑似同一页的不同版本：内容高度相似（文字、版式或画面相近），但并不完全一致。仅作提示，不会自动合并；确认是同一页时可点「合并」核对。",
                         pairs.len()
                     ))
                     .size(13.5)

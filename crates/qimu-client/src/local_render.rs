@@ -30,7 +30,8 @@
 //! rendering behavior are unchanged.
 
 pub use qimu_render::{
-    cached_thumb, export_pdf, render_edit_preview, render_frag_thumbs, render_stage_image, PdfFail,
+    cached_thumb, export_pdf, page_phash, render_edit_preview, render_frag_thumbs,
+    render_stage_image, PdfFail,
 };
 use qimu_render::{epoch_dir, read_cached_png, render_deck_page};
 

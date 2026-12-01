@@ -496,6 +496,199 @@ pub fn page_fingerprint(pkg: &Package, slide_part: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// The canonical form of an XML part, for the LOOSE fingerprint
+/// (fingerprint dedup, suspected-duplicate signals): the parsed
+/// tree re-serialized under fixed rules, so two saves of the
+/// same page — whose raw bytes drifted in attribute order,
+/// revision marks or re-indentation — canonicalize to the same
+/// string, while any content change (wording, geometry, media
+/// references) still shows. The rules:
+///   * element and attribute names are namespace-URI qualified
+///     (`{uri}local`), so a prefix rename is invisible;
+///     namespace declarations themselves are dropped (their
+///     information is folded into the qualified names);
+///   * attributes are sorted by qualified name;
+///   * revision noise is dropped: attributes whose local name
+///     starts with `rsid` or is `creationId` / `modId`, and
+///     elements named `creationId` / `modId` — they carry only
+///     edit-session bookkeeping;
+///   * whitespace-only text between elements is dropped
+///     (re-indentation); all other text is kept verbatim;
+///   * comments and processing instructions are dropped.
+/// Returns None when the part does not parse.
+fn canonical_xml(xml: &str) -> Option<String> {
+    let root = parse_xml(xml, "loose-fingerprint part").ok()?;
+    // Prefix -> namespace URI, from the root's declarations
+    // (slide roots declare every prefix they use).
+    let mut ns: Vec<(String, String)> = Vec::new();
+    for (k, v) in &root.attrs {
+        if k == "xmlns" {
+            ns.push((String::new(), v.clone()));
+        } else if let Some(p) = k.strip_prefix("xmlns:") {
+            ns.push((p.to_string(), v.clone()));
+        }
+    }
+    let qualify = |name: &str| -> String {
+        match name.split_once(':') {
+            Some((prefix, local)) => match ns.iter().find(|(p, _)| p == prefix) {
+                Some((_, uri)) => format!("{{{uri}}}{local}"),
+                None => name.to_string(),
+            },
+            None => match ns.iter().find(|(p, _)| p.is_empty()) {
+                Some((_, uri)) if !uri.is_empty() => format!("{{{uri}}}{name}"),
+                _ => name.to_string(),
+            },
+        }
+    };
+    let mut out = String::new();
+    write_canonical(&root, &qualify, &mut out);
+    Some(out)
+}
+
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// Whether an attribute is edit-session bookkeeping (rsid
+/// revision marks, creation/modification ids): its value says
+/// which editing session touched the part, never what the
+/// page shows.
+fn is_revision_noise_attr(local: &str) -> bool {
+    let l = local.to_ascii_lowercase();
+    l.starts_with("rsid") || l == "creationid" || l == "modid"
+}
+
+fn write_canonical(el: &El, qualify: &dyn Fn(&str) -> String, out: &mut String) {
+    out.push('<');
+    out.push_str(&qualify(&el.name));
+    let mut attrs: Vec<(String, &String)> = el
+        .attrs
+        .iter()
+        .filter(|(k, _)| k != "xmlns" && !k.starts_with("xmlns:"))
+        .filter(|(k, _)| !is_revision_noise_attr(local_name(k)))
+        .map(|(k, v)| (qualify(k), v))
+        .collect();
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+    attrs.dedup_by(|a, b| a.0 == b.0);
+    for (k, v) in &attrs {
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        out.push_str(&craft_xml::esc_attr(v));
+        out.push('"');
+    }
+    out.push('>');
+    let has_element_child = el.children.iter().any(|c| matches!(c, Node::El(_)));
+    for child in &el.children {
+        match child {
+            Node::El(e) => {
+                let local = local_name(&e.name).to_ascii_lowercase();
+                if local == "creationid" || local == "modid" {
+                    continue;
+                }
+                write_canonical(e, qualify, out);
+            }
+            Node::Text(t) | Node::CData(t) => {
+                if has_element_child && t.trim().is_empty() {
+                    continue;
+                }
+                out.push_str(&craft_xml::esc(t));
+            }
+            Node::Pi { .. } | Node::Comment(_) => {}
+        }
+    }
+    out.push_str("</");
+    out.push_str(&qualify(&el.name));
+    out.push('>');
+}
+
+/// The loose variant of `rel_content_entries`: XML targets are
+/// hashed by their canonical form (see `canonical_xml`), so a
+/// referenced part that only drifted in serialization — the
+/// notes page above all — contributes the same entry. Binary
+/// targets (media above all) hash their raw bytes: their
+/// content identity is the point of the walk, and it is what
+/// makes the loose fingerprint a text-AND-media comparison.
+/// An XML target that does not parse falls back to raw bytes.
+fn rel_content_entries_loose(pkg: &Package, part: &str) -> Vec<String> {
+    let rels_name = rels_part_name(part);
+    let Some(bytes) = pkg.parts.get(&rels_name) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(bytes);
+    parse_rels(&text)
+        .iter()
+        .map(|r| {
+            let ty = r.ty.as_str();
+            if r.external {
+                format!("{ty}|ext|{}", r.target)
+            } else {
+                let abs = resolve_target(part, &r.target);
+                let content_hash = pkg
+                    .parts
+                    .get(&abs)
+                    .map(|b| {
+                        let digest: Vec<u8> = if abs.ends_with(".xml") {
+                            let text = String::from_utf8_lossy(b);
+                            canonical_xml(&text)
+                                .map(|c| c.into_bytes())
+                                .unwrap_or_else(|| b.clone())
+                        } else {
+                            b.clone()
+                        };
+                        let mut hh = Sha256::new();
+                        hh.update(&digest);
+                        format!("{:x}", hh.finalize())
+                    })
+                    .unwrap_or_default();
+                format!("{ty}|{content_hash}")
+            }
+        })
+        .collect()
+}
+
+/// The LOOSE per-page fingerprint (fingerprint dedup,
+/// suspected-duplicate signals): the same walk as
+/// `page_fingerprint` — the slide plus the content hashes of
+/// everything it references, two levels up — over
+/// canonicalized XML instead of raw bytes. Two saves of the
+/// same page whose bytes drifted (a PowerPoint re-save:
+/// attribute order, rsid revision marks, re-indentation, a
+/// re-serialized notes/layout part) share a loose fingerprint
+/// while their exact fingerprints differ; any real content
+/// change still separates them. A hint signal only, never an
+/// identity — identity remains the exact fingerprint's
+/// business (design §2). Empty when the slide part is missing
+/// or does not parse: such pages never take part in loose
+/// pairing.
+pub fn page_loose_fingerprint(pkg: &Package, slide_part: &str) -> String {
+    let Ok(xml) = pkg.get_text(slide_part) else {
+        return String::new();
+    };
+    let Some(canonical) = canonical_xml(&xml) else {
+        return String::new();
+    };
+    let mut h = Sha256::new();
+    h.update(canonical.as_bytes());
+    let mut entries = rel_content_entries_loose(pkg, slide_part);
+    for layout in rel_targets_of_type(pkg, slide_part, "/slideLayout") {
+        for e in rel_content_entries_loose(pkg, &layout) {
+            entries.push(format!("layout>{e}"));
+        }
+        for master in rel_targets_of_type(pkg, &layout, "/slideMaster") {
+            for e in rel_content_entries_loose(pkg, &master) {
+                entries.push(format!("master>{e}"));
+            }
+        }
+    }
+    entries.sort();
+    for e in entries {
+        h.update(e.as_bytes());
+        h.update(b"\n");
+    }
+    format!("{:x}", h.finalize())
+}
+
 fn rels_part_name(part: &str) -> String {
     craft_opc::rels_path(part)
 }
@@ -993,6 +1186,57 @@ mod tests {
         assert_eq!(spans[1].pages, vec![1, 2]);
         assert_eq!(spans[2].name, "Beta");
         assert_eq!(spans[2].pages, vec![3]);
+    }
+
+    fn pkg_with_slide(xml: &str) -> Package {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "ppt/slides/slide1.xml".to_string(),
+            xml.as_bytes().to_vec(),
+        );
+        Package { parts }
+    }
+
+    #[test]
+    fn loose_fingerprint_ignores_resave_drift() {
+        // The same page saved twice: attribute order differs,
+        // the rsid revision marks and creationId values
+        // differ, the second save is re-indented. The
+        // exact fingerprints must differ (raw bytes are the
+        // identity), the loose fingerprints must agree.
+        let a = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/></p:nvSpPr><p:txBody><a:p><a:r><a:rPr rsidR="AAAA" lang="zh-CN"/><a:t>季度报告</a:t></a:r></a:p></p:txBody></p:sp></p:spTree><p:extLst><p:ext uri="{E76CE94A-603C-4142-B9EB-6D137001A36E}"><p:creationId val="999"/></p:ext></p:extLst></p:cSld></p:sld>"#;
+        let b = r#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr name="Title" id="2"/></p:nvSpPr>
+        <p:txBody><a:p><a:r><a:rPr lang="zh-CN" rsidR="ZZZZ"/><a:t>季度报告</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:spTree>
+    <p:extLst><p:ext uri="{E76CE94A-603C-4142-B9EB-6D137001A36E}"><p:creationId val="12345"/></p:ext></p:extLst>
+  </p:cSld>
+</p:sld>"#;
+        let pa = pkg_with_slide(a);
+        let pb = pkg_with_slide(b);
+        assert_ne!(
+            page_fingerprint(&pa, "ppt/slides/slide1.xml"),
+            page_fingerprint(&pb, "ppt/slides/slide1.xml")
+        );
+        let la = page_loose_fingerprint(&pa, "ppt/slides/slide1.xml");
+        assert!(!la.is_empty());
+        assert_eq!(la, page_loose_fingerprint(&pb, "ppt/slides/slide1.xml"));
+    }
+
+    #[test]
+    fn loose_fingerprint_separates_content_changes() {
+        let a = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>季度报告</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let b = a.replace("季度报告", "年度报告");
+        let pa = pkg_with_slide(a);
+        let pb = pkg_with_slide(&b);
+        assert_ne!(
+            page_loose_fingerprint(&pa, "ppt/slides/slide1.xml"),
+            page_loose_fingerprint(&pb, "ppt/slides/slide1.xml")
+        );
     }
 
     #[test]

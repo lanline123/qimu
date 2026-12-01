@@ -212,6 +212,12 @@ pub(crate) struct PageMergeReq {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct PageThumbPhashReq {
+    page_id: String,
+    phash: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct PageUnmergeReq {
     loser_id: String,
 }
@@ -295,7 +301,10 @@ pub(crate) async fn page_unmerge(
 }
 
 /// GET /v1/pages/suspected-pairs — phase-3 suspected
-/// near-duplicates (design §6). Hint only; nothing merges
+/// near-duplicates (design §6): different content
+/// fingerprints, same aspect ratio, and a shared loose
+/// signal (normalized text, canonical content, or near
+/// thumbnail perceptual hashes). Hint only; nothing merges
 /// from this list without the manual merge's own guards.
 pub(crate) async fn page_suspected_pairs(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let _user = auth(&st, &headers)?;
@@ -304,6 +313,23 @@ pub(crate) async fn page_suspected_pairs(State(st): State<St>, headers: HeaderMa
     Ok(Json(
         json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }),
     ))
+}
+
+/// POST /v1/pages/thumb-phash — record a page's thumbnail
+/// perceptual hash (fingerprint dedup, suspected
+/// duplicates). The client computes it from the page's own
+/// render during its thumbnail warm-up and reports it; the
+/// store keeps the first hash it sees. Signal data only —
+/// it can only ever feed the suspected-pairs hint list.
+pub(crate) async fn page_thumb_phash(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<PageThumbPhashReq>,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let filled = store.fill_page_thumb_phash(&req.page_id, &req.phash).map_err(bad)?;
+    Ok(Json(json!({ "filled": filled })))
 }
 
 /// GET /v1/pages/:id/variants — a page's historical

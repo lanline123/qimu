@@ -284,6 +284,47 @@ pub fn page_text_fp(single: &[u8]) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// The loose content fingerprint of one page (fingerprint
+/// dedup, suspected-duplicate signals): the canonical-XML
+/// fingerprint of the slide and everything it references
+/// (see `pptx::page_loose_fingerprint`), so serialization
+/// drift from a re-save — attribute order, rsid revision
+/// marks, re-indentation — washes out while real content
+/// changes (wording, geometry, media) still separate pages.
+/// Where the text fingerprint only sees extractable wording,
+/// this one also sees the media: the walk hashes every
+/// referenced part's content. A hint signal only, never an
+/// identity. Empty when the package yields no parseable
+/// slide: such pages never take part in loose pairing.
+pub fn page_loose_fp(single: &[u8]) -> String {
+    let Ok(pkg) = Package::load(single) else {
+        return String::new();
+    };
+    let Ok(slides) = crate::pptx::slides(&pkg) else {
+        return String::new();
+    };
+    let Some(first) = slides.first() else {
+        return String::new();
+    };
+    crate::pptx::page_loose_fingerprint(&pkg, &first.part)
+}
+
+/// Hamming distance between two thumbnail perceptual hashes
+/// (16-hex dHash-64 strings, produced by the render layer
+/// when a page's thumbnail is rendered — the one suspected
+/// signal that sees pages with no extractable text and
+/// re-encoded media). None when either side is not a
+/// well-formed hash: an unknown hash never pairs.
+pub fn phash_distance(a: &str, b: &str) -> Option<u32> {
+    if a.len() != 16 || b.len() != 16 {
+        return None;
+    }
+    let (Ok(x), Ok(y)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) else {
+        return None;
+    };
+    Some((x ^ y).count_ones())
+}
+
 /// One page entity: a single slide as an independently stored,
 /// independently referenceable unit of content. The entity's bytes
 /// are a single-page PPTX package in the file store (`hash`); the
@@ -398,9 +439,12 @@ pub struct PageRefSlot {
 }
 
 /// A suspected same-page-different-version pair (phase 3):
-/// same normalized text fingerprint and same slide aspect
-/// ratio, different content fingerprints. A hint only — the
-/// pair becomes one page only through the manual merge.
+/// different content fingerprints, the same slide aspect
+/// ratio, and at least one shared loose signal — the same
+/// normalized text fingerprint, the same loose (canonical
+/// content) fingerprint, or thumbnail perceptual hashes
+/// within a few bits. A hint only — the pair becomes one
+/// page only through the manual merge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuspectedPair {
     pub a: PageBrief,
@@ -1383,9 +1427,9 @@ CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
 CREATE TABLE IF NOT EXISTS assemblies(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, entries_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', author TEXT NOT NULL, created_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', text_fp TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', text_fp TEXT NOT NULL DEFAULT '', loose_fp TEXT NOT NULL DEFAULT '', thumb_phash TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS page_aliases(loser_id TEXT PRIMARY KEY, winner_id TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS page_variants(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, text_fp TEXT NOT NULL DEFAULT '', orig_created_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS page_variants(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, text_fp TEXT NOT NULL DEFAULT '', loose_fp TEXT NOT NULL DEFAULT '', orig_created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS custom_groups(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS custom_group_members(group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(group_id, user_id));
 CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, item_kind TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL, from_user TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, code TEXT NOT NULL DEFAULT '', expires_ms INTEGER NOT NULL DEFAULT 0);
@@ -1497,6 +1541,9 @@ impl Store {
             ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
             ("pages", "desc", "TEXT NOT NULL DEFAULT ''"),
             ("pages", "text_fp", "TEXT NOT NULL DEFAULT ''"),
+            ("pages", "loose_fp", "TEXT NOT NULL DEFAULT ''"),
+            ("pages", "thumb_phash", "TEXT NOT NULL DEFAULT ''"),
+            ("page_variants", "loose_fp", "TEXT NOT NULL DEFAULT ''"),
             ("pages", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("products", "status", "TEXT NOT NULL DEFAULT 'on'"),
             ("units", "sort", "INTEGER NOT NULL DEFAULT 0"),
@@ -1544,6 +1591,13 @@ impl Store {
         // simply never matches an import.
         if let Err(e) = store.backfill_index_seq_fps() {
             eprintln!("index seq_fp backfill skipped: {e}");
+        }
+        // Page loose-signal backfill (fingerprint dedup,
+        // suspected duplicates): the same best-effort posture —
+        // pages whose stored packages cannot be read keep
+        // empty signals and simply stay out of pairing.
+        if let Err(e) = store.backfill_page_loose_signals() {
+            eprintln!("page loose-signal backfill skipped: {e}");
         }
         Ok(store)
     }

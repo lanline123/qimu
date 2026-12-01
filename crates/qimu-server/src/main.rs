@@ -770,6 +770,7 @@ async fn main() {
         .route("/v1/pages/merge", post(page_merge))
         .route("/v1/pages/unmerge", post(page_unmerge))
         .route("/v1/pages/suspected-pairs", get(page_suspected_pairs))
+        .route("/v1/pages/thumb-phash", post(page_thumb_phash))
         .route("/v1/pages/:id/variants", get(page_variants))
         .route("/v1/versions/:id/recall", post(recall_version))
         .route(

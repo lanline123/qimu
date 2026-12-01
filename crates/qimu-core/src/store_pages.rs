@@ -11,6 +11,15 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+/// How far apart two thumbnail perceptual hashes may be and
+/// still count as the same picture (fingerprint dedup,
+/// suspected duplicates): 6 of 64 dHash bits — near enough
+/// that a re-render or a recompressed image stays inside,
+/// far enough that merely similar layouts stay out. The
+/// wording guard and the aspect gate in
+/// `suspected_duplicate_pairs` do the rest of the filtering.
+const PHASH_MAX_DISTANCE: u32 = 6;
+
 impl Store {
     // ---------- file store ----------
 
@@ -67,14 +76,16 @@ impl Store {
                 return Ok(rec);
             }
             // The same page registered again: backfill the
-            // phase-3 text fingerprint on rows that predate
-            // the column (design §6 — an empty text_fp simply
+            // phase-3 hint signals on rows that predate the
+            // columns (design §6 — an empty signal simply
             // stays out of suspected pairing until then).
-            let tfp: String = self
+            let (tfp, lfp): (String, String) = self
                 .conn
-                .query_row("SELECT text_fp FROM pages WHERE id=?1", params![id], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT text_fp, loose_fp FROM pages WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .unwrap_or_default();
             if tfp.is_empty() {
                 let t = page_text_fp(single);
@@ -84,14 +95,23 @@ impl Store {
                         .map_err(db_err)?;
                 }
             }
+            if lfp.is_empty() {
+                let l = page_loose_fp(single);
+                if !l.is_empty() {
+                    self.conn
+                        .execute("UPDATE pages SET loose_fp=?2 WHERE id=?1", params![id, l])
+                        .map_err(db_err)?;
+                }
+            }
             return Ok(rec);
         }
         let hash = self.file_put(single)?;
         let text_fp = page_text_fp(single);
+        let loose_fp = page_loose_fp(single);
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO pages(id, fp, hash, title, desc, text_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![id, fp, hash, title, desc, text_fp, now_ms()],
+                "INSERT OR IGNORE INTO pages(id, fp, hash, title, desc, text_fp, loose_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![id, fp, hash, title, desc, text_fp, loose_fp, now_ms()],
             )
             .map_err(db_err)?;
         self.get_page(&id)?
@@ -487,12 +507,12 @@ impl Store {
             .first()
             .map(|s| s.unit_name.clone())
             .unwrap_or_default();
-        let (loser_text_fp, loser_created_ms): (String, i64) = self
+        let (loser_text_fp, loser_loose_fp, loser_created_ms): (String, String, i64) = self
             .conn
             .query_row(
-                "SELECT text_fp, created_ms FROM pages WHERE id=?1",
+                "SELECT text_fp, loose_fp, created_ms FROM pages WHERE id=?1",
                 params![loser_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(db_err)?;
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
@@ -511,8 +531,8 @@ impl Store {
         )
         .map_err(db_err)?;
         tx.execute(
-            "INSERT INTO page_variants(id, page_id, fp, hash, title, desc, origin, created_ms, text_fp, orig_created_ms) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO page_variants(id, page_id, fp, hash, title, desc, origin, created_ms, text_fp, loose_fp, orig_created_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 new_id("pgv"),
                 winner_id,
@@ -523,6 +543,7 @@ impl Store {
                 origin,
                 now_ms(),
                 loser_text_fp,
+                loser_loose_fp,
                 loser_created_ms
             ],
         )
@@ -555,7 +576,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, fp, hash, title, desc, text_fp, orig_created_ms \
+                "SELECT id, fp, hash, title, desc, text_fp, loose_fp, orig_created_ms \
                  FROM page_variants WHERE page_id=?1",
             )
             .map_err(db_err)?;
@@ -568,11 +589,13 @@ impl Store {
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })
             .map_err(db_err)?;
-        let mut found: Option<(String, String, String, String, String, String, i64)> = None;
+        let mut found: Option<(String, String, String, String, String, String, String, i64)> =
+            None;
         for row in rows {
             let v = row.map_err(db_err)?;
             if page_id_for_fp(&v.1) == loser_id {
@@ -580,12 +603,12 @@ impl Store {
                 break;
             }
         }
-        let (variant_id, fp, hash, title, desc, text_fp, orig_created_ms) =
+        let (variant_id, fp, hash, title, desc, text_fp, loose_fp, orig_created_ms) =
             found.ok_or_else(|| "被并页的历史版本记录缺失，无法还原".to_string())?;
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         tx.execute(
-            "INSERT INTO pages(id, fp, hash, title, desc, text_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![loser_id, fp, hash, title, desc, text_fp, orig_created_ms],
+            "INSERT INTO pages(id, fp, hash, title, desc, text_fp, loose_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![loser_id, fp, hash, title, desc, text_fp, loose_fp, orig_created_ms],
         )
         .map_err(db_err)?;
         tx.execute("DELETE FROM page_variants WHERE id=?1", params![variant_id])
@@ -652,30 +675,184 @@ impl Store {
         })
     }
 
-    /// Suspected same-page pairs (phase 3, design §6): page
-    /// entities sharing a normalized text fingerprint with
-    /// different content fingerprints and the same slide
-    /// aspect ratio. A hint only — nothing here merges or
-    /// rewrites anything; the pair becomes one page only
-    /// through the manual merge. Pages without text (empty
-    /// text_fp) never pair, and neither do exact duplicates
-    /// (same fp is already the same entity by definition).
-    pub fn suspected_duplicate_pairs(&self) -> SResult<Vec<SuspectedPair>> {
-        let mut stmt = self
+    /// Stock backfill of the pages' loose hint signals
+    /// (fingerprint dedup, suspected duplicates): rows whose
+    /// text or loose fingerprint is still empty — registered
+    /// before the columns existed — get both recomputed from
+    /// their stored packages. Runs at Store::open with the
+    /// seq_fp backfill's best-effort posture: a page whose
+    /// package cannot be read keeps its empty signals and
+    /// stays out of pairing. The thumbnail perceptual hash is
+    /// NOT backfilled here — it needs a render, not a package
+    /// read; it arrives through the client's thumbnail
+    /// warm-up instead (see `fill_page_thumb_phash`).
+    pub fn backfill_page_loose_signals(&self) -> SResult<()> {
+        let rows: Vec<(String, String, bool, bool)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, hash, text_fp, loose_fp FROM pages \
+                     WHERE text_fp = '' OR loose_fp = ''",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut v = Vec::new();
+            for row in rows {
+                let (id, hash, t, l) = row.map_err(db_err)?;
+                v.push((id, hash, t.is_empty(), l.is_empty()));
+            }
+            v
+        };
+        for (id, hash, need_text, need_loose) in &rows {
+            let Ok(bytes) = self.file_get(hash) else {
+                continue;
+            };
+            if *need_text {
+                let t = page_text_fp(&bytes);
+                if !t.is_empty() {
+                    self.conn
+                        .execute("UPDATE pages SET text_fp=?2 WHERE id=?1", params![id, t])
+                        .map_err(db_err)?;
+                }
+            }
+            if *need_loose {
+                let l = page_loose_fp(&bytes);
+                if !l.is_empty() {
+                    self.conn
+                        .execute("UPDATE pages SET loose_fp=?2 WHERE id=?1", params![id, l])
+                        .map_err(db_err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a page's thumbnail perceptual hash (fingerprint
+    /// dedup, suspected duplicates): computed by the render
+    /// layer when the page's thumbnail is rendered and
+    /// reported back here. First writer wins — the hash is a
+    /// hint signal, and letting every re-render overwrite it
+    /// would churn the pairing set whenever the renderer
+    /// changes; a page that already has one keeps it. A
+    /// malformed hash is refused (returns false, stores
+    /// nothing). Returns whether the hash was stored.
+    pub fn fill_page_thumb_phash(&self, page_id: &str, phash: &str) -> SResult<bool> {
+        if phash_distance(phash, phash) != Some(0) {
+            return Ok(false);
+        }
+        let n = self
             .conn
-            .prepare(
-                "SELECT a.id, b.id FROM pages a JOIN pages b \
-                 ON a.text_fp = b.text_fp AND a.id < b.id \
-                 WHERE a.text_fp <> '' AND a.fp <> b.fp \
-                 ORDER BY a.id, b.id LIMIT 200",
+            .execute(
+                "UPDATE pages SET thumb_phash=?2 WHERE id=?1 AND thumb_phash=''",
+                params![page_id, phash],
             )
             .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(db_err)?;
+        Ok(n > 0)
+    }
+
+    /// Suspected same-page pairs (phase 3, design §6, signals
+    /// widened): page entities with different content
+    /// fingerprints and the same slide aspect ratio that
+    /// share at least one loose signal —
+    ///   * the same normalized text fingerprint (the same
+    ///     wording, whatever the bytes did);
+    ///   * the same loose fingerprint (canonical content:
+    ///     the same slide modulo serialization drift, over
+    ///     the same referenced content — a re-save);
+    ///   * thumbnail perceptual hashes within
+    ///     PHASH_MAX_DISTANCE bits, for pages whose wording
+    ///     cannot speak for them (no extractable text, or
+    ///     re-encoded media under the same wording).
+    /// A hint only — nothing here merges or rewrites
+    /// anything; the pair becomes one page only through the
+    /// manual merge. Pages without any signal never pair,
+    /// and neither do exact duplicates (same fp is already
+    /// the same entity by definition).
+    pub fn suspected_duplicate_pairs(&self) -> SResult<Vec<SuspectedPair>> {
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         let mut candidates: Vec<(String, String)> = Vec::new();
-        for row in rows {
-            candidates.push(row.map_err(db_err)?);
+        // Signals 1 and 2: equality on a stored loose
+        // fingerprint column (normalized text, canonical
+        // content). The column names come from this fixed
+        // list, never from input.
+        for col in ["text_fp", "loose_fp"] {
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT a.id, b.id FROM pages a JOIN pages b \
+                     ON a.{col} = b.{col} AND a.id < b.id \
+                     WHERE a.{col} <> '' AND a.fp <> b.fp \
+                     ORDER BY a.id, b.id LIMIT 200"
+                ))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(db_err)?;
+            for row in rows {
+                let (x, y) = row.map_err(db_err)?;
+                if seen.insert((x.clone(), y.clone())) {
+                    candidates.push((x, y));
+                }
+            }
+        }
+        // Signal 3: perceptual hashes are near, not equal,
+        // so the pairing is computed in memory. The wording
+        // must not contradict the match (equal text
+        // fingerprints, or at least one side without
+        // extractable text): same-layout different-text pages
+        // are exactly the false positive this guard exists
+        // for (design §2.1, candidate B).
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, fp, text_fp, thumb_phash FROM pages \
+                     WHERE thumb_phash <> '' ORDER BY id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut hashed: Vec<(String, String, String, String)> = Vec::new();
+            for row in rows {
+                hashed.push(row.map_err(db_err)?);
+            }
+            for i in 0..hashed.len() {
+                for j in (i + 1)..hashed.len() {
+                    let (xi, xf, xt, xh) = &hashed[i];
+                    let (yi, yf, yt, yh) = &hashed[j];
+                    if xf == yf {
+                        continue;
+                    }
+                    if !xt.is_empty() && !yt.is_empty() && xt != yt {
+                        continue;
+                    }
+                    if let Some(d) = phash_distance(xh, yh) {
+                        if d <= PHASH_MAX_DISTANCE
+                            && seen.insert((xi.clone(), yi.clone()))
+                        {
+                            candidates.push((xi.clone(), yi.clone()));
+                        }
+                    }
+                }
+            }
         }
         let mut out = Vec::new();
         for (x, y) in candidates {

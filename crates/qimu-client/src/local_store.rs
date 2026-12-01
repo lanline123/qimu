@@ -2983,12 +2983,29 @@ impl LocalStore {
                 }
                 ("GET", ["v1", "pages", "suspected-pairs"]) => {
                     // Phase-3 suspected near-duplicates
-                    // (design §6): same normalized text,
-                    // same aspect ratio, different content
-                    // fingerprints. Hint only.
+                    // (design §6): different content
+                    // fingerprints, same aspect ratio, and a
+                    // shared loose signal (normalized text,
+                    // canonical content, or near perceptual
+                    // hashes). Hint only.
                     let store = self.store.lock().unwrap();
                     let pairs = store.suspected_duplicate_pairs()?;
                     Ok(json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }))
+                }
+                ("POST", ["v1", "pages", "thumb-phash"]) => {
+                    // Thumbnail perceptual-hash backfill
+                    // (fingerprint dedup, suspected
+                    // duplicates): the client renders the
+                    // page for its thumbnail warm-up, hashes
+                    // the render and reports it; the store
+                    // keeps the first hash it sees. Signal
+                    // data only — never content.
+                    let store = self.store.lock().unwrap();
+                    let filled = store.fill_page_thumb_phash(
+                        &str_field(&body, "page_id").unwrap_or_default(),
+                        &str_field(&body, "phash").unwrap_or_default(),
+                    )?;
+                    Ok(json!({ "filled": filled }))
                 }
                 ("GET", ["v1", "pages", id, "variants"]) => {
                     // A page's historical variants (design

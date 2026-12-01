@@ -176,6 +176,85 @@ pub fn render_stage_image(
     Some((img.width, img.height, img.pixels))
 }
 
+/// The thumbnail perceptual hash of a single-page package
+/// (fingerprint dedup, suspected duplicates): a 64-bit dHash
+/// over the slide's own render, as 16 hex chars. The render
+/// is small and made only for this — the pixels are averaged
+/// down to a 9x8 luminance grid and each bit records whether
+/// a cell is brighter than its right neighbour, so the hash
+/// is stable across render sizes and survives the small
+/// pixel drift of a re-render or a recompressed source
+/// image. This is the one suspected-duplicate signal that
+/// sees pages with no extractable text at all. A hint only:
+/// the store pairs it against other pages under a distance
+/// threshold; nothing here decides identity. None when the
+/// package does not open or render.
+pub fn page_phash(pkg_bytes: &[u8]) -> Option<String> {
+    let doc = open(pkg_bytes).ok()?;
+    if doc.slides.is_empty() {
+        return None;
+    }
+    let sw = doc.slide_size.width.max(1.0);
+    let sh = doc.slide_size.height.max(1.0);
+    let w_px: u32 = 96;
+    let h_px: u32 = (((w_px as f64) * sh / sw).round() as u32).clamp(16, 256);
+    let scale = w_px as f64 / sw;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8) as u16)
+        .unwrap_or(4);
+    let opts = deckcraft_render::RenderOpts {
+        scale,
+        size: Some((w_px, h_px)),
+        threads,
+        ..Default::default()
+    };
+    let img = deckcraft_render::render_slide(&doc, 0, &opts);
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 || img.pixels.len() != w * h * 4 {
+        return None;
+    }
+    // Luminance of one pixel of the premultiplied RGBA
+    // (alpha ignored — slide content is effectively opaque,
+    // and the same treatment on both sides is all the
+    // comparison needs).
+    let lum = |x: usize, y: usize| -> u32 {
+        let i = (y * w + x) * 4;
+        let (r, g, b) = (
+            img.pixels[i] as u32,
+            img.pixels[i + 1] as u32,
+            img.pixels[i + 2] as u32,
+        );
+        (r * 299 + g * 587 + b * 114) / 1000
+    };
+    // Box-average the render into a 9x8 grid, then set each
+    // bit by the left-to-right gradient (dHash).
+    let mut grid = [[0u32; 9]; 8];
+    for gy in 0..8 {
+        let y0 = gy * h / 8;
+        let y1 = ((gy + 1) * h / 8).max(y0 + 1);
+        for gx in 0..9 {
+            let x0 = gx * w / 9;
+            let x1 = ((gx + 1) * w / 9).max(x0 + 1);
+            let mut sum = 0u64;
+            let mut n = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += lum(x, y) as u64;
+                    n += 1;
+                }
+            }
+            grid[gy][gx] = (sum / n.max(1)) as u32;
+        }
+    }
+    let mut hash: u64 = 0;
+    for row in &grid {
+        for x in 0..8 {
+            hash = (hash << 1) | u64::from(row[x] > row[x + 1]);
+        }
+    }
+    Some(format!("{hash:016x}"))
+}
+
 /// Render ONE page of a whole deck in memory (thumbnail scale,
 /// the same parameters as the batch path) — the lazy import's
 /// pre-split thumbnail source.
