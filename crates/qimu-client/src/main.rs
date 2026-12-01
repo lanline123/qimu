@@ -47,6 +47,8 @@ mod session;
 mod settings_ui;
 mod shell;
 mod showroom;
+mod showroom_cache;
+mod showroom_walls;
 mod sidebar;
 mod temp_cache;
 mod thumbs;
