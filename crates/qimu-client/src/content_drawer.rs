@@ -1282,7 +1282,8 @@ impl App {
     }
 
     /// One section of the pick face: the section's pages in
-    /// wall rows of the standard card width.
+    /// wall rows of the standard card width — the shared
+    /// showroom_columns rule, not a private constant.
     #[allow(clippy::too_many_arguments)]
     fn bind_pick_grid(
         &mut self,
@@ -1296,9 +1297,16 @@ impl App {
         effective: &[String],
         clicks: &mut Vec<(String, egui::Modifiers)>,
     ) {
-        let card_w = 280.0;
+        // Width (user ruling 2026-12-01): the wall standard —
+        // showroom_columns at the 280 minimum, the #30 wall's
+        // own rule, with the std card's 2x1.5 stroke backed
+        // out of the content width exactly as the #30 wall's
+        // caller does (content.rs), so a pick card's painted
+        // footprint equals a #30 / #31 card's at the same
+        // window width and stretches with it.
+        let (cols, grid_w) = showroom_columns(ui, 280.0);
+        let card_w = (grid_w - 3.0).max(3.0);
         let gap = 12.0;
-        let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
         for chunk in pages.chunks(cols) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -1320,12 +1328,19 @@ impl App {
         }
     }
 
-    /// One pick-face card: the drawer card's form (cover,
-    /// eyebrow, title, state chips) at wall width, with a
-    /// plain click instead of the drawer's press — the pick
-    /// face has no drag of its own (drag-bind lives on the
-    /// light's stage). Inert cards take no click and explain
-    /// themselves on hover.
+    /// One pick-face card: the standard card's form (the
+    /// shared standard_card_v skeleton, std_card's own cover
+    /// and body geometry) at the wall width, with a plain
+    /// click instead of the drawer's press — the pick face
+    /// has no drag of its own (drag-bind lives on the light's
+    /// stage). Inert cards take no click and explain
+    /// themselves on hover. The cover is the framed art
+    /// variant: App::std_card's cover slot is version-level
+    /// (page 0 only), a candidate is one specific page, so
+    /// the page's art rides thumb_response_art_framed — the
+    /// same flush-top painter the #31 thumb wall uses, whose
+    /// outline is off: no ring appears around the thumbnail
+    /// on hover (user ruling 2026-12-01).
     #[allow(clippy::too_many_arguments)]
     fn bind_pick_card(
         &mut self,
@@ -1367,14 +1382,14 @@ impl App {
             true,
             CardVariant::Normal,
             |ui| {
-                ui.set_width(card_w - 2.0);
+                ui.set_width(card_w);
+                ui.set_min_height(card_w * 9.0 / 16.0 + CARD_BODY_H);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.thumb_response_art(
+                self.thumb_response_art_framed(
                     ui,
                     &page.version_id,
                     page.slot,
-                    card_w - 2.0,
-                    false,
+                    card_w,
                     &eyebrow,
                     &page.title,
                 );
@@ -1382,12 +1397,13 @@ impl App {
                     .inner_margin(egui::Margin {
                         left: 12,
                         right: 12,
-                        top: 10,
-                        bottom: 10,
+                        top: 11,
+                        bottom: 12,
                     })
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(card_w - 26.0);
+                            ui.set_width(card_w - 24.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(page.title.clone())
@@ -1402,7 +1418,6 @@ impl App {
                                 || state == BindPickPageState::WrongLang
                                 || !page.desc.is_empty()
                             {
-                                ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                                     if bound {

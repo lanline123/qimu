@@ -2041,12 +2041,19 @@ impl App {
                                             // takes no clicks, so
                                             // the label shows the
                                             // marking result and
-                                            // never acts.
-                                            chip(
+                                            // never acts. Its height
+                                            // is the bigver chip's
+                                            // (VH_TAG_H): every tag
+                                            // on a #31 card stands
+                                            // as tall as the version
+                                            // number (user ruling
+                                            // 2026-12-01).
+                                            chip_h(
                                                 ui,
                                                 &lang_display_name(&shown.lang),
                                                 palette_color(CHIP_GRAY_FG),
                                                 CHIP_GRAY_BG,
+                                                VH_TAG_H,
                                             );
                                             self.bind_bar_ui(
                                                 ui,
@@ -2671,11 +2678,19 @@ impl App {
                                         // under the title.
                                         if nested > 0 {
                                             ui.horizontal_wrapped(|ui| {
-                                                chip(
+                                                // Height: the #31
+                                                // one-height rule —
+                                                // as tall as the
+                                                // version-number
+                                                // chip (VH_TAG_H,
+                                                // user ruling
+                                                // 2026-12-01).
+                                                chip_h(
                                                     ui,
                                                     &format!("内含 {nested} 个子块"),
                                                     palette_color(ACCENT_DEEP),
                                                     SEL_BG,
+                                                    VH_TAG_H,
                                                 );
                                             });
                                         }
@@ -3084,6 +3099,14 @@ pub(super) struct UnitState {
     /// The card width `hist_card_h` was measured at; a width
     /// change invalidates the measurements.
     pub(super) hist_card_w: f32,
+    /// Previous-frame history card rects, with the
+    /// rendition line they belong to: the version cards are
+    /// not widgets (their clicks resolve from raw pointer
+    /// state), so the whole-card right-click marking layer
+    /// rides these rects, created before the cards draw —
+    /// the hist_card_h previous-frame precedent. The line
+    /// id rides along so a rendition switch voids them.
+    pub(super) hist_card_rects: Option<(String, Vec<(String, egui::Rect)>)>,
     /// Wall thumbnail cell height equalization per row.
     pub(super) thumb_cell_h: std::collections::HashMap<usize, f32>,
     pub(super) thumb_cell_w: f32,
@@ -3179,6 +3202,7 @@ impl UnitState {
             vh_last_click: None,
             hist_card_h: std::collections::HashMap::new(),
             hist_card_w: 0.0,
+            hist_card_rects: None,
             thumb_cell_h: std::collections::HashMap::new(),
             thumb_cell_w: 0.0,
             kid_card_h: std::collections::HashMap::new(),

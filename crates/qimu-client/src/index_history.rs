@@ -350,6 +350,11 @@ impl App {
         let mut open_tag_modal = false;
         ui.add_space(10.0);
         card_frame().show(ui, |ui| {
+            // Span the full face width like the commit rows and
+            // the prototype's block-level .commit-detail; without
+            // an explicit width the frame shrink-wraps to its
+            // widest line (user report 2026-12-01).
+            ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(format!("提交 {short_id} · {}", s(commit, "message")))
                     .strong()
@@ -810,6 +815,9 @@ impl App {
                 None => s(record, "branch"),
             };
             card_frame().show(ui, |ui| {
+                // Full-width like every other block on the face;
+                // see the commit detail card above.
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(edition).strong());
                     ui.label(coordinate);

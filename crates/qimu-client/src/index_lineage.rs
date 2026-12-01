@@ -388,6 +388,7 @@ impl App {
                 false,
                 false,
                 false,
+                false,
             );
             if out.button {
                 *action = Some(IndexDetailAction::OpenGraphTarget {
@@ -438,6 +439,9 @@ impl App {
             )
         };
         let hint = format!("{} {commit}", tr("分叉提交"));
+        // The pill carries the prototype's own margin
+        // (.rg-clone: margin 8px 0 2px) wherever it renders.
+        ui.add_space(8.0);
         if rg_clone_pill(ui, source, &text, &hint) && repo.is_some() {
             *action = Some(IndexDetailAction::OpenGraphTarget {
                 index: source.into(),
@@ -508,9 +512,13 @@ fn rg_clone_pill(
 }
 
 /// A filled full-round canvas pill in the prototype's SVG
-/// form: flat lane-colour fill, white 11px text, and optional
-/// active ring. Brightens slightly on hover like `.rg-pill:hover` /
-/// `.rg-tagdot:hover`. Returns `(clicked, hovered)`.
+/// form: flat lane-colour fill, white 11px / 700 text (the
+/// prototype's pill labels are font-weight 700; the text is
+/// laid out through a strong layout job — the same path the
+/// shell's canvas titles use — since `painter.text` carries
+/// no weight), and optional active ring. Brightens slightly
+/// on hover like `.rg-pill:hover` / `.rg-tagdot:hover`.
+/// Returns `(clicked, hovered)`.
 fn rg_canvas_pill_ex(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -549,11 +557,20 @@ fn rg_canvas_pill_ex(
             egui::StrokeKind::Inside,
         );
     }
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        title,
-        egui::FontId::proportional(11.0),
+    let mut job = std::sync::Arc::unwrap_or_clone(
+        egui::WidgetText::from(
+            egui::RichText::new(title)
+                .size(11.0)
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .into_layout_job(ui.style(), egui::FontSelection::Default, ui.text_valign()),
+    );
+    job.wrap.max_width = f32::INFINITY;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    painter.galley(
+        rect.center() - galley.size() / 2.0,
+        galley,
         egui::Color32::WHITE,
     );
     let clicked = response
@@ -563,10 +580,14 @@ fn rg_canvas_pill_ex(
 }
 
 /// The prototype's .cur-badge: 10.5px / 800 white text on a
-/// solid amber (#e0913a) full-round pill, 1/7 padding.
-fn rg_cur_badge(ui: &mut egui::Ui, text: &str) {
+/// solid amber (#e0913a) full-round pill, 1/7 padding. A
+/// badge inside a positioned-out (dimmed) tree node fades
+/// with the node — the prototype's .rg-dim is a whole-node
+/// opacity — carried here as a lerp toward the canvas
+/// background, the `rg_fade` treatment.
+fn rg_cur_badge(ui: &mut egui::Ui, text: &str, dim: bool) {
     egui::Frame::NONE
-        .fill(egui::Color32::from_rgb(0xE0, 0x91, 0x3A))
+        .fill(rg_fade(egui::Color32::from_rgb(0xE0, 0x91, 0x3A), dim))
         .corner_radius(9)
         .inner_margin(egui::Margin {
             left: 7,
@@ -579,17 +600,33 @@ fn rg_cur_badge(ui: &mut egui::Ui, text: &str) {
                 egui::RichText::new(text)
                     .size(10.5)
                     .strong()
-                    .color(egui::Color32::WHITE),
+                    .color(rg_fade(egui::Color32::WHITE, dim)),
             );
         });
+}
+
+/// The positioned-out fade (the prototype's .rg-dim
+/// opacity .45 on a whole tree node, .rg-dimsvg .35 on a
+/// canvas tag pill): egui has no per-subtree opacity pass,
+/// so the fade is a lerp of each painted colour toward the
+/// canvas background by the transparent share — the same
+/// result as the prototype's alpha over the page, in both
+/// themes (a gamma multiply would darken toward black,
+/// which only matches on the dark canvas).
+fn rg_fade(color: egui::Color32, dim: bool) -> egui::Color32 {
+    if dim {
+        color.lerp_to_gamma(palette_color(APP_BG), 0.55)
+    } else {
+        color
+    }
 }
 
 /// The prototype's .rg-forktag chip inside a branch row's
 /// meta line: panel3 fill, 4px radius, 11.5px / 800 ink text,
 /// 0/4 padding.
-fn rg_forktag(ui: &mut egui::Ui, text: &str) {
+fn rg_forktag(ui: &mut egui::Ui, text: &str, dim: bool) {
     egui::Frame::NONE
-        .fill(palette_color(PRESSED_BG))
+        .fill(rg_fade(palette_color(PRESSED_BG), dim))
         .corner_radius(4)
         .inner_margin(egui::Margin {
             left: 4,
@@ -602,7 +639,7 @@ fn rg_forktag(ui: &mut egui::Ui, text: &str) {
                 egui::RichText::new(text)
                     .size(11.5)
                     .strong()
-                    .color(palette_color(TEXT_MAIN)),
+                    .color(rg_fade(palette_color(TEXT_MAIN), dim)),
             );
         });
 }
@@ -690,14 +727,18 @@ fn rg_derive_btn(ui: &mut egui::Ui, enabled: bool) -> (bool, egui::Rect) {
 /// (a constant 1.5, colour-only state change) and the
 /// radius the standing 0/2/4/6 scale, where the prototype
 /// has 1px / 8px; the prototype's extra inset ring on
-/// .cur is not drawn (no-ring rule). `dim` renders the
-/// prototype's positioned-out node form (its .rg-dim
-/// fades the whole node): egui rows here have no opacity
-/// pass, so the fade is carried by weakened ink and dot
-/// colours. A row-body click never fires through the
-/// action button (its rect is excluded), matching the
-/// prototype, where the button and the row are separate
-/// targets.
+/// .cur is not drawn (no-ring rule). `pos` is the
+/// prototype's .rg-pos form (the positioned vernode): the
+/// border steps to the accent and the fill stays panel2 —
+/// the accent-soft wash belongs to .cur alone. `dim`
+/// renders the prototype's positioned-out node form (its
+/// .rg-dim fades the whole node): egui rows here have no
+/// opacity pass, so every painted colour of the row —
+/// frame, dot, ink, chips, badges, buttons — goes through
+/// the `rg_fade` lerp toward the canvas background. A
+/// row-body click never fires through the action button
+/// (its rect is excluded), matching the prototype, where
+/// the button and the row are separate targets.
 fn lineage_row(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -709,6 +750,7 @@ fn lineage_row(
     button2: Option<&str>,
     button3: Option<&str>,
     cur: bool,
+    pos: bool,
     dim: bool,
     row_clickable: bool,
 ) -> LineageRowOutcome {
@@ -718,16 +760,22 @@ fn lineage_row(
     let mut button_rect = egui::Rect::NOTHING;
     let mut button2_rect = egui::Rect::NOTHING;
     let mut button3_rect = egui::Rect::NOTHING;
-    let dot_color = if dim {
-        dot_color.gamma_multiply(0.5)
-    } else {
-        dot_color
-    };
+    let dot_color = rg_fade(dot_color, dim);
     let frame = egui::Frame::NONE
-        .fill(palette_color(if cur { ACCENT_SOFT } else { FIELD_BG }))
+        .fill(rg_fade(
+            palette_color(if cur { ACCENT_SOFT } else { FIELD_BG }),
+            dim,
+        ))
         .stroke(egui::Stroke::new(
             1.5,
-            if cur { ACCENT } else { palette_color(SEPARATOR) },
+            rg_fade(
+                if cur || pos {
+                    ACCENT
+                } else {
+                    palette_color(SEPARATOR)
+                },
+                dim,
+            ),
         ))
         .corner_radius(6)
         .inner_margin(egui::Margin {
@@ -749,18 +797,14 @@ fn lineage_row(
                         egui::RichText::new(title)
                             .size(13.0)
                             .strong()
-                            .color(if dim {
-                                palette_color(TEXT_WEAK)
-                            } else {
-                                palette_color(TEXT_MAIN)
-                            }),
+                            .color(rg_fade(palette_color(TEXT_MAIN), dim)),
                     );
                     match meta {
                         LineageMeta::Text(text) => {
                             ui.label(
                                 egui::RichText::new(text)
                                     .size(11.5)
-                                    .color(palette_color(TEXT_WEAK)),
+                                    .color(rg_fade(palette_color(TEXT_WEAK), dim)),
                             );
                         }
                         LineageMeta::Fork { tag, after } => {
@@ -768,15 +812,15 @@ fn lineage_row(
                                 ui.label(
                                     egui::RichText::new(tr("基于"))
                                         .size(11.5)
-                                        .color(palette_color(TEXT_WEAK)),
+                                        .color(rg_fade(palette_color(TEXT_WEAK), dim)),
                                 );
                                 ui.add_space(3.0);
-                                rg_forktag(ui, tag);
+                                rg_forktag(ui, tag, dim);
                                 ui.add_space(3.0);
                                 ui.label(
                                     egui::RichText::new(after)
                                         .size(11.5)
-                                        .color(palette_color(TEXT_WEAK)),
+                                        .color(rg_fade(palette_color(TEXT_WEAK), dim)),
                                 );
                             });
                         }
@@ -785,12 +829,16 @@ fn lineage_row(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(label) = button {
                         let response = ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(12.5))
-                                .fill(palette_color(BTN_BG))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    palette_color(FIELD_BORDER),
-                                ))
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(12.5)
+                                    .color(rg_fade(palette_color(TEXT_MAIN), dim)),
+                            )
+                            .fill(rg_fade(palette_color(BTN_BG), dim))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                rg_fade(palette_color(FIELD_BORDER), dim),
+                            ))
                                 .corner_radius(6)
                                 .min_size(egui::vec2(0.0, 28.0)),
                         );
@@ -804,12 +852,16 @@ fn lineage_row(
                             ui.add_space(9.0);
                         }
                         let response = ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(12.5))
-                                .fill(palette_color(BTN_BG))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    palette_color(FIELD_BORDER),
-                                ))
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(12.5)
+                                    .color(rg_fade(palette_color(TEXT_MAIN), dim)),
+                            )
+                            .fill(rg_fade(palette_color(BTN_BG), dim))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                rg_fade(palette_color(FIELD_BORDER), dim),
+                            ))
                                 .corner_radius(6)
                                 .min_size(egui::vec2(0.0, 28.0)),
                         );
@@ -823,12 +875,16 @@ fn lineage_row(
                             ui.add_space(9.0);
                         }
                         let response = ui.add(
-                            egui::Button::new(egui::RichText::new(label).size(12.5))
-                                .fill(palette_color(BTN_BG))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    palette_color(FIELD_BORDER),
-                                ))
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(12.5)
+                                    .color(rg_fade(palette_color(TEXT_MAIN), dim)),
+                            )
+                            .fill(rg_fade(palette_color(BTN_BG), dim))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                rg_fade(palette_color(FIELD_BORDER), dim),
+                            ))
                                 .corner_radius(6)
                                 .min_size(egui::vec2(0.0, 28.0)),
                         );
@@ -845,7 +901,7 @@ fn lineage_row(
                             if i > 0 {
                                 ui.add_space(6.0);
                             }
-                            rg_cur_badge(ui, badge);
+                            rg_cur_badge(ui, badge, dim);
                         }
                     }
                 });
@@ -1017,15 +1073,21 @@ fn lineage_detail_graph(
             .or_default()
             .push(&tag.name);
     }
-    let pill_text_w = |ui: &egui::Ui, text: &str| -> f32 {
-        ui.painter()
-            .layout_no_wrap(
-                text.to_string(),
-                egui::FontId::proportional(11.0),
-                egui::Color32::WHITE,
-            )
-            .size()
-            .x
+    // Pill widths measure the text as it is drawn: 11px /
+    // 700 through a strong layout job (the prototype sizes
+    // its SVG pills from the same bold face: len*7.2+16 for
+    // version pills, len*6.5+18 for branch pills).
+    let pill_text_w = |ui: &mut egui::Ui, text: &str| -> f32 {
+        let mut job = std::sync::Arc::unwrap_or_clone(
+            egui::WidgetText::from(egui::RichText::new(text).size(11.0).strong())
+                .into_layout_job(
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    ui.text_valign(),
+                ),
+        );
+        job.wrap.max_width = f32::INFINITY;
+        ui.fonts_mut(|fonts| fonts.layout_job(job)).size().x
     };
     // Prototype #20.1.5 (`repoGraphHtml`): the main lane plots ONLY
     // tagged versions (never untagged raw commits), deduplicated by
@@ -1161,7 +1223,7 @@ fn lineage_detail_graph(
                 .color(palette_color(TEXT_WEAK)),
         );
     });
-    ui.add_space(4.0);
+    ui.add_space(8.0);
     egui::ScrollArea::horizontal()
         .id_salt(("index-graph-detail", index_id))
         .show(ui, |ui| {
@@ -1191,7 +1253,7 @@ fn lineage_detail_graph(
                 let is_hot = geom.fork_commit.is_some_and(|fc| {
                     hovered_tag.as_deref() == Some(fc) || pos_commit.as_deref() == Some(fc)
                 });
-                let curve_stroke = if is_hot { 3.5 } else { 2.0 };
+                let curve_stroke = if is_hot { 4.0 } else { 2.0 };
                 let lane_alpha = if is_hot { 255 } else { 128 };
                 let origin = point(geom.fork_x + geom.fork_half + 4.0, geom.fork_lane);
                 let end = point(geom.sx, geom.lane);
@@ -1217,12 +1279,31 @@ fn lineage_detail_graph(
                     );
                 }
             }
-            // The main lane's text label, right-anchored above the axis start.
-            ui.painter().text(
-                point(X0 - 10.0, 0) - egui::vec2(0.0, 9.0),
-                egui::Align2::RIGHT_BOTTOM,
-                "main",
-                egui::FontId::proportional(11.0),
+            // The main lane's text label, right-anchored above
+            // the axis start: the prototype's SVG text is
+            // 11px / 700 in the muted ink, baseline at
+            // topY - 12 — drawn through a strong layout job
+            // (painter.text carries no weight), bottom-right
+            // anchored on the same point as before.
+            let mut main_job = std::sync::Arc::unwrap_or_clone(
+                egui::WidgetText::from(
+                    egui::RichText::new("main")
+                        .size(11.0)
+                        .strong()
+                        .color(palette_color(TEXT_WEAK)),
+                )
+                .into_layout_job(
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    ui.text_valign(),
+                ),
+            );
+            main_job.wrap.max_width = f32::INFINITY;
+            let main_galley = ui.fonts_mut(|fonts| fonts.layout_job(main_job));
+            let main_anchor = point(X0 - 10.0, 0) - egui::vec2(0.0, 9.0);
+            ui.painter().galley(
+                main_anchor - main_galley.size(),
+                main_galley,
                 palette_color(TEXT_WEAK),
             );
             // Main lane: ONLY tagged version pills (no untagged commit dots).
@@ -1233,7 +1314,10 @@ fn lineage_detail_graph(
                 let order = main_order[*cid];
                 let pinned = pos_order == Some(order);
                 let pill_color = if pos_order.is_some_and(|p| order > p) {
-                    lane_color(0).gamma_multiply(0.35)
+                    // .rg-dimsvg: opacity .35 over the page —
+                    // a lerp toward the canvas background
+                    // (see rg_fade), not a darken.
+                    lane_color(0).lerp_to_gamma(palette_color(APP_BG), 0.65)
                 } else {
                     lane_color(0)
                 };
@@ -1317,14 +1401,17 @@ fn lineage_detail_graph(
                 } else {
                     tr("主线").to_owned()
                 };
-                let is_cur = current == Some(branch.name.as_str());
+                // The prototype's canvas branch pill carries
+                // no current marker (the white ring is the
+                // positioned tag pill's .rg-cur alone); the
+                // current branch is marked in the tree.
                 let (clicked, _) = rg_canvas_pill_ex(
                     ui,
                     pill,
                     (index_id, "branch", geom.lane),
                     &branch.name,
                     color,
-                    is_cur,
+                    false,
                     &description,
                 );
                 if clicked {
@@ -1476,6 +1563,14 @@ fn lineage_detail_graph(
     // whole-row click below, the lineage_row discipline.
     ui.add_space(4.0);
     let mut head_derive_rect = egui::Rect::NOTHING;
+    // The prototype's treehead hover rule (.rg-treehead:hover
+    // b { color: accent }): the label is laid out before the
+    // row's interact runs, so the hover state rides temp
+    // data from the previous frame — the same one-frame lag
+    // as the canvas hover above.
+    let head_hover_id = egui::Id::new(("lin-head-hover", index_id));
+    let head_hovered: bool =
+        ui.data_mut(|data| data.get_temp(head_hover_id).unwrap_or(false));
     let head = ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1487,10 +1582,14 @@ fn lineage_detail_graph(
                 egui::RichText::new("main")
                     .size(13.5)
                     .strong()
-                    .color(palette_color(TEXT_MAIN)),
+                    .color(if head_hovered {
+                        ACCENT
+                    } else {
+                        palette_color(TEXT_MAIN)
+                    }),
             );
             if current == Some("main") {
-                rg_cur_badge(ui, tr("当前"));
+                rg_cur_badge(ui, tr("当前"), false);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (clicked, rect) = rg_derive_btn(ui, main_head.is_some());
@@ -1506,15 +1605,16 @@ fn lineage_detail_graph(
         });
     });
     let head_click_pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-    if ui
+    let head_response = ui
         .interact(
             head.response.rect,
             ui.make_persistent_id(("rg-treehead", index_id)),
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tr("切回 main 主线"))
-        .clicked()
+        .on_hover_text(tr("切回 main 主线"));
+    ui.data_mut(|data| data.insert_temp(head_hover_id, head_response.hovered()));
+    if head_response.clicked()
         && head_click_pos.map_or(true, |pos| !head_derive_rect.contains(pos))
     {
         ui.data_mut(|data| data.remove_temp::<String>(pos_id));
@@ -1528,7 +1628,7 @@ fn lineage_detail_graph(
     ui.add_space(4.0);
     // .rg-vernodes: content indented 34 (20 margin + 14
     // padding), a solid 2px rail at the 20 mark, 10px gaps.
-    let mut kid_rects: Vec<egui::Rect> = Vec::new();
+    let mut kid_rects: Vec<(egui::Rect, bool)> = Vec::new();
     let nodes = egui::Frame::NONE
         .inner_margin(egui::Margin {
             left: 34,
@@ -1586,6 +1686,7 @@ fn lineage_detail_graph(
                     Some(tr("查看这个版本 →")),
                     Some(tr("从此派生")),
                     Some(cmp_label),
+                    false,
                     positioned,
                     dim,
                     true,
@@ -1676,6 +1777,7 @@ fn lineage_detail_graph(
                                     Some(tr("从此派生")),
                                     None,
                                     cur,
+                                    false,
                                     dim,
                                     false,
                                 );
@@ -1699,7 +1801,7 @@ fn lineage_detail_graph(
                                 }
                             }
                         });
-                    kid_rects.push(kids_frame.response.rect);
+                    kid_rects.push((kids_frame.response.rect, dim));
                 }
             }
             if !rest.is_empty() {
@@ -1740,6 +1842,7 @@ fn lineage_detail_graph(
                                 Some(tr("从此派生")),
                                 None,
                                 cur,
+                                false,
                                 pos_idx.is_some(),
                                 false,
                             );
@@ -1763,12 +1866,15 @@ fn lineage_detail_graph(
                             }
                         }
                     });
-                kid_rects.push(kids_frame.response.rect);
+                kid_rects.push((kids_frame.response.rect, pos_idx.is_some()));
             }
         });
     // Rails are painted after layout, over the indent strip:
     // the vernodes rail is solid, the kids rails dashed (the
-    // prototype's border-left pair).
+    // prototype's border-left pair). The solid rail belongs
+    // to the vernodes container and never fades; a kids rail
+    // sits inside its vernode, so it takes the node's dim
+    // fade with it (the prototype's whole-node opacity).
     let nodes_rect = nodes.response.rect;
     ui.painter().line_segment(
         [
@@ -1777,14 +1883,14 @@ fn lineage_detail_graph(
         ],
         egui::Stroke::new(2.0, palette_color(SEPARATOR)),
     );
-    for rect in &kid_rects {
+    for (rect, dim) in &kid_rects {
         let x = rect.min.x + 16.0;
         for shape in egui::Shape::dashed_line(
             &[
                 egui::pos2(x, rect.top()),
                 egui::pos2(x, rect.bottom()),
             ],
-            egui::Stroke::new(2.0, palette_color(SEPARATOR)),
+            egui::Stroke::new(2.0, rg_fade(palette_color(SEPARATOR), *dim)),
             5.0,
             4.0,
         ) {
@@ -1799,14 +1905,6 @@ fn lineage_detail_graph(
         if let Some(rect) = scroll_rect {
             ui.scroll_to_rect(rect, Some(egui::Align::Center));
         }
-    }
-    if others.is_empty() {
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(tr("暂无分支 · 独立主线"))
-                .size(13.0)
-                .color(palette_color(TEXT_WEAK)),
-        );
     }
     derive.or_else(|| selection.map(LineageHit::Target))
 }

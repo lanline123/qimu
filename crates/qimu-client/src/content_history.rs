@@ -31,12 +31,15 @@ fn added_pages(version: &Value, head: Option<&Value>) -> usize {
 }
 
 /// Shared context for one history line's rendering.
-/// Right-click language marking on a version card's page
-/// strip (user ruling 2026-12-01): the line the card's
-/// version belongs to, plus every line of the block for the
-/// collision pre-check. Only the WORKING card's strip
-/// carries one — its pages hold the #31 page selection;
-/// numbered cards' pages are inert snapshots, no menu.
+/// Right-click language marking (user ruling 2026-12-01):
+/// the line a card's version belongs to, plus every line
+/// of the block for the collision pre-check. The WORKING
+/// card's strip carries one in page-selection form (its
+/// pages hold the #31 page selection — full set relabels
+/// the line, a subset migrates); numbered cards' strips
+/// and every card's background layer carry one in
+/// whole-line form (their pages are inert snapshots —
+/// the card marks its whole rendition line).
 #[derive(Clone)]
 struct HistMarkCtx {
     rendition_id: String,
@@ -193,6 +196,74 @@ impl App {
             }
         }
         let versions = display_versions(&ctx.row);
+        // Whole-card right-click language marking (user
+        // ruling 2026-12-01, the version-card extension of
+        // the page marking): the cards are not widgets —
+        // their selection and drags resolve from raw
+        // pointer state in hist_drag_resolve — so the menu
+        // rides an interact layer over each card's
+        // PREVIOUS-frame rect (the hist_card_h
+        // measured-height precedent), created here, before
+        // this frame's cards are drawn. The layer therefore
+        // sits UNDER the card's own widgets: buttons and
+        // thumbnails keep their clicks, and the layer only
+        // hears the card's background — head, caption and
+        // padding (the thumbnails carry the same menu in
+        // the same whole-line form, see hist_thumbs_ui).
+        // The pick is the whole line: every version of a
+        // line shares the rendition's one language, so a
+        // card marks its line — the #31 full-set relabel.
+        // The stored rects carry their rendition id; a
+        // line switch voids them.
+        if let Some((rects_rendition, rects)) = st.hist_card_rects.clone() {
+            if rects_rendition == ctx.row.rendition_id {
+                let mark_ctx = HistMarkCtx {
+                    rendition_id: ctx.row.rendition_id.clone(),
+                    form: ctx.row.form.clone(),
+                    lang: ctx.row.lang.clone(),
+                    rows: rows.clone(),
+                };
+                for (key, rect) in rects {
+                    let version = if key == "working" {
+                        ctx.row.working.clone()
+                    } else {
+                        versions.iter().find(|v| s(v, "id") == key).cloned()
+                    };
+                    let Some(version) = version else { continue };
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::unique(("hist_card_mark", &st.unit_id, &key)),
+                        egui::Sense::click(),
+                    );
+                    if resp.secondary_clicked() {
+                        // A right-click selects the card
+                        // first (the Explorer discipline
+                        // the wall and the page menus
+                        // follow), with the thumb click's
+                        // own selection writes.
+                        st.selected_working_card = key == "working";
+                        st.selected_version = Some(s(&version, "id"));
+                        st.bind_pick = None;
+                        st.selected_page = None;
+                        st.visual_sel = if key == "working" {
+                            Some(UnitVisualSel::WorkingCard)
+                        } else {
+                            Some(UnitVisualSel::VersionCard(key.clone()))
+                        };
+                    }
+                    let version_id = s(&version, "id");
+                    resp.context_menu(|ui| {
+                        self.hist_line_mark_menu(
+                            ui,
+                            &mark_ctx,
+                            &version_id,
+                            &version,
+                            acts,
+                        );
+                    });
+                }
+            }
+        }
         let mut keys: Vec<String> = if ctx.row.working.is_some() {
             vec!["working".to_string()]
         } else {
@@ -250,6 +321,7 @@ impl App {
                             ui,
                             st,
                             &ctx,
+                            &rows,
                             &version,
                             card_w,
                             target_h,
@@ -264,6 +336,75 @@ impl App {
         }
         self.hist_drag_resolve(ui, st, &ctx, &versions, &card_rects, &hot_rects, acts);
         self.wp_drag_resolve(ui, st, &ctx, &wp_rects, acts);
+        // File this frame's card rects for the next frame's
+        // whole-card right-click layer (see above).
+        st.hist_card_rects = Some((ctx.row.rendition_id.clone(), card_rects));
+    }
+
+    /// The whole-line language-marking menu body the
+    /// version cards' right-click surfaces share (user
+    /// ruling 2026-12-01): identical in form and list to
+    /// the page menus — 「标记语言」 over mark_lang_options(),
+    /// the line's current language ticked and disabled.
+    /// The pick names the card's version with its FULL
+    /// page set as both the pick and the whole, so
+    /// DetailAct::MarkLangPages takes its whole-line
+    /// relabel branch (the #31 full-set form): the
+    /// rendition's language changes, every version card
+    /// of the line follows on the reload, and the relabel
+    /// lands on the undo stack like the wall's. The
+    /// collision pre-check mirrors the page menus (core
+    /// re-checks as the backstop).
+    fn hist_line_mark_menu(
+        &self,
+        ui: &mut egui::Ui,
+        mark: &HistMarkCtx,
+        version_id: &str,
+        version: &Value,
+        acts: &mut Vec<DetailAct>,
+    ) {
+        let mark_options = self.mark_lang_options();
+        ui.menu_button(tr("标记语言"), |ui| {
+            ui.set_min_width(140.0);
+            for (code, label) in &mark_options {
+                let current = mark.lang == *code;
+                let text = if current {
+                    format!("✓ {label}")
+                } else {
+                    label.clone()
+                };
+                if ui
+                    .add_enabled(!current, egui::Button::new(text))
+                    .clicked()
+                {
+                    let all_page_ids: Vec<String> = version
+                        .get("pages")
+                        .and_then(|ps| ps.as_array())
+                        .map(|ps| {
+                            ps.iter()
+                                .map(|pg| s(pg, "id"))
+                                .filter(|x| !x.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let collides = mark.rows.iter().any(|r| {
+                        r.rendition_id != mark.rendition_id
+                            && r.form == mark.form
+                            && r.lang == *code
+                    });
+                    acts.push(DetailAct::MarkLangPages {
+                        version_id: version_id.to_string(),
+                        rendition_id: mark.rendition_id.clone(),
+                        page_ids: all_page_ids.clone(),
+                        all_page_ids,
+                        cur_lang: mark.lang.clone(),
+                        lang: code.clone(),
+                        collides,
+                    });
+                    ui.close();
+                }
+            }
+        });
     }
 
     /// The unnumbered working-draft card. It exists only while
@@ -383,6 +524,7 @@ impl App {
                     Some(wp_rects),
                     acts,
                     Some(&mark_ctx),
+                    None,
                 );
                 ui.add_space(8.0);
                 let meta = if ctx.my_name.is_empty() {
@@ -412,11 +554,13 @@ impl App {
     }
 
     /// One numbered history card (SPEC §10.2/§10.9).
+    #[allow(clippy::too_many_arguments)]
     fn hist_version_card_ui(
         &mut self,
         ui: &mut egui::Ui,
         st: &mut UnitState,
         ctx: &HistCtx,
+        all_rows: &[RendRow],
         version: &Value,
         card_w: f32,
         target_h: f32,
@@ -759,6 +903,16 @@ impl App {
                     });
                 });
                 // ---- thumbs ----
+                // The numbered card's strip carries the
+                // whole-line marking context (its pages are
+                // inert snapshots — no page form, see
+                // hist_thumbs_ui).
+                let mark_ctx = HistMarkCtx {
+                    rendition_id: ctx.row.rendition_id.clone(),
+                    form: ctx.row.form.clone(),
+                    lang: ctx.row.lang.clone(),
+                    rows: all_rows.to_vec(),
+                };
                 self.hist_thumbs_ui(
                     ui,
                     st,
@@ -771,6 +925,7 @@ impl App {
                     None,
                     acts,
                     None,
+                    Some(&mark_ctx),
                 );
                 // ---- caption ----
                 ui.add_space(8.0);
@@ -885,7 +1040,9 @@ impl App {
     /// Shift ranges), selected pages wear a translucent
     /// accent wash, and the thumbs' rects are collected for
     /// the working-page drag; numbered cards' pages stay
-    /// inert snapshots.
+    /// inert snapshots for clicks and drags — their only
+    /// gesture is the right-click whole-line language
+    /// marking menu (card_mark).
     #[allow(clippy::too_many_arguments)]
     fn hist_thumbs_ui(
         &mut self,
@@ -900,6 +1057,7 @@ impl App {
         mut page_rects: Option<&mut Vec<(usize, egui::Rect)>>,
         acts: &mut Vec<DetailAct>,
         mark: Option<&HistMarkCtx>,
+        card_mark: Option<&HistMarkCtx>,
     ) {
         let page_count = i(version, "page_count").max(0) as usize;
         if page_count == 0 {
@@ -1000,6 +1158,37 @@ impl App {
                     if resp.double_clicked() {
                         let v = version.clone();
                         self.open_light(st, &v, p);
+                    }
+                    if let Some(card_mark) = card_mark {
+                        // Right-click language marking on a
+                        // NUMBERED card (user ruling
+                        // 2026-12-01): its pages are inert
+                        // snapshots — there is no page
+                        // selection to mark — so the menu
+                        // rides the thumb (the card's main
+                        // surface) in whole-line form: a
+                        // secondary click first selects the
+                        // card (the primary click's own
+                        // writes), and the pick relabels the
+                        // version's whole rendition line.
+                        if resp.secondary_clicked() {
+                            st.selected_working_card = false;
+                            st.selected_version = select_version_id.clone();
+                            st.bind_pick = None;
+                            st.selected_page = None;
+                            st.visual_sel = select_version_id
+                                .clone()
+                                .map(UnitVisualSel::VersionCard);
+                        }
+                        resp.context_menu(|ui| {
+                            self.hist_line_mark_menu(
+                                ui,
+                                card_mark,
+                                thumb_version_id,
+                                version,
+                                acts,
+                            );
+                        });
                     }
                     if let Some(mark) = mark {
                         // Right-click language marking (user
@@ -1647,8 +1836,11 @@ impl App {
 /// badge and the language chips are exactly this tall, so
 /// the head's three tags read as one family (same height,
 /// same radius 6, same 12px text, same 8px side padding,
-/// same ink-centred paint).
-const VH_TAG_H: f32 = 24.0;
+/// same ink-centred paint). Widened to every card on the
+/// page (user ruling 2026-12-01): the thumb wall's language
+/// chip and the kid cards' chip in content_detail.rs take
+/// this height too, through chip_h.
+pub(super) const VH_TAG_H: f32 = 24.0;
 
 /// Paint a laid-out tag label centred in `rect` by its INK
 /// bounds (the galley's mesh bounds), not by the galley box.

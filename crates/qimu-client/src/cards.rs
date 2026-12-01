@@ -54,11 +54,27 @@ pub(super) fn card_frame_square() -> egui::Frame {
 /// Painted manually with an exact-size allocation: a Frame here inherits
 /// whatever layout surrounds it and stretches/wraps unpredictably.
 pub(super) fn chip(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
+    chip_h(ui, text, fg, bg, 20.0)
+}
+
+/// The chip at a caller-chosen height: the generic chip's own
+/// construction (11px text, 2px/7px padding, 4px radius) with
+/// only the box height varying. The #31 cards' chips pass
+/// VH_TAG_H (24) so every tag on those cards stands as tall as
+/// the version-number chip (user ruling 2026-12-01); every
+/// other surface keeps the plain chip's 20.
+pub(super) fn chip_h(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    height: f32,
+) {
     // Badge geometry (prototype .badge, final cascade): 11px text,
     // 2px/7px padding, 4px radius (tightening layer).
     let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let size = egui::vec2(galley.size().x + 14.0, 20.0);
+    let size = egui::vec2(galley.size().x + 14.0, height);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 4.0, palette_color(bg));
