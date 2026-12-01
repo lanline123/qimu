@@ -425,7 +425,6 @@ impl App {
         let is_draft = status == "draft";
         let is_rejected = status == "rejected";
         let is_recalled = status == "recalled";
-        let is_cur = ctx.head_normal.as_ref().is_some_and(|h| s(h, "id") == vid);
         let is_using = ctx.using_id.as_deref() == Some(vid.as_str());
         // The visual selection is a single source, so the
         // old mirror guard (a numbered card mirroring the
@@ -532,7 +531,14 @@ impl App {
                             }
                         }
                     } else {
-                        self.bigver_chip(ui, &semver_label, is_cur);
+                        // Accent follows the IN-USE version
+                        // (user ruling 2026-12-01), not the
+                        // latest published one — a deliberate
+                        // deviation from the prototype's
+                        // .vh-card.cur (latest) rule, aligned
+                        // with the thumbnail wall's in-use
+                        // accent (shown_tag_accent).
+                        self.bigver_chip(ui, &semver_label, is_using);
                     }
                     // Width budget for the hide ladder using actual chip & button sizes.
                     // Multi-page marker (user ruling 2026-12-01):
@@ -1387,10 +1393,11 @@ impl App {
                     )
                 } else {
                     let status = version.as_ref().map(|v| s(v, "status")).unwrap_or_default();
-                    let is_cur = ctx
-                        .head_normal
-                        .as_ref()
-                        .is_some_and(|h| s(h, "id") == drag_key);
+                    // Same in-use accent rule as the card
+                    // itself (user ruling 2026-12-01): the
+                    // ghost's bigver chip fills only when the
+                    // dragged version is the one in use.
+                    let is_using = ctx.using_id.as_deref() == Some(drag_key.as_str());
                     let badge = match status.as_str() {
                         "draft" => Some(("草稿", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG)),
                         "rejected" => Some(("未通过", palette_color(ROSE), ROSE_SOFT_BG)),
@@ -1402,12 +1409,12 @@ impl App {
                             "v{}",
                             version.as_ref().map(|v| s(v, "semver")).unwrap_or_default()
                         ),
-                        if is_cur {
+                        if is_using {
                             ACCENT
                         } else {
                             palette_color(PRESSED_BG)
                         },
-                        if is_cur {
+                        if is_using {
                             egui::Color32::WHITE
                         } else {
                             palette_color(TEXT_MAIN)

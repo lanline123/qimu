@@ -56,6 +56,23 @@ pub(super) enum IndexDetailAction {
     /// with replace semantics.
     RePick(usize),
     SwitchVersion(usize, String, String, bool),
+    /// Open the historical snapshot wall for one commit
+    /// (snapshot design §2.1): the payload is fetched when
+    /// the action dispatches.
+    OpenSnapshot {
+        commit_id: String,
+        label: String,
+    },
+    CloseSnapshot,
+    /// Export the open snapshot's deck as of its commit.
+    ExportSnapshot,
+    /// Open the two-commit compare face (snapshot design
+    /// §2.2); both payloads are fetched at dispatch.
+    OpenCompare {
+        a: String,
+        b: String,
+    },
+    CloseCompare,
 }
 
 /// 概览帧状态：卡片墙的选择（与页面墙同一套共用选择模型，
@@ -77,6 +94,9 @@ pub(super) struct OverviewState {
     pub(super) card_rects: Vec<egui::Rect>,
     pub(super) graphs: Option<Result<IndexGraphs, String>>,
     pub(super) hist_open: std::collections::HashSet<String>,
+    /// 派生速览坞 state (derive_dock.rs; the whole feature
+    /// removes with that module).
+    pub(super) dock: derive_dock::DeriveDockState,
 }
 
 impl OverviewState {
@@ -131,6 +151,16 @@ pub(super) struct IndexDetailState {
     /// derived-index （派生出） section; the face's own
     /// graph stays in `lineage` above.
     pub(super) lineage_all: Option<Result<IndexGraphs, String>>,
+    /// The historical snapshot face (snapshot design §2.1):
+    /// while open it replaces the tabbed faces wholesale.
+    pub(super) snapshot: Option<SnapshotView>,
+    /// The two-commit compare face (snapshot design §2.2);
+    /// takes precedence over the snapshot face while open.
+    pub(super) compare: Option<CompareView>,
+    /// The commit armed as the compare start in the commit
+    /// graph / lineage faces; a compare pick on a different
+    /// commit opens the compare face with the pair.
+    pub(super) compare_pick: Option<String>,
     pub(super) more_action: Option<IndexMoreAction>,
     pub(super) view: IndexDetailView,
     pub(super) selected_commit: Option<String>,
@@ -207,6 +237,9 @@ impl IndexDetailState {
             exports: None,
             lineage: None,
             lineage_all: None,
+            snapshot: None,
+            compare: None,
+            compare_pick: None,
             more_action: None,
             view: IndexDetailView::Wall,
             selected_commit: None,
@@ -515,6 +548,9 @@ impl App {
                     st.branch = branch;
                     st.detail = detail;
                     st.selected_commit = None;
+                    st.snapshot = None;
+                    st.compare = None;
+                    st.compare_pick = None;
                     st.merge_preview = None;
                     st.merge_resolutions.clear();
                 }
@@ -2035,7 +2071,14 @@ impl App {
                 }
             }
             None => match action {
-                Some(IndexDetailAction::Reload) => self.load_index_detail(),
+                Some(IndexDetailAction::Reload) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.snapshot = None;
+                        st.compare = None;
+                        st.compare_pick = None;
+                    }
+                    self.load_index_detail();
+                }
                 Some(IndexDetailAction::ChangeBranch(branch)) => self.change_index_branch(branch),
                 Some(IndexDetailAction::FocusCommit { branch, id }) => {
                     let branch_changed = matches!(
@@ -2157,6 +2200,59 @@ impl App {
                 }
                 Some(IndexDetailAction::SwitchVersion(pos, id, semver, is_latest)) => {
                     self.switch_entry_version(pos, &id, &semver, is_latest);
+                }
+                Some(IndexDetailAction::OpenSnapshot { commit_id, label }) => {
+                    let id = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => st.index_id.clone(),
+                        _ => String::new(),
+                    };
+                    if !id.is_empty() {
+                        let data = self.fetch_snapshot(&id, &commit_id);
+                        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                            if st.index_id == id {
+                                st.snapshot = Some(SnapshotView {
+                                    commit_id,
+                                    label,
+                                    data,
+                                });
+                                st.compare = None;
+                            }
+                        }
+                    }
+                }
+                Some(IndexDetailAction::CloseSnapshot) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.snapshot = None;
+                    }
+                }
+                Some(IndexDetailAction::ExportSnapshot) => {
+                    self.export_snapshot_file();
+                }
+                Some(IndexDetailAction::OpenCompare { a, b }) => {
+                    let id = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => st.index_id.clone(),
+                        _ => String::new(),
+                    };
+                    if !id.is_empty() {
+                        let a_data = self.fetch_snapshot(&id, &a);
+                        let b_data = self.fetch_snapshot(&id, &b);
+                        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                            if st.index_id == id {
+                                st.compare = Some(CompareView {
+                                    a,
+                                    b,
+                                    a_data,
+                                    b_data,
+                                });
+                                st.compare_pick = None;
+                            }
+                        }
+                    }
+                }
+                Some(IndexDetailAction::CloseCompare) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.compare = None;
+                    }
                 }
                 None => {}
             },
@@ -2291,9 +2387,14 @@ impl App {
                 egui::StrokeKind::Inside,
             );
         }
-        if click.double_clicked() {
+        // Derive dock (derive_dock.rs): this card's 派生结构
+        // button overlay + hover dwell. A click that lands on
+        // the button is swallowed so it never doubles as the
+        // card's own select / open.
+        let dock_swallow = self.derive_dock_card(ui, ov, &xid, rect, click.hovered());
+        if !dock_swallow && click.double_clicked() {
             open = Some(xid);
-        } else if click.clicked() {
+        } else if !dock_swallow && click.clicked() {
             // The shared selection model (the content
             // wall's semantics): plain = fresh single,
             // Ctrl/⌘ toggles, Shift ranges over the grid's
@@ -2377,6 +2478,14 @@ impl App {
             ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
             return None;
         }
+        // Derive dock (derive_dock.rs): load the graph map
+        // once for this overview frame (the same slot the #21
+        // relationships face reads) and reserve the bottom
+        // strip while a preview / pin is up.
+        if ov.graphs.is_none() {
+            ov.graphs = Some(self.derive_dock_load_graphs());
+        }
+        let dock_h = ov.dock.reserved_height(ui.available_height());
         let active_only = self.index.overview_controls.is_active_only();
         // Display order for Shift+click ranges: the
         // sections' cards in render order, then the
@@ -2387,7 +2496,14 @@ impl App {
             .chain(unpub.iter().map(|x| s(x, "id")))
             .collect();
         let mut open = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        // Derive dock (derive_dock.rs): the wall leaves the
+        // reserved strip below it while the dock is up.
+        let wall_h = if dock_h > 0.0 {
+            (ui.available_height() - dock_h).max(160.0)
+        } else {
+            f32::INFINITY
+        };
+        egui::ScrollArea::vertical().max_height(wall_h).show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
             // Column count follows the #211 standard (user
@@ -2544,6 +2660,17 @@ impl App {
                 ov.multi.clear();
             }
         });
+        // Derive dock (derive_dock.rs): draw the strip in the
+        // reserved space, run its per-frame timers, and clear
+        // it when an index opens (the prototype clears the
+        // dock in openIdxEditor).
+        if dock_h > 0.0 {
+            self.derive_dock_panel(ui, ov, action, dock_h);
+        }
+        self.derive_dock_tick(ui, ov);
+        if open.is_some() {
+            ov.dock.clear_all();
+        }
         open
     }
 
@@ -2863,6 +2990,16 @@ impl App {
         }
         if edit_commit && self.idx_edit_commit(st) {
             *action = Some(IndexDetailAction::Reload);
+        }
+        // Snapshot / compare faces (snapshot design §2):
+        // while either is open it replaces the tabbed faces
+        // below wholesale — the prototype's showOldPage hides
+        // every other section. The backbar above stays; the
+        // face's own 返回当前版 is the way back.
+        if st.snapshot.is_some() || st.compare.is_some() {
+            ui.add_space(10.0);
+            self.index_snapshot_ui(ui, st, action);
+            return;
         }
         // (The backbar's trailing spacers are merged into the
         // single add_space(10) below — top-height unification,

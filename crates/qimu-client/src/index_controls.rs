@@ -183,6 +183,19 @@ pub(super) enum IndexMoreAction {
     Move(Option<String>),
     History,
     Delete,
+    /// 「从此派生」 from the lineage face: a new branch off
+    /// an existing one. `from_commit` pins the fork point
+    /// to a version's commit (a vernode); a branch row
+    /// leaves it None and forks at the branch head, exactly
+    /// as the standing branch pathway does. `at` is the
+    /// fork point's name (a version's tag name or a branch
+    /// name — `from_commit` tells the two apart).
+    Branch {
+        name: String,
+        from: String,
+        from_commit: Option<String>,
+        at: String,
+    },
 }
 
 impl App {
@@ -409,6 +422,7 @@ impl App {
             IndexMoreAction::Move(_) => "移动到其他文件夹",
             IndexMoreAction::History => "转为历史",
             IndexMoreAction::Delete => "删除索引",
+            IndexMoreAction::Branch { .. } => "从此派生",
         };
         let mut submit = false;
         let mut cancel = false;
@@ -450,6 +464,19 @@ impl App {
                         });
                     folder.as_deref() != st.detail["index"]["folder_id"].as_str()
                 }
+                IndexMoreAction::Branch {
+                    name,
+                    from_commit,
+                    at,
+                    ..
+                } => {
+                    let kind = if from_commit.is_some() { "版本" } else { "分支" };
+                    ui.label(format!(
+                        "以{kind}「{at}」为分叉点拉出新分支，新分支从该时点的内容起步。"
+                    ));
+                    ui.text_edit_singleline(name);
+                    !name.trim().is_empty()
+                }
                 IndexMoreAction::History => {
                     ui.label(tr("索引将移到「历史」筛选结果。"));
                     true
@@ -488,6 +515,16 @@ impl App {
                 "POST",
                 &format!("/v1/indexes/{id}/folder"),
                 Some(json!({ "folder_id": folder })),
+            ),
+            IndexMoreAction::Branch {
+                name,
+                from,
+                from_commit,
+                ..
+            } => self.call_work(
+                "POST",
+                &format!("/v1/indexes/{id}/branches"),
+                Some(json!({ "name": name.trim(), "from": from, "from_commit": from_commit })),
             ),
             IndexMoreAction::History => self.call_work(
                 "POST",

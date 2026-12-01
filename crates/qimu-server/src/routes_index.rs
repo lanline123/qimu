@@ -75,6 +75,46 @@ pub(crate) fn resolved_entries_for(st: &St, entries: &[IndexEntry]) -> Vec<Value
     resolved_entries_impl(st, entries, None)
 }
 
+/// One commit's entries resolved as of the commit's own
+/// creation time — the historical snapshot wall's data
+/// (snapshot design §1.3/§3). Same JSON shape as
+/// `resolved_entries`; only the resolution clock differs.
+pub(crate) fn resolved_entries_at(st: &St, commit: &CommitRec) -> Vec<Value> {
+    resolved_entries_impl_at(st, &commit.entries, commit.created_ms)
+}
+
+pub(crate) fn resolved_entries_impl_at(
+    st: &St,
+    entries: &[IndexEntry],
+    as_of_ms: i64,
+) -> Vec<Value> {
+    let store = st.store.lock().unwrap();
+    entries
+        .iter()
+        .map(|e| {
+            let unit = store.get_unit(&e.unit_id.0).ok();
+            let rend = store.get_rendition(&e.rendition_id.0).ok();
+            let resolved = store.resolve_entry_version_at(e, as_of_ms).ok().flatten();
+            let locked_id = match &e.policy {
+                EntryPolicy::Locked { version_id } => Some(version_id.0.clone()),
+                _ => None,
+            };
+            let substituted = match (&locked_id, &resolved) {
+                (Some(lid), Some(v)) => &v.id != lid,
+                _ => false,
+            };
+            json!({
+                "entry": e,
+                "unit_name": unit.map(|u| u.name),
+                "form": rend.as_ref().map(|r| r.form.clone()),
+                "lang": rend.as_ref().map(|r| r.lang.clone()),
+                "resolved": resolved,
+                "substituted": substituted,
+            })
+        })
+        .collect()
+}
+
 /// The showroom face of a commit's entries: the item's publish
 /// pins win over follow-latest, so what displays is the formal
 /// version the push confirmed — never a later drift of the
@@ -279,6 +319,43 @@ pub(crate) async fn list_commits(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct SnapshotQuery {
+    commit: String,
+}
+
+/// The historical snapshot of one commit (snapshot design
+/// §3): the commit record plus its entries resolved as of
+/// the commit's own creation time. The same core resolution
+/// runs on whichever store holds the index — this handler
+/// is only the data-location face for server-held indexes;
+/// the client's local dispatch answers the identical shape
+/// for local ones. Visibility bar matches list_commits.
+pub(crate) async fn index_snapshot(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<SnapshotQuery>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let commit = {
+        let store = st.store.lock().unwrap();
+        let index = store.get_index(&id).map_err(|_| not_found())?;
+        if !store.can_see_group(&user, &index.group_id).map_err(bad)? {
+            return Err(not_found());
+        }
+        let commit = store.get_commit(&q.commit).map_err(|_| not_found())?;
+        if commit.index_id != id {
+            return Err(not_found());
+        }
+        commit
+    };
+    Ok(Json(json!({
+        "commit": commit,
+        "resolved_entries": resolved_entries_at(&st, &commit),
+    })))
+}
+
+#[derive(Deserialize)]
 pub(crate) struct CommitReq {
     branch: Option<String>,
     message: String,
@@ -316,6 +393,7 @@ pub(crate) async fn post_commit(
 pub(crate) struct BranchReq {
     name: String,
     from: Option<String>,
+    from_commit: Option<String>,
 }
 
 pub(crate) async fn create_branch(
@@ -332,7 +410,13 @@ pub(crate) async fn create_branch(
     need_cap(&st, &user, &index.group_id, "publish")?;
     let store = st.store.lock().unwrap();
     store
-        .create_branch(&id, &req.name, req.from.as_deref().unwrap_or("main"))
+        .create_branch_at(
+            &id,
+            &req.name,
+            req.from.as_deref().unwrap_or("main"),
+            req.from_commit.as_deref(),
+            &user.display_name,
+        )
         .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -542,15 +626,33 @@ pub(crate) fn build_export(
     kind: &str,
     include_notes: bool,
 ) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
+    build_export_asof(st, user, entries, source, kind, include_notes, None)
+}
+
+/// The snapshot wall's export funnel: identical to
+/// `build_export`, but every entry resolves as of `as_of_ms`
+/// (the source commit's creation time), so the assembled
+/// deck is the deck of that moment.
+pub(crate) fn build_export_asof(
+    st: &St,
+    user: Option<&UserRec>,
+    entries: &[IndexEntry],
+    source: Option<SourceRef>,
+    kind: &str,
+    include_notes: bool,
+    as_of: Option<i64>,
+) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
     let store = st.store.lock().unwrap();
     let mut pkgs: Vec<Package> = Vec::new();
     let mut bindings: Vec<Binding> = Vec::new();
     let mut binding_scripts: Vec<Vec<String>> = Vec::new();
     for e in entries {
-        let version = store
-            .resolve_entry_version(e)
-            .map_err(bad)?
-            .ok_or_else(|| bad("有条目无法解析到版本（内容块尚无已发布版本）"))?;
+        let version = (match as_of {
+            Some(t) => store.resolve_entry_version_at(e, t),
+            None => store.resolve_entry_version(e),
+        })
+        .map_err(bad)?
+        .ok_or_else(|| bad("有条目无法解析到版本（内容块尚无已发布版本）"))?;
         let singles = store.version_page_packages(&version).map_err(bad)?;
         let chosen: Vec<usize> = match &e.excerpt_slots {
             Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
@@ -654,6 +756,12 @@ pub(crate) struct ExportReq {
     tag: Option<String>,
     pub(crate) kind: Option<String>,
     pub(crate) include_notes: Option<bool>,
+    /// Snapshot export (snapshot design §3): export this
+    /// exact commit instead of a tag / branch head; with
+    /// `as_of` set, its entries resolve as of the commit's
+    /// own creation time （导出当时整稿）.
+    pub(crate) commit_id: Option<String>,
+    pub(crate) as_of: Option<bool>,
 }
 
 pub(crate) async fn export_index(
@@ -670,7 +778,13 @@ pub(crate) async fn export_index(
         if !store.can_see_group(&user, &index.group_id).map_err(bad)? {
             return Err(not_found());
         }
-        let commit = if let Some(tag_name) = &req.tag {
+        let commit = if let Some(commit_id) = &req.commit_id {
+            let commit = store.get_commit(commit_id).map_err(|_| not_found())?;
+            if commit.index_id != id {
+                return Err(not_found());
+            }
+            commit
+        } else if let Some(tag_name) = &req.tag {
             let tags = store.list_tags(&id).map_err(bad)?;
             let tag = tags
                 .iter()
@@ -687,19 +801,33 @@ pub(crate) async fn export_index(
         (index, commit)
     };
     let kind = req.kind.as_deref().unwrap_or("personal");
+    // A commit-addressed export records the commit's own
+    // branch (the request's branch field defaults to main
+    // and may not be the branch the commit lives on).
+    let branch = if req.commit_id.is_some() {
+        commit.branch.clone()
+    } else {
+        branch
+    };
     let source = SourceRef {
         index_id: id.clone(),
         branch: branch.clone(),
         commit_id: commit.id.clone(),
         tag: req.tag.clone(),
     };
-    let (deck, manifest, page_count) = build_export(
+    let as_of = if req.as_of == Some(true) {
+        Some(commit.created_ms)
+    } else {
+        None
+    };
+    let (deck, manifest, page_count) = build_export_asof(
         &st,
         Some(&user),
         &commit.entries,
         Some(source),
         kind,
         req.include_notes.unwrap_or(false),
+        as_of,
     )?;
     let export_id = qimu_core::auth::new_id("exp");
     {

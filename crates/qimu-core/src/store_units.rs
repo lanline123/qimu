@@ -624,9 +624,14 @@ impl Store {
         let hash = self.file_put(fragment)?;
         let id = new_id("ver");
         let line_pos = self.birth_line_pos(rendition_id)?;
+        // A version born already published (import, landing,
+        // direct insert) is stamped with its birth instant —
+        // the same instant as its created_ms; any other birth
+        // state leaves the stamp at 0 (never published).
+        let at = now_ms();
         self.conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     id,
                     rendition_id,
@@ -637,14 +642,15 @@ impl Store {
                     basis_revision,
                     author,
                     note,
-                    now_ms(),
+                    at,
                     hash,
                     pages.len() as i64,
                     serde_json::to_string(&pages).unwrap_or_default(),
                     texts.join("\n"),
                     status,
                     serde_json::to_string(&scripts).unwrap_or_default(),
-                    line_pos
+                    line_pos,
+                    if status == "normal" { at } else { 0 }
                 ],
             )
             .map_err(db_err)?;
@@ -796,9 +802,13 @@ impl Store {
         self.check_semver_free(rendition_id, semver, None)?;
         let id = new_id("ver");
         let line_pos = self.birth_line_pos(rendition_id)?;
+        // Born-published stamp, same rule as
+        // insert_version_with_scripts: 'normal' at birth is
+        // stamped with the birth instant, anything else 0.
+        let at = now_ms();
         self.conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     id,
                     rendition_id,
@@ -809,14 +819,15 @@ impl Store {
                     basis_revision,
                     author,
                     note,
-                    now_ms(),
+                    at,
                     hash,
                     pages.len() as i64,
                     serde_json::to_string(&pages).unwrap_or_default(),
                     texts.join("\n"),
                     status,
                     serde_json::to_string(&scripts).unwrap_or_default(),
-                    line_pos
+                    line_pos,
+                    if status == "normal" { at } else { 0 }
                 ],
             )
             .map_err(db_err)?;
@@ -1328,11 +1339,17 @@ impl Store {
     }
 
     pub fn set_version_status(&self, id: &str, status: &str) -> SResult<()> {
+        // A first transition into 'normal' is a publish: stamp
+        // published_ms with it (the as-of snapshot resolution
+        // keys on the stamp). First stamp wins — a later
+        // recall/restore cycle must not move the moment the
+        // version first became published content. Every other
+        // transition leaves the stamp untouched.
         let n = self
             .conn
             .execute(
-                "UPDATE versions SET status=?2 WHERE id=?1",
-                params![id, status],
+                "UPDATE versions SET status=?2, published_ms=CASE WHEN ?2='normal' AND published_ms=0 THEN ?3 ELSE published_ms END WHERE id=?1",
+                params![id, status, now_ms()],
             )
             .map_err(db_err)?;
         if n == 0 {
@@ -1576,9 +1593,12 @@ impl Store {
             note.trim().to_string()
         };
         let line_pos = self.birth_line_pos(&rend_id)?;
+        // The publish action re-dates the row (created_ms) and
+        // stamps the same instant as its publish moment.
+        let at = now_ms();
         self.conn
             .execute(
-                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, author=?7, created_ms=?8, line_pos=?9 WHERE id=?1",
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, author=?7, created_ms=?8, line_pos=?9, published_ms=?10 WHERE id=?1",
                 params![
                     version_id,
                     cand.to_string(),
@@ -1587,8 +1607,9 @@ impl Store {
                     semver_part(cand.patch),
                     note_final,
                     author,
-                    now_ms(),
-                    line_pos
+                    at,
+                    line_pos,
+                    at
                 ],
             )
             .map_err(db_err)?;
@@ -1612,10 +1633,12 @@ impl Store {
         let Some(bump) = bump else {
             match note {
                 Some(n) => {
+                    // First publish of the draft: stamp the
+                    // publish moment alongside the status flip.
                     self.conn
                         .execute(
-                            "UPDATE versions SET status='normal', note=?2 WHERE id=?1",
-                            params![version_id, n],
+                            "UPDATE versions SET status='normal', note=?2, published_ms=?3 WHERE id=?1",
+                            params![version_id, n, now_ms()],
                         )
                         .map_err(db_err)?;
                 }
@@ -1648,7 +1671,7 @@ impl Store {
         let line_pos = self.birth_line_pos(&rend_id)?;
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         tx.execute(
-            "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, line_pos=?7 WHERE id=?1",
+            "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, line_pos=?7, published_ms=?8 WHERE id=?1",
             params![
                 version_id,
                 cand.to_string(),
@@ -1656,7 +1679,8 @@ impl Store {
                 semver_part(cand.minor),
                 semver_part(cand.patch),
                 note_final,
-                line_pos
+                line_pos,
+                now_ms()
             ],
         )
         .map_err(db_err)?;
@@ -1763,7 +1787,7 @@ impl Store {
         );
         self.conn
             .execute(
-                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, author=?7, created_ms=?8 WHERE id=?1",
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, author=?7, created_ms=?8, published_ms=?9 WHERE id=?1",
                 params![
                     version_id,
                     inserted.to_string(),
@@ -1772,6 +1796,7 @@ impl Store {
                     semver_part(inserted.patch),
                     note,
                     author,
+                    at,
                     at
                 ],
             )
@@ -2008,10 +2033,13 @@ impl Store {
         if ver.status != "rejected" {
             return Err("只有未通过版本可以恢复".into());
         }
+        // A version published before its rejection keeps its
+        // original publish stamp; one that was never published
+        // is stamped now — the restore IS its publish.
         self.conn
             .execute(
-                "UPDATE versions SET status='normal', pub_reason='', pub_by='', pub_at=0 WHERE id=?1",
-                params![id],
+                "UPDATE versions SET status='normal', pub_reason='', pub_by='', pub_at=0, published_ms=CASE WHEN published_ms=0 THEN ?2 ELSE published_ms END WHERE id=?1",
+                params![id, now_ms()],
             )
             .map_err(db_err)?;
         Ok(())

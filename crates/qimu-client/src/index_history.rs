@@ -366,6 +366,21 @@ impl App {
         };
         let mut branch_intent: Option<String> = None;
         let mut tag_intent: Option<String> = None;
+        // Snapshot + compare entries (snapshot design §2)
+        // are computed out of the borrowed commit before
+        // the card closure runs: the closure reports
+        // clicks into plain locals, and the state writes
+        // land after it.
+        let cid = id.clone();
+        let snap_label = super::index_snapshot::commit_label(
+            &st.detail,
+            &st.commits.clone().unwrap_or(Value::Null),
+            &cid,
+        );
+        let pick = st.compare_pick.clone();
+        let mut open_snapshot = false;
+        let mut open_compare_from: Option<String> = None;
+        let mut toggle_pick = false;
         ui.add_space(10.0);
         card_frame().show(ui, |ui| {
             ui.label(
@@ -383,6 +398,30 @@ impl App {
             ));
             ui.label(format!("提交 ID：{id}"));
             ui.label(parent_line.clone());
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("查看快照").clicked() {
+                    open_snapshot = true;
+                }
+                match pick.as_deref() {
+                    Some(p) if p != cid => {
+                        if ui.small_button("与起点对比").clicked() {
+                            open_compare_from = Some(p.to_string());
+                        }
+                    }
+                    _ => {
+                        if ui
+                            .small_button(if pick.as_deref() == Some(cid.as_str()) {
+                                "已设为对比起点（点击取消）"
+                            } else {
+                                "设为对比起点"
+                            })
+                            .clicked()
+                        {
+                            toggle_pick = true;
+                        }
+                    }
+                }
+            });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add(
@@ -464,6 +503,25 @@ impl App {
                 Err(e) => self.msg = format!("打 tag 失败：{e}"),
             }
         }
+        if open_snapshot {
+            *action = Some(IndexDetailAction::OpenSnapshot {
+                commit_id: cid.clone(),
+                label: snap_label,
+            });
+        }
+        if let Some(p) = open_compare_from {
+            *action = Some(IndexDetailAction::OpenCompare {
+                a: p,
+                b: cid.clone(),
+            });
+        }
+        if toggle_pick {
+            st.compare_pick = if pick.as_deref() == Some(cid.as_str()) {
+                None
+            } else {
+                Some(cid)
+            };
+        }
     }
 
     fn index_published_versions(
@@ -492,6 +550,12 @@ impl App {
                         *action = Some(IndexDetailAction::FocusCommit {
                             branch: s(tag, "branch"),
                             id: s(tag, "commit_id"),
+                        });
+                    }
+                    if ui.small_button("查看快照").clicked() {
+                        *action = Some(IndexDetailAction::OpenSnapshot {
+                            commit_id: s(tag, "commit_id"),
+                            label: format!("V{}", s(tag, "name")),
                         });
                     }
                 });

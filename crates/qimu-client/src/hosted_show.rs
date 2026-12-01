@@ -107,7 +107,7 @@ fn slide_app_shell(
     services.displays = displays;
     // Presenter dual-screen arrangement (user ruling 2026-12-01):
     // the caller computed the Presenter View window's target point
-    // on the primary display (present.rs `presenter_arrange_screens`);
+    // on the second display (present.rs `presenter_arrange_screens`);
     // the guest asks the service once when the show starts and
     // opens its presenter window there. `None` keeps the
     // platform's default placement — the single-display case (D1)
@@ -203,7 +203,7 @@ impl HostedShow {
     /// on a single screen too.
     ///
     /// `presenter_pos` is the dual-screen arrangement's other half
-    /// (user ruling 2026-12-01): the point on the primary display
+    /// (user ruling 2026-12-01): the point on the second display
     /// the guest opens its Presenter View window at, computed by
     /// the caller (`presenter_arrange_screens`) when a second
     /// display is connected; `None` on a single display and for

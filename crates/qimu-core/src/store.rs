@@ -819,6 +819,14 @@ pub struct IndexBranchLineage {
     pub source_index_id: Option<String>,
     pub source_branch: Option<String>,
     pub fork_commit_id: Option<String>,
+    /// When this branch row was created, and the deriving
+    /// operator's display name. Zero / empty on rows written
+    /// before the fields existed — readers treat that as
+    /// "not recorded" and show nothing, never a guess.
+    #[serde(default)]
+    pub created_ms: i64,
+    #[serde(default)]
+    pub created_by: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1418,12 +1426,12 @@ CREATE TABLE IF NOT EXISTS groups_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, capability TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lead_lang TEXT NOT NULL DEFAULT 'zh', description TEXT NOT NULL DEFAULT '', current_revision INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS renditions(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, form TEXT NOT NULL, lang TEXT NOT NULL, UNIQUE(unit_id, form, lang));
-CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT NULL, semver TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, patch INTEGER NOT NULL, basis_revision INTEGER NOT NULL, author TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, fragment_hash TEXT NOT NULL, page_count INTEGER NOT NULL, pages_json TEXT NOT NULL, text_all TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'normal', scripts_json TEXT NOT NULL DEFAULT '[]', line_pos INTEGER, pub_reason TEXT NOT NULL DEFAULT '', pub_by TEXT NOT NULL DEFAULT '', pub_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT NULL, semver TEXT NOT NULL, major INTEGER NOT NULL, minor INTEGER NOT NULL, patch INTEGER NOT NULL, basis_revision INTEGER NOT NULL, author TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, published_ms INTEGER NOT NULL DEFAULT 0, fragment_hash TEXT NOT NULL, page_count INTEGER NOT NULL, pages_json TEXT NOT NULL, text_all TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'normal', scripts_json TEXT NOT NULL DEFAULT '[]', line_pos INTEGER, pub_reason TEXT NOT NULL DEFAULT '', pub_by TEXT NOT NULL DEFAULT '', pub_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS version_renumbers(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, from_semver TEXT NOT NULL DEFAULT '', to_semver TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
 CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
 CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(index_id, name));
+CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', PRIMARY KEY(index_id, name));
 CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL, seq_fp TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
@@ -1559,8 +1567,11 @@ impl Store {
             ("versions", "pub_reason", "TEXT NOT NULL DEFAULT ''"),
             ("versions", "pub_by", "TEXT NOT NULL DEFAULT ''"),
             ("versions", "pub_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("versions", "published_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("index_branches", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
             ("index_branches", "seq_page_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("index_branches", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("index_branches", "created_by", "TEXT NOT NULL DEFAULT ''"),
             ("index_tags", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
             ("pending_imports", "index_id", "TEXT"),
         ] {
@@ -1579,6 +1590,22 @@ impl Store {
                     .map_err(db_err)?;
             }
         }
+        // published_ms backfill (snapshot design §1.5-A, closed
+        // by this column): rows that were already published
+        // before the column existed carry no stamp; the best
+        // possible approximation is the row creation time —
+        // exactly the key the as-of resolution used before the
+        // column — so no historical snapshot result changes.
+        // 'normal' and 'recalled' are the states the as-of
+        // resolution treats as published; a 'rejected' row's
+        // publish history is not asserted here (restore_version
+        // stamps it if it ever returns to normal). Idempotent:
+        // stamped rows no longer match, so later opens no-op.
+        conn.execute(
+            "UPDATE versions SET published_ms = created_ms WHERE published_ms = 0 AND status IN ('normal', 'recalled')",
+            [],
+        )
+        .map_err(db_err)?;
         let store = Store {
             conn,
             root: root.to_path_buf(),
@@ -1804,8 +1831,8 @@ impl Store {
             .map_err(db_err)?;
         self.conn
             .execute(
-                "INSERT INTO index_branches(index_id, name, head_commit) VALUES(?1,'main',NULL)",
-                params![id],
+                "INSERT INTO index_branches(index_id, name, head_commit, created_ms, created_by) VALUES(?1,'main',NULL,?2,?3)",
+                params![id, now_ms(), maintainer],
             )
             .map_err(db_err)?;
         self.create_commit(&id, "main", maintainer, message, entries)?;
@@ -1902,12 +1929,23 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn create_branch(&self, index_id: &str, name: &str, from_branch: &str) -> SResult<()> {
+    /// Create a branch off `from_branch`, recording the
+    /// derivation time and the operator (`author` follows
+    /// the same display-name convention as create_commit's
+    /// author) so the lineage face can show who derived
+    /// what, when.
+    pub fn create_branch(
+        &self,
+        index_id: &str,
+        name: &str,
+        from_branch: &str,
+        author: &str,
+    ) -> SResult<()> {
         let inserted = self.conn.execute(
-            "INSERT INTO index_branches(index_id, name, head_commit, source_index_id, source_branch, fork_commit_id, seq_fp, seq_page_count)
-             SELECT index_id, ?2, head_commit, index_id, name, head_commit, seq_fp, seq_page_count
+            "INSERT INTO index_branches(index_id, name, head_commit, source_index_id, source_branch, fork_commit_id, seq_fp, seq_page_count, created_ms, created_by)
+             SELECT index_id, ?2, head_commit, index_id, name, head_commit, seq_fp, seq_page_count, ?4, ?5
              FROM index_branches WHERE index_id=?1 AND name=?3",
-            params![index_id, name, from_branch],
+            params![index_id, name, from_branch, now_ms(), author],
         ).map_err(db_err)?;
         if inserted == 0 {
             return Err("来源分支不存在".into());
@@ -1915,11 +1953,57 @@ impl Store {
         Ok(())
     }
 
+    /// `create_branch` with an explicit fork point (the
+    /// lineage face's 「从此派生」 on a version node): the new
+    /// branch's head is the given commit instead of the
+    /// source branch's current head, and the recorded fork
+    /// point is that commit, so the relationship graph groups
+    /// the branch under the version it forked from. The
+    /// commit must belong to the source branch. Without a
+    /// commit this is exactly `create_branch`. The stored
+    /// seq_fp is recomputed for the new head (refresh absorbs
+    /// its own failures, as after a commit).
+    pub fn create_branch_at(
+        &self,
+        index_id: &str,
+        name: &str,
+        from_branch: &str,
+        from_commit: Option<&str>,
+        author: &str,
+    ) -> SResult<()> {
+        let Some(commit) = from_commit else {
+            return self.create_branch(index_id, name, from_branch, author);
+        };
+        let belongs = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM index_commits WHERE id=?1 AND index_id=?2 AND branch=?3",
+                params![commit, index_id, from_branch],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(db_err)?
+            > 0;
+        if !belongs {
+            return Err("分叉提交不存在或不属于来源分支".into());
+        }
+        let inserted = self.conn.execute(
+            "INSERT INTO index_branches(index_id, name, head_commit, source_index_id, source_branch, fork_commit_id, seq_fp, seq_page_count, created_ms, created_by)
+             SELECT index_id, ?2, ?4, index_id, name, ?4, '', 0, ?5, ?6
+             FROM index_branches WHERE index_id=?1 AND name=?3",
+            params![index_id, name, from_branch, commit, now_ms(), author],
+        ).map_err(db_err)?;
+        if inserted == 0 {
+            return Err("来源分支不存在".into());
+        }
+        let _ = self.refresh_branch_seq(index_id, name);
+        Ok(())
+    }
+
     pub fn index_graph(&self, index_id: &str) -> SResult<IndexGraph> {
         let mut branches = self
             .conn
             .prepare(
-                "SELECT name, head_commit, source_index_id, source_branch, fork_commit_id
+                "SELECT name, head_commit, source_index_id, source_branch, fork_commit_id, created_ms, created_by
              FROM index_branches WHERE index_id=?1 ORDER BY name <> 'main', rowid",
             )
             .map_err(db_err)?;
@@ -1931,6 +2015,8 @@ impl Store {
                     source_index_id: row.get(2)?,
                     source_branch: row.get(3)?,
                     fork_commit_id: row.get(4)?,
+                    created_ms: row.get(5)?,
+                    created_by: row.get(6)?,
                 })
             })
             .map_err(db_err)?
@@ -2575,6 +2661,108 @@ impl Store {
                 let published: Vec<VersionRec> = surviving
                     .into_iter()
                     .filter(|v| v.status == "normal")
+                    .collect();
+                if let Some(ls) = &entry.locked_semver {
+                    if let Ok(want) = SemVer::parse(ls) {
+                        let mut above: Vec<(SemVer, &VersionRec)> = published
+                            .iter()
+                            .filter_map(|v| {
+                                SemVer::parse(&v.semver)
+                                    .ok()
+                                    .filter(|s| *s >= want)
+                                    .map(|s| (s, v))
+                            })
+                            .collect();
+                        above.sort_by_key(|(s, _)| *s);
+                        if let Some((_, v)) = above.first() {
+                            return Ok(Some((*v).clone()));
+                        }
+                    }
+                }
+                Ok(published.into_iter().next())
+            }
+        }
+    }
+
+    /// As-of resolution for the historical snapshot wall
+    /// (snapshot design §1.3): what `resolve_entry_version`
+    /// would have returned at `as_of_ms` (a commit's creation
+    /// time), computed from what survives today.
+    ///
+    /// Follow-latest → the newest published version that
+    /// already existed at `as_of_ms`, in the same list order
+    /// that defines "latest" for the current resolution. A
+    /// version published by then but recalled since still
+    /// counts — it WAS the live one at that moment (the
+    /// snapshot face badges it 已撤回 from its current
+    /// status). Drafts / working / rejected never count:
+    /// they were never published content.
+    ///
+    /// Locked → the pinned version itself while its row
+    /// survives (a pin is explicit; no time filter applies).
+    /// A pin recalled since still resolves — the face badges
+    /// it 已撤回 — where the current resolution substitutes
+    /// on recall: the snapshot shows the moment as it was.
+    /// Once the row is gone (delete_version, trash purge,
+    /// unit dissolve), deletion substitution runs over the
+    /// versions that existed at `as_of_ms` — the same rule
+    /// as the current resolution (nearest published at or
+    /// above the locked display number, else the latest
+    /// published), restricted to the as-of candidate set.
+    ///
+    /// The as-of key is the version's `published_ms` stamp
+    /// (design §1.5-A, closed): every transition into a
+    /// published state stamps the moment it happened, so a
+    /// draft created before `as_of_ms` but published after it
+    /// no longer counts as existing. Rows that predate the
+    /// column were backfilled at Store::open with their
+    /// `created_ms` (the best approximation that exists for
+    /// them, and exactly the old key, so their snapshot
+    /// results are unchanged). A stamp of 0 means the row has
+    /// never been published and never counts here.
+    pub fn resolve_entry_version_at(
+        &self,
+        entry: &IndexEntry,
+        as_of_ms: i64,
+    ) -> SResult<Option<VersionRec>> {
+        let versions = self.list_versions(&entry.rendition_id.0)?;
+        // The publish stamps ride along in a side map: the
+        // VersionRec row shape stays untouched, only this
+        // as-of resolution keys on the stamp.
+        let stamps: std::collections::HashMap<String, i64> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, published_ms FROM versions WHERE rendition_id=?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![entry.rendition_id.0], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?;
+            rows.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        let pub_at = |v: &VersionRec| stamps.get(&v.id).copied().unwrap_or(0);
+        match &entry.policy {
+            crate::model::EntryPolicy::FollowLatest => Ok(versions
+                .into_iter()
+                .find(|v| {
+                    let p = pub_at(v);
+                    p > 0
+                        && p <= as_of_ms
+                        && (v.status == "normal" || v.status == "recalled")
+                })),
+            crate::model::EntryPolicy::Locked { version_id } => {
+                if let Some(v) = versions.iter().find(|v| v.id == version_id.0) {
+                    return Ok(Some(v.clone()));
+                }
+                let published: Vec<VersionRec> = versions
+                    .into_iter()
+                    .filter(|v| {
+                        let p = pub_at(v);
+                        p > 0 && p <= as_of_ms && v.status == "normal"
+                    })
                     .collect();
                 if let Some(ls) = &entry.locked_semver {
                     if let Ok(want) = SemVer::parse(ls) {

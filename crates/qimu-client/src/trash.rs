@@ -78,6 +78,20 @@ pub(super) struct RendLangSnap {
     pub(super) to_lang: String,
 }
 
+/// One page removed from a working version by the #31
+/// bottom-bar page delete (user ruling 2026-12-01): its slot
+/// in the version's pre-delete sequence, its page entity id,
+/// and its own single-page fragment (base64). The fragment's
+/// content is unchanged by the removal, so the governed
+/// insert channel re-registers the page to this very entity
+/// when the undo puts it back.
+#[derive(Debug, Clone)]
+pub(super) struct RemovedPageSnap {
+    pub(super) slot: usize,
+    pub(super) page_id: String,
+    pub(super) frag_b64: String,
+}
+
 pub(super) enum UndoAction {
     /// Card drag (move_units): restore every unit's recorded
     /// home + seat (the move renumbers the whole library).
@@ -137,6 +151,21 @@ pub(super) enum UndoAction {
         unit_id: String,
         removed: Vec<Value>,
         added_ids: Vec<String>,
+    },
+    /// #31 page delete (bottom-bar delete with a page
+    /// selection, user ruling 2026-12-01): put the removed
+    /// pages back into the version at their recorded slots
+    /// through the governed insert channel. `before_ids` is
+    /// the version's full pre-delete page-id list — the
+    /// guard image: the undo runs only while the version's
+    /// current list is still the delete's post-image
+    /// (before minus the removed slots), checked wherever
+    /// the local library can read it.
+    RemoveVersionPages {
+        version_id: String,
+        unit_id: String,
+        before_ids: Vec<String>,
+        removed: Vec<RemovedPageSnap>,
     },
     /// Folder creation: delete the folder again — guarded on it
     /// still being empty at undo time.
@@ -232,6 +261,19 @@ pub(super) enum RedoAction {
         unit_id: String,
         added: Vec<Value>,
         removed_ids: Vec<String>,
+    },
+    /// #31 page delete: re-apply it — the governed
+    /// remove-pages call takes the same pages out again. The
+    /// payload is the undo's own snapshot (the pair is its
+    /// own inverse, like RenditionLang): the redo runs only
+    /// while the version's current list is still the restored
+    /// `before_ids` list, checked wherever the local library
+    /// can read it.
+    RemoveVersionPages {
+        version_id: String,
+        unit_id: String,
+        before_ids: Vec<String>,
+        removed: Vec<RemovedPageSnap>,
     },
     /// Folder creation: re-insert the folder row the undo
     /// deleted, verbatim (identity and fields preserved).
@@ -1050,6 +1092,80 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
+            UndoAction::RemoveVersionPages {
+                version_id,
+                unit_id,
+                before_ids,
+                removed,
+            } => {
+                // Guard image: the version's page list as the
+                // delete left it (the pre-delete list minus the
+                // removed slots). When the local library holds
+                // the version and its list has since moved on,
+                // the recorded slots no longer address the
+                // recorded pages — refuse rather than insert
+                // into the wrong sequence (the MergePage guard
+                // discipline). A version this library does not
+                // hold skips the guard, like the reorder arm's
+                // redo capture. The redo entry is the same
+                // snapshot: the pair is its own inverse.
+                let post_ids: Vec<String> = before_ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !removed.iter().any(|r| r.slot == *idx))
+                    .map(|(_, id)| id.clone())
+                    .collect();
+                let guard_ok = self
+                    .local
+                    .as_ref()
+                    .and_then(|local| local.redo_snapshot_version_page_ids(&version_id))
+                    .map(|cur| cur == post_ids)
+                    .unwrap_or(true);
+                if !guard_ok {
+                    Err("该版本的页面已变化，无法恢复删除的页面".into())
+                } else {
+                    // Insert in ascending slot order: once
+                    // every page below a slot is back, that
+                    // slot is again the page's own position
+                    // (the survivors never moved). Stop at the
+                    // first failure — a scrambled partial
+                    // restore would be worse than a short one,
+                    // and the removed pages' entities persist
+                    // in the store either way.
+                    let mut failure: Option<String> = None;
+                    for snap in &removed {
+                        if let Err(e) = self.call_work(
+                            "POST",
+                            &format!("/v1/versions/{version_id}/insert-pages"),
+                            Some(json!({
+                                "at": snap.slot,
+                                "data_base64": snap.frag_b64.clone(),
+                            })),
+                        ) {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                    match failure {
+                        None => {
+                            self.reload_unit_detail_if_open(&unit_id);
+                            Ok((
+                                vec![Change::Units],
+                                Some(RedoEntry {
+                                    label: label.clone(),
+                                    action: RedoAction::RemoveVersionPages {
+                                        version_id: version_id.clone(),
+                                        unit_id: unit_id.clone(),
+                                        before_ids: before_ids.clone(),
+                                        removed: removed.clone(),
+                                    },
+                                }),
+                            ))
+                        }
+                        Some(e) => Err(e),
+                    }
+                }
+            }
         };
         match result {
             Ok((changes, redo)) => {
@@ -1414,6 +1530,48 @@ impl App {
                         Ok((vec![Change::Units], counter))
                     }
                     Err(e) => Err(e),
+                }
+            }
+            RedoAction::RemoveVersionPages {
+                version_id,
+                unit_id,
+                before_ids,
+                removed,
+            } => {
+                // Guard image, the undo arm's mirror: the redo
+                // runs only while the version's current list is
+                // still the restored pre-delete list, checked
+                // wherever the local library can read it.
+                let guard_ok = self
+                    .local
+                    .as_ref()
+                    .and_then(|local| local.redo_snapshot_version_page_ids(&version_id))
+                    .map(|cur| cur == before_ids)
+                    .unwrap_or(true);
+                if !guard_ok {
+                    Err("该版本的页面已变化，无法重做删除".into())
+                } else {
+                    let page_ids: Vec<String> =
+                        removed.iter().map(|r| r.page_id.clone()).collect();
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/versions/{version_id}/remove-pages"),
+                        Some(json!({ "page_ids": page_ids })),
+                    ) {
+                        Ok(_) => {
+                            self.reload_unit_detail_if_open(&unit_id);
+                            Ok((
+                                vec![Change::Units],
+                                Some(UndoAction::RemoveVersionPages {
+                                    version_id: version_id.clone(),
+                                    unit_id: unit_id.clone(),
+                                    before_ids: before_ids.clone(),
+                                    removed: removed.clone(),
+                                }),
+                            ))
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             }
         };

@@ -2056,7 +2056,7 @@ fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> 
             out.data(&v, human.trim_end().to_string());
         }
         IndexesCmd::Branch { id, name, from } => {
-            store.create_branch(&id, &name, from.as_deref().unwrap_or("main"))?;
+            store.create_branch(&id, &name, from.as_deref().unwrap_or("main"), ctx.author())?;
             out.data(
                 &json!({ "index_id": &id, "branch": &name }),
                 format!("已建分支 {}", name),

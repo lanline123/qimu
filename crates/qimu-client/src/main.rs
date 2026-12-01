@@ -17,6 +17,7 @@ mod content_drawer;
 mod content_history;
 mod content_light;
 mod deck_bar;
+mod derive_dock;
 mod direct_show;
 mod drag;
 mod ext_open;
@@ -30,6 +31,7 @@ mod index;
 mod index_controls;
 mod index_history;
 mod index_lineage;
+mod index_snapshot;
 mod local_env;
 mod menu_bar;
 mod messages;
@@ -111,6 +113,7 @@ use ext_open::*;
 use fonts::*;
 use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope};
 use index_lineage::IndexGraphs;
+use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
@@ -837,16 +840,12 @@ struct App {
     /// model is resident.
     show_models: direct_show::ShowModelStore,
     /// The native window handle captured at startup (eframe's
-    /// CreationContext), kept for the presenter dual-screen move
-    /// （方案甲， ruling 2026-11-30): enumerating monitors and
-    /// moving the client's own window are winit operations —
-    /// egui's viewport info names only the current monitor.
+    /// CreationContext), kept for the presenter dual-screen
+    /// arrangement: enumerating the connected monitors to
+    /// place the guest's presenter window is a winit
+    /// operation — egui's viewport info names only the
+    /// current monitor.
     winit_window: Option<std::sync::Arc<winit::window::Window>>,
-    /// Physical outer position the main window occupied before a
-    /// presenter dual-screen move; Some only while such a move is
-    /// in effect, restored when the hosted show ends (or when a
-    /// Presenter start fails after moving).
-    presenter_moved_from: Option<(i32, i32)>,
     /// The five views' App-level slots (view-slots
     /// definition, user ruling 2026-12-01: one instance per
     /// view kind site-wide; opening a new one closes the
@@ -1146,7 +1145,6 @@ impl App {
             plaza_item_folders: load_plaza_item_folders(),
             show_models: direct_show::ShowModelStore::new(),
             winit_window: cc.winit_window().cloned(),
-            presenter_moved_from: None,
             view_slots: view_slots::ViewSlots::new(),
             index_maintenance_return: None,
             login_open: false,
@@ -1716,11 +1714,6 @@ impl eframe::App for App {
                 self.view_slots.show = Some(h);
             } else {
                 hosted_show::HostedShow::restore_host_ui(ui.ctx());
-                // 方案甲： a presenter dual-screen move ends with
-                // the show — the guest has already exited
-                // fullscreen in its finish path, so the window can
-                // go back to the screen and position it came from.
-                self.presenter_restore_main_window();
             }
             return;
         }

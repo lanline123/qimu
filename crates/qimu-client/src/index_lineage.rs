@@ -3,9 +3,34 @@ use super::*;
 
 pub(super) type IndexGraphs = BTreeMap<String, IndexGraph>;
 
-struct GraphTarget {
-    branch: String,
-    commit: Option<String>,
+pub(super) struct GraphTarget {
+    pub(super) branch: String,
+    pub(super) commit: Option<String>,
+    /// Open the historical snapshot wall for this commit
+    /// instead of focusing it (the vernode's 查看这个版本，
+    /// whose prototype semantics are showOldPage — snapshot
+    /// design §2.1).
+    pub(super) snapshot: bool,
+    /// A completed two-pick compare armed inside the graph
+    /// (snapshot design §2.2): (first pick, second pick).
+    pub(super) compare: Option<(String, String)>,
+}
+
+/// What a click in the detail graph resolves to: a
+/// navigation target (focus a commit / switch branch), or
+/// a 「从此派生」 request — a new branch forked at the
+/// clicked row's point (`from_commit` set for a version
+/// node, None for a branch row, which forks at its head).
+/// Derive is an addition the user ordered; the prototype's
+/// detail face has no such button (its branch creation
+/// sits on the commit detail side).
+pub(super) enum LineageHit {
+    Target(GraphTarget),
+    Derive {
+        from: String,
+        from_commit: Option<String>,
+        at: String,
+    },
 }
 
 impl App {
@@ -121,6 +146,10 @@ impl App {
                             "lin-branch",
                             st.index_id.as_str(),
                         )));
+                        data.remove_temp::<String>(egui::Id::new((
+                            "snap-cmp",
+                            st.index_id.as_str(),
+                        )));
                     });
                 }
             });
@@ -149,15 +178,48 @@ impl App {
         if let Ok(all) = &*all_result {
             self.lineage_ancestors(ui, &st.index_id, graph, all, action);
         }
-        if let Some(target) = lineage_detail_graph(ui, &st.index_id, graph, Some(&st.branch)) {
-            if let Some(id) = target.commit {
-                *action = Some(IndexDetailAction::FocusCommit {
-                    branch: target.branch,
-                    id,
-                });
-            } else if target.branch != st.branch {
-                *action = Some(IndexDetailAction::ChangeBranch(target.branch));
+        match lineage_detail_graph(ui, &st.index_id, graph, Some(&st.branch)) {
+            Some(LineageHit::Target(target)) => {
+                if let Some((a, b)) = target.compare {
+                    *action = Some(IndexDetailAction::OpenCompare { a, b });
+                } else if target.snapshot {
+                    if let Some(id) = target.commit {
+                        let commits = st.commits.clone().unwrap_or(Value::Null);
+                        *action = Some(IndexDetailAction::OpenSnapshot {
+                            label: super::index_snapshot::commit_label(
+                                &st.detail,
+                                &commits,
+                                &id,
+                            ),
+                            commit_id: id,
+                        });
+                    }
+                } else if let Some(id) = target.commit {
+                    *action = Some(IndexDetailAction::FocusCommit {
+                        branch: target.branch,
+                        id,
+                    });
+                } else if target.branch != st.branch {
+                    *action = Some(IndexDetailAction::ChangeBranch(target.branch));
+                }
             }
+            Some(LineageHit::Derive {
+                from,
+                from_commit,
+                at,
+            }) => {
+                // The standing naming/confirm dialog (the
+                // same one the toolbar's more-actions open)
+                // carries the request from here; its submit
+                // posts to the branch pathway and reloads.
+                st.more_action = Some(IndexMoreAction::Branch {
+                    name: format!("{at} 派生"),
+                    from,
+                    from_commit,
+                    at,
+                });
+            }
+            None => {}
         }
         if let Some(Ok(all)) = st.lineage_all.as_ref() {
             self.lineage_children(ui, &st.index_id, graph, all, action);
@@ -296,17 +358,18 @@ impl App {
                     .find(|tag| tag.commit_id.as_str() == commit)
                     .map(|tag| tag.name.clone())
             });
+            let suffix = derived_suffix(main.created_ms, &main.created_by);
             let meta = match &fork_tag {
                 Some(tag) => LineageMeta::Fork {
                     tag: tag.clone(),
                     after: if source_branch == "main" {
-                        tr("分叉").to_string()
+                        format!("{}{suffix}", tr("分叉"))
                     } else {
-                        format!("{source_branch} {}", tr("分支"))
+                        format!("{source_branch} {}{suffix}", tr("分支"))
                     },
                 },
                 None => LineageMeta::Text(format!(
-                    "{} {source_branch} {}",
+                    "{} {source_branch} {}{suffix}",
                     tr("派生自"),
                     tr("分支")
                 )),
@@ -320,6 +383,8 @@ impl App {
                 &meta,
                 badges,
                 Some(tr("打开这个索引 →")),
+                None,
+                None,
                 false,
                 false,
                 false,
@@ -535,14 +600,44 @@ enum LineageMeta {
     Fork { tag: String, after: String },
 }
 
+/// The 「{人} · {时间} 派生」 suffix on a branch row's
+/// meta, composed only from what the branch record
+/// actually carries: rows written before the derivation
+/// fields existed have neither part and get no suffix —
+/// an unrecorded derivation stays visibly unrecorded,
+/// never backfilled with a guess.
+fn derived_suffix(created_ms: i64, created_by: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !created_by.is_empty() {
+        parts.push(created_by.to_string());
+    }
+    if created_ms > 0 {
+        parts.push(fmt_time(created_ms));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} {}", parts.join(" · "), tr("派生"))
+    }
+}
+
 /// What a relationship-tree row reports back: the action
-/// button's click, a click on the row body itself (only
-/// for rows the caller marked `row_clickable` — the
-/// prototype positions the graph from its vernode rows),
-/// and the row's rect (the caller scrolls the current
-/// branch's row into view with it).
+/// button's click, the secondary button's click (the
+/// 「从此派生」 slot; rows without one pass None), the
+/// tertiary button's click (the vernode compare pick;
+/// only vernode rows pass that slot), a click on the row
+/// body itself (only for rows the caller marked
+/// `row_clickable` — the prototype positions the graph
+/// from its vernode rows), and the row's rect (the caller
+/// scrolls the current branch's row into view with it).
 struct LineageRowOutcome {
     button: bool,
+    /// The secondary action's click (the 「从此派生」
+    /// slot; rows without one never set it).
+    button2: bool,
+    /// The tertiary action's click (the vernode's
+    /// compare pick; only vernode rows carry the slot).
+    button3: bool,
     row: bool,
     rect: egui::Rect,
 }
@@ -550,7 +645,9 @@ struct LineageRowOutcome {
 /// One .rg-branch row of the relationship tree: panel2 fill,
 /// separator border (accent + accent-soft fill when `cur`),
 /// 8/12 padding, a 9px lane dot, a title/meta column, any
-/// amber badges and an optional .btn action at the right.
+/// amber badges and an optional .btn action at the right,
+/// with a second .btn slot beside it (「从此派生」) and a
+/// third, on vernode rows only, for the compare pick.
 /// Border width follows the client's standing card rule
 /// (a constant 1.5, colour-only state change) and the
 /// radius the standing 0/2/4/6 scale, where the prototype
@@ -571,12 +668,18 @@ fn lineage_row(
     meta: &LineageMeta,
     badges: &[&str],
     button: Option<&str>,
+    button2: Option<&str>,
+    button3: Option<&str>,
     cur: bool,
     dim: bool,
     row_clickable: bool,
 ) -> LineageRowOutcome {
     let mut clicked = false;
+    let mut clicked2 = false;
+    let mut clicked3 = false;
     let mut button_rect = egui::Rect::NOTHING;
+    let mut button2_rect = egui::Rect::NOTHING;
+    let mut button3_rect = egui::Rect::NOTHING;
     let dot_color = if dim {
         dot_color.gamma_multiply(0.5)
     } else {
@@ -658,8 +761,46 @@ fn lineage_row(
                             clicked = true;
                         }
                     }
-                    if !badges.is_empty() {
+                    if let Some(label) = button2 {
                         if button.is_some() {
+                            ui.add_space(9.0);
+                        }
+                        let response = ui.add(
+                            egui::Button::new(egui::RichText::new(label).size(12.5))
+                                .fill(palette_color(BTN_BG))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    palette_color(FIELD_BORDER),
+                                ))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        );
+                        button2_rect = response.rect;
+                        if response.clicked() {
+                            clicked2 = true;
+                        }
+                    }
+                    if let Some(label) = button3 {
+                        if button.is_some() || button2.is_some() {
+                            ui.add_space(9.0);
+                        }
+                        let response = ui.add(
+                            egui::Button::new(egui::RichText::new(label).size(12.5))
+                                .fill(palette_color(BTN_BG))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    palette_color(FIELD_BORDER),
+                                ))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        );
+                        button3_rect = response.rect;
+                        if response.clicked() {
+                            clicked3 = true;
+                        }
+                    }
+                    if !badges.is_empty() {
+                        if button.is_some() || button2.is_some() || button3.is_some() {
                             ui.add_space(9.0);
                         }
                         for (i, badge) in badges.iter().rev().enumerate() {
@@ -685,10 +826,16 @@ fn lineage_row(
         let click_pos =
             ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
         row = response.clicked()
-            && click_pos.map_or(true, |pos| !button_rect.contains(pos));
+            && click_pos.map_or(true, |pos| {
+                !button_rect.contains(pos)
+                    && !button2_rect.contains(pos)
+                    && !button3_rect.contains(pos)
+            });
     }
     LineageRowOutcome {
         button: clicked,
+        button2: clicked2,
+        button3: clicked3,
         row,
         rect,
     }
@@ -710,12 +857,12 @@ fn lineage_row(
 /// the pinned version keeps its colour, later versions
 /// fade, and the pinned row wears a 定位 badge, until it
 /// is clicked again or the branch changes.
-fn lineage_detail_graph(
+pub(super) fn lineage_detail_graph(
     ui: &mut egui::Ui,
     index_id: &str,
     graph: &IndexGraph,
     current: Option<&str>,
-) -> Option<GraphTarget> {
+) -> Option<LineageHit> {
     if graph.branches.is_empty() {
         ui.label(
             egui::RichText::new(tr("没有可显示的分支"))
@@ -744,6 +891,20 @@ fn lineage_detail_graph(
         None
     } else {
         ui.data_mut(|data| data.get_temp(pos_id))
+    };
+    // Compare pick state (snapshot design §2.2), kept in
+    // the same per-index temp home as the positioning pin:
+    // a 对比 pick on one vernode arms it, a pick on another
+    // vernode completes the pair, and a branch switch or a
+    // face refresh releases it.
+    let cmp_id = egui::Id::new(("snap-cmp", index_id));
+    if branch_changed {
+        ui.data_mut(|data| data.remove_temp::<String>(cmp_id));
+    }
+    let cmp_pick: Option<String> = if branch_changed {
+        None
+    } else {
+        ui.data_mut(|data| data.get_temp(cmp_id))
     };
     // Main-line version order, for fading whatever follows
     // the pinned point (graph pills and tree nodes alike).
@@ -1026,6 +1187,8 @@ fn lineage_detail_graph(
                         selection = Some(GraphTarget {
                             branch: commit.branch.clone(),
                             commit: Some(commit.id.clone()),
+                            snapshot: false,
+                            compare: None,
                         });
                     }
                 } else {
@@ -1047,6 +1210,8 @@ fn lineage_detail_graph(
                         selection = Some(GraphTarget {
                             branch: commit.branch.clone(),
                             commit: Some(commit.id.clone()),
+                            snapshot: false,
+                            compare: None,
                         });
                     }
                 }
@@ -1087,15 +1252,21 @@ fn lineage_detail_graph(
                     selection = Some(GraphTarget {
                         branch: branch.name.clone(),
                         commit: None,
+                        snapshot: false,
+                        compare: None,
                     });
                 }
             }
         });
 
     // ── Relationship tree (.rg-tree) ────────────────────────
+    // 「从此派生」 clicks collect here, apart from the
+    // navigation selection; a frame reports at most one hit
+    // and the derive (processed later in the tree) wins.
+    let mut derive: Option<LineageHit> = None;
     let Some(root_pos) = graph.branches.iter().position(|branch| branch.name == "main")
     else {
-        return selection;
+        return selection.map(LineageHit::Target);
     };
     let root_lane = lanes["main"];
     let others: Vec<usize> = (0..graph.branches.len())
@@ -1108,7 +1279,7 @@ fn lineage_detail_graph(
                 .size(13.0)
                 .color(palette_color(TEXT_WEAK)),
         );
-        return selection;
+        return selection.map(LineageHit::Target);
     }
     // Group each non-main branch under the main-line version
     // it forked from; the rest land in the 「其他」 bucket.
@@ -1159,14 +1330,19 @@ fn lineage_detail_graph(
                 LineageMeta::Fork {
                     tag: tag.map_or_else(|| fork.clone(), |tag| tag.name.clone()),
                     after: format!(
-                        "{} · {} {count} {}",
+                        "{} · {} {count} {}{}",
                         tr("分叉"),
                         tr("分叉后"),
-                        tr("条提交")
+                        tr("条提交"),
+                        derived_suffix(branch.created_ms, &branch.created_by)
                     ),
                 }
             }
-            None => LineageMeta::Text(tr("旧分支 · 来源未记录").to_string()),
+            None => LineageMeta::Text(format!(
+                "{}{}",
+                tr("旧分支 · 来源未记录"),
+                derived_suffix(branch.created_ms, &branch.created_by)
+            )),
         }
     };
 
@@ -1214,6 +1390,8 @@ fn lineage_detail_graph(
         selection = Some(GraphTarget {
             branch: "main".into(),
             commit: None,
+            snapshot: false,
+            compare: None,
         });
     }
     ui.add_space(4.0);
@@ -1258,6 +1436,15 @@ fn lineage_detail_graph(
                 if positioned {
                     badges.push(tr("定位"));
                 }
+                let is_cmp_pick = cmp_pick.as_deref() == Some(tag.commit_id.as_str());
+                if is_cmp_pick {
+                    badges.push(tr("对比起点"));
+                }
+                let cmp_label = if cmp_pick.is_some() && !is_cmp_pick {
+                    tr("与已选对比")
+                } else {
+                    tr("对比")
+                };
                 let out = lineage_row(
                     ui,
                     ("vernode", tag.commit_id.as_str()),
@@ -1266,15 +1453,58 @@ fn lineage_detail_graph(
                     &LineageMeta::Text(meta),
                     &badges,
                     Some(tr("查看这个版本 →")),
+                    Some(tr("从此派生")),
+                    Some(cmp_label),
                     false,
                     dim,
                     true,
                 );
                 if out.button {
+                    // 查看这个版本 opens the version's
+                    // historical snapshot (the prototype's
+                    // showOldPage), not the commit graph —
+                    // snapshot design §2.1.
                     selection = Some(GraphTarget {
                         branch: tag.branch.clone(),
                         commit: Some(tag.commit_id.clone()),
+                        snapshot: true,
+                        compare: None,
                     });
+                }
+                if out.button2 {
+                    derive = Some(LineageHit::Derive {
+                        from: tag.branch.clone(),
+                        from_commit: Some(tag.commit_id.clone()),
+                        at: tag.name.clone(),
+                    });
+                }
+                if out.button3 {
+                    match cmp_pick.as_deref() {
+                        Some(p) if p != tag.commit_id => {
+                            ui.data_mut(|data| {
+                                data.remove_temp::<String>(cmp_id)
+                            });
+                            selection = Some(GraphTarget {
+                                branch: tag.branch.clone(),
+                                commit: Some(tag.commit_id.clone()),
+                                snapshot: false,
+                                compare: Some((
+                                    p.to_string(),
+                                    tag.commit_id.clone(),
+                                )),
+                            });
+                        }
+                        Some(_) => {
+                            ui.data_mut(|data| {
+                                data.remove_temp::<String>(cmp_id)
+                            });
+                        }
+                        None => {
+                            ui.data_mut(|data| {
+                                data.insert_temp(cmp_id, tag.commit_id.clone())
+                            });
+                        }
+                    }
                 }
                 if out.row {
                     if positioned {
@@ -1312,6 +1542,8 @@ fn lineage_detail_graph(
                                     &branch_meta(lane),
                                     badges,
                                     Some(tr("切到这个分支 →")),
+                                    Some(tr("从此派生")),
+                                    None,
                                     cur,
                                     dim,
                                     false,
@@ -1320,6 +1552,15 @@ fn lineage_detail_graph(
                                     selection = Some(GraphTarget {
                                         branch: branch.name.clone(),
                                         commit: None,
+                                        snapshot: false,
+                                        compare: None,
+                                    });
+                                }
+                                if out.button2 {
+                                    derive = Some(LineageHit::Derive {
+                                        from: branch.name.clone(),
+                                        from_commit: None,
+                                        at: branch.name.clone(),
                                     });
                                 }
                                 if cur && branch_changed {
@@ -1365,6 +1606,8 @@ fn lineage_detail_graph(
                                 &branch_meta(lane),
                                 badges,
                                 Some(tr("切到这个分支 →")),
+                                Some(tr("从此派生")),
+                                None,
                                 cur,
                                 pos_idx.is_some(),
                                 false,
@@ -1373,6 +1616,15 @@ fn lineage_detail_graph(
                                 selection = Some(GraphTarget {
                                     branch: branch.name.clone(),
                                     commit: None,
+                                    snapshot: false,
+                                    compare: None,
+                                });
+                            }
+                            if out.button2 {
+                                derive = Some(LineageHit::Derive {
+                                    from: branch.name.clone(),
+                                    from_commit: None,
+                                    at: branch.name.clone(),
                                 });
                             }
                             if cur && branch_changed {
@@ -1417,7 +1669,7 @@ fn lineage_detail_graph(
             ui.scroll_to_rect(rect, Some(egui::Align::Center));
         }
     }
-    selection
+    derive.or_else(|| selection.map(LineageHit::Target))
 }
 
 fn timeline(
@@ -1549,6 +1801,8 @@ fn timeline(
                     selection = Some(GraphTarget {
                         branch: branch.name.clone(),
                         commit: None,
+                        snapshot: false,
+                        compare: None,
                     });
                 }
             }
@@ -1576,6 +1830,8 @@ fn timeline(
                     selection = Some(GraphTarget {
                         branch: commit.branch.clone(),
                         commit: Some(commit.id.clone()),
+                        snapshot: false,
+                        compare: None,
                     });
                 }
             }
@@ -1602,6 +1858,8 @@ fn timeline(
                     selection = Some(GraphTarget {
                         branch: (*branch).into(),
                         commit: Some((*commit).into()),
+                        snapshot: false,
+                        compare: None,
                     });
                 }
             }

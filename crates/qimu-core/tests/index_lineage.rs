@@ -23,6 +23,10 @@ fn legacy_branch_stays_unknown_and_new_fork_keeps_its_explicit_source() {
     let store = Store::open(&root).unwrap();
     let graph = store.index_graph("legacy-index").unwrap();
     assert!(graph.branches[0].source_branch.is_none());
+    // A branch row written before the derivation fields
+    // existed reads back unrecorded, not fabricated.
+    assert_eq!(graph.branches[0].created_ms, 0);
+    assert!(graph.branches[0].created_by.is_empty());
 
     let group = store.create_group("Company").unwrap();
     let index = store
@@ -36,9 +40,13 @@ fn legacy_branch_stays_unknown_and_new_fork_keeps_its_explicit_source() {
         )
         .unwrap();
     let fork = store.branch_head(&index.id, "main").unwrap().unwrap();
-    store.create_branch(&index.id, "parent", "main").unwrap();
+    store
+        .create_branch(&index.id, "parent", "main", "Maintainer")
+        .unwrap();
     // The inherited commit belongs to main, while parent is the branch selected at creation.
-    store.create_branch(&index.id, "child", "parent").unwrap();
+    store
+        .create_branch(&index.id, "child", "parent", "Maintainer")
+        .unwrap();
     let head = store
         .create_commit(&index.id, "child", "Maintainer", "Child edit", vec![])
         .unwrap();
@@ -46,7 +54,7 @@ fn legacy_branch_stays_unknown_and_new_fork_keeps_its_explicit_source() {
         .create_commit(&index.id, "parent", "Maintainer", "Parent edit", vec![])
         .unwrap();
     assert!(store
-        .create_branch(&index.id, "invalid", "missing")
+        .create_branch(&index.id, "invalid", "missing", "Maintainer")
         .is_err());
     drop(store);
 
@@ -61,6 +69,10 @@ fn legacy_branch_stays_unknown_and_new_fork_keeps_its_explicit_source() {
     assert_eq!(child.source_index_id.as_deref(), Some(index.id.as_str()));
     assert_eq!(child.fork_commit_id.as_deref(), Some(fork.as_str()));
     assert_eq!(child.head_commit.as_deref(), Some(head.id.as_str()));
+    // Branches created after the fields landed carry the
+    // derivation time and the operator who created them.
+    assert_eq!(child.created_by, "Maintainer");
+    assert!(child.created_ms > 0);
     assert!(!graph.branches.iter().any(|branch| branch.name == "invalid"));
 
     let derived = store
@@ -76,6 +88,11 @@ fn legacy_branch_stays_unknown_and_new_fork_keeps_its_explicit_source() {
         graph.branches[0].fork_commit_id.as_deref(),
         Some(head.id.as_str())
     );
+    // The derived index's main row is its derivation
+    // record: it carries the deriving operator and time
+    // (create_english_index's maintainer, via create_index).
+    assert_eq!(graph.branches[0].created_by, "Maintainer");
+    assert!(graph.branches[0].created_ms > 0);
 
     drop(store);
     std::fs::remove_dir_all(root).unwrap();

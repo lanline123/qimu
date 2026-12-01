@@ -845,6 +845,7 @@ async fn main() {
             "/v1/indexes/:id/commits",
             get(list_commits).post(post_commit),
         )
+        .route("/v1/indexes/:id/snapshot", get(index_snapshot))
         .route("/v1/indexes/:id/branches", post(create_branch))
         .route("/v1/indexes/:id/merge/preview", post(merge_preview))
         .route("/v1/indexes/:id/merge", post(merge_execute))

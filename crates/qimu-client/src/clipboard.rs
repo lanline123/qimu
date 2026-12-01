@@ -1175,6 +1175,122 @@ impl App {
         }
     }
 
+    /// Delete pages out of a DRAFT / WORKING version in place
+    /// (the #31 bottom-bar delete with a page selection, user
+    /// ruling 2026-12-01): the same governed remove-pages call
+    /// the cut above uses takes the pages out of the draft —
+    /// no clipboard, no publish, no trash; the draft keeps its
+    /// identity with the surviving pages. The recovery path is
+    /// the session undo stack instead of the clipboard: before
+    /// the removal lands, the version's full page-id list and
+    /// each removed page's own fragment + slot are snapshotted
+    /// into an UndoAction::RemoveVersionPages entry, and
+    /// Ctrl+Z puts every page back at its recorded slot
+    /// through the governed insert channel (the content is
+    /// unchanged, so the insert re-registers each page to its
+    /// own entity). A version never empties: deleting every
+    /// page refuses up front, before anything is snapshotted
+    /// (the remove channel's own rule).
+    pub(super) fn clip_delete_working_pages(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+        slots: &[usize],
+    ) -> bool {
+        if slots.is_empty() {
+            return false;
+        }
+        if !self.need_identity_local("删除页面") {
+            return false;
+        }
+        let (frag, total) = match self.version_fragment_bytes(version_id) {
+            Ok(bytes) => match qimu_core::pptx::Package::load(&bytes) {
+                Ok(pkg) => match qimu_core::pptx::slides(&pkg) {
+                    Ok(s) => (bytes, s.len()),
+                    Err(e) => {
+                        self.msg = format!("删除失败：{e}");
+                        return false;
+                    }
+                },
+                Err(e) => {
+                    self.msg = format!("删除失败：{e}");
+                    return false;
+                }
+            },
+            Err(e) => {
+                self.msg = format!("删除失败：{e}");
+                return false;
+            }
+        };
+        if slots.len() >= total {
+            self.msg = "不能删除全部页面（至少保留一页）".into();
+            return false;
+        }
+        // The pre-delete page-id list is the undo entry's
+        // guard image; it must name every slide in the
+        // fragment or the snapshot could not be trusted.
+        let before_ids = match fragment_page_ids(&frag) {
+            Some(ids) if ids.len() == total => ids,
+            _ => {
+                self.msg = "删除失败：页面标识缺失".into();
+                return false;
+            }
+        };
+        // Each removed page's own fragment, in slot order:
+        // the undo inserts them back one by one at their
+        // recorded slots.
+        let mut removed: Vec<RemovedPageSnap> = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            let one = match self.clip_pick_pages(&frag, &[slot]) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.msg = format!("删除失败：{e}");
+                    return false;
+                }
+            };
+            let page_id = match fragment_page_ids(&one) {
+                Some(ids) if ids.len() == 1 && ids[0] == before_ids[slot] => {
+                    ids.into_iter().next().unwrap_or_default()
+                }
+                _ => {
+                    self.msg = "删除失败：页面标识缺失".into();
+                    return false;
+                }
+            };
+            removed.push(RemovedPageSnap {
+                slot,
+                page_id,
+                frag_b64: b64e(&one),
+            });
+        }
+        let count = removed.len();
+        let page_ids: Vec<String> = removed.iter().map(|r| r.page_id.clone()).collect();
+        match self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/remove-pages"),
+            Some(json!({ "page_ids": page_ids })),
+        ) {
+            Ok(_) => {
+                self.push_undo(
+                    format!("删除 {count} 页"),
+                    UndoAction::RemoveVersionPages {
+                        version_id: version_id.to_string(),
+                        unit_id: unit_id.to_string(),
+                        before_ids,
+                        removed,
+                    },
+                );
+                self.msg = format!("已删除 {count} 页");
+                self.changed(Change::Units);
+                true
+            }
+            Err(e) => {
+                self.msg = format!("删除页面失败：{e}");
+                false
+            }
+        }
+    }
+
     pub(super) fn clip_combine_units(&mut self, unit_ids: &[String]) -> bool {
         if !self.need_identity_local("组合") {
             return false;

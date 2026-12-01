@@ -827,8 +827,8 @@ impl Store {
                         .map_err(db_err)?;
                     self.conn
                         .execute(
-                            "INSERT OR IGNORE INTO index_branches(index_id, name, head_commit) VALUES(?1,'main',NULL)",
-                            params![existing.as_str()],
+                            "INSERT OR IGNORE INTO index_branches(index_id, name, head_commit, created_ms, created_by) VALUES(?1,'main',NULL,?2,?3)",
+                            params![existing.as_str(), now_ms(), sub.submitter_name],
                         )
                         .map_err(db_err)?;
                     existing.clone()
@@ -850,8 +850,8 @@ impl Store {
                         .map_err(db_err)?;
                     self.conn
                         .execute(
-                            "INSERT INTO index_branches(index_id, name, head_commit) VALUES(?1,'main',NULL)",
-                            params![index_id],
+                            "INSERT INTO index_branches(index_id, name, head_commit, created_ms, created_by) VALUES(?1,'main',NULL,?2,?3)",
+                            params![index_id, now_ms(), sub.submitter_name],
                         )
                         .map_err(db_err)?;
                     index_id

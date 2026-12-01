@@ -263,9 +263,8 @@ impl App {
 
     /// Close the show slot, if occupied: drop the hosted
     /// session and run the same teardown as a natural show
-    /// end (restore the host's fonts / visuals, put the
-    /// main window back after a presenter dual-screen
-    /// move). Called by the hosted start functions before
+    /// end (restore the host's fonts / visuals). Called by
+    /// the hosted start functions before
     /// a new session is adopted — opening a new show
     /// closes the old one (the slot definition). While a
     /// show is live the guest owns the window, so a start
@@ -278,7 +277,6 @@ impl App {
             if let Some(ctx) = &self.egui_ctx {
                 hosted_show::HostedShow::restore_host_ui(ctx);
             }
-            self.presenter_restore_main_window();
         }
     }
 

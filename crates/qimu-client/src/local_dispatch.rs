@@ -1358,6 +1358,29 @@ impl LocalStore {
                     let commits = store.list_commits(id, &branch)?;
                     Ok(json!({ "commits": commits }))
                 }
+                ("GET", ["v1", "indexes", id, "snapshot"]) => {
+                    // The historical snapshot of one commit
+                    // (snapshot design §3): the commit record
+                    // plus its entries resolved as of the
+                    // commit's own creation time, computed
+                    // from this library's store in-process.
+                    // An index this library does not hold
+                    // falls through to the data's own side.
+                    let store = self.store.lock().unwrap();
+                    if store.get_index(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let commit_id = query_param(q, "commit").unwrap_or_default();
+                    let commit = store.get_commit(&commit_id)?;
+                    if commit.index_id != id {
+                        return Err(NOT_FOUND.to_string());
+                    }
+                    Ok(json!({
+                        "commit": serde_json::to_value(&commit)
+                            .unwrap_or(Value::Null),
+                        "resolved_entries": resolved_entries_at(&store, &commit),
+                    }))
+                }
                 ("POST", ["v1", "indexes"]) => {
                     let entries: Vec<qimu_core::model::IndexEntry> = body
                         .get("entries")
@@ -1415,10 +1438,12 @@ impl LocalStore {
                 }
                 ("POST", ["v1", "indexes", id, "branches"]) => {
                     let store = self.store.lock().unwrap();
-                    store.create_branch(
+                    store.create_branch_at(
                         id,
                         &str_field(&body, "name").unwrap_or_default(),
                         &str_field(&body, "from").unwrap_or_else(|| "main".to_string()),
+                        opt_str_field(&body, "from_commit"),
+                        &self.owner.display_name,
                     )?;
                     Ok(json!({ "ok": true }))
                 }
@@ -1545,7 +1570,17 @@ impl LocalStore {
                     }
                     let branch =
                         str_field(&body, "branch").unwrap_or_else(|| "main".to_string());
-                    let commit = if let Some(tag_name) = str_field(&body, "tag") {
+                    let commit = if let Some(commit_id) = str_field(&body, "commit_id") {
+                        // Snapshot export (snapshot design
+                        // §3): this exact commit, wherever it
+                        // sits; a foreign commit id is a
+                        // not-found, never another index's deck.
+                        let commit = store.get_commit(&commit_id)?;
+                        if commit.index_id != id {
+                            return Err(NOT_FOUND.to_string());
+                        }
+                        commit
+                    } else if let Some(tag_name) = str_field(&body, "tag") {
                         let tags = store.list_tags(id)?;
                         let tag = tags
                             .iter()
@@ -1558,25 +1593,39 @@ impl LocalStore {
                             .ok_or_else(|| "分支尚无提交".to_string())?;
                         store.get_commit(&head)?
                     };
+                    // A commit-addressed export records the
+                    // commit's own branch, not the request's
+                    // defaulted one.
+                    let branch = if str_field(&body, "commit_id").is_some() {
+                        commit.branch.clone()
+                    } else {
+                        branch
+                    };
                     let kind =
                         str_field(&body, "kind").unwrap_or_else(|| "personal".to_string());
                     let include_notes = body
                         .get("include_notes")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let as_of = if body.get("as_of").and_then(|v| v.as_bool()) == Some(true) {
+                        Some(commit.created_ms)
+                    } else {
+                        None
+                    };
                     let source = SourceRef {
                         index_id: id.to_string(),
                         branch: branch.clone(),
                         commit_id: commit.id.clone(),
                         tag: str_field(&body, "tag"),
                     };
-                    let (deck, manifest, page_count) = build_deck_local(
+                    let (deck, manifest, page_count) = build_deck_local_asof(
                         &store,
                         &self.owner,
                         &commit.entries,
                         Some(source),
                         &kind,
                         include_notes,
+                        as_of,
                     )?;
                     let export_id = qimu_core::auth::new_id("exp");
                     let deck_hash = store.file_put(&deck)?;
@@ -2289,13 +2338,32 @@ pub(crate) fn build_deck_local(
     kind: &str,
     include_notes: bool,
 ) -> Result<(Vec<u8>, Manifest, i64), String> {
+    build_deck_local_asof(store, exporter, entries, source, kind, include_notes, None)
+}
+
+/// The snapshot wall's export funnel: identical to
+/// `build_deck_local`, but every entry resolves as of
+/// `as_of` (the source commit's creation time) when given,
+/// so the assembled deck is the deck of that moment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_deck_local_asof(
+    store: &Store,
+    exporter: &UserRec,
+    entries: &[qimu_core::model::IndexEntry],
+    source: Option<SourceRef>,
+    kind: &str,
+    include_notes: bool,
+    as_of: Option<i64>,
+) -> Result<(Vec<u8>, Manifest, i64), String> {
     let mut pkgs: Vec<Package> = Vec::new();
     let mut bindings: Vec<Binding> = Vec::new();
     let mut binding_scripts: Vec<Vec<String>> = Vec::new();
     for e in entries {
-        let version = store
-            .resolve_entry_version(e)?
-            .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
+        let version = (match as_of {
+            Some(t) => store.resolve_entry_version_at(e, t),
+            None => store.resolve_entry_version(e),
+        })?
+        .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
         let singles = store.version_page_packages(&version)?;
         let chosen: Vec<usize> = match &e.excerpt_slots {
             Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
@@ -2499,6 +2567,47 @@ pub(crate) fn resolved_entries(store: &Store, commit: &qimu_core::store::CommitR
             let unit = store.get_unit(&e.unit_id.0).ok();
             let rend = store.get_rendition(&e.rendition_id.0).ok();
             let resolved = store.resolve_entry_version(e).ok().flatten();
+            let locked_id = match &e.policy {
+                qimu_core::model::EntryPolicy::Locked { version_id } => {
+                    Some(version_id.0.clone())
+                }
+                _ => None,
+            };
+            let substituted = match (&locked_id, &resolved) {
+                (Some(lid), Some(v)) => &v.id != lid,
+                _ => false,
+            };
+            json!({
+                "entry": e,
+                "unit_name": unit.map(|u| u.name),
+                "form": rend.as_ref().map(|r| r.form.clone()),
+                "lang": rend.as_ref().map(|r| r.lang.clone()),
+                "resolved": resolved,
+                "substituted": substituted,
+            })
+        })
+        .collect()
+}
+
+/// One commit's entries resolved as of the commit's own
+/// creation time — the historical snapshot wall's data
+/// (snapshot design §1.3/§3), the local mirror of the
+/// server's `resolved_entries_at`. Same JSON shape as
+/// `resolved_entries`; only the resolution clock differs.
+pub(crate) fn resolved_entries_at(
+    store: &Store,
+    commit: &qimu_core::store::CommitRec,
+) -> Vec<Value> {
+    commit
+        .entries
+        .iter()
+        .map(|e| {
+            let unit = store.get_unit(&e.unit_id.0).ok();
+            let rend = store.get_rendition(&e.rendition_id.0).ok();
+            let resolved = store
+                .resolve_entry_version_at(e, commit.created_ms)
+                .ok()
+                .flatten();
             let locked_id = match &e.policy {
                 qimu_core::model::EntryPolicy::Locked { version_id } => {
                     Some(version_id.0.clone())

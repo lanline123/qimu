@@ -262,7 +262,7 @@ impl Store {
         }
         for v in &snap.versions {
             tx.execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 params![
                     v.id,
                     v.rendition_id,
@@ -279,7 +279,16 @@ impl Store {
                     v.pages_json,
                     v.text_all,
                     v.status,
-                    v.scripts_json
+                    v.scripts_json,
+                    // Resurrection restores the row as it was;
+                    // the snapshot record carries no publish
+                    // stamp, so the Store::open backfill rule
+                    // applies: created_ms for published states.
+                    if v.status == "normal" || v.status == "recalled" {
+                        v.created_ms
+                    } else {
+                        0
+                    }
                 ],
             )
             .map_err(db_err)?;
@@ -596,7 +605,7 @@ impl Store {
             }
         } else {
             tx.execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 params![
                     post.id,
                     post.rendition_id,
@@ -613,7 +622,15 @@ impl Store {
                     post.pages_json,
                     post.text_all,
                     post.status,
-                    post.scripts_json
+                    post.scripts_json,
+                    // Same resurrection rule as
+                    // insert_unit_snapshot (in practice this
+                    // row is the merge-born draft: stamp 0).
+                    if post.status == "normal" || post.status == "recalled" {
+                        post.created_ms
+                    } else {
+                        0
+                    }
                 ],
             )
             .map_err(db_err)?;

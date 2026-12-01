@@ -567,30 +567,9 @@ impl App {
         // its own. Copy takes the SHOWN version's pages (the
         // page wall's working ?? latest); cut additionally
         // requires that version to be a draft / working one.
-        let (unit_page_targets, unit_page_shown): (Vec<usize>, Option<Value>) =
-            if self.page == Page::Content {
-                match self.content.stack.top() {
-                    ContentFrame::Unit(st) => {
-                        let shown = crate::content_detail::unit_wall_shown_version(st);
-                        let pc = shown
-                            .as_ref()
-                            .map(|v| i(v, "page_count").max(0) as usize)
-                            .unwrap_or(0);
-                        (crate::content_detail::unit_page_targets(st, pc), shown)
-                    }
-                    _ => (Vec::new(), None),
-                }
-            } else {
-                (Vec::new(), None)
-            };
-        let unit_page_cut_ok = !unit_page_targets.is_empty()
-            && unit_page_shown
-                .as_ref()
-                .map(|v| {
-                    let status = s(v, "status");
-                    status == "draft" || status == "working"
-                })
-                .unwrap_or(false);
+        let (unit_page_targets, unit_page_shown, unit_page_editable) =
+            self.unit_page_bar_ctx();
+        let unit_page_cut_ok = !unit_page_targets.is_empty() && unit_page_editable;
         // The two walls that gained the shared selection
         // model (user ruling 2026-11-30): the index
         // overview's and the showroom wall's multi sets —
@@ -1554,10 +1533,19 @@ impl App {
         // An open index detail with entries selected deletes
         // the ENTRIES (they leave the index through a commit;
         // the blocks stay in the library) — it takes precedence
-        // over the frame's index-level target.
+        // over the frame's index-level target. An open block
+        // detail with pages selected deletes the PAGES the
+        // same way (they leave the shown working version; the
+        // block stays in the library), ahead of the frame's
+        // block-level target (user ruling 2026-12-01).
         let (del_tip, del_enabled) = if !entry_targets.is_empty() {
             (
                 format!("删除选中的 {} 个条目", entry_targets.len()),
+                true,
+            )
+        } else if !unit_page_targets.is_empty() {
+            (
+                format!("删除选中的 {} 页", unit_page_targets.len()),
                 true,
             )
         } else {
@@ -1582,6 +1570,37 @@ impl App {
         {
             if !entry_targets.is_empty() {
                 self.idx_remove_selected_entries();
+            } else if !unit_page_targets.is_empty() {
+                // #31 page delete: only a draft / working shown
+                // version gives its pages up here — published
+                // history is a snapshot, and its pages leave
+                // only through a draft, so with a published
+                // selection the button explains instead of
+                // falling through to the whole-block delete
+                // (the cut slot's discipline, and the very
+                // mis-touch the 2026-12-01 ruling removes). On
+                // success the selection clears: the slots
+                // behind the delete now address other pages.
+                if unit_page_cut_ok {
+                    let (uid, vid) = match self.content.stack.top() {
+                        ContentFrame::Unit(st) => (
+                            st.unit_id.clone(),
+                            unit_page_shown
+                                .as_ref()
+                                .map(|v| s(v, "id"))
+                                .unwrap_or_default(),
+                        ),
+                        _ => (String::new(), String::new()),
+                    };
+                    if self.clip_delete_working_pages(&uid, &vid, &unit_page_targets) {
+                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                            st.page_anchor = None;
+                            st.page_sel.clear();
+                        }
+                    }
+                } else {
+                    self.say("已发布版本的页面不能删除（请在草稿中操作）");
+                }
             } else {
                 self.deckbar_delete_selection(del_targets);
             }
@@ -2173,8 +2192,11 @@ impl App {
     }
 
     /// sdClose's label for the current state (prototype
-    /// updateBarAvail): None on the home page, where the button
-    /// greys out entirely.
+    /// updateBarAvail): None at a first-level page — the home
+    /// page and every module's root frame (user ruling
+    /// 2026-12-01: the back chain stops at a first-level
+    /// page) — where the button greys out entirely and
+    /// Escape is a silent no-op.
     fn deckbar_back_label(&self) -> Option<&'static str> {
         // The native sequence thumbnails view (#211) folds
         // back one level, exactly where deckbar_back closes
@@ -2250,7 +2272,7 @@ impl App {
                     Some("关闭当前整页视图")
                 }
                 SrFrame::Deck(_) => Some("关闭条目详情"),
-                SrFrame::Wall => Some("回主页"),
+                SrFrame::Wall => None,
             },
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(_) => Some(if self.content_light_open() {
@@ -2271,10 +2293,10 @@ impl App {
                 } else {
                     "退回内容长卷"
                 }),
-                ContentFrame::Wall(_) => Some("回主页"),
+                ContentFrame::Wall(_) => None,
             },
             Page::Index => match self.index.stack.top() {
-                IndexFrame::Overview(_) => Some("回主页"),
+                IndexFrame::Overview(_) => None,
                 // While a #406 light tops the detail, sdClose
                 // closes the light, not the frame (deckbar_back
                 // is Light-first here too) — the label says so,
@@ -2291,7 +2313,7 @@ impl App {
             },
             Page::Trash => match self.trash.stack.top() {
                 TrashFrame::Preview(_) => Some("返回上一层"),
-                TrashFrame::List(_) => Some("回主页"),
+                TrashFrame::List(_) => None,
             },
             Page::Settings => {
                 if self.settings_sections().get(self.settings.section).copied() == Some("审批队列")
@@ -2302,22 +2324,27 @@ impl App {
                 {
                     Some("返回上一层")
                 } else {
-                    Some("回主页")
+                    None
                 }
             }
             Page::Products => match self.products.stack.top() {
                 ProductsFrame::Detail(_) => Some("返回上一层"),
-                ProductsFrame::Wall => Some("回主页"),
+                ProductsFrame::Wall => None,
             },
-            Page::Messages => Some("回主页"),
+            // A top-level page with no drill stack of its
+            // own, in the same family as the other first-
+            // level pages: the chain stops here too.
+            Page::Messages => None,
         }
     }
 
     /// sdClose's action: each page's own existing back path —
     /// never a second mechanism. Drill frames close through the
     /// same flags/pops their in-page back controls use; at a
-    /// page's root frame the button returns home (the prototype's
-    /// 回主页 state).
+    /// first-level page's root frame the action stops (user
+    /// ruling 2026-12-01): no cross-module jump home and
+    /// nothing pops — the chain ends there, exactly the
+    /// label's None above.
     fn deckbar_back(&mut self) {
         match self.page {
             Page::Home => {}
@@ -2372,7 +2399,8 @@ impl App {
                         self.back_from_showroom_detail();
                     }
                 } else {
-                    self.navigate_to(Page::Home);
+                    // The wall: a first-level page — the
+                    // chain stops here.
                 }
             }
             Page::Content => {
@@ -2409,7 +2437,8 @@ impl App {
                     // the dirty-set consumption stays.
                     st.closed = true;
                 } else {
-                    self.navigate_to(Page::Home);
+                    // The wall: a first-level page — the
+                    // chain stops here.
                 }
             }
             Page::Index => {
@@ -2464,7 +2493,9 @@ impl App {
                                 st.closed = true;
                             }
                         }
-                        _ => self.navigate_to(Page::Home),
+                        // 0 = the overview: a first-level
+                        // page — the chain stops here.
+                        _ => {}
                     }
                 }
             }
@@ -2472,7 +2503,8 @@ impl App {
                 if matches!(self.trash.stack.top(), TrashFrame::Preview(_)) {
                     self.trash.stack.pop();
                 } else {
-                    self.navigate_to(Page::Home);
+                    // The list: a first-level page — the
+                    // chain stops here.
                 }
             }
             Page::Settings => {
@@ -2484,17 +2516,22 @@ impl App {
                 {
                     self.review.stack.pop();
                 } else {
-                    self.navigate_to(Page::Home);
+                    // The settings page itself: a first-level
+                    // page — the chain stops here.
                 }
             }
             Page::Products => {
                 if matches!(self.products.stack.top(), ProductsFrame::Detail(_)) {
                     self.products.stack.pop();
                 } else {
-                    self.navigate_to(Page::Home);
+                    // The wall: a first-level page — the
+                    // chain stops here.
                 }
             }
-            Page::Messages => self.navigate_to(Page::Home),
+            // A top-level page with no drill stack: the
+            // chain stops here, as on the other first-level
+            // pages.
+            Page::Messages => {}
         }
     }
 
@@ -2519,6 +2556,10 @@ impl App {
     ///   (`delete_key_dialog_open`): Delete must never reach
     ///   through a confirm, the login window or a share
     ///   dialog at the wall behind it.
+    /// The slot's two selection precedences ride along: an
+    /// index detail's entry selection and a block detail's
+    /// page selection claim the key before the target list is
+    /// even read, exactly as they claim the button.
     /// With no selection the targets list is empty and the
     /// key is a silent no-op — exactly the button's grey
     /// state. Backspace is deliberately not mapped: on
@@ -2559,6 +2600,35 @@ impl App {
         if self.page == Page::Index && !self.idx_entry_targets().is_empty() {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
             self.idx_remove_selected_entries();
+            return;
+        }
+        // #31 page selection takes the key the same way: the
+        // pages leave the shown working version — and with a
+        // published selection the key explains, but never
+        // falls through to the block-level targets behind it.
+        let (page_targets, page_shown, page_editable) = self.unit_page_bar_ctx();
+        if !page_targets.is_empty() {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
+            if page_editable {
+                let (uid, vid) = match self.content.stack.top() {
+                    ContentFrame::Unit(st) => (
+                        st.unit_id.clone(),
+                        page_shown
+                            .as_ref()
+                            .map(|v| s(v, "id"))
+                            .unwrap_or_default(),
+                    ),
+                    _ => (String::new(), String::new()),
+                };
+                if self.clip_delete_working_pages(&uid, &vid, &page_targets) {
+                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                        st.page_anchor = None;
+                        st.page_sel.clear();
+                    }
+                }
+            } else {
+                self.say("已发布版本的页面不能删除（请在草稿中操作）");
+            }
             return;
         }
         let targets = self.deckbar_delete_targets();
@@ -2814,10 +2884,11 @@ impl App {
     /// action). On a hit it runs `deckbar_back()` verbatim — the
     /// button's own per-page back path — so the key inherits the
     /// button's whole semantics, and its availability is the
-    /// button's: `deckbar_back_label()` returning None (the Home
-    /// root) makes the key a silent no-op, exactly the button's
-    /// grey state. The return standard's other half — Esc closes
-    /// an open overlay first — is NOT duplicated here: the
+    /// button's: `deckbar_back_label()` returning None (a
+    /// first-level page root) makes the key a silent no-op,
+    /// exactly the button's grey state. The return standard's
+    /// other half — Esc closes an open overlay first — is NOT
+    /// duplicated here: the
     /// overlay stack already owns Esc in that scene
     /// (`overlay_stack_ui`, with the page editor's unsaved
     /// guard and the presenter's end_present), so the dialog
@@ -2839,6 +2910,11 @@ impl App {
     /// - no drag/press/pick interaction is live
     ///   (`esc_interaction_active`): those cancel themselves
     ///   with this same press in the render pass.
+    /// One claim sits between those gates and the back action
+    /// itself: the derive dock (derive_dock.rs), a wall panel
+    /// rather than an overlay — while a preview or a pin is up
+    /// on the index overview, the press retires the dock (its
+    /// own ✕ semantics) and never reaches the back chain.
     /// On a hit the press is consumed, so no later reader in
     /// the frame can re-interpret it.
     pub(super) fn deckbar_back_key(&mut self, ctx: &egui::Context) {
@@ -2874,11 +2950,38 @@ impl App {
         if self.esc_interaction_active() {
             return;
         }
+        if self.esc_close_derive_dock() {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            return;
+        }
         if self.deckbar_back_label().is_none() {
             return;
         }
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         self.deckbar_back();
+    }
+
+    /// The derive dock's Esc claim (derive_dock.rs): while a
+    /// preview or a pin is up on the index overview, Escape
+    /// retires the dock — the panel's own ✕ semantics
+    /// (`clear_all`: pin and temp preview both go) — before
+    /// the back chain is consulted, so one press never both
+    /// closes the dock and pops the page behind it. Returns
+    /// true when the press was the dock's. The dock lives
+    /// only on the index overview: any other page, or the
+    /// overview covered by a detail frame, leaves the claim
+    /// cold even though the frame keeps its dock state.
+    fn esc_close_derive_dock(&mut self) -> bool {
+        if self.page != Page::Index {
+            return false;
+        }
+        if let IndexFrame::Overview(ov) = self.index.stack.top_mut() {
+            if ov.dock.active().is_some() {
+                ov.dock.clear_all();
+                return true;
+            }
+        }
+        false
     }
 
     /// Any overlay or standalone dialog that must shield the
@@ -2912,12 +3015,48 @@ impl App {
         }
     }
 
+    /// The #31 page faces' deck-bar page context (the page
+    /// wall and the version wall's working card): the shown
+    /// version's effective page targets, the shown version
+    /// itself, and whether that version may give pages up to
+    /// an in-place edit (draft / working — a published
+    /// version's pages leave only through a draft). Empty
+    /// outside an open unit detail. Shared by the bottom bar's
+    /// copy / cut / delete slots and the Delete key, so every
+    /// consumer resolves the same selection the same way.
+    fn unit_page_bar_ctx(&self) -> (Vec<usize>, Option<Value>, bool) {
+        if self.page != Page::Content {
+            return (Vec::new(), None, false);
+        }
+        match self.content.stack.top() {
+            ContentFrame::Unit(st) => {
+                let shown = crate::content_detail::unit_wall_shown_version(st);
+                let pc = shown
+                    .as_ref()
+                    .map(|v| i(v, "page_count").max(0) as usize)
+                    .unwrap_or(0);
+                let targets = crate::content_detail::unit_page_targets(st, pc);
+                let editable = shown
+                    .as_ref()
+                    .map(|v| {
+                        let status = s(v, "status");
+                        status == "draft" || status == "working"
+                    })
+                    .unwrap_or(false);
+                (targets, shown, editable)
+            }
+            _ => (Vec::new(), None, false),
+        }
+    }
+
     /// sdDel's targets for the current context (user ruling
     /// 2026-11-25: clickable whenever anything is selected, on
     /// any page). Resolution per page:
     /// - Content, block detail open: the clicked history
     ///   version when one is selected (deleting it deletes THAT
-    ///   version), else the open block itself.
+    ///   version), else the open block itself. (A page
+    ///   selection never reaches this list: both callers route
+    ///   it to the page delete first, user ruling 2026-12-01.)
     /// - Content, wall: the multi-selection, else the anchor
     ///   card — 单页 and 内容块 are both "unit" targets.
     ///   Unsplit lazy wrappers never appear (their cards take
