@@ -120,6 +120,31 @@ pub(super) struct WallState {
     /// append drop onto an empty folder paints its feedback
     /// frame on the placeholder itself.
     pub(super) empty_rects: Vec<(Option<String>, egui::Rect)>,
+    /// The empty folder whose placeholder carries the wall's
+    /// selection anchor (user ruling 2026-12-02): a click on a
+    /// placeholder (off its buttons) selects it the way a plain
+    /// card click selects a card — it replaces the card anchor
+    /// and the multi set, and any card selection replaces it in
+    /// turn, so the wall never holds two anchors. It is NOT a
+    /// unit selection: the deck bar's unit actions and count
+    /// read `selected` / `multi` and stay untouched; what the
+    /// anchor buys is the paste seat (wall_paste_seat lands a
+    /// pasted batch in this folder) and the placeholder's
+    /// accent frame. Retired by a blank click, by any card
+    /// selection, and by the folder filling up or vanishing
+    /// (validated against each frame's empty_rects in
+    /// content_wall).
+    pub(super) empty_selected: Option<String>,
+    /// Import-button rects of the current frame's placeholders:
+    /// a press on a placeholder's own button belongs to the
+    /// button, never to the placeholder-selection press below.
+    pub(super) empty_btn_rects: Vec<egui::Rect>,
+    /// A primary press that landed on an empty folder's
+    /// placeholder (off its buttons), remembered until the
+    /// release (the blank_press pattern): a release within
+    /// BLANK_CLICK_TRAVEL, still on the same placeholder,
+    /// selects it; any other release consumes it silently.
+    pub(super) empty_press: Option<(egui::Pos2, String)>,
     /// Folder header-row rects of the current frame (name row +
     /// rule, full flow width), real-built headers only — a
     /// virtualized header spacer sits outside the visible band
@@ -296,6 +321,7 @@ impl App {
         if !push {
             if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
                 w.selected = Some(unit_id.to_string());
+                w.empty_selected = None;
             }
         }
         match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
@@ -413,6 +439,7 @@ impl App {
         self.content.stack.pop_to(0);
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
             w.selected = None;
+            w.empty_selected = None;
         }
     }
 
@@ -507,7 +534,7 @@ impl App {
     }
 
     /// Grid-end add card on the content page: blank block, or a block
-    /// whose first version is pasted in from PowerPoint.
+    /// whose first version is pasted in from PowerPoint or WPS.
     pub(super) fn content_add_card(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
         ui.painter().rect_stroke(
@@ -607,10 +634,11 @@ impl App {
         }
     }
 
-    /// Paste path: capture the slides copied in PowerPoint through the
-    /// bridge, create a block and publish the fragment as its first
-    /// version. QIMU_PASTE_FRAGMENT points at a prepared fragment file
-    /// and stands in for the bridge capture in headless verification.
+    /// Paste path: capture the slides copied in PowerPoint or WPS
+    /// through the bridge, create a block and publish the fragment
+    /// as its first version. QIMU_PASTE_FRAGMENT points at a prepared
+    /// fragment file and stands in for the bridge capture in
+    /// headless verification.
     pub(super) fn create_unit_from_paste(&mut self) {
         if !self.need_identity_local("粘贴新建") {
             return;
@@ -624,16 +652,22 @@ impl App {
                 || match qimu_bridge::platform_bridge().capture_copied_slides() {
                     Ok(p) => {
                         from_bridge = p.is_some();
-                        p
+                        // The capture also names its host; this
+                        // path names the new block from the pages
+                        // themselves, so only the path is kept.
+                        p.map(|(path, _host)| path)
                     }
                     Err(e) => {
-                        self.msg = format!("无法读取 PowerPoint 剪贴板：{e}");
+                        self.msg = craft_i18n::fmt(
+                            tr("无法读取 PowerPoint / WPS 剪贴板：{e}"),
+                            &[("e", &e)],
+                        );
                         None
                     }
                 },
             );
         let Some(path) = frag else {
-            self.msg = "先在 PowerPoint 里复制页面，再点「粘贴 PPT 页新建」".into();
+            self.msg = tr("先在 PowerPoint 或 WPS 里复制页面，再点「粘贴 PPT 页新建」").into();
             return;
         };
         let read = std::fs::read(&path);
@@ -731,13 +765,14 @@ impl App {
     // ---------------- PPT clipboard (PPT 剪贴板) ----------------
     //
     // The clipboard holds ONE fragment .pptx on disk plus a JSON
-    // sidecar. PowerPoint interop goes through the bridge both ways:
-    // capture (already shipped) reads slides PowerPoint put on the
-    // system clipboard; publish (qimu-bridge) lets PowerPoint itself
-    // render the fragment onto the system clipboard, because its
-    // slide format is a private serialization. Copy/cut always fill
-    // the in-app clipboard; the PowerPoint leg is best-effort and
-    // the status message says honestly whether it happened.
+    // sidecar. Host interop goes through the bridge both ways:
+    // capture (already shipped) reads slides the running host
+    // (PowerPoint or WPS) put on the system clipboard; publish
+    // (qimu-bridge) lets the host itself render the fragment onto
+    // the system clipboard, because its slide format is a private
+    // serialization. Copy/cut always fill the in-app clipboard;
+    // the host leg is best-effort and the status message says
+    // honestly whether it happened.
 
     pub(super) fn unit_name(&self, uid: &str) -> String {
         for item in &self.units {
@@ -976,9 +1011,12 @@ impl App {
     /// card (seat = the next row's first card of the same
     /// folder, else the folder group's end); and the band
     /// between two rows of one folder (seat = the lower row's
-    /// first card). Bands live inside the gaps only — they
-    /// never overlap a card rect — and the blank-click hit
-    /// test yields them.
+    /// first card). An empty folder's placeholder stands in as
+    /// the folder's lone card (user ruling 2026-12-02): a band
+    /// on each of its sides, both seating at the group's end —
+    /// the only seat an empty folder has. Bands live inside
+    /// the gaps only — they never overlap a card rect — and
+    /// the blank-click hit test yields them.
     pub(super) fn wall_seam_bands(
         w: &WallState,
     ) -> Vec<(egui::Rect, Option<String>, Option<String>)> {
@@ -1046,6 +1084,31 @@ impl App {
                 ));
             }
             row_start = row_end;
+        }
+        // Empty folders hold no cards, so the loop above gives
+        // them no bands; their placeholder's two side bands
+        // (the lone-card gap, the same 12pt the single-card
+        // rows above fall back to) seat at the folder group's
+        // end. The pinned seam paints the placeholder's own
+        // frame for that seat (paint_wall_seam's no-cards
+        // branch) — the feedback an append drop already paints.
+        for (folder, r) in &w.empty_rects {
+            bands.push((
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() - 12.0, r.top()),
+                    egui::pos2(r.left(), r.bottom()),
+                ),
+                folder.clone(),
+                None,
+            ));
+            bands.push((
+                egui::Rect::from_min_max(
+                    egui::pos2(r.right(), r.top()),
+                    egui::pos2(r.right() + 12.0, r.bottom()),
+                ),
+                folder.clone(),
+                None,
+            ));
         }
         bands
     }
@@ -1417,6 +1480,7 @@ impl App {
                     w.card_rects.clear();
                     w.block_rects.clear();
                     w.empty_rects.clear();
+                    w.empty_btn_rects.clear();
                     w.header_rects.clear();
                     let per_row_n = (per_row as usize).max(1);
                     let mut first_block = true;
@@ -1512,13 +1576,35 @@ impl App {
                                 egui::Sense::hover(),
                             );
                             w.empty_rects.push((Some(fid.clone()), rect));
+                            // A selected placeholder wears the
+                            // wall cards' selection caliber
+                            // (accent at 1.5): the frame is
+                            // hand-painted over a fixed
+                            // allocation, so the wider stroke
+                            // moves nothing — color and weight
+                            // only, never geometry.
+                            let ph_stroke = if w.empty_selected.as_deref()
+                                == Some(fid.as_str())
+                            {
+                                egui::Stroke::new(1.5, palette_color(ACCENT))
+                            } else {
+                                egui::Stroke::new(
+                                    1.0,
+                                    palette_color(CARD_BORDER),
+                                )
+                            };
                             ui.painter().rect_stroke(
                                 rect,
                                 6.0,
-                                egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
+                                ph_stroke,
                                 egui::StrokeKind::Middle,
                             );
                             let mut do_import = false;
+                            // The import button's rect, handed
+                            // out of the button scope below (the
+                            // do_import pattern) for the
+                            // placeholder-select press shield.
+                            let mut import_btn_rect: Option<egui::Rect> = None;
                             // The placeholder's import button
                             // takes the same right-click as the
                             // toolbar's (user ruling 2026-12-01):
@@ -1578,6 +1664,17 @@ impl App {
                                                 .fill(ACCENT)
                                                 .corner_radius(6),
                                             );
+                                            // The button's own rect,
+                                            // handed out through the
+                                            // local (the wall state
+                                            // is shadowed by the row
+                                            // width in this closure):
+                                            // a press here belongs
+                                            // to the button, never to
+                                            // the placeholder-select
+                                            // press in the epilogue.
+                                            import_btn_rect =
+                                                Some(import_resp.rect);
                                             if import_resp.clicked() {
                                                 do_import = true;
                                             }
@@ -1620,6 +1717,9 @@ impl App {
                                     });
                                 },
                             );
+                            if let Some(br) = import_btn_rect {
+                                w.empty_btn_rects.push(br);
+                            }
                             // The button scope above must not size
                             // this block: scope_builder closes by
                             // advancing the parent cursor past the
@@ -1869,7 +1969,14 @@ impl App {
             // release over background cannot clear the set it is
             // moving. Pick mode and open dialogs shield the
             // selection, the same shield the keyboard shortcuts
-            // use (`delete_key_dialog_open`).
+            // use (`delete_key_dialog_open`). One pick is the
+            // exception (user ruling 2026-12-02): the create
+            // pick's selection lives in the pick state, not in
+            // the wall's fields, and its blank click clears
+            // THAT selection — the shared wall model's blank
+            // rule applied to the pick's own set; the wall's
+            // own selection underneath is never the pick's to
+            // touch.
             let (bg_pressed, bg_released, bg_pos) = ui.input(|i| {
                 (
                     i.pointer.primary_pressed(),
@@ -1885,12 +1992,13 @@ impl App {
                     Self::wall_blank_hit(w, wall_viewport, p)
                         && Self::wall_seam_at(&seam_bands, p).is_none()
                 });
-                w.blank_press =
-                    if hit && self.pick.is_none() && !self.delete_key_dialog_open() {
-                        bg_pos
-                    } else {
-                        None
-                    };
+                let blank_live = self.pick.is_none()
+                    || matches!(self.pick, Some(PickState::CreateIndex { .. }));
+                w.blank_press = if hit && blank_live && !self.delete_key_dialog_open() {
+                    bg_pos
+                } else {
+                    None
+                };
             }
             if bg_released {
                 if let Some(origin) = w.blank_press.take() {
@@ -1899,14 +2007,93 @@ impl App {
                             && Self::wall_blank_hit(w, wall_viewport, p)
                             && Self::wall_seam_at(&seam_bands, p).is_none()
                     });
-                    if on_blank
+                    if on_blank && !self.delete_key_dialog_open() {
+                        if let Some(PickState::CreateIndex {
+                            anchor, selected, ..
+                        }) = &mut self.pick
+                        {
+                            *anchor = None;
+                            selected.clear();
+                        } else if self.pick.is_none() {
+                            w.selected = None;
+                            w.multi.clear();
+                            w.empty_selected = None;
+                            w.pinned_seam = None;
+                        }
+                    }
+                }
+            }
+            // Empty-placeholder click selects the placeholder
+            // (user ruling 2026-12-02): the blank click's
+            // press/release discipline transplanted onto the
+            // placeholder's rect — a primary press on the
+            // placeholder (off its import button: the button's
+            // click stays the button's) is remembered in
+            // `w.empty_press`; a release within
+            // BLANK_CLICK_TRAVEL, still on the same placeholder,
+            // makes it the wall's selection anchor: the card
+            // anchor and the multi set clear, exactly what a
+            // plain card click does to a stale anchor. Pick mode
+            // and open dialogs shield it — the blank click's own
+            // shield. A press that travels is a scroll; a
+            // release elsewhere consumes it silently. The seam
+            // bands beside the placeholder are a separate
+            // gesture (the seam machine above owns them), and a
+            // press on the placeholder itself is never blank
+            // background (wall_blank_hit subtracts it), so the
+            // three click machines cannot steal each other's
+            // gestures.
+            if bg_pressed {
+                w.empty_press =
+                    if self.pick.is_none() && !self.delete_key_dialog_open() {
+                        bg_pos.and_then(|p| {
+                            w.empty_rects
+                                .iter()
+                                .find(|(_, r)| {
+                                    r.contains(p)
+                                        && !w.empty_btn_rects
+                                            .iter()
+                                            .any(|b| b.contains(p))
+                                })
+                                .and_then(|(f, _)| {
+                                    f.clone().map(|fid| (p, fid))
+                                })
+                        })
+                    } else {
+                        None
+                    };
+            }
+            if bg_released {
+                if let Some((origin, fid)) = w.empty_press.take() {
+                    let on_same = bg_pos.is_some_and(|p| {
+                        p.distance(origin) <= BLANK_CLICK_TRAVEL
+                            && w.empty_rects.iter().any(|(f, r)| {
+                                f.as_deref() == Some(fid.as_str())
+                                    && r.contains(p)
+                            })
+                    });
+                    if on_same
                         && self.pick.is_none()
                         && !self.delete_key_dialog_open()
                     {
                         w.selected = None;
                         w.multi.clear();
-                        w.pinned_seam = None;
+                        w.empty_selected = Some(fid);
                     }
+                }
+            }
+            // Placeholder-anchor validation: the anchor retires
+            // when its folder fills up (the placeholder is gone)
+            // or the folder itself vanishes. This frame's
+            // empty_rects are the test — the empty branch always
+            // builds for real, so a live empty folder always has
+            // a rect here.
+            if let Some(fid) = &w.empty_selected {
+                if !w.empty_rects
+                    .iter()
+                    .any(|(f, _)| f.as_deref() == Some(fid.as_str()))
+                {
+                    w.empty_selected = None;
                 }
             }
             // The press watch ends with the gesture.
@@ -2131,9 +2318,11 @@ impl App {
     /// (home folder, seat-before unit id) — the pinned seam
     /// first (the read consumes it: a pin is a one-shot
     /// landing), then just after the anchor card in display
-    /// order, then the current folder filter's end. An end
-    /// seat needs no move after creation: a fresh unit's seat
-    /// already orders it last inside its home folder's group.
+    /// order, then a selected empty folder's placeholder (its
+    /// folder's end — the only seat an empty folder has), then
+    /// the current folder filter's end. An end seat needs no
+    /// move after creation: a fresh unit's seat already orders
+    /// it last inside its home folder's group.
     pub(super) fn wall_paste_seat(&mut self) -> (Option<String>, Option<String>) {
         let ContentFrame::Wall(w) = self.content.stack.top_mut() else {
             return (self.content.folder_filter.clone(), None);
@@ -2154,6 +2343,9 @@ impl App {
                     .map(|(id, _, _)| id.clone());
                 return (folder, next);
             }
+        }
+        if let Some(fid) = &w.empty_selected {
+            return (Some(fid.clone()), None);
         }
         (self.content.folder_filter.clone(), None)
     }
@@ -2894,6 +3086,8 @@ impl App {
                 selected: !unsplit
                     && if matches!(self.pick, Some(PickState::Insert { .. })) {
                         self.insert_pick_selected(&uid)
+                    } else if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
+                        self.create_index_pick_selected(&uid)
                     } else {
                         // The effective-set rule, rendered:
                         // the multi set decides when it holds
@@ -3116,6 +3310,13 @@ impl App {
             }
         } else if import_locked && (click.clicked() || click.double_clicked()) {
             self.say("该页正在导入成块，完成后再操作");
+        } else if matches!(self.pick, Some(PickState::CreateIndex { .. })) && click.clicked() {
+            // The create pick feeds the shared wall selection
+            // model over its own anchor / multi set (the card's
+            // plain-click branch below serves the wall's own
+            // selection, which is not the pick's to move).
+            let mods = ui.ctx().input(|inp| inp.modifiers);
+            self.feed_create_index_pick(item, mods);
         } else if matches!(self.pick, Some(PickState::Insert { .. })) && click.clicked() {
             self.toggle_insert_pick_item(item);
         } else if click.double_clicked() {
@@ -3123,6 +3324,9 @@ impl App {
                 self.open_unit_detail(&uid);
             }
         } else if click.clicked() {
+            // Any card click that lands a selection retires a
+            // selected placeholder: the wall holds one anchor.
+            w.empty_selected = None;
             // Ctrl/⌘-click toggles the card in the
             // multi-selection （组合 / 剪贴板的前置）;
             // a plain click is a fresh single selection: it
@@ -3209,6 +3413,7 @@ impl App {
                 if !in_selection {
                     w.multi.clear();
                     w.selected = Some(uid.clone());
+                    w.empty_selected = None;
                 }
             }
             let effective: Vec<String> = if !w.multi.is_empty() {

@@ -1,10 +1,13 @@
-//! qimu-bridge — the PowerPoint-side capability (spec §4.3).
+//! qimu-bridge — the presentation-host capability (spec §4.3).
 //!
 //! Phase 1 decision (2026-11-14): NO standalone Office add-in. The Rust
-//! client drives the *running* PowerPoint through COM automation instead —
-//! no add-in deployment / trust-center burden, and it works across
-//! PowerPoint versions. Phase 2 adds real add-ins (PowerPoint Office JS +
-//! WPS) behind this same trait.
+//! client drives the *running* presentation host through COM automation
+//! instead — no add-in deployment / trust-center burden, and it works
+//! across host versions. WPS 演示 is reached through this same
+//! late-binding route (host resolution falls back from
+//! `PowerPoint.Application` to `KWPP.Application`); the phase-2 add-in
+//! idea was dropped in favour of that fallback (paste phase-2
+//! evaluation, 2026-12-01).
 //!
 //! The hard requirement this layer exists for: accepting an update replaces
 //! slides **in place in the currently open file** — same presentation, same
@@ -13,15 +16,27 @@
 //!
 //! Platform status:
 //! - Windows: COM automation implementation (`windows_impl`), driving
-//!   `PowerPoint.Application` through IDispatch late binding.
+//!   the running host through IDispatch late binding.
 //! - Other platforms: `StubBridge` reports the bridge as unavailable;
 //!   the file-level flow (CLI `deck apply`) remains fully functional.
 
 use serde::Serialize;
 
+/// Display name for a host id (the `BridgeStatus.host` vocabulary,
+/// also carried by the capture / publish results): what the client
+/// prints when it names the host a capture came from or a publish
+/// went to.
+pub fn host_display_name(host: &str) -> &'static str {
+    match host {
+        "powerpoint" => "PowerPoint",
+        "wps" => "WPS",
+        _ => "演示软件",
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BridgeStatus {
-    /// "powerpoint" | "none"
+    /// "powerpoint" | "wps" | "none"
     pub host: String,
     pub running: bool,
     /// e.g. "16.0" when a running instance answered.
@@ -70,6 +85,29 @@ pub enum PresentMode {
     Presenter,
 }
 
+/// The outcome of a slide capture, with the miss split out so
+/// callers can tell the user the true reason (paste diagnosis
+/// 2026-12-02): "no host running" and "host running but the
+/// clipboard yielded no slides" are different problems with
+/// different remedies, and collapsing both into "the clipboard
+/// is empty" misreports the second — and, when the host is
+/// simply closed, the first as well.
+#[derive(Debug, Clone)]
+pub enum CaptureOutcome {
+    /// The copied slides, as a standalone .pptx fragment in a
+    /// temp location (the caller reads it and deletes it),
+    /// with the capturing host's id (the `BridgeStatus.host`
+    /// vocabulary — the plain capture's pair, carried through).
+    Captured(std::path::PathBuf, String),
+    /// No host application is running right now.
+    NoHost,
+    /// A host is running, but the clipboard yielded no slides:
+    /// nothing was copied, or the paste produced zero pages.
+    /// Carries the running host's id, so the caller's message
+    /// can name the host the user actually copied in.
+    NoSlides(String),
+}
+
 pub trait PowerPointBridge {
     fn status(&self) -> BridgeStatus;
 
@@ -105,35 +143,62 @@ pub trait PowerPointBridge {
         replacements: &[SlideReplacement],
     ) -> Result<ReplaceReport, String>;
 
-    /// Capture the slides the user has copied in PowerPoint (§5.9) as a
-    /// standalone .pptx fragment in a temp location, so the client can
-    /// publish them as a new content block's first version.
+    /// Capture the slides the user has copied in the running host
+    /// (§5.9) as a standalone .pptx fragment in a temp location, so
+    /// the client can publish them as a new content block's first
+    /// version. The second element of the pair is the capturing
+    /// host's id (`BridgeStatus.host` vocabulary): a host captures
+    /// only its own copies, so callers label the source with it.
     ///
     /// `Ok(None)` means "nothing capturable right now" (no running
-    /// PowerPoint, or the clipboard holds no slides) — callers must say
-    /// so in one line and must NOT silently create an empty block.
+    /// host, or the clipboard holds no slides for the running
+    /// hosts) — callers must say so in one line and must NOT
+    /// silently create an empty block.
     /// The default implementation reports exactly that; the Windows COM
     /// implementation overrides it.
-    fn capture_copied_slides(&self) -> Result<Option<std::path::PathBuf>, String> {
+    fn capture_copied_slides(&self) -> Result<Option<(std::path::PathBuf, String)>, String> {
         Ok(None)
     }
 
-    /// Publish a fragment's slides onto the system clipboard in
-    /// PowerPoint's own slide format (the reverse of
+    /// `capture_copied_slides` with the miss reason split out
+    /// (see `CaptureOutcome`), so a caller whose paste found
+    /// nothing can say WHY — the host is not running, or the
+    /// host yielded no slides — instead of a blanket "clipboard
+    /// is empty". The default implementation maps the plain
+    /// capture onto the outcome, consulting `status` to tell a
+    /// missing host from an empty yield (the status also names
+    /// the running host the empty yield is attributed to); the
+    /// Windows implementation overrides it with the precise
+    /// split taken from inside the capture itself (no second
+    /// probe).
+    fn capture_copied_slides_detailed(&self) -> Result<CaptureOutcome, String> {
+        match self.capture_copied_slides()? {
+            Some((path, host)) => Ok(CaptureOutcome::Captured(path, host)),
+            None => Ok(if self.status().running {
+                CaptureOutcome::NoSlides(self.status().host.clone())
+            } else {
+                CaptureOutcome::NoHost
+            }),
+        }
+    }
+
+    /// Publish a fragment's slides onto the system clipboard in the
+    /// host's own slide format (the reverse of
     /// `capture_copied_slides`): afterwards the user can paste the
-    /// slides straight into an open PowerPoint deck.
+    /// slides straight into an open deck of that host. The returned
+    /// host id names the host that rendered the clipboard format.
     ///
-    /// `Ok(false)` means "not published" — no running PowerPoint, or
-    /// the platform has no bridge. The caller's in-app clipboard
-    /// still holds the fragment; only the PowerPoint leg is missing,
-    /// and callers must say so rather than claim interop happened.
+    /// `Ok(None)` means "not published" — no running host, or the
+    /// platform has no bridge. The caller's in-app clipboard still
+    /// holds the fragment; only the host leg is missing, and
+    /// callers must say so rather than claim interop happened.
     /// The default implementation reports exactly that; the Windows
     /// COM implementation overrides it.
     fn publish_slides_to_clipboard(
         &self,
         _fragment_path: &std::path::Path,
-    ) -> Result<bool, String> {
-        Ok(false)
+    ) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     /// Read the file paths on the system clipboard (CF_HDROP —
@@ -165,7 +230,7 @@ impl PowerPointBridge for StubBridge {
             version: None,
             active_path: None,
             detail:
-                "COM 桥仅在 Windows + PowerPoint 环境可用；当前平台走文件级流程（qimu deck apply）"
+                "COM 桥仅在 Windows + PowerPoint / WPS 环境可用；当前平台走文件级流程（qimu deck apply）"
                     .into(),
         }
     }

@@ -153,6 +153,7 @@ impl App {
             });
         self.workspace_control_windows(ui.ctx());
         self.prototype_dialogs_ui(ui.ctx());
+        self.create_index_dialog_ui(ui.ctx());
     }
 
     pub(super) fn navigate_to(&mut self, page: Page) {
@@ -306,7 +307,10 @@ impl App {
     /// 32), products 40. Drill-down pages hang off their
     /// logical parent with dotted numbers: 索引详情
     /// 20.1 (its five faces registered
-    /// 20.1.1–20.1.5), 新建索引 20.2, 内容块视图 31.1 已废止
+    /// 20.1.1–20.1.5), 新建索引 20.2 已废止
+    /// (2026-12-02: the create flow is the #30 wall pick
+    /// plus a one-step dialog — there is no create page),
+    /// 内容块视图 31.1 已废止
     /// (2026-12-01 13:36: its entries reroute to the
     /// 大图预览 105; the block detail's in-page 缩略 / 备注
     /// forms stay 31.2 /
@@ -692,14 +696,6 @@ impl App {
                         vec!["索引总览".into(), iname, view.into()],
                     )
                 }
-                // 新建索引 20.2 (renumber 2026-12-01): the
-                // create flow dots under the overview 20,
-                // beside the detail's 20.1.
-                IndexFrame::Create(_) => PageIdentity::new(
-                    Some("20.2"),
-                    "新建索引".into(),
-                    vec!["索引总览".into(), "新建索引".into()],
-                ),
                 IndexFrame::Overview(_) => {
                     if self.index.overview_controls.relationships {
                         PageIdentity::new(

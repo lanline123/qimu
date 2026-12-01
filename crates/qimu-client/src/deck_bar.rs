@@ -399,6 +399,27 @@ impl App {
         None
     }
 
+    /// Whether a bridge host (PowerPoint) is currently
+    /// running, for the paste buttons' light-up rule. The
+    /// bridge `status()` is a COM round-trip and the deck bar
+    /// renders every frame, so the answer is probed at most
+    /// once every few seconds and cached in egui temp data
+    /// (the same cross-frame store the lineage faces use);
+    /// callers only probe while the in-app clipboard is empty,
+    /// the one case the answer can change the buttons.
+    fn bridge_host_running(&mut self, ui: &mut egui::Ui) -> bool {
+        let probe_id = egui::Id::new("bridge-host-probe");
+        let cached: Option<(std::time::Instant, bool)> = ui.data_mut(|d| d.get_temp(probe_id));
+        if let Some((at, running)) = cached {
+            if at.elapsed() < std::time::Duration::from_secs(3) {
+                return running;
+            }
+        }
+        let running = qimu_bridge::platform_bridge().status().running;
+        ui.data_mut(|d| d.insert_temp(probe_id, (std::time::Instant::now(), running)));
+        running
+    }
+
     fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 6.0;
         // Snapshot of the open deck, cloned out of the frame: the
@@ -587,7 +608,17 @@ impl App {
         } else {
             Vec::new()
         };
-        let has_clip = self.ppt_clip.is_some();
+        // The two pastes light on EITHER source (user ruling
+        // 2026-12-02, replacing the phase-1 rule under which
+        // they only ever read the in-app clipboard): the
+        // in-app clipboard holding pages, or a host
+        // (PowerPoint) running — the click runs the same
+        // clip_take route Ctrl+V runs and captures at click
+        // time, so having copied only in PowerPoint no longer
+        // leaves both buttons grey with Ctrl+V as the only
+        // (invisible) door. With neither source they stay
+        // grey, as the bar's three-state rule requires.
+        let has_clip = self.ppt_clip.is_some() || self.bridge_host_running(ui);
         let can_combine = wall_multi.len() >= 2;
         // 解除组合 target: exactly one effective wall target
         // (the multi set, or the anchor selection as a one-block
@@ -1283,8 +1314,10 @@ impl App {
         // user ruling 2026-11-30; see page_footer.)
         // Availability follows the prototype's syncBarState
         // table, adapted to the
-        // client's clipboard: the pastes light while the
-        // clipboard holds pages, copy lights on any copy
+        // client's clipboard: the pastes light while either
+        // clipboard source can produce pages (the in-app
+        // clipboard holds pages, or a host is running — see
+        // has_clip above), copy lights on any copy
         // target (it does not follow a group grey-out), cut
         // is wall-only (a showroom deck is not your source),
         // the combines need a wall multi-selection of two or
@@ -2426,17 +2459,11 @@ impl App {
                     // happen while a stack borrow is alive.
                     let top = match self.index.stack.top() {
                         IndexFrame::Detail(_) => 1,
-                        IndexFrame::Create(_) => 2,
                         IndexFrame::Overview(_) => 0,
                     };
                     match top {
                         1 => {
                             if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                                st.closed = true;
-                            }
-                        }
-                        2 => {
-                            if let IndexFrame::Create(st) = self.index.stack.top_mut() {
                                 st.closed = true;
                             }
                         }
@@ -2788,7 +2815,18 @@ impl App {
         // to the light — the pick face consumes the key in its
         // own render pass (the drawer precedent below), so the
         // app-level back key stands down while it is live.
-        if matches!(self.pick, Some(PickState::Bind { .. })) {
+        if matches!(
+            self.pick,
+            Some(PickState::Bind { .. } | PickState::Bind31 { .. })
+        ) {
+            return true;
+        }
+        // The #20 → #30 create pick (user ruling 2026-12-02):
+        // Esc cancels the pick and returns to #20 — the pick
+        // bar consumes the key in its own render pass, so the
+        // app-level back key stands down while it is live,
+        // the Bind discipline above.
+        if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
             return true;
         }
         // The #105 bind drawer (phase 2): while it matches the
@@ -2809,6 +2847,8 @@ impl App {
                 || st.page_drag.is_some()
                 || st.wp_press.is_some()
                 || st.wp_drag.is_some()
+                || st.hist_add_press.is_some()
+                || st.hist_add_drag.is_some()
                 || st.vh_press.is_some()
                 || st.vh_drag.is_some()
                 || st.bind_pick.is_some()

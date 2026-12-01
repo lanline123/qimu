@@ -887,6 +887,7 @@ struct App {
     /// the library opened fine.
     local_open_error: Option<String>,
     share_dialog: Option<ShareDialogState>,
+    create_index_dialog: Option<CreateIndexDialog>,
     pull_dialog: Option<PullDialogState>,
     push_dialog: Option<PushDialogState>,
     share_code_dialog: Option<ShareCodeState>,
@@ -1152,6 +1153,7 @@ impl App {
             local,
             local_open_error,
             share_dialog: None,
+            create_index_dialog: None,
             pull_dialog: None,
             push_dialog: None,
             share_code_dialog: None,

@@ -1459,12 +1459,25 @@ impl App {
             },
         );
         if selectable {
-            let resp = ui.interact(
-                card_resp.response.rect,
-                egui::Id::new(("bind-pick-card", page.page_id.as_str())),
-                egui::Sense::click(),
-            );
-            if resp.clicked() {
+            // Raw-pointer click (the #105 module cards'
+            // pattern), NOT a layered interact: the cover is
+            // allocated with Sense::click() inside
+            // thumb_response_art_framed, and that inner
+            // widget claims the pointer press — a second
+            // interact over the whole card rect never sees
+            // clicked(), which is why these cards could not
+            // be single-click selected (user report
+            // 2026-12-01). The working wall cards pair a
+            // Sense::hover() cover with their card interact;
+            // this face's cover senses clicks, so the click
+            // is read from the release geometry directly.
+            // The shared selection model downstream
+            // (apply_wall_select) is unchanged.
+            if ui.input(|i| i.pointer.primary_clicked())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pos| card_resp.response.rect.contains(pos))
+            {
                 clicks.push((page.page_id.clone(), ui.input(|i| i.modifiers)));
             }
         } else {
@@ -1655,6 +1668,188 @@ impl App {
     /// overlays are exactly the pre-jump state.
     fn finish_bind_pick(&mut self, mut light: LightState, home_page: Page) {
         self.refresh_light_bindings(&mut light);
+        self.page = home_page;
+        self.overlays
+            .retain(|o| !matches!(o, Overlay::Light(_)));
+        self.overlays.push(Overlay::Light(light));
+    }
+
+    /// Enter the #31 bind pick from a module's 绑定 button
+    /// (user ruling 2026-12-01, superseding the 19:06 jump
+    /// for this entry): the pick lives on the subject unit's
+    /// own detail frame — pushed when the light was opened
+    /// elsewhere, reused when it already stands there — with
+    /// the frame's line switched to the module's language,
+    /// whose latest published version's strip in 版本管理 is
+    /// the pick face (click-pick + drag-bind, see
+    /// content_history.rs / content_detail.rs). Returns the
+    /// light when the entry is refused (the frame would not
+    /// open: a lazy page still splitting, an import in
+    /// flight) so the caller can simply stay in the light;
+    /// None once the pick is live.
+    pub(super) fn start_bind31_pick(
+        &mut self,
+        light: LightState,
+        lang: String,
+        lang_name: String,
+    ) -> Option<LightState> {
+        let home_page = self.page;
+        let unit_id = light.unit_id.clone();
+        self.bind_drawer = None;
+        let mut pushed_frame = false;
+        let framed = matches!(
+            self.content.stack.top(),
+            ContentFrame::Unit(st) if st.unit_id == unit_id
+        );
+        if !framed {
+            self.push_unit_detail(&unit_id);
+            pushed_frame = true;
+            if !matches!(
+                self.content.stack.top(),
+                ContentFrame::Unit(st) if st.unit_id == unit_id
+            ) {
+                self.msg = tr("无法打开该内容块详情，绑定未开始").to_string();
+                return Some(light);
+            }
+        }
+        let bindings = light.bindings.clone();
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id == unit_id {
+                let target_rend = rendition_rows(&st.detail)
+                    .iter()
+                    .find(|r| lang_code_of(&r.lang) == lang_code_of(&lang))
+                    .map(|r| r.rendition_id.clone());
+                if let Some(rid) = target_rend {
+                    st.selected_rendition = Some(rid);
+                    st.selected_version = None;
+                    st.selected_working_card = false;
+                    st.selected_page = None;
+                    st.page_anchor = None;
+                    st.page_sel.clear();
+                    st.bind_pick = None;
+                    st.bind_panel = None;
+                }
+            }
+        }
+        self.pick = Some(PickState::Bind31 {
+            light,
+            home_page,
+            lang,
+            lang_name,
+            anchor: None,
+            selected: Vec::new(),
+            bindings,
+            pushed_frame,
+            press: None,
+            anchor_rect: None,
+        });
+        self.page = Page::Content;
+        None
+    }
+
+    /// Confirm the #31 click-pick: the effective selection
+    /// binds to the stashed light's current page as one
+    /// group — the same write shape as the #30 pick's
+    /// confirm (plain inserts, one undo entry), restricted
+    /// to the subject unit's own target-language version,
+    /// which is the only stock the #31 face offers.
+    pub(super) fn confirm_bind31_pick(&mut self) {
+        let Some(PickState::Bind31 {
+            light,
+            home_page,
+            lang,
+            anchor,
+            selected,
+            bindings,
+            pushed_frame,
+            ..
+        }) = self.pick.take()
+        else {
+            return;
+        };
+        let effective: Vec<String> = if selected.is_empty() {
+            anchor.into_iter().collect()
+        } else {
+            selected
+        };
+        let mut pages: Vec<DrawerPageRef> = Vec::new();
+        if let Some(target) = light.targets.iter().find(|t| t.lang == lang) {
+            let version_id = s(&target.version, "id");
+            let page_rows = target
+                .version
+                .get("pages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for (slot, page) in page_rows.iter().enumerate() {
+                let page_id = s(page, "id");
+                let key = if page_id.is_empty() {
+                    format!("{version_id}#{slot}")
+                } else {
+                    page_id
+                };
+                if !effective.contains(&key) {
+                    continue;
+                }
+                let page_ref = DrawerPageRef {
+                    unit_id: light.unit_id.clone(),
+                    unit_name: String::new(),
+                    version_id: version_id.clone(),
+                    slot,
+                    page_id: key,
+                    lang: lang.clone(),
+                    title: page_title(&target.version, slot),
+                    desc: page_desc(&target.version, slot),
+                    wall: false,
+                };
+                if bind_pick_page_state(&bindings, &light, &lang, &page_ref)
+                    == BindPickPageState::Selectable
+                {
+                    pages.push(page_ref);
+                }
+            }
+        }
+        if !pages.is_empty() {
+            self.apply_bind_pick_pages(&light, &pages);
+            self.reload_unit_detail_if_open(&light.unit_id);
+            self.changed(Change::Units);
+        }
+        self.finish_bind31_pick(light, home_page, pushed_frame);
+    }
+
+    /// Cancel: no write, straight back to the light.
+    pub(super) fn cancel_bind31_pick(&mut self) {
+        let Some(PickState::Bind31 {
+            light,
+            home_page,
+            pushed_frame,
+            ..
+        }) = self.pick.take()
+        else {
+            return;
+        };
+        self.finish_bind31_pick(light, home_page, pushed_frame);
+    }
+
+    /// The Bind31 return: like finish_bind_pick, plus the
+    /// frame bookkeeping — a frame this entry pushed is
+    /// popped again when it still stands on top, so the
+    /// return lands exactly where the light was opened.
+    fn finish_bind31_pick(
+        &mut self,
+        mut light: LightState,
+        home_page: Page,
+        pushed_frame: bool,
+    ) {
+        self.refresh_light_bindings(&mut light);
+        if pushed_frame
+            && matches!(
+                self.content.stack.top(),
+                ContentFrame::Unit(st) if st.unit_id == light.unit_id
+            )
+        {
+            self.content.stack.pop();
+        }
         self.page = home_page;
         self.overlays
             .retain(|o| !matches!(o, Overlay::Light(_)));

@@ -114,6 +114,18 @@ pub(super) struct LightState {
     /// frame and ignore this copy, but a Plain light has no
     /// frame — this is its only source. Empty = unknown.
     pub cur_lang: String,
+    /// The #105 main language chosen with a module's
+    /// 设为主语言 button (user ruling 2026-12-01): while set,
+    /// the stage pages through that language's version
+    /// instead of the page's own, and the rail's modules are
+    /// derived from the stage version — so the page's own
+    /// language joins the modules with its standard
+    /// candidate cards. View-local state of this light only,
+    /// never persisted; None = the page's own language is
+    /// the main language. `cur_lang` above stays the record
+    /// of the page's own language (set at open, never
+    /// rewritten), which is what a swap back compares to.
+    pub main_lang: Option<String>,
     /// An in-progress press on a language-module page card
     /// (drag-bind design, 2026-12-01): pending until the
     /// long-press gate arms, a drag from then on. Lives here
@@ -219,6 +231,7 @@ impl App {
             variants: None,
             variants_for: None,
             cur_lang,
+            main_lang: None,
             bind_press: None,
             lang_menu_open: false,
             lang_input: String::new(),
@@ -326,6 +339,7 @@ impl App {
             variants: None,
             variants_for: None,
             cur_lang,
+            main_lang: None,
             bind_press: None,
             lang_menu_open: false,
             lang_input: String::new(),
@@ -382,6 +396,75 @@ impl App {
             self.light_bind_data(&light.unit_id, &s(&light.version, "id"));
         light.bindings = bindings;
         light.targets = targets;
+    }
+
+    /// 设为主语言 (user ruling 2026-12-01): swap the light's
+    /// stage to the target language's version — landing on
+    /// the bound counterpart of the current page when a
+    /// binding links the pair (either direction: after a
+    /// swap the stored rows run stage-ward), else the same
+    /// slot clamped — and record the choice on the light.
+    /// The rail then re-derives from the stage version (the
+    /// frame derivation reads the stage version's rendition),
+    /// so the main language builds no module and the page's
+    /// own language joins the modules, its pages shown as
+    /// the standard candidate cards. View-local only: the
+    /// choice dies with the light and is never persisted;
+    /// choosing the page's own language again clears it.
+    pub(super) fn apply_main_swap(&mut self, light: &mut LightState, code: &str) {
+        let Some(target) = light
+            .targets
+            .iter()
+            .find(|t| lang_code_of(&t.lang) == code)
+            .cloned()
+        else {
+            self.msg = tr("尚无此语言版本，无法设为主语言").to_string();
+            return;
+        };
+        let from_vid = s(&light.version, "id");
+        let from_slot = light.slot as i64;
+        let to_vid = s(&target.version, "id");
+        let pages = i(&target.version, "page_count").max(0) as usize;
+        if pages == 0 {
+            return;
+        }
+        let link = light.bindings.iter().find(|b| {
+            s(b, "kind") != "missing"
+                && ((s(b, "from_version_id") == from_vid
+                    && i(b, "from_slot") == from_slot
+                    && s(b, "to_version_id") == to_vid)
+                    || (s(b, "to_version_id") == from_vid
+                        && i(b, "to_slot") == from_slot
+                        && s(b, "from_version_id") == to_vid))
+        });
+        let landing = link
+            .map(|b| {
+                if s(b, "from_version_id") == from_vid {
+                    i(b, "to_slot")
+                } else {
+                    i(b, "from_slot")
+                }
+            })
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(from_slot.max(0) as usize)
+            .min(pages - 1);
+        light.pages = light_pages_of(&target.version);
+        let home = {
+            let c = lang_code_of(&light.cur_lang);
+            if c.is_empty() {
+                "zh".to_string()
+            } else {
+                c
+            }
+        };
+        light.main_lang = if code == home {
+            None
+        } else {
+            Some(code.to_string())
+        };
+        light.bind_press = None;
+        light.sync_to(landing);
+        self.refresh_light_bindings(light);
     }
 
     /// The global content-language list as (code, name)
@@ -1585,6 +1668,14 @@ impl App {
         // arms the #31 pick, and no longer dead-ends on a
         // version-less module).
         let mut bind_jump: Option<(String, String)> = None;
+        // The module whose 绑定 button (the #31-context bind
+        // entry, user ruling 2026-12-01) was clicked this
+        // frame; the epilogue jumps to the #31 bind pick.
+        let mut bind31_jump: Option<(String, String)> = None;
+        // The module whose 设为主语言 button was clicked
+        // this frame (language code); the epilogue swaps the
+        // stage to that language's version.
+        let mut set_main: Option<String> = None;
         // A drag-bind drop on the stage / own module: applied
         // directly in the epilogue, WITHOUT the move-bind
         // confirm the click path keeps (drag-bind design §六,
@@ -1603,10 +1694,14 @@ impl App {
         let mut module_rects: Vec<(String, egui::Rect)> = Vec::new();
         let mut card_hits: Vec<BindCardHit> = Vec::new();
         let mut side_zone: Option<(f32, f32, f32)> = None;
-        // #105 drawer (phase 2): the rail entry button arms
-        // `open_drawer`; the drawer face fills `drawer_acts`;
-        // both settle after the frame, below.
-        let mut open_drawer = false;
+        // #105 drawer (phase 2): its rail entry button was
+        // removed by the 2026-12-01 module redesign (the
+        // cross-source pick now lives on each module's +
+        // button), so `open_drawer` never arms; the drawer
+        // face and its settlement below stay in place,
+        // unreachable, until a later cleanup line retires
+        // them (see this line's REPORT).
+        let open_drawer = false;
         let mut drawer_acts = DrawerActions::default();
         // A drawer anchored to another page (paged away, or a
         // different light's page) retires on sight: its binds
@@ -1803,7 +1898,17 @@ impl App {
         // import / marking paths use; an unset language is
         // Chinese by the standing default.
         let bind_cur_lang = {
-            let raw = if top_unit.is_some() {
+            // With a main-language swap live, the language
+            // the modules exclude is the MAIN language (the
+            // stage's language), not the page's own — the
+            // 19:05 exclusion follows the main view (user
+            // ruling 2026-12-01). Frame lights derive the
+            // same value from the stage version below; Plain
+            // lights have no frame to derive from, so the
+            // recorded choice leads for every context.
+            let raw = if let Some(main) = &light.main_lang {
+                main.clone()
+            } else if top_unit.is_some() {
                 cur_lang.clone()
             } else if !light.cur_lang.is_empty() {
                 light.cur_lang.clone()
@@ -2595,13 +2700,17 @@ impl App {
                                     let module_top = ui.cursor().min.y;
                                     let bound_count = module.target.as_ref().map_or(0, |t| {
                                         let tid = s(&t.version, "id");
+                                        let cur_vid = s(&light.version, "id");
                                         light
                                             .bindings
                                             .iter()
                                             .filter(|b| {
-                                                s(b, "from_version_id")
-                                                    == s(&light.version, "id")
-                                                    && s(b, "to_version_id") == tid
+                                                (s(b, "from_version_id") == cur_vid
+                                                    && s(b, "to_version_id") == tid)
+                                                    || (light.main_lang.is_some()
+                                                        && s(b, "from_version_id") == tid
+                                                        && s(b, "to_version_id")
+                                                            == cur_vid)
                                             })
                                             .count()
                                     });
@@ -2635,6 +2744,64 @@ impl App {
                                             },
                                         );
                                     });
+                                    // Module action row (user
+                                    // ruling 2026-12-01): the
+                                    // bind entry lives on the
+                                    // module's right side and
+                                    // enters the #31 bind pick;
+                                    // the + button keeps the
+                                    // #30 wall pick; 设为主语言
+                                    // swaps the stage to this
+                                    // language. In the
+                                    // right-to-left row the add
+                                    // order is rightmost-first,
+                                    // so the visual order reads
+                                    // 绑定 / + / 设为主语言.
+                                    ui.add_space(6.0);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if ui
+                                                .add_enabled(
+                                                    module.target.is_some(),
+                                                    egui::Button::new(tr("设为主语言"))
+                                                        .corner_radius(6),
+                                                )
+                                                .clicked()
+                                            {
+                                                set_main = Some(module.code.clone());
+                                            }
+                                            if ChromeIcons
+                                                .tool(
+                                                    ui,
+                                                    ChromeIcon::Plus,
+                                                    tr("从页面墙选页绑定"),
+                                                    true,
+                                                    false,
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
+                                                bind_jump = Some((
+                                                    module.code.clone(),
+                                                    module.name.clone(),
+                                                ));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(tr("绑定"))
+                                                        .corner_radius(6),
+                                                )
+                                                .clicked()
+                                            {
+                                                bind31_jump = Some((
+                                                    module.code.clone(),
+                                                    module.name.clone(),
+                                                ));
+                                            }
+                                        },
+                                    );
                                     ui.add_space(8.0);
                                     match &module.target {
                                         Some(t) => {
@@ -2653,10 +2820,46 @@ impl App {
                                                     to_version_id: target_id.clone(),
                                                     to_slot: slot as i64,
                                                 };
-                                                let exact =
+                                                let mut exact =
                                                     exact_binding(&light.bindings, &candidate);
-                                                let occupied =
+                                                let mut occupied =
                                                     occupied_binding(&light.bindings, &candidate);
+                                                if light.main_lang.is_some() {
+                                                    // Main swap live: the
+                                                    // stored rows may run
+                                                    // in the reverse
+                                                    // direction (written
+                                                    // while the page's own
+                                                    // language was the
+                                                    // stage). A pair linked
+                                                    // either way is the
+                                                    // same correspondence:
+                                                    // it reads as bound
+                                                    // here, never as a
+                                                    // fresh candidate, so
+                                                    // the swap cannot mint
+                                                    // a duplicate reverse
+                                                    // binding.
+                                                    let reversed = PageBindingRequest {
+                                                        unit_id: light.unit_id.clone(),
+                                                        from_version_id: target_id.clone(),
+                                                        from_slot: slot as i64,
+                                                        to_version_id: s(&light.version, "id"),
+                                                        to_slot: light.slot as i64,
+                                                    };
+                                                    if exact.is_none() {
+                                                        exact = exact_binding(
+                                                            &light.bindings,
+                                                            &reversed,
+                                                        );
+                                                    }
+                                                    if occupied.is_none() {
+                                                        occupied = occupied_binding(
+                                                            &light.bindings,
+                                                            &reversed,
+                                                        );
+                                                    }
+                                                }
                                                 let mut cover_rect = egui::Rect::NOTHING;
                                                 let mut unbind_rect = egui::Rect::NOTHING;
                                                 let card_resp = standard_card_v(
@@ -2885,56 +3088,11 @@ impl App {
                                                     exact: exact.is_some(),
                                                 });
                                             }
-                                            ui.add_space(10.0);
-                                            // Prototype #lbGoBind: primary full-width button.
-                                            if ui
-                                                .add_sized(
-                                                    egui::vec2(side_width, 30.0),
-                                                    egui::Button::new(
-                                                        egui::RichText::new(tr("绑定"))
-                                                            .size(12.5)
-                                                            .strong()
-                                                            .color(egui::Color32::WHITE),
-                                                    )
-                                                    .fill(ACCENT)
-                                                    .corner_radius(6),
-                                                )
-                                                .clicked()
-                                            {
-                                                bind_jump = Some((
-                                                    module.code.clone(),
-                                                    module.name.clone(),
-                                                ));
-                                            }
                                         }
                                         None => {
-                                            // No version in this language yet:
-                                            // the 绑定 button still jumps to
-                                            // the same #30 pick (PLAN §3.1
-                                            // keeps the button) — the pages
-                                            // picked there bind TO this
-                                            // page, which needs no version
-                                            // of this block in that
-                                            // language to exist first.
-                                            if ui
-                                                .add_sized(
-                                                    egui::vec2(side_width, 30.0),
-                                                    egui::Button::new(
-                                                        egui::RichText::new(tr("绑定"))
-                                                            .size(12.5)
-                                                            .strong()
-                                                            .color(egui::Color32::WHITE),
-                                                    )
-                                                    .fill(ACCENT)
-                                                    .corner_radius(6),
-                                                )
-                                                .clicked()
-                                            {
-                                                bind_jump = Some((
-                                                    module.code.clone(),
-                                                    module.name.clone(),
-                                                ));
-                                            }
+                                            // No version in this language
+                                            // yet: the module is its
+                                            // header and action row only.
                                         }
                                     }
                                     let module_bottom = ui.cursor().min.y;
@@ -2950,22 +3108,8 @@ impl App {
                                 // 2): pages bound to this page
                                 // from other blocks, grouped by
                                 // their own language below the
-                                // modules, then the drawer entry.
+                                // modules.
                                 self.cross_bound_section(ui, &light, &mut unbind);
-                                ui.add_space(10.0);
-                                if ui
-                                    .add_sized(
-                                        egui::vec2(side_width, 30.0),
-                                        egui::Button::new(
-                                            egui::RichText::new("从其他页面选页绑定")
-                                                .size(12.5),
-                                        )
-                                        .corner_radius(6),
-                                    )
-                                    .clicked()
-                                {
-                                    open_drawer = true;
-                                }
                             });
                         });
                     });
@@ -3512,6 +3656,21 @@ impl App {
             }
             // On failure the panel stays open (its state is
             // untouched) so the name can be corrected.
+        }
+        if let Some(code) = set_main {
+            self.apply_main_swap(&mut light, &code);
+        }
+        if let Some((lang, lang_name)) = bind31_jump {
+            // Jump to the #31 bind pick (user ruling
+            // 2026-12-01): the light is stashed whole in the
+            // pick state and restored on settle, exactly like
+            // the #30 jump below. A refused entry (the unit's
+            // detail frame would not open) hands the light
+            // back and the view simply stays.
+            match self.start_bind31_pick(light, lang, lang_name) {
+                Some(returned) => return Some(Overlay::Light(returned)),
+                None => return None,
+            }
         }
         if let Some((lang, lang_name)) = bind_jump {
             // Jump to the #30 bind pick (user口径 2026-12-01

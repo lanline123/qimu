@@ -1,10 +1,14 @@
 //! Windows COM automation implementation (spec §4.3).
 //!
-//! Drives the running PowerPoint through late-bound IDispatch calls on
-//! `PowerPoint.Application`. Only the running instance is used
-//! (`GetActiveObject`); the bridge never starts a hidden PowerPoint of its
-//! own for editing, because the whole point is to modify the presentation
-//! the user already has open.
+//! Drives the running presentation host through late-bound IDispatch
+//! calls. Two hosts are recognised, in fallback order: PowerPoint
+//! (`PowerPoint.Application`), then WPS 演示 (`KWPP.Application`) —
+//! the object model this bridge uses is generic late binding, and
+//! the WPS model is isomorphic over the small surface touched here
+//! (paste phase-2 evaluation, 2026-12-01). Only the running instance
+//! is used (`GetActiveObject`); the bridge never starts a hidden
+//! host of its own for editing, because the whole point is to modify
+//! the presentation the user already has open.
 //!
 //! Replacement sequence per §5.3, applied in descending position order so
 //! earlier indices stay valid:
@@ -88,7 +92,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Ole::GetActiveObject;
 
-use crate::{BridgeStatus, PowerPointBridge, PresentMode, ReplaceReport, SlideReplacement};
+use crate::{
+    BridgeStatus, CaptureOutcome, PowerPointBridge, PresentMode, ReplaceReport, SlideReplacement,
+};
 
 pub struct WindowsBridge;
 
@@ -215,28 +221,89 @@ fn put_prop(obj: &IDispatch, name: &str, value: VARIANT) -> Result<(), String> {
     Ok(())
 }
 
-/// The running PowerPoint.Application, or an error if none is running.
-fn active_powerpoint() -> Result<IDispatch, String> {
-    let progid = BSTR::from("PowerPoint.Application");
+/// A presentation host this bridge can drive. Resolution tries
+/// the hosts in `HostKind::ORDER` (PowerPoint first, then WPS):
+/// when both are running, the earlier host wins every generic
+/// route — capture still falls through to the second host when
+/// the first holds none of its own copied slides (see
+/// `capture_copied_slides`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    PowerPoint,
+    Wps,
+}
+
+impl HostKind {
+    const ORDER: [HostKind; 2] = [HostKind::PowerPoint, HostKind::Wps];
+
+    fn progid(self) -> &'static str {
+        match self {
+            HostKind::PowerPoint => "PowerPoint.Application",
+            // WPS 演示's registered COM name (its sibling apps use
+            // the same KW** scheme: KWPS for 文字, KET for 表格).
+            // Real-machine verification item: confirm this ProgID
+            // in the registry of a machine with WPS installed.
+            HostKind::Wps => "KWPP.Application",
+        }
+    }
+
+    /// The `BridgeStatus.host` vocabulary for this host.
+    fn host_id(self) -> &'static str {
+        match self {
+            HostKind::PowerPoint => "powerpoint",
+            HostKind::Wps => "wps",
+        }
+    }
+
+    /// The name user-facing bridge messages print for this host.
+    fn display_name(self) -> &'static str {
+        match self {
+            HostKind::PowerPoint => "PowerPoint",
+            HostKind::Wps => "WPS 演示",
+        }
+    }
+}
+
+/// The running instance of one host, or an error saying why not.
+fn active_app(kind: HostKind) -> Result<IDispatch, String> {
+    let progid = BSTR::from(kind.progid());
     let clsid = unsafe { CLSIDFromProgID(PCWSTR(progid.as_ptr())) }
-        .map_err(|e| format!("PowerPoint 未安装或 ProgID 解析失败: {e}"))?;
+        .map_err(|e| format!("{} 未安装或 ProgID 解析失败: {e}", kind.display_name()))?;
     let mut unknown: Option<windows::core::IUnknown> = None;
     if unsafe { GetActiveObject(&clsid, None, &mut unknown) }.is_ok() {
         if let Some(unk) = unknown {
             return unk
                 .cast::<IDispatch>()
-                .map_err(|e| format!("获取 PowerPoint 自动化接口失败: {e}"));
+                .map_err(|e| format!("获取 {} 自动化接口失败: {e}", kind.display_name()));
         }
     }
     // Audit2 E-M8: there is deliberately NO CoCreateInstance
-    // fallback here. For a local-server class like PowerPoint,
+    // fallback here. For a local-server class like these hosts,
     // CoCreateInstance does not merely "bind to the running
     // instance" — it starts the process when none is running,
     // which contradicts this file's contract (only the running
     // instance is used) and made even a status() probe launch a
     // hidden PowerPoint. GetActiveObject failing means: not
-    // running, full stop.
-    Err("PowerPoint 未在运行".into())
+    // running, full stop. The rule binds the WPS leg exactly like
+    // the PowerPoint leg: if WPS does not register its running
+    // instance in the ROT, this route honestly reports it as not
+    // running and the client's system-clipboard fallback applies.
+    Err(format!("{} 未在运行", kind.display_name()))
+}
+
+/// The running host for the generic routes (status / replace /
+/// capture / publish): the first host in fallback order with a
+/// running instance. The error joins every host's reason, so a
+/// status detail can say exactly what was found.
+fn active_host() -> Result<(IDispatch, HostKind), String> {
+    let mut reasons = Vec::new();
+    for kind in HostKind::ORDER {
+        match active_app(kind) {
+            Ok(app) => return Ok((app, kind)),
+            Err(e) => reasons.push(e),
+        }
+    }
+    Err(reasons.join("；"))
 }
 
 /// The PowerPoint.Application for an open-and-present request:
@@ -245,10 +312,13 @@ fn active_powerpoint() -> Result<IDispatch, String> {
 /// is NOT the audit2 E-M8 case: that rule keeps *probes and edits*
 /// from launching a hidden PowerPoint, while this entry exists
 /// because the user explicitly asked to open a deck in PowerPoint.
+/// This route stays PowerPoint-only on purpose: it backs the
+/// 「使用 PowerPoint 打开」 feature, whose WPS counterpart is its
+/// own button (client ext_open), not a bridge fallback.
 /// A ProgID that does not resolve means PowerPoint is not
 /// installed at all, and says so.
 fn powerpoint_for_present() -> Result<IDispatch, String> {
-    if let Ok(app) = active_powerpoint() {
+    if let Ok(app) = active_app(HostKind::PowerPoint) {
         return Ok(app);
     }
     let progid = BSTR::from("PowerPoint.Application");
@@ -264,29 +334,33 @@ fn powerpoint_for_present() -> Result<IDispatch, String> {
     Ok(app)
 }
 
-fn active_presentation(app: &IDispatch) -> Result<IDispatch, String> {
-    get_obj(app, "ActivePresentation").map_err(|_| "PowerPoint 中没有打开的演示文稿".to_string())
+fn active_presentation(app: &IDispatch, kind: HostKind) -> Result<IDispatch, String> {
+    get_obj(app, "ActivePresentation")
+        .map_err(|_| format!("{} 中没有打开的演示文稿", kind.display_name()))
 }
 
 impl PowerPointBridge for WindowsBridge {
     fn status(&self) -> BridgeStatus {
         let _com = ComGuard::new();
-        match active_powerpoint() {
-            Ok(app) => {
+        match active_host() {
+            Ok((app, kind)) => {
                 let version = get_string(&app, "Version").ok();
-                let active_path = active_presentation(&app)
+                let active_path = active_presentation(&app, kind)
                     .and_then(|p| get_string(&p, "FullName"))
                     .ok();
                 BridgeStatus {
-                    host: "powerpoint".into(),
+                    host: kind.host_id().into(),
                     running: true,
                     version,
                     active_path,
-                    detail: "已连接到正在运行的 PowerPoint".into(),
+                    detail: format!("已连接到正在运行的 {}", kind.display_name()),
                 }
             }
+            // No host running: host reports "none" (the documented
+            // vocabulary, and what StubBridge already emits) rather
+            // than naming a host that is not there.
             Err(e) => BridgeStatus {
-                host: "powerpoint".into(),
+                host: "none".into(),
                 running: false,
                 version: None,
                 active_path: None,
@@ -364,8 +438,8 @@ impl PowerPointBridge for WindowsBridge {
         replacements: &[SlideReplacement],
     ) -> Result<ReplaceReport, String> {
         let _com = ComGuard::new()?;
-        let app = active_powerpoint()?;
-        let pres = active_presentation(&app)?;
+        let (app, kind) = active_host()?;
+        let pres = active_presentation(&app, kind)?;
         let open_path = get_string(&pres, "FullName")?;
         if !open_path.eq_ignore_ascii_case(expected_path) {
             return Err(format!(
@@ -412,85 +486,71 @@ impl PowerPointBridge for WindowsBridge {
         })
     }
 
-    /// Clipboard capture route (chosen for robustness over driving the
-    /// user's own selection, which would mutate their open deck):
-    ///   1. `Presentations.Add(msoFalse)` creates a hidden throwaway
-    ///      presentation — the user's open files are never touched.
-    ///   2. `Slides.Paste()` pastes whatever slides are on the clipboard.
-    ///      It raises when the clipboard holds no slides (e.g. plain
-    ///      text), which maps to `Ok(None)` — "nothing copied".
-    ///   3. `Presentation.SaveAs(path, ppSaveAsOpenXMLPresentation = 24)`
-    ///      writes the fragment; `Close()` discards the throwaway deck.
-    /// The copied slides keep their original design because Paste into a
-    /// new presentation carries the source theme with the slides.
-    /// NOTE: written against the documented object model; like the rest
-    /// of this bridge it has NOT yet run on a real Windows + PowerPoint
-    /// machine (first live check pending).
-    fn capture_copied_slides(&self) -> Result<Option<std::path::PathBuf>, String> {
-        let _com = ComGuard::new()?;
-        let app = match active_powerpoint() {
-            Ok(a) => a,
-            Err(_) => return Ok(None),
-        };
-        let presentations = get_obj(&app, "Presentations")?;
-        // Add(WithWindow = msoFalse = 0): no window for the temp deck.
-        let added = call(&presentations, "Add", &mut [VARIANT::from(0i32)])?;
-        let pres = IDispatch::try_from(&added).map_err(|e| format!("新建临时演示失败: {e}"))?;
-        // Audit2 E-L3: a failure here must still close the
-        // throwaway presentation — the Paste/SaveAs paths below
-        // already do, this early return used to leak it.
-        let slides = match get_obj(&pres, "Slides") {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = call(&pres, "Close", &mut []);
-                return Err(e);
-            }
-        };
-        if call(&slides, "Paste", &mut []).is_err() || get_i32(&slides, "Count").unwrap_or(0) == 0 {
-            let _ = call(&pres, "Close", &mut []);
-            return Ok(None);
+    /// The plain capture keeps its pair contract — a miss is
+    /// `Ok(None)` whatever the reason — for its existing callers
+    /// (the client's paste-new path); it is the detailed body
+    /// below with the two miss arms folded back together.
+    fn capture_copied_slides(&self) -> Result<Option<(std::path::PathBuf, String)>, String> {
+        match self.capture_copied_slides_detailed()? {
+            CaptureOutcome::Captured(path, host) => Ok(Some((path, host))),
+            CaptureOutcome::NoHost | CaptureOutcome::NoSlides(_) => Ok(None),
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        // The pid rides along so two captures in the same
-        // millisecond (or two clients on one machine) never share
-        // a name (audit2 E-L2); callers delete the file after
-        // reading it.
-        let path = std::env::temp_dir().join(format!(
-            "qimu-paste-{stamp}-{}.pptx",
-            std::process::id()
-        ));
-        let saved = call(
-            &pres,
-            "SaveAs",
-            &mut [
-                VARIANT::from(BSTR::from(path.to_string_lossy().as_ref())),
-                VARIANT::from(24i32), // ppSaveAsOpenXMLPresentation
-            ],
-        );
-        let _ = call(&pres, "Close", &mut []);
-        saved?;
-        Ok(Some(path))
     }
 
-    /// Clipboard publish route — the mirror of capture. PowerPoint's
-    /// slide clipboard format is its own private serialization, which
-    /// no third party can construct reliably, so PowerPoint itself
-    /// renders it: the fragment is opened in a hidden throwaway
-    /// presentation, all of its slides are copied by PowerPoint, and
-    /// the throwaway is closed without saving. The user's open files
-    /// are never touched. Only a running instance is used (the rule
-    /// for this whole bridge): with no PowerPoint running this
-    /// returns `Ok(false)` and the caller keeps the fragment in the
-    /// in-app clipboard only.
-    /// NOTE: written against the documented object model; like the
-    /// rest of this bridge it has NOT yet run on a real Windows +
-    /// PowerPoint machine (first live check pending). Whether the
-    /// copied slides stay pasteable after the throwaway presentation
-    /// closes is PowerPoint's own clipboard behaviour and is part of
-    /// that first check.
+    /// Clipboard capture with the miss reason split out (paste
+    /// diagnosis 2026-12-02; batch10 merge of the WPS and
+    /// paste-fix lines): each running host is asked, in fallback
+    /// order, to capture through itself (see `capture_via`). A
+    /// host captures only its own copies — the clipboard's slide
+    /// format is the copying host's private serialization — so a
+    /// running host that yields no slides does NOT end the
+    /// search: the other host may be the one the user copied in.
+    /// The exits map onto `CaptureOutcome` as follows: a capture
+    /// is `Captured` with the capturing host's id; when no host
+    /// is running at all the outcome is `NoHost`; when at least
+    /// one host ran but none yielded slides it is `NoSlides`,
+    /// naming the first running host in fallback order. A hard
+    /// error from a running host is remembered and reported only
+    /// when no host produced a capture, so one broken host
+    /// cannot mask the other's success — and when every avenue
+    /// is exhausted the error, not a miss, is what the caller
+    /// sees (the paste-fix line's third, honest failure line).
+    fn capture_copied_slides_detailed(&self) -> Result<CaptureOutcome, String> {
+        let _com = ComGuard::new()?;
+        let mut first_err: Option<String> = None;
+        let mut first_running: Option<HostKind> = None;
+        for kind in HostKind::ORDER {
+            let app = match active_app(kind) {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+            if first_running.is_none() {
+                first_running = Some(kind);
+            }
+            match capture_via(&app) {
+                Ok(Some(path)) => {
+                    return Ok(CaptureOutcome::Captured(path, kind.host_id().to_string()));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        match first_running {
+            Some(kind) => Ok(CaptureOutcome::NoSlides(kind.host_id().to_string())),
+            None => Ok(CaptureOutcome::NoHost),
+        }
+    }
+    /// Clipboard publish route — the mirror of capture; the
+    /// per-host mechanics live in `publish_via` below. (This note
+    /// historically sat above `publish_slides_to_clipboard`; it
+    /// stays with the impl block rather than moving mid-refactor.)
     /// CF_HDROP read (paste plan §4.1): the files the user
     /// copied in Explorer, handed to the client's whole-deck
     /// import channel unchanged — the bridge only reads paths,
@@ -499,46 +559,148 @@ impl PowerPointBridge for WindowsBridge {
         clipboard_files()
     }
 
+    /// Clipboard publish: each running host is asked, in fallback
+    /// order, to render the fragment onto the system clipboard
+    /// through itself (see `publish_via`). The first host that
+    /// succeeds names the result; a hard error is remembered and
+    /// reported only when no running host could publish, mirroring
+    /// the capture route's discipline.
     fn publish_slides_to_clipboard(
         &self,
         fragment_path: &std::path::Path,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<String>, String> {
         let _com = ComGuard::new()?;
-        let app = match active_powerpoint() {
-            Ok(a) => a,
-            Err(_) => return Ok(false),
-        };
-        let presentations = get_obj(&app, "Presentations")?;
-        // Open(FileName, ReadOnly = msoTrue, Untitled = msoFalse,
-        // WithWindow = msoFalse): hidden and read-only, so closing
-        // it can never prompt to save. (msoTrue is -1; this bridge
-        // passes booleans as i32, as in the Add call in capture.)
-        let opened = call(
-            &presentations,
-            "Open",
-            &mut [
-                VARIANT::from(BSTR::from(fragment_path.to_string_lossy().as_ref())),
-                VARIANT::from(-1i32),
-                VARIANT::from(0i32),
-                VARIANT::from(0i32),
-            ],
-        )?;
-        let pres = IDispatch::try_from(&opened)
-            .map_err(|e| format!("打开剪贴板片段失败: {e}"))?;
-        let copied = (|| -> Result<(), String> {
-            let slides = get_obj(&pres, "Slides")?;
-            if get_i32(&slides, "Count").unwrap_or(0) == 0 {
-                return Err("剪贴板片段里没有页面".into());
+        let mut first_err: Option<String> = None;
+        for kind in HostKind::ORDER {
+            let app = match active_app(kind) {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+            match publish_via(&app, fragment_path) {
+                Ok(()) => return Ok(Some(kind.host_id().to_string())),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
-            // Slides.Range() with no argument selects every slide.
-            let range_v = call(&slides, "Range", &mut [])?;
-            let range = IDispatch::try_from(&range_v)
-                .map_err(|e| format!("Slides.Range 不是对象: {e}"))?;
-            call(&range, "Copy", &mut [])?;
-            Ok(())
-        })();
-        let _ = call(&pres, "Close", &mut []);
-        copied?;
-        Ok(true)
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(None),
+        }
     }
+}
+
+/// One host's capture attempt (chosen for robustness over driving
+/// the user's own selection, which would mutate their open deck):
+///   1. `Presentations.Add(msoFalse)` creates a hidden throwaway
+///      presentation — the user's open files are never touched.
+///   2. `Slides.Paste()` pastes whatever slides are on the clipboard.
+///      It raises when the clipboard holds no slides (e.g. plain
+///      text), which maps to `Ok(None)` — "nothing copied".
+///   3. `Presentation.SaveAs(path, ppSaveAsOpenXMLPresentation = 24)`
+///      writes the fragment; `Close()` discards the throwaway deck.
+/// The copied slides keep their original design because Paste into a
+/// new presentation carries the source theme with the slides.
+/// Every failure lands as `Err` / `Ok(None)`, never a panic: a host
+/// whose object model rejects a step (the WPS leg's SaveAs format
+/// 24 and Slides.Paste support are real-machine verification items)
+/// simply produces no capture, and the caller falls back to the
+/// system clipboard.
+/// NOTE: written against the documented object model; like the rest
+/// of this bridge it has NOT yet run on a real Windows machine
+/// (first live check pending, for both hosts).
+fn capture_via(app: &IDispatch) -> Result<Option<std::path::PathBuf>, String> {
+    let presentations = get_obj(app, "Presentations")?;
+    // Add(WithWindow = msoFalse = 0): no window for the temp deck.
+    let added = call(&presentations, "Add", &mut [VARIANT::from(0i32)])?;
+    let pres = IDispatch::try_from(&added).map_err(|e| format!("新建临时演示失败: {e}"))?;
+    // Audit2 E-L3: a failure here must still close the
+    // throwaway presentation — the Paste/SaveAs paths below
+    // already do, this early return used to leak it.
+    let slides = match get_obj(&pres, "Slides") {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = call(&pres, "Close", &mut []);
+            return Err(e);
+        }
+    };
+    if call(&slides, "Paste", &mut []).is_err() || get_i32(&slides, "Count").unwrap_or(0) == 0 {
+        let _ = call(&pres, "Close", &mut []);
+        return Ok(None);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    // The pid rides along so two captures in the same
+    // millisecond (or two clients on one machine) never share
+    // a name (audit2 E-L2); callers delete the file after
+    // reading it.
+    let path = std::env::temp_dir().join(format!(
+        "qimu-paste-{stamp}-{}.pptx",
+        std::process::id()
+    ));
+    let saved = call(
+        &pres,
+        "SaveAs",
+        &mut [
+            VARIANT::from(BSTR::from(path.to_string_lossy().as_ref())),
+            VARIANT::from(24i32), // ppSaveAsOpenXMLPresentation
+        ],
+    );
+    let _ = call(&pres, "Close", &mut []);
+    saved?;
+    Ok(Some(path))
+}
+
+/// One host's publish attempt — the mirror of `capture_via`. The
+/// host's slide clipboard format is its own private serialization,
+/// which no third party can construct reliably, so the host itself
+/// renders it: the fragment is opened in a hidden throwaway
+/// presentation, all of its slides are copied by the host, and the
+/// throwaway is closed without saving. The user's open files are
+/// never touched. Only a running instance is used (the rule for
+/// this whole bridge): with no host running the caller keeps the
+/// fragment in the in-app clipboard only.
+/// NOTE: written against the documented object model; like the
+/// rest of this bridge it has NOT yet run on a real Windows machine
+/// (first live check pending, for both hosts). Whether the copied
+/// slides stay pasteable after the throwaway presentation closes
+/// is the host's own clipboard behaviour and is part of that
+/// first check.
+fn publish_via(app: &IDispatch, fragment_path: &std::path::Path) -> Result<(), String> {
+    let presentations = get_obj(&app, "Presentations")?;
+    // Open(FileName, ReadOnly = msoTrue, Untitled = msoFalse,
+    // WithWindow = msoFalse): hidden and read-only, so closing
+    // it can never prompt to save. (msoTrue is -1; this bridge
+    // passes booleans as i32, as in the Add call in capture.)
+    let opened = call(
+        &presentations,
+        "Open",
+        &mut [
+            VARIANT::from(BSTR::from(fragment_path.to_string_lossy().as_ref())),
+            VARIANT::from(-1i32),
+            VARIANT::from(0i32),
+            VARIANT::from(0i32),
+        ],
+    )?;
+    let pres = IDispatch::try_from(&opened)
+        .map_err(|e| format!("打开剪贴板片段失败: {e}"))?;
+    let copied = (|| -> Result<(), String> {
+        let slides = get_obj(&pres, "Slides")?;
+        if get_i32(&slides, "Count").unwrap_or(0) == 0 {
+            return Err("剪贴板片段里没有页面".into());
+        }
+        // Slides.Range() with no argument selects every slide.
+        let range_v = call(&slides, "Range", &mut [])?;
+        let range = IDispatch::try_from(&range_v)
+            .map_err(|e| format!("Slides.Range 不是对象: {e}"))?;
+        call(&range, "Copy", &mut [])?;
+        Ok(())
+    })();
+    let _ = call(&pres, "Close", &mut []);
+    copied?;
+    Ok(())
 }

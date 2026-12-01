@@ -30,6 +30,34 @@ fn added_pages(version: &Value, head: Option<&Value>) -> usize {
         .unwrap_or_else(|| i(version, "page_count").max(0) as usize)
 }
 
+/// The #31 bind pick's target strip, resolved per frame
+/// (user ruling 2026-12-01): the module language's latest
+/// published version — bindings address published
+/// versions, the module candidates' own rule — with every
+/// page's state against the pick's binding snapshot:
+/// (bound, occupied) per slot, plus the pick's effective
+/// selection for the washes.
+#[derive(Clone)]
+pub(super) struct Bind31Strip {
+    pub target_version_id: String,
+    pub page_ids: Vec<String>,
+    pub states: Vec<(bool, bool)>,
+    pub selected: Vec<String>,
+}
+
+/// A candidate press on a numbered history thumbnail
+/// (history drag-add, user supplement 2026-12-01): the
+/// source version + slot and the shared long-press gate,
+/// with the grab point and thumb size for the ghost.
+#[derive(Clone)]
+pub(super) struct HistAddPress {
+    pub version_id: String,
+    pub slot: usize,
+    pub gate: LongPressGate,
+    pub grab: egui::Vec2,
+    pub size: egui::Vec2,
+}
+
 /// Shared context for one history line's rendering.
 /// Right-click language marking (user ruling 2026-12-01):
 /// the line a card's version belongs to, plus every line
@@ -185,6 +213,23 @@ impl App {
                 .to_string(),
             row,
         };
+        // Bind31 (user ruling 2026-12-01): while the #31
+        // bind pick is live on this frame, resolve its
+        // target strip into the frame scratch — the thumbs
+        // below read their state from it — and say how the
+        // face works while the pick owns it.
+        let strip = self.bind31_strip_for(st, &rows);
+        st.bind31_target_rects.clear();
+        let has_strip = strip.is_some();
+        st.bind31_strip = strip;
+        if has_strip {
+            ui.label(
+                egui::RichText::new(tr("点选目标版本的页完成绑定，或把页拖到顶部当前页缩略图上"))
+                    .size(12.5)
+                    .color(palette_color(ACCENT_DEEP)),
+            );
+            ui.add_space(6.0);
+        }
         if ctx.row.working.is_none() {
             st.selected_working_card = false;
             // The visual source follows the functional
@@ -215,7 +260,9 @@ impl App {
         // card marks its line — the #31 full-set relabel.
         // The stored rects carry their rendition id; a
         // line switch voids them.
-        if let Some((rects_rendition, rects)) = st.hist_card_rects.clone() {
+        if let Some((rects_rendition, rects)) =
+            st.hist_card_rects.clone().filter(|_| st.bind31_strip.is_none())
+        {
             if rects_rendition == ctx.row.rendition_id {
                 let mark_ctx = HistMarkCtx {
                     rendition_id: ctx.row.rendition_id.clone(),
@@ -334,8 +381,22 @@ impl App {
             });
             ui.add_space(12.0);
         }
-        self.hist_drag_resolve(ui, st, &ctx, &versions, &card_rects, &hot_rects, acts);
-        self.wp_drag_resolve(ui, st, &ctx, &wp_rects, acts);
+        if st.bind31_strip.is_some() {
+            // The pick owns the face's gestures: the card
+            // drag, the working-page drag and the drag-add
+            // all stand down, and any press they armed is
+            // cleared so none can leak past the pick.
+            st.vh_press = None;
+            st.vh_drag = None;
+            st.wp_press = None;
+            st.wp_drag = None;
+            st.hist_add_press = None;
+            st.hist_add_drag = None;
+        } else {
+            self.hist_drag_resolve(ui, st, &ctx, &versions, &card_rects, &hot_rects, acts);
+            self.wp_drag_resolve(ui, st, &ctx, &wp_rects, acts);
+            self.hist_add_resolve(ui, st, &ctx, &wp_rects, acts);
+        }
         // File this frame's card rects for the next frame's
         // whole-card right-click layer (see above).
         st.hist_card_rects = Some((ctx.row.rendition_id.clone(), card_rects));
@@ -1127,7 +1188,133 @@ impl App {
                             );
                         }
                     }
-                    if resp.clicked() {
+                    // Bind31 target strip (user ruling
+                    // 2026-12-01): this card's pages are the
+                    // pick face — state washes (fill, never
+                    // an outline: the strip's own rule), the
+                    // rect collection the drag resolve reads,
+                    // click-pick collection into the frame
+                    // scratch, and the drag press. Bound /
+                    // occupied pages are inert invalid
+                    // targets. On any other card — and on
+                    // every card when no pick is live — the
+                    // strip keeps its normal behaviour below.
+                    let b31_state = st.bind31_strip.as_ref().and_then(|strip| {
+                        if thumb_version_id == strip.target_version_id {
+                            strip.states.get(p).copied()
+                        } else {
+                            None
+                        }
+                    });
+                    let b31_here = st.bind31_strip.is_some();
+                    if let Some((bound, occupied)) = b31_state {
+                        st.bind31_target_rects.push((p, resp.rect));
+                        let picked = st.bind31_strip.as_ref().is_some_and(|strip| {
+                            strip
+                                .page_ids
+                                .get(p)
+                                .is_some_and(|id| strip.selected.contains(id))
+                        });
+                        if picked {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    ACCENT.r(),
+                                    ACCENT.g(),
+                                    ACCENT.b(),
+                                    64,
+                                ),
+                            );
+                        } else if bound {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    ACCENT.r(),
+                                    ACCENT.g(),
+                                    ACCENT.b(),
+                                    36,
+                                ),
+                            );
+                        } else if occupied {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(110, 110, 110, 70),
+                            );
+                        }
+                        if !bound && !occupied {
+                            // While a bind drag is armed the
+                            // release belongs to the drop, not
+                            // to the click (the page wall's
+                            // rule for its own drags).
+                            let drag_armed = matches!(
+                                &self.pick,
+                                Some(PickState::Bind31 { press: Some(pr), .. })
+                                    if pr.gate.armed
+                            );
+                            if resp.clicked() && !drag_armed {
+                                st.bind31_clicks
+                                    .push((p, ui.input(|i| i.modifiers)));
+                            }
+                            if ui.input(|i| i.pointer.primary_pressed()) {
+                                if let Some(origin) =
+                                    ui.input(|i| i.pointer.press_origin())
+                                {
+                                    if resp.rect.contains(origin) {
+                                        if let Some(PickState::Bind31 {
+                                            press, ..
+                                        }) = &mut self.pick
+                                        {
+                                            if press.is_none() {
+                                                let now = ui.input(|i| i.time);
+                                                *press = Some(Bind31Press {
+                                                    source:
+                                                        Bind31DragSource::TargetSlot(p),
+                                                    gate: LongPressGate::start(
+                                                        now, origin,
+                                                    ),
+                                                    grab: origin - resp.rect.min,
+                                                    size: resp.rect.size(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !working_card && !b31_here {
+                        // History drag-add press (user
+                        // supplement 2026-12-01): a press on
+                        // a numbered thumbnail is the
+                        // add-drag's candidate — the shared
+                        // long-press gate arms it in
+                        // hist_add_resolve. A short press is
+                        // untouched: the click below still
+                        // selects the card.
+                        if st.hist_add_press.is_none()
+                            && st.hist_add_drag.is_none()
+                            && ui.input(|i| i.pointer.primary_pressed())
+                        {
+                            if let Some(origin) =
+                                ui.input(|i| i.pointer.press_origin())
+                            {
+                                if resp.rect.contains(origin) {
+                                    let now = ui.input(|i| i.time);
+                                    st.hist_add_press = Some(HistAddPress {
+                                        version_id: thumb_version_id.to_string(),
+                                        slot: p,
+                                        gate: LongPressGate::start(now, origin),
+                                        grab: origin - resp.rect.min,
+                                        size: resp.rect.size(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if resp.clicked() && !b31_here && st.hist_add_drag.is_none() {
                         st.selected_working_card = working_card;
                         st.selected_version = select_version_id.clone();
                         st.bind_pick = None;
@@ -1155,11 +1342,11 @@ impl App {
                             select_version_id.clone().map(UnitVisualSel::VersionCard)
                         };
                     }
-                    if resp.double_clicked() {
+                    if resp.double_clicked() && !b31_here {
                         let v = version.clone();
                         self.open_light(st, &v, p);
                     }
-                    if let Some(card_mark) = card_mark {
+                    if let Some(card_mark) = card_mark.filter(|_| !b31_here) {
                         // Right-click language marking on a
                         // NUMBERED card (user ruling
                         // 2026-12-01): its pages are inert
@@ -1190,7 +1377,7 @@ impl App {
                             );
                         });
                     }
-                    if let Some(mark) = mark {
+                    if let Some(mark) = mark.filter(|_| !b31_here) {
                         // Right-click language marking (user
                         // ruling 2026-12-01), working card
                         // only: a secondary click on an
@@ -1272,6 +1459,189 @@ impl App {
                     hots.push(resp.rect);
                 }
             });
+        }
+    }
+
+    /// The Bind31 target strip for this frame, when the
+    /// pick is live on this unit: the module language's
+    /// line, its latest published version (payload order's
+    /// first normal — the head the face itself derives),
+    /// and every page's state against the pick's binding
+    /// snapshot. The target follows the LANGUAGE, not the
+    /// shown line: entering the pick switched the frame's
+    /// line to it, but the strip does not depend on that.
+    fn bind31_strip_for(&self, st: &UnitState, rows: &[RendRow]) -> Option<Bind31Strip> {
+        let Some(PickState::Bind31 {
+            light,
+            lang,
+            anchor,
+            selected,
+            bindings,
+            ..
+        }) = &self.pick
+        else {
+            return None;
+        };
+        if light.unit_id != st.unit_id {
+            return None;
+        }
+        let row = rows
+            .iter()
+            .find(|r| lang_code_of(&r.lang) == lang_code_of(lang))?;
+        let version = row.versions.iter().find(|v| s(v, "status") == "normal")?;
+        let version_id = s(version, "id");
+        let page_rows = version
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut page_ids = Vec::new();
+        let mut states = Vec::new();
+        for (slot, page) in page_rows.iter().enumerate() {
+            let page_id = s(page, "id");
+            page_ids.push(if page_id.is_empty() {
+                format!("{version_id}#{slot}")
+            } else {
+                page_id
+            });
+            let request = PageBindingRequest {
+                unit_id: light.unit_id.clone(),
+                from_version_id: s(&light.version, "id"),
+                from_slot: light.slot as i64,
+                to_version_id: version_id.clone(),
+                to_slot: slot as i64,
+            };
+            states.push((
+                exact_binding(bindings, &request).is_some(),
+                occupied_binding(bindings, &request).is_some(),
+            ));
+        }
+        let effective: Vec<String> = if selected.is_empty() {
+            anchor.iter().cloned().collect()
+        } else {
+            selected.clone()
+        };
+        Some(Bind31Strip {
+            target_version_id: version_id,
+            page_ids,
+            states,
+            selected: effective,
+        })
+    }
+
+    /// History drag-add resolution (user supplement
+    /// 2026-12-01): a press on a NUMBERED card's thumbnail
+    /// arms through the shared long-press gate; the seam
+    /// paints over the WORKING card's strip — the only drop
+    /// target: published cards are immutable history, and
+    /// without a working draft there is nowhere for the
+    /// page to land; a release over the strip inserts
+    /// through the governed DetailAct::InsertDraggedPages
+    /// at the seam, a release anywhere else cancels.
+    /// Escape cancels.
+    #[allow(clippy::too_many_arguments)]
+    fn hist_add_resolve(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut UnitState,
+        ctx: &HistCtx,
+        wp_rects: &[(usize, egui::Rect)],
+        acts: &mut Vec<DetailAct>,
+    ) {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let primary_released = ui.input(|i| i.pointer.primary_released());
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            st.hist_add_press = None;
+            st.hist_add_drag = None;
+        }
+        let Some(pos) = pointer else {
+            if !primary_down {
+                st.hist_add_press = None;
+                st.hist_add_drag = None;
+            }
+            return;
+        };
+        if primary_down && st.hist_add_drag.is_none() {
+            let mut cancel = false;
+            let mut arm = None;
+            if let Some(press) = &mut st.hist_add_press {
+                match press.gate.update(ui.ctx()) {
+                    LongPressStep::Keep => {}
+                    LongPressStep::Cancel => cancel = true,
+                    LongPressStep::Arm => {
+                        arm = Some((press.version_id.clone(), press.slot))
+                    }
+                }
+            }
+            if cancel {
+                st.hist_add_press = None;
+            }
+            if let Some(drag) = arm {
+                st.hist_add_drag = Some(drag);
+            }
+        }
+        if let Some((src_vid, from)) = st.hist_add_drag.clone() {
+            let painter = ui.painter();
+            if !wp_rects.is_empty() {
+                let target = deck_drag_target(wp_rects, pos);
+                if let Some((_, r)) = wp_rects.get(target) {
+                    let x = r.left() - 3.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        egui::Stroke::new(2.5, ACCENT),
+                    );
+                } else if let Some((_, r)) = wp_rects.last() {
+                    let x = r.right() + 3.0;
+                    painter.line_segment(
+                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                        egui::Stroke::new(2.5, ACCENT),
+                    );
+                }
+            }
+            let (grab, size) = st
+                .hist_add_press
+                .as_ref()
+                .map(|p| (p.grab, p.size))
+                .unwrap_or((egui::vec2(30.0, 10.0), egui::vec2(120.0, 67.5)));
+            let ghost = egui::Rect::from_min_size(pos - grab, size);
+            if let Some(tex) = self.thumb(&src_vid, from) {
+                painter.image(
+                    tex.id(),
+                    ghost,
+                    egui::Rect::from_min_max(
+                        egui::pos2(0.0, 0.0),
+                        egui::pos2(1.0, 1.0),
+                    ),
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                );
+            } else {
+                painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
+            }
+            painter.rect_stroke(
+                ghost,
+                0.0,
+                egui::Stroke::new(1.5, ACCENT),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if primary_released {
+            if let Some((src_vid, from)) = st.hist_add_drag.take() {
+                let over_strip =
+                    wp_rects.iter().any(|(_, r)| r.expand(6.0).contains(pos));
+                if over_strip {
+                    if let Some(working) = &ctx.row.working {
+                        let at = deck_drag_target(wp_rects, pos);
+                        acts.push(DetailAct::InsertDraggedPages {
+                            target_version_id: s(working, "id"),
+                            at,
+                            source_version_id: src_vid,
+                            source_slot: from,
+                        });
+                    }
+                }
+            }
+            st.hist_add_press = None;
         }
     }
 

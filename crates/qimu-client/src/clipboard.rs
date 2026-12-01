@@ -7,7 +7,7 @@ use super::*;
 /// same currency as a version fragment — plus a small JSON sidecar
 /// (page count, source label, when it was taken). It lives in the
 /// cache dir, so it survives restarts exactly like the offline
-/// cache; PowerPoint interop is layered on top of it through the
+/// cache; PowerPoint / WPS interop is layered on top of it through the
 /// bridge (see `App::clip_store`).
 pub(super) fn clip_fragment_path() -> std::path::PathBuf {
     cache_dir().join("ppt-clipboard.pptx")
@@ -143,10 +143,27 @@ pub(super) fn decrypt_bytes(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
 /// already reported itself and must not fall through — a
 /// whole-deck import starting right after a clipboard read
 /// error would bury the real failure under a second flow.
+/// `Empty` carries WHY the bridge capture missed (paste
+/// diagnosis 2026-12-02): once the file channel has also come
+/// up empty, the final message names that reason instead of
+/// a blanket "剪贴板是空的" — a line that was false whenever
+/// the host was simply closed or the copy never landed.
 pub(super) enum ClipTake {
     Bytes(Vec<u8>),
-    Empty,
+    Empty(ClipMiss),
     Failed,
+}
+
+/// Why the bridge capture missed, mirrored from the two miss
+/// arms of `qimu_bridge::CaptureOutcome`.
+pub(super) enum ClipMiss {
+    /// No host (PowerPoint or WPS) is running.
+    NoHost,
+    /// A host is running, but it yielded no slides. Carries
+    /// the running host's id, so the message can name the
+    /// host the user actually copied in (batch10 merge of
+    /// the WPS and paste-fix lines).
+    NoSlides(String),
 }
 
 /// The ordered per-page fingerprints of a fragment: split
@@ -270,33 +287,37 @@ impl App {
             return true;
         }
         match qimu_bridge::platform_bridge().publish_slides_to_clipboard(&clip_fragment_path()) {
-            Ok(true) => {
-                self.say(format!("已复制 {pages} 页到 PPT 剪贴板（可直接粘贴到 PowerPoint）"))
-            }
-            Ok(false) => {
-                self.say(format!(
-                    "已复制 {pages} 页到 PPT 剪贴板（PowerPoint 未运行，未同步到系统剪贴板）"
-                ))
-            }
-            Err(e) => {
-                self.say(format!("已复制 {pages} 页到 PPT 剪贴板（同步到 PowerPoint 失败：{e}）"))
-            }
+            Ok(Some(host)) => self.say(craft_i18n::fmt(
+                tr("已复制 {pages} 页到 PPT 剪贴板（可直接粘贴到 {host}）"),
+                &[
+                    ("pages", &pages.to_string()),
+                    ("host", qimu_bridge::host_display_name(&host)),
+                ],
+            )),
+            Ok(None) => self.say(craft_i18n::fmt(
+                tr("已复制 {pages} 页到 PPT 剪贴板（PowerPoint 与 WPS 均未运行，未同步到系统剪贴板）"),
+                &[("pages", &pages.to_string())],
+            )),
+            Err(e) => self.say(craft_i18n::fmt(
+                tr("已复制 {pages} 页到 PPT 剪贴板（同步到 PowerPoint / WPS 失败：{e}）"),
+                &[("pages", &pages.to_string()), ("e", &e)],
+            )),
         }
         true
     }
 
 
     /// Take the fragment source: the in-app clipboard first,
-    /// adopting whatever PowerPoint last put on the system
-    /// clipboard when the in-app clipboard is empty (the same
-    /// capture path 粘贴新建 uses; a capture is stored into
-    /// the in-app clipboard the moment it lands).
+    /// adopting whatever the running host (PowerPoint or WPS) last
+    /// put on the system clipboard when the in-app clipboard is
+    /// empty (the same capture path 粘贴新建 uses; a capture is
+    /// stored into the in-app clipboard the moment it lands).
     pub(super) fn clip_take(&mut self) -> ClipTake {
         if self.ppt_clip.is_some() {
             // The badge says the clipboard holds pages; if the
             // fragment behind it cannot be read, say exactly that
             // (audit L1) instead of falling through to the
-            // PowerPoint capture and ending at "剪贴板是空的" —
+            // bridge capture and ending at "剪贴板是空的" —
             // a message that contradicts the badge.
             match std::fs::read(clip_fragment_path()) {
                 Ok(bytes) => return ClipTake::Bytes(bytes),
@@ -306,28 +327,73 @@ impl App {
                 }
             }
         }
-        match qimu_bridge::platform_bridge().capture_copied_slides() {
-            Ok(Some(path)) => {
+        match qimu_bridge::platform_bridge().capture_copied_slides_detailed() {
+            Ok(qimu_bridge::CaptureOutcome::Captured(path, host)) => {
                 let read = std::fs::read(&path);
                 // Audit2 E-L2: the capture file is a one-shot temp
                 // in the OS temp dir; it used to stay there forever.
                 let _ = std::fs::remove_file(&path);
                 match read {
                     Ok(bytes) => {
-                        self.clip_store(&bytes, "PowerPoint", false);
+                        // The source label names the capturing host
+                        // (the bridge reports it): a WPS capture is
+                        // labelled WPS, so derived names read
+                        // 「WPS 剪贴板…」 just like PowerPoint's.
+                        self.clip_store(
+                            &bytes,
+                            qimu_bridge::host_display_name(&host),
+                            false,
+                        );
                         ClipTake::Bytes(bytes)
                     }
                     Err(e) => {
-                        self.msg = format!("读取 PowerPoint 剪贴板失败：{e}");
+                        self.say(craft_i18n::fmt(
+                            tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
+                            &[("e", &e.to_string())],
+                        ));
                         ClipTake::Failed
                     }
                 }
             }
-            Ok(None) => ClipTake::Empty,
+            Ok(qimu_bridge::CaptureOutcome::NoHost) => ClipTake::Empty(ClipMiss::NoHost),
+            Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
+                ClipTake::Empty(ClipMiss::NoSlides(host))
+            }
             Err(e) => {
-                self.msg = format!("读取 PowerPoint 剪贴板失败：{e}");
+                self.say(craft_i18n::fmt(
+                    tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
+                    &[("e", &e)],
+                ));
                 ClipTake::Failed
             }
+        }
+    }
+
+    /// Say why a paste found nothing, by capture-miss kind —
+    /// called at the point every source has come up empty.
+    /// Always through `say()` (paste diagnosis 2026-12-02):
+    /// these lines used to be bare `msg` assignments, which
+    /// show exactly once and then swallow every later Ctrl+V
+    /// in silence. The blanket "PPT 剪贴板是空的" is no longer
+    /// said on this path at all: with a miss kind in hand the
+    /// honest line is the specific one, and a clipboard with
+    /// truly nothing on it (nothing in-app, no host, no files)
+    /// is exactly the NoHost case below.
+    pub(super) fn say_clip_miss(&mut self, miss: &ClipMiss) {
+        match miss {
+            // No host at all is running: the line names both
+            // hosts (the WPS line's neutral style), never just
+            // PowerPoint (batch10 merge, paste-fix REPORT §4).
+            ClipMiss::NoHost => self.say(craft_i18n::fmt(
+                tr("{host} 未运行，取不回复制的页（请保持 {host} 打开后重试）"),
+                &[("host", "PowerPoint / WPS")],
+            )),
+            // A host ran but yielded nothing: name THAT host —
+            // in a WPS-only session the line says WPS.
+            ClipMiss::NoSlides(host) => self.say(craft_i18n::fmt(
+                tr("没有从 {host} 取到页面（请确认已在 {host} 中复制页面）"),
+                &[("host", qimu_bridge::host_display_name(host))],
+            )),
         }
     }
 
@@ -337,8 +403,8 @@ impl App {
     pub(super) fn clip_source_bytes(&mut self) -> Option<Vec<u8>> {
         match self.clip_take() {
             ClipTake::Bytes(b) => Some(b),
-            ClipTake::Empty => {
-                self.msg = "PPT 剪贴板是空的".into();
+            ClipTake::Empty(miss) => {
+                self.say_clip_miss(&miss);
                 None
             }
             ClipTake::Failed => None,
@@ -495,7 +561,7 @@ impl App {
     /// touches the clipboard at all (silent no-op — no capture
     /// side effects on a page that cannot take a paste).
     /// Source priority: the in-app fragment, then the bridge's
-    /// PowerPoint capture (both inside clip_take), then
+    /// host capture (both inside clip_take), then
     /// CF_HDROP files into the whole-deck import channel — the
     /// file channel opens only where the plan gives it a
     /// landing (#6 / #7); on #101 / #7c and on the phase-2
@@ -537,7 +603,6 @@ impl App {
             Page::Index => match self.index.stack.top() {
                 IndexFrame::Detail(_) => Landing::IndexDetail,
                 IndexFrame::Overview(_) => Landing::IndexOverview,
-                IndexFrame::Create(_) => return,
             },
             Page::Showroom => {
                 // The 104 slot over a deck owns the surface
@@ -583,11 +648,11 @@ impl App {
                 }
             },
             ClipTake::Failed => {}
-            ClipTake::Empty => {
+            ClipTake::Empty(miss) => {
                 let files =
                     qimu_bridge::platform_bridge().read_clipboard_files();
                 if files.is_empty() {
-                    self.msg = "PPT 剪贴板是空的".into();
+                    self.say_clip_miss(&miss);
                     return;
                 }
                 match landing {

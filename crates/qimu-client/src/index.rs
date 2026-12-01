@@ -24,7 +24,6 @@ impl Default for IndexState {
 pub(super) enum IndexFrame {
     Overview(OverviewState),
     Detail(IndexDetailState),
-    Create(CreateState),
 }
 
 pub(super) enum IndexDetailAction {
@@ -306,46 +305,6 @@ impl IndexDetailState {
     }
 }
 
-/// 新建索引帧状态（整页单帧呈现）。表单随帧销毁（旧实现跨次
-/// 保留 new_name/new_group 的泄漏在此收敛，见 REPORT §3.5）。
-#[derive(Clone)]
-pub(super) struct CreateState {
-    pub(super) new_name: String,
-    pub(super) new_group: String,
-    /// Home folder captured when the create flow was entered:
-    /// Some(id) when a real folder was selected in the index
-    /// sidebar (an explicit choice, which wins); None = the
-    /// default home, 未分类 (the create call sends folder_id
-    /// None and the index lands folder-less).
-    pub(super) folder: Option<String>,
-    /// Index visibility scope API value (`company` | `parent_org` |
-    /// `dept_sub` | `dept` | `private`), aligned with prototype/spec §5.6.
-    pub(super) scope: String,
-    /// Filter text for narrowing the content block pick list.
-    pub(super) unit_filter: String,
-    /// unit_id, rendition_id, checked
-    pub(super) pick: Vec<(String, String, bool)>,
-    /// Set by 取消/创建成功；the dispatcher pops.
-    pub(super) closed: bool,
-    /// 创建成功后要打开的新索引 id（分发器在弹帧后执行）。
-    pub(super) open_after: Option<String>,
-}
-
-impl Default for CreateState {
-    fn default() -> Self {
-        Self {
-            new_name: String::new(),
-            new_group: String::new(),
-            folder: None,
-            scope: "company".into(),
-            unit_filter: String::new(),
-            pick: Vec::new(),
-            closed: false,
-            open_after: None,
-        }
-    }
-}
-
 /// Temporary index-initiated modes hosted on the content page (§3.10):
 /// picking an entry's pages, or inserting a new entry, both start from
 /// the index detail and return there — confirm writes one index commit,
@@ -353,7 +312,11 @@ impl Default for CreateState {
 /// sibling (user口径 2026-12-01 19:06): a language module's 绑定
 /// button jumps here to pick the counterpart pages on the page wall;
 /// confirm binds them and returns to the stashed light, cancel
-/// returns without binding.
+/// returns without binding. The CreateIndex variant is the
+/// #20-initiated sibling (user ruling 2026-12-02): the 新建索引
+/// button jumps here to pick whole blocks on the page wall; confirm
+/// opens the one-step name dialog and creates the index directly —
+/// the #20.2 create page is abolished, there is no form page.
 #[derive(Clone)]
 pub(super) enum PickState {
     Pages {
@@ -396,6 +359,91 @@ pub(super) enum PickState {
         /// 已绑 / 已被其他页占用 tests read them.
         bindings: Vec<Value>,
     },
+    /// The #31-context sibling of Bind (user ruling
+    /// 2026-12-01): a module's 绑定 button enters the
+    /// subject unit's own detail (#31) instead of the wall —
+    /// the target language's latest published version strip
+    /// in 版本管理 is the pick face. Click-pick multi-selects
+    /// there for the stashed light's current page (confirm =
+    /// one group bind, one undo entry, the Bind shape);
+    /// drag-bind pairs the anchor page with a strip page
+    /// directly, no confirm. Settle returns to the light.
+    Bind31 {
+        light: LightState,
+        home_page: Page,
+        lang: String,
+        lang_name: String,
+        anchor: Option<String>,
+        selected: Vec<String>,
+        bindings: Vec<Value>,
+        /// Entering pushed the unit's detail frame onto the
+        /// content stack: the return pops it again (when it
+        /// still stands on top), so the light reopens over
+        /// exactly the host it was opened from.
+        pushed_frame: bool,
+        /// An armed bind drag (bar anchor thumb ↔ target
+        /// strip), resolved by the detail body.
+        press: Option<Bind31Press>,
+        /// The pick bar's anchor-thumb rect, written by the
+        /// bar every frame (it renders before the body, so
+        /// the body's drag resolve reads this frame's rect):
+        /// the drop target for strip drags.
+        anchor_rect: Option<egui::Rect>,
+    },
+    CreateIndex {
+        /// Home folder captured when 新建索引 was clicked on
+        /// #20: Some(id) when a real folder was selected in
+        /// the index sidebar (the context the user was
+        /// standing in — it IS the choice, there is no folder
+        /// field any more); None = the default home, 未分类
+        /// (the create call sends folder_id None and the
+        /// index lands folder-less).
+        folder: Option<String>,
+        /// The shared wall selection model (select.rs), keyed
+        /// by unit id — the Bind variant's keying, reused.
+        anchor: Option<String>,
+        selected: Vec<String>,
+    },
+}
+
+/// One armed drag inside the #31 bind pick: the press
+/// started either on the pick bar's anchor thumb (the
+/// #105 current page — dragging it onto the target
+/// version's strip binds the pair) or on a target-strip
+/// thumbnail (dragging it onto the anchor thumb binds the
+/// same pair). The drag resolves in the detail body
+/// (content_detail.rs bind31_drag_resolve), which owns the
+/// frame's geometry.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Bind31DragSource {
+    Anchor,
+    TargetSlot(usize),
+}
+
+#[derive(Clone)]
+pub(super) struct Bind31Press {
+    pub source: Bind31DragSource,
+    pub gate: LongPressGate,
+    pub grab: egui::Vec2,
+    pub size: egui::Vec2,
+}
+
+/// The create flow's confirm-step dialog state (user ruling
+/// 2026-12-02): by the time it opens, the picks are resolved
+/// (unit + rendition, the Insert pick's resolution) and the
+/// folder is fixed by the #20 entry context — the dialog
+/// collects only what a form must still ask: the name, plus
+/// the group and scope the abolished #20.2 form carried
+/// (same defaults: first group, `company`).
+#[derive(Clone)]
+pub(super) struct CreateIndexDialog {
+    pub(super) name: String,
+    pub(super) group: String,
+    /// Index visibility scope API value (`company` | `parent_org` |
+    /// `dept_sub` | `dept` | `private`), aligned with prototype/spec §5.6.
+    pub(super) scope: String,
+    pub(super) folder: Option<String>,
+    pub(super) picks: Vec<InsertPick>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -774,12 +822,34 @@ impl App {
         let Some(pick) = self.pick.clone() else {
             return;
         };
+        // The create pick's Esc (user ruling 2026-12-02):
+        // cancel the whole flow back to #20, nothing created.
+        // The face consumes the key here, in its own render
+        // pass (the Bind pick's discipline — the app-level
+        // back key stands down via esc_interaction_active).
+        // While the name dialog is open the key is the
+        // dialog's own (its Modal settles it), so the bar
+        // consumes only when no dialog is up.
+        if matches!(pick, PickState::CreateIndex { .. })
+            && self.create_index_dialog.is_none()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.cancel_pick();
+            return;
+        }
         let is_bind = matches!(pick, PickState::Bind { .. });
+        let is_bind31 = matches!(pick, PickState::Bind31 { .. });
         let mut confirm = false;
         let mut insert = false;
         let mut order = false;
         let mut cancel = false;
         let mut bind_confirm = false;
+        let mut bind31_confirm = false;
+        // The Bind31 bar's anchor thumb rect this frame,
+        // written back into the pick state after the bar
+        // renders (the detail body's drag resolve reads it).
+        let mut bind31_anchor_rect: Option<egui::Rect> = None;
+        let mut create_open = false;
         egui::Frame::NONE
             .fill(palette_color(CHIP_BLUE_BG))
             .corner_radius(8)
@@ -814,6 +884,89 @@ impl App {
                                         selected.len()
                                     ),
                                 })
+                                .strong()
+                                .size(13.0),
+                            );
+                        }
+                        PickState::Bind31 {
+                            light,
+                            lang_name,
+                            anchor,
+                            selected,
+                            ..
+                        } => {
+                            // The anchor thumb: the #105
+                            // current page, painted in the
+                            // bar — the drag handle of the
+                            // #31 drag-bind (drag it onto the
+                            // target strip below, or drag a
+                            // strip page onto it). Its rect is
+                            // written back after the bar; the
+                            // detail body's resolve reads it.
+                            let (thumb_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(46.0, 26.0),
+                                egui::Sense::hover(),
+                            );
+                            bind31_anchor_rect = Some(thumb_rect);
+                            let anchor_vid = s(&light.version, "id");
+                            if let Some(tex) = self.thumb(&anchor_vid, light.slot) {
+                                ui.painter().image(
+                                    tex.id(),
+                                    thumb_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().rect_filled(
+                                    thumb_rect,
+                                    0.0,
+                                    palette_color(HOVER_BG),
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                thumb_rect,
+                                0.0,
+                                egui::Stroke::new(1.5, ACCENT),
+                                egui::StrokeKind::Middle,
+                            );
+                            let n = if selected.is_empty() {
+                                usize::from(anchor.is_some())
+                            } else {
+                                selected.len()
+                            };
+                            ui.label(
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("为第 {page} 页绑定{lang}页 · 已选 {n} 页"),
+                                    &[
+                                        ("page", (light.slot + 1).to_string().as_str()),
+                                        ("lang", lang_name.as_str()),
+                                        ("n", n.to_string().as_str()),
+                                    ],
+                                ))
+                                .strong()
+                                .size(13.0),
+                            );
+                        }
+                        PickState::CreateIndex {
+                            anchor, selected, ..
+                        } => {
+                            // The effective-set rule, counted the
+                            // way the wall renders it (the Bind
+                            // arm's counting): the multi set when
+                            // it holds anything, else the anchor.
+                            let n = if selected.is_empty() {
+                                usize::from(anchor.is_some())
+                            } else {
+                                selected.len()
+                            };
+                            ui.label(
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("新建索引 · 选内容块 · 已选 {n} 个"),
+                                    &[("n", n.to_string().as_str())],
+                                ))
                                 .strong()
                                 .size(13.0),
                             );
@@ -921,11 +1074,95 @@ impl App {
                                     bind_confirm = true;
                                 }
                             }
+                            PickState::Bind31 {
+                                anchor, selected, ..
+                            } => {
+                                let n = if selected.is_empty() {
+                                    usize::from(anchor.is_some())
+                                } else {
+                                    selected.len()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        n > 0,
+                                        egui::Button::new(
+                                            egui::RichText::new(tr("确认绑定"))
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    bind31_confirm = true;
+                                }
+                            }
+                            PickState::CreateIndex {
+                                anchor, selected, ..
+                            } => {
+                                let n = if selected.is_empty() {
+                                    usize::from(anchor.is_some())
+                                } else {
+                                    selected.len()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        n > 0,
+                                        egui::Button::new(
+                                            egui::RichText::new(tr("创建索引"))
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    create_open = true;
+                                }
+                            }
                         }
                     });
                 });
             });
         ui.add_space(10.0);
+        if is_bind31 {
+            if let Some(PickState::Bind31 {
+                anchor_rect, press, ..
+            }) = &mut self.pick
+            {
+                if bind31_anchor_rect.is_some() {
+                    *anchor_rect = bind31_anchor_rect;
+                }
+                if press.is_none()
+                    && ui.input(|i| i.pointer.primary_pressed())
+                {
+                    if let (Some(origin), Some(rect)) = (
+                        ui.input(|i| i.pointer.press_origin()),
+                        *anchor_rect,
+                    ) {
+                        if rect.contains(origin) {
+                            let now = ui.input(|i| i.time);
+                            *press = Some(Bind31Press {
+                                source: Bind31DragSource::Anchor,
+                                gate: LongPressGate::start(now, origin),
+                                grab: origin - rect.min,
+                                size: rect.size(),
+                            });
+                        }
+                    }
+                }
+            }
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && matches!(&self.pick, Some(PickState::Bind31 { press, .. }) if press.is_none());
+            if cancel || esc {
+                self.cancel_bind31_pick();
+                return;
+            }
+            if bind31_confirm {
+                self.confirm_bind31_pick();
+                return;
+            }
+        }
         if is_bind {
             // The Bind pick settles through its own pair: both
             // exits return to the stashed #105 light, confirm
@@ -935,6 +1172,8 @@ impl App {
             } else if bind_confirm {
                 self.confirm_bind_pick();
             }
+        } else if create_open {
+            self.open_create_index_dialog();
         } else if cancel {
             self.cancel_pick();
         } else if insert {
@@ -1078,6 +1317,249 @@ impl App {
         };
         if let Some(PickState::Insert { selected, .. }) = &mut self.pick {
             toggle_insert_pick(selected, pick);
+        }
+    }
+
+    /// Whether the create pick's effective set holds this
+    /// unit: the multi set when it holds anything, else the
+    /// anchor alone (the wall model's rule, the Bind pick's
+    /// counting).
+    pub(super) fn create_index_pick_selected(&self, unit_id: &str) -> bool {
+        match &self.pick {
+            Some(PickState::CreateIndex { anchor, selected }) => {
+                if selected.is_empty() {
+                    anchor.as_deref() == Some(unit_id)
+                } else {
+                    selected.iter().any(|id| id == unit_id)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// One wall-card click in the create pick: feed the
+    /// shared wall selection model (select.rs) over the
+    /// pick's own anchor / multi set, keyed by unit id — the
+    /// Bind pick's keying. A block that cannot form an entry
+    /// (no rendition with a latest version) refuses with the
+    /// Insert pick's message; unsplit lazy wrappers never
+    /// reach this fn (their click boosts the split, in the
+    /// card's own dispatch). The Shift order is the wall's
+    /// display order with un-pickable blocks removed, so a
+    /// range can never sweep one into the selection.
+    pub(super) fn feed_create_index_pick(&mut self, item: &Value, mods: egui::Modifiers) {
+        if self.insert_pick_for_item(item).is_none() {
+            self.msg = "该内容块暂无可用版本".into();
+            return;
+        }
+        let uid = s(&item.get("unit").cloned().unwrap_or(json!({})), "id");
+        let order: Vec<String> = self
+            .wall_display_order()
+            .into_iter()
+            .filter(|id| {
+                self.units.iter().any(|u| {
+                    s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == *id
+                        && self.insert_pick_for_item(u).is_some()
+                })
+            })
+            .collect();
+        if let Some(PickState::CreateIndex {
+            anchor, selected, ..
+        }) = &mut self.pick
+        {
+            apply_wall_select(anchor, selected, &order, &uid, mods);
+        }
+    }
+
+    /// The create pick's confirm: resolve the effective set
+    /// to entries (the Insert pick's per-block resolution —
+    /// the rendition carrying a latest version) and open the
+    /// one-step dialog that collects the name. Entries follow
+    /// the wall's display order, not click order, so the new
+    /// index reads the way the wall showed it.
+    pub(super) fn open_create_index_dialog(&mut self) {
+        let Some(PickState::CreateIndex {
+            folder,
+            anchor,
+            selected,
+        }) = self.pick.clone()
+        else {
+            return;
+        };
+        let ids: Vec<String> = if selected.is_empty() {
+            anchor.into_iter().collect()
+        } else {
+            selected
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let mut ordered: Vec<String> = self
+            .wall_display_order()
+            .into_iter()
+            .filter(|id| ids.contains(id))
+            .collect();
+        for id in &ids {
+            if !ordered.contains(id) {
+                ordered.push(id.clone());
+            }
+        }
+        let mut picks: Vec<InsertPick> = Vec::new();
+        for id in &ordered {
+            if let Some(item) = self
+                .units
+                .iter()
+                .find(|u| s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == *id)
+            {
+                if let Some(p) = self.insert_pick_for_item(item) {
+                    picks.push(p);
+                }
+            }
+        }
+        if picks.is_empty() {
+            self.msg = "该内容块暂无可用版本".into();
+            return;
+        }
+        // The create form's group defaults to the first group
+        // (the abolished page form's defaulting, kept).
+        let new_group = self.groups.first().map(|g| s(g, "id")).unwrap_or_default();
+        self.create_index_dialog = Some(CreateIndexDialog {
+            name: String::new(),
+            group: new_group,
+            scope: "company".into(),
+            folder,
+            picks,
+        });
+    }
+
+    /// The create flow's one-step dialog (modal_kit form):
+    /// name + group + scope, the folder shown read-only in
+    /// the subtitle — it was fixed by the #20 context the
+    /// flow started from. Submitting runs the same create
+    /// call the abolished #20.2 form ran and lands on the
+    /// new index's detail, exactly where the form landed;
+    /// a failed create keeps the dialog open, as the form
+    /// kept its page. Cancelling the dialog returns to the
+    /// pick with the selection intact.
+    pub(super) fn create_index_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.create_index_dialog.take() else {
+            return;
+        };
+        let folder_label = dlg
+            .folder
+            .as_deref()
+            .map(|fid| {
+                let p = index_controls::resolve_folder_path(&self.folders, fid);
+                if p.is_empty() {
+                    tr("未分类").to_string()
+                } else {
+                    p
+                }
+            })
+            .unwrap_or_else(|| tr("未分类").to_string());
+        let subtitle = craft_i18n::fmt(
+            tr("已选 {n} 个内容块 · 归属目录：{folder}"),
+            &[
+                ("n", dlg.picks.len().to_string().as_str()),
+                ("folder", folder_label.as_str()),
+            ],
+        );
+        let mut submit = false;
+        let dialog = super::modal_kit::show(
+            ctx,
+            super::modal_kit::ModalSpec::new(
+                egui::Id::unique("create-index"),
+                tr("新建索引"),
+                ChromeIcon::NewIndex,
+            )
+            .subtitle(&subtitle)
+            .width(460.0),
+            |ui| {
+                super::modal_kit::section_label(ui, tr("名称"));
+                ui.add_space(6.0);
+                let name_resp = ui.add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::TextEdit::singleline(&mut dlg.name).hint_text(tr("输入索引名称")),
+                );
+                if name_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !dlg.name.trim().is_empty()
+                {
+                    submit = true;
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        super::modal_kit::section_label(ui, tr("内容组"));
+                        ui.add_space(6.0);
+                        egui::ComboBox::from_id_salt("create_index_group")
+                            .selected_text(self.group_name(&dlg.group.clone()))
+                            .show_ui(ui, |ui| {
+                                for g in self.groups.clone() {
+                                    ui.selectable_value(&mut dlg.group, s(&g, "id"), s(&g, "name"));
+                                }
+                            });
+                    });
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        super::modal_kit::section_label(ui, tr("公开范围"));
+                        ui.add_space(6.0);
+                        let current_scope = index_controls::IndexScope::from_api(&dlg.scope);
+                        egui::ComboBox::from_id_salt("create_index_scope")
+                            .selected_text(current_scope.label())
+                            .show_ui(ui, |ui| {
+                                for sc in index_controls::IndexScope::ALL {
+                                    let api = sc.api_str().to_string();
+                                    ui.selectable_value(&mut dlg.scope, api, sc.label());
+                                }
+                            });
+                    });
+                });
+                if super::modal_kit::footer(ui, tr("创建索引"), !dlg.name.trim().is_empty()) {
+                    submit = true;
+                }
+            },
+        );
+        if submit {
+            let entries: Vec<Value> = dlg
+                .picks
+                .iter()
+                .map(|p| {
+                    json!({
+                        "unit_id": p.unit_id,
+                        "rendition_id": p.rendition_id,
+                        "policy": "follow_latest",
+                        "locked_semver": Value::Null,
+                        "excerpt_slots": Value::Null,
+                    })
+                })
+                .collect();
+            let r = self.call_work(
+                "POST",
+                "/v1/indexes",
+                Some(json!({
+                    "name": dlg.name.trim(),
+                    "group_id": dlg.group,
+                    "folder_id": dlg.folder,
+                    "scope": dlg.scope,
+                    "entries": entries,
+                })),
+            );
+            match r {
+                Ok(v) => {
+                    let id = s(&v, "id");
+                    self.pick = None;
+                    self.refresh_all();
+                    self.page = Page::Index;
+                    self.open_index_detail_as(&id, "main".into());
+                }
+                Err(e) => {
+                    self.msg = format!("创建失败：{e}");
+                    self.create_index_dialog = Some(dlg);
+                }
+            }
+        } else if !dialog.should_close() {
+            self.create_index_dialog = Some(dlg);
         }
     }
 
@@ -2045,51 +2527,38 @@ impl App {
     }
 
     /// 新建索引 (the index page's pill button, also its toolbar
-    /// slot): enter the create flow with the pick list primed from
-    /// every unit's renditions.
+    /// slot): jump to the content wall and pick the blocks
+    /// there (user ruling 2026-12-02 — the #20.2 create page
+    /// is abolished; the pick confirms into the one-step name
+    /// dialog and creates the index directly).
     pub(super) fn act_new_index(&mut self) {
         if !self.need_identity_local("新建索引") {
             return;
         }
-        // Capture the sidebar folder BEFORE entering the page:
-        // entering a board resets its selection to 全部 (user
-        // ruling 2026-11-24), but a create started from inside a
-        // folder keeps that folder as the new index's home.
+        // Capture the sidebar folder BEFORE leaving #20: the
+        // folder the user was standing in becomes the new
+        // index's home (a create started from inside a folder
+        // keeps that folder — user ruling 2026-11-24); 全部 /
+        // 未分类 (None / Some("")) fall through to None — the
+        // default home, 未分类. There is no folder field any
+        // more: the entry context IS the choice.
         let entry_folder = self.index.overview_folder.clone();
-        if self.page != Page::Index {
-            self.navigate_to(Page::Index);
-        }
-        if matches!(self.index.stack.top(), IndexFrame::Create(_)) {
+        if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
             return;
         }
-        let mut pick: Vec<(String, String, bool)> = Vec::new();
-        for item in &self.units {
-            let unit = item.get("unit").cloned().unwrap_or(json!({}));
-            if let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) {
-                for r in rends {
-                    let rend = r.get("rendition").cloned().unwrap_or(json!({}));
-                    pick.push((s(&unit, "id"), s(&rend, "id"), false));
-                }
-            }
-        }
-        // The create form's group defaults to the first group (the
-        // old page-level new_group defaulting, now per-frame).
-        let new_group = self
-            .groups
-            .first()
-            .map(|g| s(g, "id"))
-            .unwrap_or_default();
-        // Folder context, captured at entry: a real folder selected
-        // in the index sidebar is an explicit choice and becomes
-        // the new index's home; 全部 / 未分类 (None / Some(""))
-        // fall through to None — the default home, 未分类.
         let folder = entry_folder.filter(|f| !f.is_empty());
-        self.index.stack.push(IndexFrame::Create(CreateState {
-            new_group,
+        self.pick = Some(PickState::CreateIndex {
             folder,
-            pick,
-            ..Default::default()
-        }));
+            anchor: None,
+            selected: Vec::new(),
+        });
+        // The pick face is the wall: any unit detail left open
+        // on the content stack folds back to it (the Insert
+        // pick's entry discipline), and the navigation lands
+        // the wall on its 全部 folder selection so every block
+        // is in reach.
+        self.close_unit_detail();
+        self.navigate_to(Page::Content);
     }
 
     /// Index content for the overview, detail, or create frame.
@@ -2138,12 +2607,6 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| match &mut frame {
-                IndexFrame::Create(st) => {
-                    self.index_create(ui, st);
-                    if st.closed {
-                        outcome = Some(st.open_after.clone());
-                    }
-                }
                 IndexFrame::Detail(st) => {
                     // No in-body crumb row on this page (audit
                     // 2026-11-27 against the rendered prototype:
@@ -2764,168 +3227,6 @@ impl App {
         open
     }
 
-    pub(super) fn index_create(&mut self, ui: &mut egui::Ui, st: &mut CreateState) {
-        let selected_count = st.pick.iter().filter(|(_, _, on)| *on).count();
-        ui.horizontal(|ui| {
-            ui.heading("新建索引 · 选内容");
-            ui.label(
-                egui::RichText::new(format!("已选 {selected_count} 个内容块"))
-                    .size(12.5)
-                    .color(palette_color(if selected_count > 0 {
-                        ACCENT_DEEP
-                    } else {
-                        TEXT_WEAK
-                    })),
-            );
-        });
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("名称");
-            ui.add(
-                egui::TextEdit::singleline(&mut st.new_name)
-                    .hint_text("输入索引名称")
-                    .desired_width(180.0),
-            );
-            ui.label("内容组");
-            egui::ComboBox::from_id_salt("new_index_group")
-                .selected_text(self.group_name(&st.new_group.clone()))
-                .show_ui(ui, |ui| {
-                    for g in self.groups.clone() {
-                        ui.selectable_value(&mut st.new_group, s(&g, "id"), s(&g, "name"));
-                    }
-                });
-            ui.label("归属目录");
-            let folder_label = st
-                .folder
-                .as_deref()
-                .map(|fid| {
-                    let p = index_controls::resolve_folder_path(&self.folders, fid);
-                    if p.is_empty() {
-                        "未分类".into()
-                    } else {
-                        p
-                    }
-                })
-                .unwrap_or_else(|| "未分类".into());
-            egui::ComboBox::from_id_salt("new_index_folder")
-                .selected_text(folder_label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut st.folder, None, "未分类");
-                    for f in self
-                        .folders
-                        .iter()
-                        .filter(|f| s(*f, "scope") == "index")
-                        .cloned()
-                        .collect::<Vec<_>>()
-                    {
-                        let fid = s(&f, "id");
-                        let label = index_controls::resolve_folder_path(&self.folders, &fid);
-                        ui.selectable_value(&mut st.folder, Some(fid), label);
-                    }
-                });
-            ui.label("公开范围");
-            let current_scope = index_controls::IndexScope::from_api(&st.scope);
-            egui::ComboBox::from_id_salt("new_index_scope")
-                .selected_text(current_scope.label())
-                .show_ui(ui, |ui| {
-                    for sc in index_controls::IndexScope::ALL {
-                        let api = sc.api_str().to_string();
-                        ui.selectable_value(&mut st.scope, api, sc.label());
-                    }
-                });
-            if ui
-                .add_enabled(
-                    selected_count > 0 && !st.new_name.trim().is_empty(),
-                    egui::Button::new("创建索引"),
-                )
-                .clicked()
-            {
-                let entries: Vec<Value> = st.pick
-                    .iter()
-                    .filter(|(_, _, on)| *on)
-                    .map(|(u, r, _)| json!({ "unit_id": u, "rendition_id": r, "policy": "follow_latest", "locked_semver": Value::Null, "excerpt_slots": Value::Null }))
-                    .collect();
-                if entries.is_empty() {
-                    self.msg = "至少选一个内容块".into();
-                } else {
-                    let r = self.call_work(
-                        "POST",
-                        "/v1/indexes",
-                        Some(json!({
-                            "name": st.new_name.trim(),
-                            "group_id": st.new_group,
-                            "folder_id": st.folder,
-                            "scope": st.scope,
-                            "entries": entries,
-                        })),
-                    );
-                    match r {
-                        Ok(v) => {
-                            st.open_after = Some(s(&v, "id"));
-                            st.closed = true;
-                            self.refresh_all();
-                        }
-                        Err(e) => self.msg = format!("创建失败：{e}"),
-                    }
-                }
-            }
-            if ui.button("取消").clicked() {
-                st.closed = true;
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut st.unit_filter)
-                    .hint_text("筛选内容块名称 / 形态 / 语言")
-                    .desired_width(240.0),
-            );
-            if !st.unit_filter.is_empty() && ui.small_button("清除").clicked() {
-                st.unit_filter.clear();
-            }
-        });
-        ui.separator();
-        let needle = st.unit_filter.trim().to_lowercase();
-        let mut pick = st.pick.clone();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for item in self.units.clone() {
-                let unit = item.get("unit").cloned().unwrap_or(json!({}));
-                let uname = s(&unit, "name");
-                let gname = self.group_name(&s(&unit, "group_id"));
-                if let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) {
-                    for r in rends {
-                        let rend = r.get("rendition").cloned().unwrap_or(json!({}));
-                        let form = s(&rend, "form");
-                        let lang = s(&rend, "lang");
-                        if !needle.is_empty() {
-                            let hay = format!("{uname} {gname} {form} {lang}").to_lowercase();
-                            if !hay.contains(&needle) {
-                                continue;
-                            }
-                        }
-                        if let Some(slot) = pick
-                            .iter_mut()
-                            .find(|(u, rr, _)| u == &s(&unit, "id") && rr == &s(&rend, "id"))
-                        {
-                            let pages = r
-                                .get("latest")
-                                .and_then(|v| v.get("page_count"))
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let row_label = if pages > 0 {
-                                format!("{uname} · {gname} · {form} · {lang} · {pages} 页")
-                            } else {
-                                format!("{uname} · {gname} · {form} · {lang}")
-                            };
-                            ui.checkbox(&mut slot.2, row_label);
-                        }
-                    }
-                }
-            }
-        });
-        st.pick = pick;
-    }
-
     pub(super) fn index_detail(
         &mut self,
         ui: &mut egui::Ui,
@@ -3312,6 +3613,7 @@ impl App {
                                                         variants: None,
                                                         variants_for: None,
                                                         cur_lang,
+                                                        main_lang: None,
                                                         bind_press: None,
                                                         lang_menu_open: false,
                                                         lang_input: String::new(),
@@ -3599,6 +3901,7 @@ impl App {
                                                         variants: None,
                                                         variants_for: None,
                                                         cur_lang,
+                                                        main_lang: None,
                                                         bind_press: None,
                                                         lang_menu_open: false,
                                                         lang_input: String::new(),

@@ -726,11 +726,15 @@ fn rg_derive_btn(ui: &mut egui::Ui, enabled: bool) -> (bool, egui::Rect) {
 /// Border width follows the client's standing card rule
 /// (a constant 1.5, colour-only state change) and the
 /// radius the standing 0/2/4/6 scale, where the prototype
-/// has 1px / 8px; the prototype's extra inset ring on
-/// .cur is not drawn (no-ring rule). `pos` is the
+/// has 1px / 8px. `pos` is the
 /// prototype's .rg-pos form (the positioned vernode): the
 /// border steps to the accent and the fill stays panel2 —
-/// the accent-soft wash belongs to .cur alone. `dim`
+/// the accent-soft wash belongs to .cur alone. Both state
+/// rules carry the same inset ring (box-shadow 0 0 0 1px
+/// accent inset, on .rg-pos and .rg-branch.cur alike);
+/// it IS drawn, as a 1px accent band just inside the
+/// border (inspection fixes after the S3 pass — the
+/// no-ring retention is fully retired). `dim`
 /// renders the prototype's positioned-out node form (its
 /// .rg-dim fades the whole node): egui rows here have no
 /// opacity pass, so every painted colour of the row —
@@ -908,6 +912,26 @@ fn lineage_row(
             });
         });
     let rect = frame.response.rect;
+    if pos || cur {
+        // The inset ring both state rules carry
+        // (prototype CSS: box-shadow 0 0 0 1px
+        // var(--accent) inset, identically on
+        // .rg-vernode.rg-pos > .rg-verrow and on
+        // .rg-branch.cur): a 1px accent band
+        // immediately inside the row's border,
+        // concentric with its radius (6 - 1.5 border =
+        // 4.5), in the border's own colour pipeline so a
+        // faded row fades its ring with it (the S4
+        // whole-node rule). `pos` and `cur` never
+        // coincide at a call site, so the band still
+        // paints exactly once per row.
+        ui.painter().rect_stroke(
+            rect.shrink(1.5),
+            4.5,
+            egui::Stroke::new(1.0, rg_fade(ACCENT, dim)),
+            egui::StrokeKind::Inside,
+        );
+    }
     let mut row = false;
     if row_clickable {
         let response = ui

@@ -622,3 +622,24 @@
 	暂无发布版本 · 在工具栏点「打 tag 发布新版本」，或到提交图（20.1.2）打 tag 后，这里会显示版本号	No published version yet · Tag the latest commit from the toolbar “Tag & publish new version” or in the commit graph (20.1.2), and version numbers will appear here
 	条目级三方合并	Entry-level three-way merge
 	确认合并	Confirm merge
+	设为主语言	Set as main language
+	从页面墙选页绑定	Pick pages from the page wall to bind
+	无法打开该内容块详情，绑定未开始	Couldn't open this block's detail; binding not started
+	尚无此语言版本，无法设为主语言	No version in this language yet; can't set it as the main language
+	为第 {page} 页绑{lang}页——在下方版本管理中点选或拖动缩略图	Bind {lang} pages for page {page} — pick or drag thumbnails in version management below
+	点选目标版本的页完成绑定，或把页拖到顶部当前页缩略图上	Click a page of the target version to bind it, or drag a page onto the current-page thumbnail at the top
+	这一页已绑在其他页上，未绑定	This page is already bound to another page; nothing was bound
+	创建索引	Create index
+	内容组	Content group
+	公开范围	Visibility
+	输入索引名称	Enter an index name
+	新建索引 · 选内容块 · 已选 {n} 个	New index · Pick content blocks · {n} selected
+	已选 {n} 个内容块 · 归属目录：{folder}	{n} content blocks selected · Folder: {folder}
+	已复制 {pages} 页到 PPT 剪贴板（可直接粘贴到 {host}）	Copied {pages} page(s) to the PPT clipboard (paste straight into {host})
+	已复制 {pages} 页到 PPT 剪贴板（PowerPoint 与 WPS 均未运行，未同步到系统剪贴板）	Copied {pages} page(s) to the PPT clipboard (neither PowerPoint nor WPS is running; not synced to the system clipboard)
+	已复制 {pages} 页到 PPT 剪贴板（同步到 PowerPoint / WPS 失败：{e}）	Copied {pages} page(s) to the PPT clipboard (sync to PowerPoint / WPS failed: {e})
+	读取 PowerPoint / WPS 剪贴板失败：{e}	Failed to read the PowerPoint / WPS clipboard: {e}
+	无法读取 PowerPoint / WPS 剪贴板：{e}	Cannot read the PowerPoint / WPS clipboard: {e}
+	先在 PowerPoint 或 WPS 里复制页面，再点「粘贴 PPT 页新建」	Copy slides in PowerPoint or WPS first, then click "Paste PPT Pages as New Block"
+	{host} 未运行，取不回复制的页（请保持 {host} 打开后重试）	{host} is not running, so the copied pages cannot be retrieved (keep {host} open and try again)
+	没有从 {host} 取到页面（请确认已在 {host} 中复制页面）	No pages could be taken from {host} (make sure you have copied pages in {host} first)
