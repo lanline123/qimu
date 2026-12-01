@@ -96,7 +96,8 @@ use content_detail::{
     desc_line, display_versions, lang_display_name, latest_version, load_my_note,
     my_note_key, page_desc, page_note, page_title, rendition_rows,
     resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
-    store_my_note, unit_note_shown, unit_notes_payload, unit_versions, DetailAct,
+    store_my_note, unit_note_shown, unit_notes_payload, unit_page_is_selected,
+    unit_page_note_click, unit_versions, DetailAct,
     RendRow, UnitDeckView, UnitState, UnitVersion, UnitVisualSel,
 };
 use content_history::{dashed_card_border};
