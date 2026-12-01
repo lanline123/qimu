@@ -889,7 +889,7 @@ impl App {
         working_card: bool,
         select_version_id: Option<String>,
         hots: &mut Vec<egui::Rect>,
-        page_rects: Option<&mut Vec<(usize, egui::Rect)>>,
+        mut page_rects: Option<&mut Vec<(usize, egui::Rect)>>,
     ) {
         let page_count = i(version, "page_count").max(0) as usize;
         if page_count == 0 {
