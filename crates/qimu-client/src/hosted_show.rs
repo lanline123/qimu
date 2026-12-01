@@ -112,6 +112,20 @@ fn load_slide_app(
 pub struct HostedShow {
     app: SlideApp,
     pub damage: DamageNote,
+    /// The mode the show was started in, reduced to the one
+    /// bit the shell's page identity reads (renumber
+    /// 2026-12-01: Presenter is view 103, Play is 102).
+    /// Recorded at construction; the guest's own
+    /// `presenter_view` flag carries the live state.
+    presenter: bool,
+}
+
+impl HostedShow {
+    /// Whether this show runs in the presenter mode
+    /// (演示者视图 103) rather than plain Play （放映 102).
+    pub fn presenter(&self) -> bool {
+        self.presenter
+    }
 }
 
 impl HostedShow {
@@ -152,7 +166,11 @@ impl HostedShow {
         if app.show.is_none() {
             return Err("DeckCraft did not start a show (no active document)".into());
         }
-        Ok(HostedShow { app, damage })
+        Ok(HostedShow {
+            app,
+            damage,
+            presenter: matches!(mode, crate::DcMode::Presenter),
+        })
     }
 
     /// The direct road's start (direct_show.rs): adopt an
@@ -209,7 +227,11 @@ impl HostedShow {
         if app.show.is_none() {
             return Err("DeckCraft did not start a show (no active document)".into());
         }
-        Ok(HostedShow { app, damage })
+        Ok(HostedShow {
+            app,
+            damage,
+            presenter: matches!(mode, crate::DcMode::Presenter),
+        })
     }
 
     /// Per-frame background half, forwarded exactly as DeckCraft's
@@ -245,7 +267,7 @@ impl HostedShow {
 
 /// RETAINED, not wired (user ruling 2026-11-30, normal-view
 /// convergence): the unit normal view now runs on
-/// [`NormalEditCore`] + the #211-based face in normal_view.rs,
+/// [`NormalEditCore`] + the 10.1-family face in normal_view.rs,
 /// which can save. This whole-editor embed stays in the tree
 /// as the fallback reference implementation — do not delete
 /// without a ruling; nothing constructs it.
@@ -292,7 +314,7 @@ impl EmbeddedEditor {
 }
 
 /// The new normal view's editing core (user ruling 2026-11-30:
-/// the #211-based normal view with the editor's right detail
+/// the 10.1-family normal view with the editor's right detail
 /// pane embedded wholesale). Where [`EmbeddedEditor`] hosted
 /// the editor's thumbs + canvas and dropped every edit on
 /// close, this core hosts ONLY the session + the task pane

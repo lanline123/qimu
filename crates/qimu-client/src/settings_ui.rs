@@ -1,4 +1,4 @@
-//! `#8` 设置（Page::Settings）视图实现：按角色分区的本机偏好、个人资料、
+//! `92` 设置（Page::Settings）视图实现：按角色分区的本机偏好、个人资料、
 //! 组织与授权、公司全局配置、内容语言、AI 翻译与术语库、缓存策略及备份。
 
 use super::*;
@@ -249,13 +249,13 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
 /// The full canonical settings-section list: the union of
 /// every context list `sections_for_context` can return, in
 /// its own build order (the super role sees exactly this
-/// order). The settings sub-numbers #8.1–#8.16 (user ruling
-/// 2026-11-30: sections take sub-numbers by identity, the
-/// prototype keeps all of settings under the single #8) are
-/// assigned down this list. The number follows the section's
-/// identity, never its position in a context-visible list:
-/// a section a context hides keeps its number, and the
-/// sections after it never shift up.
+/// order). Settings sub-numbers are assigned by
+/// `settings_section_no` in sidebar navigation order
+/// (92.1–92.16, renumber 2026-12-01) — NOT down this
+/// list. The number follows the section's identity, never
+/// its position in a context-visible list: a section a
+/// context hides keeps its number, and the sections
+/// after it never shift up.
 pub(super) const SETTINGS_SECTIONS_ALL: &[&str] = &[
     "个人偏好",
     "演示偏好",
@@ -275,18 +275,40 @@ pub(super) const SETTINGS_SECTIONS_ALL: &[&str] = &[
     "离线缓存策略",
 ];
 
-/// A settings section's page sub-number, "8.1"–"8.16" by
-/// its place in SETTINGS_SECTIONS_ALL; None for a name the
-/// canonical list does not hold.
+/// A settings section's page sub-number, "92.1"–"92.16"
+/// by the section's place in the sidebar's navigation
+/// order (the `st_nav_body` groups: 本机与偏好 / 账号与
+/// 提交 / 组织与审批 / 公司全局设置 / 企业功能 — renumber
+/// 2026-12-01, which numbers peer sections in navigation
+/// order). The mapping is by identity: a section a
+/// context hides keeps its number, and no visible list
+/// position ever renumbers a section. None for a name
+/// the table does not hold.
 pub(super) fn settings_section_no(name: &str) -> Option<String> {
-    SETTINGS_SECTIONS_ALL
-        .iter()
-        .position(|x| *x == name)
-        .map(|pos| format!("8.{}", pos + 1))
+    let no = match name {
+        "个人偏好" => "92.1",
+        "演示偏好" => "92.2",
+        "离线缓存" => "92.3",
+        "服务器" => "92.4",
+        "个人资料" => "92.5",
+        "我的提交" => "92.6",
+        "组织管理" => "92.7",
+        "内容组与授权" => "92.8",
+        "审批队列" => "92.9",
+        "高级功能与备份" => "92.10",
+        "公司公共资料" => "92.11",
+        "内容语言" => "92.12",
+        "AI 翻译" => "92.13",
+        "离线缓存策略" => "92.14",
+        "企业订阅" => "92.15",
+        "本地迁移" => "92.16",
+        _ => return None,
+    };
+    Some(no.to_string())
 }
 
 impl App {
-    /// 按登录身份与权限裁剪的 `#8` 设置分区列表（§2.6）。
+    /// 按登录身份与权限裁剪的 `92` 设置分区列表（§2.6）。
     pub(super) fn settings_sections(&self) -> Vec<&'static str> {
         sections_for_context(self.user.is_some(), &self.role())
     }
@@ -4128,7 +4150,9 @@ mod tests {
     #[test]
     fn settings_section_numbers_follow_identity_not_position() {
         // The super role sees the canonical list itself, in
-        // canonical order — #8.1..#8.16 run down it.
+        // canonical order — the 92.1..92.16 sub-numbers run
+        // in sidebar navigation order instead (see
+        // settings_section_no), by identity either way.
         assert_eq!(
             sections_for_context(true, "super"),
             SETTINGS_SECTIONS_ALL.to_vec()
@@ -4148,12 +4172,14 @@ mod tests {
                 .collect();
             assert!(positions.windows(2).all(|w| w[0] < w[1]));
         }
-        assert_eq!(settings_section_no("个人偏好"), Some("8.1".to_string()));
-        assert_eq!(settings_section_no("审批队列"), Some("8.10".to_string()));
+        assert_eq!(settings_section_no("个人偏好"), Some("92.1".to_string()));
+        assert_eq!(settings_section_no("审批队列"), Some("92.9".to_string()));
         assert_eq!(
             settings_section_no("离线缓存策略"),
-            Some("8.16".to_string())
+            Some("92.14".to_string())
         );
+        assert_eq!(settings_section_no("企业订阅"), Some("92.15".to_string()));
+        assert_eq!(settings_section_no("本地迁移"), Some("92.16".to_string()));
         assert_eq!(settings_section_no("不存在的分区"), None);
     }
 

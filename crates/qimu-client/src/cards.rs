@@ -6,13 +6,14 @@
 use super::*;
 
 /// ============================================================
-/// 标准卡（std_card）：以 #7 索引总览卡为基准的全站共用墙卡
-/// （用户 2026-11-30 定名）。构成三段——缩略图（封面）+ 名字
-/// + 标签行；本体是 App::std_card（规格 StdCard），骨架
-/// standard_card_v、帧 card_frame、封面槽 std_card_cover、
-/// 标签行 card_tag_row 都在本节一处定义。#6 / #7 / #10 /
-/// #11 与演示厅各区墙都调用这一张。列表形态（回收站、审批
-/// 队列）走 std_list_card，不属于标准卡。
+/// 标准卡（std_card）：以索引总览（20）卡为基准的全站共用
+/// 墙卡（用户 2026-11-30 定名）。构成三段——缩略图（封面）+
+/// 名字 + 标签行；本体是 App::std_card（规格 StdCard），骨
+/// 架 standard_card_v、帧 card_frame、封面槽 std_card_cover、
+/// 标签行 card_tag_row 都在本节一处定义。页面墙（30）/ 索
+/// 引（20）/ 演示（10）/ 产品（40）与演示厅各区墙都调用这一
+/// 张。列表形态（回收站、审批队列）走 std_list_card，不属
+/// 于标准卡。
 /// ============================================================
 
 /// The one standard card: a raised dark surface over the --bg
@@ -175,7 +176,7 @@ pub(super) fn std_list_card(ui: &mut egui::Ui, selected: bool, add: impl FnOnce(
 pub(super) const CARD_BODY_H: f32 = 74.0;
 
 /// 标准卡的规格（用户 2026-11-30 定名「标准卡」，代码名
-/// std_card）：以 #7 索引总览卡为基准的全站共用墙卡。
+/// std_card）：以索引总览（20）卡为基准的全站共用墙卡。
 pub(super) struct StdCard<'a> {
     pub(super) width: f32,
     pub(super) min_height: f32,
@@ -385,22 +386,27 @@ impl App {
 }
 
 /// ============================================================
-/// 标准标题（std_title）：以 #216 标题行为基准的全站共用标题
-/// 行（用户 2026-12-01 定名，与标准卡 std_card 同例）。几何：
-/// 行距内容区上方 20（页面 body 的顶边距，本组件不自加）、
-/// 距下方内容 5+15（item_spacing 5 + add_space(15)、尾随间
-/// 距归零——由行后的收尾组成，三页现行 B 段同一口径）。左侧
-/// 是标题本体，一处实现（App::std_title），#211 / #212 /
-/// #216 三页调用；行右侧是各页自有元素（#211 的缓存钮等），
-/// 经 right 闭包以 right_to_left 填入，不在组件内。#101 的
-/// 名字槽取同一文本口径（std_title_text），其行机与保存通
-/// 道是它自己的（见 content_detail.rs 的 unit_header_ui）。
+/// 标准标题（std_title）：以普通视图（104）标题行为基准的
+/// 全站共用标题行（用户 2026-12-01 定名，与标准卡 std_card
+/// 同例）。几何：行距内容区上方 20（页面 body 的顶边距，本
+/// 组件不自加）、距下方内容 5+15（item_spacing 5 +
+/// add_space(15)、尾随间距归零——由行后的收尾组成，三页现
+/// 行 B 段同一口径）。左侧是标题本体，一处实现
+/// （App::std_title），缩略（100）/ 备注（101）/ 普通（104）
+/// 三页调用；行右侧是各页自有元素（缩略视图的缓存钮等），经
+/// right 闭包以 right_to_left 填入，不在组件内。内容块详情
+/// （31）的名字槽取同一文本口径（std_title_text），其行机与
+/// 保存通道是它自己的（见 content_detail.rs 的
+/// unit_header_ui）。
 /// 标题可双击重命名：就地编辑走全站共用的改名编辑口径
 /// （flow_edit_field 一族：LEFT_CENTER、按内容量宽、28px
-/// 行高、聚焦一次、Esc 先于失焦判定、失焦提交），提交走
-/// 演示稿改名通道（POST /v1/showroom/{id}/rename，与索引/
-/// 文件夹改名同一形态：core store + 本地分发 + 服务端路由
-/// 三层同形）。
+/// 行高、聚焦一次、Esc 先于失焦判定、失焦提交），提交按
+/// 宿主走各自的改名通道（StdTitleRename）：稿件走演示稿
+/// 通道（POST /v1/showroom/{id}/rename），索引走索引通道
+/// （POST /v1/indexes/{id}/rename，#7c backbar 编辑器的同
+/// 一端点；两者与文件夹改名同一形态：core store + 本地
+/// 分发 + 服务端路由三层同形）；临时页序没有单一可改名
+/// 对象，不给改名（同一行机的展示形态，双击无动作）。
 /// ============================================================
 
 /// The std_title's text caliber: 18px strong in the main
@@ -413,30 +419,66 @@ pub(super) fn std_title_text(text: &str) -> egui::RichText {
         .color(palette_color(TEXT_MAIN))
 }
 
+/// Which rename channel a std_title opening's
+/// double-click editor commits through (user ruling
+/// 2026-12-01 08:46: the title row is the std_title on
+/// every host, the rename following the host): Deck for a
+/// deck's own title (the original channel), Index for an
+/// index's title, None for a title with no single
+/// renamable object behind it (a multi-select temporary
+/// sequence) — the row then renders in the same form with
+/// the editor never opening.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StdTitleRename {
+    Deck,
+    Index,
+    None,
+}
+
 /// The std_title's open rename editor (App-held, one at a
-/// time): the deck item being renamed and its staged text.
+/// time): the item being renamed (a deck item or an index,
+/// per `rename`) and its staged text.
 pub(super) struct DeckTitleEdit {
     pub(super) item_id: String,
     pub(super) text: String,
+    /// The channel the commit rides — the channel of the
+    /// std_title opening that opened the editor.
+    pub(super) rename: StdTitleRename,
 }
 
 impl App {
-    /// 标准标题本体：左侧标题（或打开时的就地编辑器），右侧
-    /// 是调用方的自有元素（right 闭包）。`item` 是本页帧持
-    /// 有的条目克隆——提交成功时组件把新名写回这份克隆，本
-    /// 页即时生效；墙面列表与栈内其他帧的克隆由
-    /// apply_deck_title 一并同步。
+    /// 标准标题本体（稿件通道）：左侧标题（或打开时的就地
+    /// 编辑器），右侧是调用方的自有元素（right 闭包）。
+    /// `item` 是本页帧持有的条目克隆——提交成功时组件把新
+    /// 名写回这份克隆，本页即时生效；墙面列表与栈内其他
+    /// 帧的克隆由 apply_deck_title 一并同步。非稿件宿主走
+    /// std_title_chan（同一行机，改名通道按宿主换）。
     pub(super) fn std_title(
         &mut self,
         ui: &mut egui::Ui,
         item: &mut Value,
         right: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
+        self.std_title_chan(ui, item, StdTitleRename::Deck, right);
+    }
+
+    /// The std_title row on a non-deck host: the row
+    /// machine is the deck form's own — only the
+    /// double-click editor's commit channel follows the
+    /// host (`rename`), and on the None channel the editor
+    /// never opens (the label carries no click sense).
+    pub(super) fn std_title_chan(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &mut Value,
+        rename: StdTitleRename,
+        right: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
         let item_id = s(item, "id");
         let editing = self
             .deck_title_edit
             .as_ref()
-            .is_some_and(|e| e.item_id == item_id);
+            .is_some_and(|e| e.item_id == item_id && e.rename == rename);
         let mut commit = false;
         let mut cancel = false;
         ui.horizontal(|ui| {
@@ -478,6 +520,12 @@ impl App {
                         commit = true;
                     }
                 }
+            } else if rename == StdTitleRename::None {
+                // No rename channel: the title renders in
+                // the same form, but the label carries no
+                // click sense and no editor ever opens —
+                // a double-click is inert.
+                ui.add(egui::Label::new(std_title_text(&s(item, "title"))));
             } else {
                 let resp = ui
                     .add(
@@ -489,6 +537,7 @@ impl App {
                     self.deck_title_edit = Some(DeckTitleEdit {
                         item_id: item_id.clone(),
                         text: s(item, "title"),
+                        rename,
                     });
                     self.deck_title_edit_focus = true;
                 }
@@ -508,7 +557,7 @@ impl App {
                 .is_some_and(|e| e.text.trim() == s(item, "title"));
             if unchanged {
                 self.deck_title_edit = None;
-            } else if let Some((id, name)) = self.deck_title_edit_commit() {
+            } else if let Some((id, name)) = self.std_title_edit_commit() {
                 if id == item_id {
                     item["title"] = json!(name);
                 }
@@ -516,39 +565,70 @@ impl App {
         }
     }
 
-    /// Commit the std_title's rename editor through the deck
-    /// rename endpoint (POST /v1/showroom/{id}/rename — the
-    /// rename family's shape, mirroring the index/folder
-    /// pairs on the local dispatch and the server alike). An
-    /// emptied name is refused BEFORE the edit state is
-    /// taken, so the editor survives a rejected commit (the
-    /// folder editor's audit-L6 rule). On success returns the
-    /// (item id, new name) so the calling surface can write
-    /// its own item clone back.
-    pub(super) fn deck_title_edit_commit(&mut self) -> Option<(String, String)> {
-        let (item_id, name) = match self.deck_title_edit.as_ref() {
-            Some(edit) => (edit.item_id.clone(), edit.text.trim().to_string()),
+    /// Commit the std_title's rename editor through the
+    /// opening host's rename channel: the deck endpoint
+    /// (POST /v1/showroom/{id}/rename) for a deck's title,
+    /// the index endpoint (POST /v1/indexes/{id}/rename —
+    /// the #7c backbar editor's channel) for an index's.
+    /// Both are the rename family's shape, mirroring the
+    /// folder pair on the local dispatch and the server
+    /// alike. An emptied name is refused BEFORE the edit
+    /// state is taken, so the editor survives a rejected
+    /// commit (the folder editor's audit-L6 rule). On
+    /// success returns the (item id, new name) so the
+    /// calling surface can write its own item clone back.
+    pub(super) fn std_title_edit_commit(&mut self) -> Option<(String, String)> {
+        let (item_id, name, rename) = match self.deck_title_edit.as_ref() {
+            Some(edit) => (
+                edit.item_id.clone(),
+                edit.text.trim().to_string(),
+                edit.rename,
+            ),
             None => return None,
         };
         if name.is_empty() {
-            self.say("名称不能为空");
+            self.say(if rename == StdTitleRename::Index {
+                "索引名不能为空"
+            } else {
+                "名称不能为空"
+            });
             return None;
         }
         self.deck_title_edit = None;
-        match self.call_work(
-            "POST",
-            &format!("/v1/showroom/{item_id}/rename"),
-            Some(json!({ "name": name })),
-        ) {
-            Ok(_) => {
-                self.msg = "已重命名".into();
-                self.apply_deck_title(&item_id, &name);
-                Some((item_id, name))
-            }
-            Err(e) => {
-                self.msg = format!("重命名失败：{e}");
-                None
-            }
+        match rename {
+            StdTitleRename::Deck => match self.call_work(
+                "POST",
+                &format!("/v1/showroom/{item_id}/rename"),
+                Some(json!({ "name": name })),
+            ) {
+                Ok(_) => {
+                    self.msg = "已重命名".into();
+                    self.apply_deck_title(&item_id, &name);
+                    Some((item_id, name))
+                }
+                Err(e) => {
+                    self.msg = format!("重命名失败：{e}");
+                    None
+                }
+            },
+            StdTitleRename::Index => match self.call_work(
+                "POST",
+                &format!("/v1/indexes/{item_id}/rename"),
+                Some(json!({ "name": name })),
+            ) {
+                Ok(_) => {
+                    self.msg = "已重命名".into();
+                    self.apply_index_title(&item_id, &name);
+                    Some((item_id, name))
+                }
+                Err(e) => {
+                    self.msg = format!("重命名失败：{e}");
+                    None
+                }
+            },
+            // No editor ever opens on the None channel, so
+            // no commit can arrive from it.
+            StdTitleRename::None => None,
         }
     }
 
@@ -556,12 +636,12 @@ impl App {
     /// copy the walls and pages render from: the three wall
     /// lists, every open showroom frame's item clone (one
     /// deck's chain holds one clone per frame), the notes
-    /// slot's deck-hosted item (the #212 view holds a clone
+    /// slot's deck-hosted item (the 101 view holds a clone
     /// of its own since the view slots phase 2) and the
-    /// normal slot's clone (#216 is a slot since phase 4,
+    /// normal slot's clone (104 is a slot since phase 4,
     /// not a frame). The frame currently being rendered is
     /// out of the stack while it renders; its clone is
-    /// written back by std_title itself. A #406 light open
+    /// written back by std_title itself. A 105 light open
     /// over the deck holds the deck's clone in its ctx -
     /// the retired Preview frame's copy in its converged
     /// form - and is written here too.
@@ -605,6 +685,43 @@ impl App {
                 && st.item.get("id").and_then(|v| v.as_str()) == Some(item_id)
             {
                 st.item["title"] = json!(name);
+                st.title = name.to_string();
+            }
+        }
+    }
+
+    /// Write a renamed index's name into every in-memory
+    /// copy the walls and pages render from (apply_deck_title's
+    /// index sibling): the overview list the #7 wall and the
+    /// sidebar tree render, the open detail frame's payload
+    /// (identity-checked — the notes fold-back's discipline),
+    /// the normal slot's own clone when it holds this index
+    /// under another opening, and the notes slot's
+    /// index-hosted opening (its payload clone and its
+    /// header title). The surface being renamed on writes
+    /// its own item clone back through std_title itself.
+    /// The sequence thumbnails slot carries no index
+    /// identity (a read-only projection, rebuilt on open),
+    /// so it is not written here.
+    pub(super) fn apply_index_title(&mut self, index_id: &str, name: &str) {
+        for it in self.indexes.iter_mut() {
+            if it.get("id").and_then(|v| v.as_str()) == Some(index_id) {
+                it["name"] = json!(name);
+            }
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            if d.index_id == index_id {
+                d.detail["index"]["name"] = json!(name);
+            }
+        }
+        if let Some(st) = &mut self.view_slots.normal {
+            if st.item.get("id").and_then(|v| v.as_str()) == Some(index_id) {
+                st.item["title"] = json!(name);
+            }
+        }
+        if let Some(st) = &mut self.view_slots.notes {
+            if st.host == NotesHost::Index && s(&st.item["index"], "id") == index_id {
+                st.item["index"]["name"] = json!(name);
                 st.title = name.to_string();
             }
         }

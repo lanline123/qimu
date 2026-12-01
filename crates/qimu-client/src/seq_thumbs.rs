@@ -1,21 +1,21 @@
-//! 序列缩略视图：索引 / 多选临时序列 / 墙面单块的原生 #211
+//! 序列缩略视图：索引 / 多选临时序列 / 墙面单块的原生 100
 //! （缩略视图收敛，用户裁定 2026-11-30）。这三类目标过去走
 //! 托管 DeckCraft 排序视图——进程内托管拒绝编辑类视图后只剩
-//! 外跳桌面端 sorter，且它不在页码体系里：从 #7c 打开时底栏
-//! 徽标仍停在 #7c，视图换了、号没换。本模块把它们收敛成本
-//! 页框内的原生一面：与 #211 页墙同口径的 280 瓦片墙，身份
-//! #211，Esc/返回逐层折回宿主页。
+//! 外跳桌面端 sorter，且它不在页码体系里：从索引详情（20.1）
+//! 打开时底栏徽标仍停在 20.1，视图换了、号没换。本模块把它们
+//! 收敛成本页框内的原生一面：与缩略视图同口径的 280 瓦片墙，
+//! 身份 100，Esc/返回逐层折回宿主页。
 //!
 //! 取页只有既有的一套解析：索引走 showroom_pages（详情载荷
 //! 的钉版展平，与分享/多选播放同一份），多选序列接目标自带
 //! 的展平页，单块走 version_pages。本视图是只读投影——不注
-//! 册任何拖拽机器、不自创页级调序落盘通道（调序属 #7c 条目
-//! 层 / #101 详情，标题行下的引导文案明示去向）。
+//! 册任何拖拽机器、不自创页级调序落盘通道（调序属索引详情
+//! 20.1 条目层 / 内容块详情 31，标题行下的引导文案明示去向）。
 
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-/// One open native sequence thumbnails view (the #211
+/// One open native sequence thumbnails view (the 100
 /// convergence): the payload of the thumbnails view slot
 /// (view_slots.rs — one instance site-wide, opening a new
 /// one closes the old), scoped to its home page — it reads
@@ -34,12 +34,13 @@ pub(super) struct SeqThumbsState {
     /// version_pages). Read-only: nothing here is written
     /// back anywhere.
     pub(super) pages: Vec<ShowroomPage>,
-    /// #406 context cache: version_id -> (unit_id, version
-    /// payload), collected at open from payloads the client
-    /// already holds. NOT a second page resolution — the page
-    /// set and order come only from `pages`; this map only
-    /// supplies the LightState a tile double-click pushes,
-    /// the exact construction the #7c entry cards use.
+    /// 大图预览 (105) context cache: version_id ->
+    /// (unit_id, version payload), collected at open from
+    /// payloads the client already holds. NOT a second page
+    /// resolution — the page set and order come only from
+    /// `pages`; this map only supplies the LightState a
+    /// tile double-click pushes, the exact construction
+    /// the index detail (20.1) entry cards use.
     pub(super) ctx: HashMap<String, (String, Value)>,
     /// The clicked tile (the bar's single-page rule follows
     /// the same selection idiom as the other native walls).
@@ -73,7 +74,7 @@ impl App {
         }
     }
 
-    /// Collect #406 context for `pages` from one payload's
+    /// Collect 大图预览 (105) context for `pages` from one payload's
     /// resolved entries (an index detail payload or a deck
     /// item): version_id -> (unit_id, resolved version).
     /// Entries whose version is not needed, or already
@@ -102,7 +103,7 @@ impl App {
         }
     }
 
-    /// The #406 context for a page sequence, collected from
+    /// The 大图预览 (105) context for a page sequence, collected from
     /// every payload the client already holds: the open index
     /// detail, the showroom item collections
     /// (find_showroom_item's universe, share records
@@ -168,9 +169,9 @@ impl App {
         map
     }
 
-    /// Build the native thumbnails payload (#211) for an
-    /// index target (the #7 overview's selected index, or
-    /// #7c with no entry picked): the page sequence is
+    /// Build the native thumbnails payload (100) for an
+    /// index target (the 索引总览 20's selected index, or
+    /// 索引详情 20.1 with no entry picked): the page sequence is
     /// showroom_pages over the index detail payload — the
     /// pinned-version flattening the share / multi-play
     /// resolutions use. The payload is the open detail
@@ -290,8 +291,8 @@ impl App {
     }
 
     /// Build the native thumbnails payload for a
-    /// wall-context Unit target (#7c's one picked entry, the
-    /// #6 wall's one picked block): the version's pages in
+    /// wall-context Unit target (20.1's one picked entry, the
+    /// 页面墙 30's one picked block): the version's pages in
     /// order via version_pages; a single-page target is a
     /// one-tile wall (the native unit view's rule — the wall
     /// never short-circuits on count). Builds WITHOUT
@@ -483,7 +484,7 @@ impl App {
         });
         self.view_slots.thumbnails = Some(st);
         if let Some((unit_id, version, slot)) = open {
-            // The #7c entry cards' Light construction,
+            // The 20.1 entry cards' Light construction,
             // verbatim: the version payload rides whole, no
             // bindings / targets ride along.
             let pages = light_pages_of(&version);

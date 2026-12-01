@@ -440,7 +440,7 @@ impl App {
         // The view buttons' lit states are scoped to the
         // page that actually shows the view (user report
         // 2026-11-30: the 普通视图 button stayed lit on the
-        // index detail after an embedded normal view had
+        // index detail after the content block's view had
         // been opened on a content block). The unit view
         // session is slot state (phase 4), but it only reads
         // as "the view is open" on the content page whose

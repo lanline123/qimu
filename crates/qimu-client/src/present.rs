@@ -1066,7 +1066,7 @@ impl App {
         let (mut bytes, mut page_count) = match self.load_unit_version_deck(version) {
             Ok(v) => v,
             Err(e) => {
-                self.msg = format!("打开普通视图失败：{e}");
+                self.msg = format!("打开内容块视图失败：{e}");
                 return;
             }
         };
@@ -1080,21 +1080,21 @@ impl App {
             let pkg = match qimu_core::pptx::Package::load(&bytes) {
                 Ok(pkg) => pkg,
                 Err(e) => {
-                    self.msg = format!("打开普通视图失败：无法读取单页：{e}");
+                    self.msg = format!("打开内容块视图失败：无法读取单页：{e}");
                     return;
                 }
             };
             let single = match qimu_core::pptx::split_one(&pkg, from) {
                 Ok(single) => single,
                 Err(e) => {
-                    self.msg = format!("打开普通视图失败：无法提取第 {} 页：{e}", from + 1);
+                    self.msg = format!("打开内容块视图失败：无法提取第 {} 页：{e}", from + 1);
                     return;
                 }
             };
             bytes = match single.to_bytes() {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    self.msg = format!("打开普通视图失败：无法生成单页稿件：{e}");
+                    self.msg = format!("打开内容块视图失败：无法生成单页稿件：{e}");
                     return;
                 }
             };
@@ -1181,7 +1181,7 @@ impl App {
                     close_after_save: false,
                     close_request: false,
                 });
-                self.msg = format!("已打开普通视图：{title}");
+                self.msg = format!("已打开内容块视图：{title}");
                 if damage.lost_slides > 0 || damage.import_warnings > 0 {
                     self.msg.push_str(&format!(
                         "（{} 页读取失败，{} 条导入警告）",
@@ -1189,7 +1189,7 @@ impl App {
                     ));
                 }
             }
-            Err(e) => self.msg = format!("打开普通视图失败：{e}"),
+            Err(e) => self.msg = format!("打开内容块视图失败：{e}"),
         }
     }
 
@@ -1232,14 +1232,14 @@ impl App {
             }
         };
         if guard {
-            self.msg = "普通视图有未保存的编辑".into();
+            self.msg = "内容块视图有未保存的编辑".into();
             return;
         }
         self.discard_embedded_normal();
         self.msg = "已返回内容页".into();
     }
 
-    /// Navigation guard for the normal view's unsaved work:
+    /// Navigation guard for the unit view's unsaved work:
     /// true when the open view holds edits (or an uncommitted
     /// notes buffer) — the caller (page navigation, opening
     /// another block, closing the drill-down) must not tear

@@ -1,6 +1,8 @@
-//! The converged normal view for content blocks (#216 on the
-//! unit chain, user ruling 2026-11-30): a #211-family page
-//! frame — page rail with the wall's long-press drag reorder,
+//! The converged view for content blocks — the 内容块视图
+//! 31.1 on the unit chain (user ruling 2026-11-30; renumber
+//! 2026-12-01: it is NOT the 普通视图 104): a 演示详情
+//! (10.1)-family page frame — page rail with the wall's
+//! long-press drag reorder,
 //! the full-size stage, the standard notes box — with the
 //! DeckCraft editor's right detail block (the task pane,
 //! `hosted_show::NormalEditCore`) embedded whole at the right.
@@ -55,7 +57,7 @@ pub(super) struct UnitNormalState {
     pub(super) selected: usize,
     pub(super) rail_w: f32,
     /// The notes box's height (its top edge is a drag divider)
-    /// — the #216 caliber, kept as-is: the detail block's
+    /// — the 普通视图 (104) caliber, kept as-is: the detail block's
     /// notes-area height / hideability has a pending user
     /// confirmation (DESIGN §7) and is not decided here.
     pub(super) notes_h: f32,
@@ -67,7 +69,7 @@ pub(super) struct UnitNormalState {
     /// PUT, so notes and content can never double-write).
     pub(super) scripts: Vec<String>,
     pub(super) scripts_base: Vec<String>,
-    /// The open notes editor's buffer (the #406/#216 box
+    /// The open notes editor's buffer (the 105/104 box
     /// shape): commits LOCALLY into `scripts` on focus loss,
     /// page switch or reorder; dropped on Esc (the close path
     /// cancels it first — see close_embedded_normal).
@@ -141,7 +143,7 @@ pub(super) fn normal_commit_note(st: &mut UnitNormalState) {
     st.scripts[session_idx] = text;
 }
 
-/// Move one rail entry (the #216 rail's drop semantics on the
+/// Move one rail entry (the 104 rail's drop semantics on the
 /// display order): remove at `from`, insert at the deck drag
 /// target; the selection follows the moved page.
 pub(super) fn normal_move_page(st: &mut UnitNormalState, from: usize, target_insert: usize) {
@@ -478,11 +480,11 @@ impl App {
     /// while open (the workspace dispatch checks unit_here
     /// first, the seq_thumbs pattern). A Light above it
     /// renders instead of the view, the seq_thumbs_body
-    /// hosting verbatim. The render hosting is the #101
+    /// hosting verbatim. The render hosting is the 31
     /// detail body's own (the panel frame, the full-size
     /// child Ui), moved here with the slot — the view no
-    /// longer renders inside #101, so an opening from any
-    /// entry (#7c single entry included) lands on a body
+    /// longer renders inside 31, so an opening from any
+    /// entry (a 20.1 single entry included) lands on a body
     /// that actually draws it: the embedded_normal orphan
     /// (state set, rendered only inside the detail) is
     /// retired with the field.
@@ -542,7 +544,7 @@ impl App {
     /// while its slot is open on its home page.
     /// Layout (DESIGN §2): title row, save row, pane switcher,
     /// then the body — the embedded detail pane docked right,
-    /// the #216 rail + splitter at the left, the stage and the
+    /// the 104 rail + splitter at the left, the stage and the
     /// standard notes box in the middle column.
     pub(super) fn unit_normal_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitNormalState) {
         // A finished live-preview render lands here.
@@ -849,7 +851,7 @@ impl App {
                                 );
                                 ui.add_space(8.0);
                             }
-                            // The #211 wall's press/drag
+                            // The 10.1 wall's press/drag
                             // resolution against the tile
                             // rects (showroom_normal's block,
                             // on the display order).
@@ -970,7 +972,7 @@ impl App {
                 }
                 st.selected = index;
             }
-            // Rail splitter (the #216 gesture).
+            // Rail splitter (the 104 gesture).
             let (split_rect, split_resp) = ui.allocate_exact_size(
                 egui::vec2(7.0, body_h),
                 egui::Sense::click_and_drag(),
@@ -1009,7 +1011,7 @@ impl App {
                             .show(ui, |ui| {
                                 // The shared height-driven
                                 // fit (stage_fit — the same
-                                // implementation #216 calls):
+                                // implementation 104 calls):
                                 // the page fills the stage
                                 // height; only a stage too
                                 // narrow for that falls back
@@ -1065,7 +1067,7 @@ impl App {
                     },
                 );
                 // Notes divider: drag to resize the box (the
-                // #216 caliber — DESIGN §7 reserves this
+                // 104 caliber — DESIGN §7 reserves this
                 // divider for the pending notes-area ruling;
                 // its behavior is NOT changed here).
                 let (nrect, nresp) = ui.allocate_exact_size(
@@ -1085,7 +1087,7 @@ impl App {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 }
                 // The notes box: the site-standard box (the
-                // #406 form, as converged on #216): HOVER_BG
+                // 105 form, as converged on 104): HOVER_BG
                 // fill, radius 6 (pulled back from 12 into
                 // the site scale 0/2/4/6; user ruling
                 // 2026-11-30), no title, weak display

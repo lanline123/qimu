@@ -84,7 +84,7 @@ impl App {
             .show(ui, |ui| {
                 ui.push_id(self.page.label(), |ui| {
                     // The native sequence thumbnails view
-                    // (#211 convergence, user ruling
+                    // (#100 convergence, user ruling
                     // 2026-11-30) covers its home page's body
                     // while open — the deck bar, the sidebar
                     // and the footer stay live around it, so
@@ -94,9 +94,9 @@ impl App {
                         self.seq_thumbs_body(ui);
                         return;
                     }
-                    // The notes view (#212, view slots phase
+                    // The notes view (#101, view slots phase
                     // 2) covers its home page's body the same
-                    // way: one #212 site-wide, homed on the
+                    // way: one #101 site-wide, homed on the
                     // page it was opened from, over whatever
                     // stack that page carries underneath —
                     // the stack itself is never touched by
@@ -105,7 +105,7 @@ impl App {
                         self.notes_body(ui);
                         return;
                     }
-                    // The normal view (#216) and the content
+                    // The normal view (#104) and the content
                     // block's view cover their home page's
                     // body the same way (view slots phase 4)
                     // — two separate slots (ruling 2026-12-01
@@ -253,33 +253,33 @@ impl App {
     /// read from here; nothing else in the client computes a
     /// page number or name of its own.
     ///
-    /// Numbering follows the prototype's map (orient audit
-    /// §三): top pages 1–9, content blocks at a unified #101,
-    /// showroom decks unified per page kind (thumbnails #211,
-    /// notes #212, normal #216 — same page, same number,
-    /// whatever deck is open; the views are pages in their
-    /// own right since the user ruling 2026-11-30; #216 for
-    /// the normal view — which the prototype keeps as a mode
-    /// of #211 — was confirmed by the user ruling 2026-11-30,
-    /// completing the deck view family: 211 thumbnails /
-    /// 212 notes / 213 presenter / 214 play / 215 edit-page /
-    /// 216 normal),
-    /// full-page overlays 401+. Three user rulings override the
-    /// prototype: the index detail is split off the overview as
-    /// #7c–#7g by its five views (2026-11-27; the prototype
-    /// keeps both at #7 and leans on the path text), every
-    /// content block's detail is the single page #101 rather
-    /// than the prototype's per-block 101+order (2026-11-30;
-    /// the number belongs to the view, not the object), and the
-    /// chip sits at the bottom bar's left end (2026-11-27,
-    /// final seat — a content-column header strip tried
-    /// earlier the same day was superseded and removed).
-    /// A later ruling (2026-11-30) numbers the five pages
-    /// that used to show their name alone: message center
-    /// #412 and review detail #420 (the prototype's own
-    /// dialog numbers), create-index #7h, trash preview #9b,
-    /// and submission view #422 — #421 is the prototype's
-    /// pushChkDlg, so that one defers a seat.
+    /// Numbering (user ruling 2026-12-01, the full
+    /// renumber): pages take their module segment in
+    /// navigation order — showroom 10–14 (zones 全部 10 /
+    /// 公共 11 / 我的 12 / 分享 13 / 群组 14; the 我的 and
+    /// 分享 sub-views dot under their zone: 12.1–12.4,
+    /// 13.1–13.2), index 20 / 21 (总览·按目录 / 派生关系）,
+    /// pages 30–32 （页面墙 30 / 内容块详情 31 / 本地缓存
+    /// 32), products 40. Drill-down pages hang off their
+    /// logical parent with dotted numbers: 演示详情 10.1,
+    /// 索引详情 20.1 (its five faces registered
+    /// 20.1.1–20.1.5), 新建索引 20.2, 内容块视图 31.1 (the
+    /// block detail's in-page 缩略 / 备注 forms 31.2 /
+    /// 31.3), 产品详情 40.1, 回收站预览 91.1, 审批详情
+    /// 92.9.1 / 投稿查看 92.9.2. A drill-down page kind
+    /// carries ONE number, whatever instance or entry
+    /// zone opens it — the number belongs to the page
+    /// kind, not the object. The site-wide singleton
+    /// views take the 100 segment: 缩略 100 / 备注 101 /
+    /// 放映 102 / 演示者 103 / 普通 104 / 大图预览 105 /
+    /// 编辑这一页 106 （内嵌编辑预览 reserved at 107, not
+    /// currently assigned an identity). Pages outside the
+    /// four module families take the 90 segment: 主页 90 /
+    /// 回收站 91 / 设置 92 (its sections 92.1–92.16 by
+    /// sidebar navigation order) / 消息中心 93. Dialogs
+    /// and standalone windows keep the 401+ segment (see
+    /// dialog). The chip sits at the bottom bar's left
+    /// end (2026-11-27).
     pub(super) fn page_identity(&self) -> PageIdentity {
         let mut id = self.page_frame_identity();
         // Full-page overlays and dialogs resolve first
@@ -291,12 +291,12 @@ impl App {
         if let Some(top) = self.overlays.last() {
             match top {
                 Overlay::Light(_) => {
-                    id.no = Some("406".to_string());
+                    id.no = Some("105".to_string());
                     id.name = "大图预览".to_string();
                     id.path.push("大图预览".to_string());
                 }
                 Overlay::PageEdit(_) => {
-                    id.no = Some("215".to_string());
+                    id.no = Some("106".to_string());
                     id.name = "编辑这一页".to_string();
                     id.path.push("编辑这一页".to_string());
                 }
@@ -306,7 +306,7 @@ impl App {
                     } else {
                         "放映页"
                     };
-                    id.no = Some(if st.speaker { "214" } else { "213" }.to_string());
+                    id.no = Some(if st.speaker { "103" } else { "102" }.to_string());
                     id.name = format!("演示厅 · {} · {view}", st.title);
                     id.path.push(view.to_string());
                 }
@@ -358,12 +358,31 @@ impl App {
     /// Identity of the frame the user is actually looking at,
     /// before the overlay layer has its say.
     fn page_frame_identity(&self) -> PageIdentity {
-        // The native sequence thumbnails view is the #211
+        // The hosted show slot (view slots phase 3) takes
+        // the frame over while a show runs: the guest draws
+        // the whole window and qimu's own chrome is not
+        // rendered, so this identity is a registration more
+        // than a display — where a badge does resolve during
+        // a hosted session it reads the show view's own
+        // number (renumber 2026-12-01: Play 102 / Presenter
+        // 103, the same numbers the built-in Present
+        // overlay carries; the number belongs to the view
+        // kind).
+        if let Some(st) = &self.view_slots.show {
+            let (no, view) = if st.presenter() {
+                ("103", "演示者视图")
+            } else {
+                ("102", "放映")
+            };
+            return PageIdentity::new(Some(no), view.to_string(), vec![view.to_string()]);
+        }
+        // The native sequence thumbnails view is the #100
         // page wherever it opens (user rulings 2026-11-30:
         // page numbers belong to the view; the hosted sorter
         // it replaces carried no number at all and left the
-        // badge sitting on #7c). The overlay layer still
-        // resolves above this (a Light over it reads 406).
+        // badge sitting on the index detail). The overlay
+        // layer still resolves above this (a Light over it
+        // reads 105).
         if let Some(st) = &self.view_slots.thumbnails {
             if st.home == self.page {
                 let home_label = match st.home {
@@ -373,13 +392,13 @@ impl App {
                     _ => "页面",
                 };
                 return PageIdentity::new(
-                    Some("211"),
+                    Some("100"),
                     format!("{home_label} · {} · 缩略视图", st.title),
                     vec![home_label.into(), st.title.clone(), "缩略视图".into()],
                 );
             }
         }
-        // The notes view is the #212 page wherever it opens
+        // The notes view is the #101 page wherever it opens
         // (view slots, phase 2): the view word follows the
         // host — a showroom deck's notes are the 讲稿视图，
         // an index's or a sequence's notes are the 备注视图 —
@@ -405,13 +424,13 @@ impl App {
                     st.title.clone()
                 };
                 return PageIdentity::new(
-                    Some("212"),
+                    Some("101"),
                     format!("{home_label} · {title} · {view_word}"),
                     vec![home_label.into(), title, view_word.into()],
                 );
             }
         }
-        // The normal view is the #216 page wherever it
+        // The normal view is the #104 page wherever it
         // opens (view slots phase 4: the slot carries its
         // home, the badge reads the slot's identity — the
         // thumbnails block's discipline, one block per view
@@ -426,61 +445,117 @@ impl App {
                 };
                 let title = s(&st.item, "title");
                 return PageIdentity::new(
-                    Some("216"),
+                    Some("104"),
                     format!("{home_label} · {title} · 普通视图"),
                     vec![home_label.into(), title, "普通视图".into()],
                 );
             }
         }
-        // The content block's view on an index home (a #7c
-        // single entry's opening): the same view identity
-        // the Content arm below gives it on its own page —
-        // the values are HEAD's standing ones, read off the
-        // slot now (see this phase's report: the 216 /
-        // 普通视图 naming for the unit view predates the
-        // slot and is flagged, not renumbered here). A
+        // The content block's view on an index home (an
+        // index detail single entry's opening): the same
+        // view identity the Content arm below gives it on
+        // its own page — the 内容块视图 31.1 (renumber
+        // 2026-12-01; the view off a content block is NOT
+        // the 普通视图 104, ruling 2026-12-01 00:16). A
         // Content home is claimed by the Content arm, which
         // also keys the view to the open block's frame.
         if self.page == Page::Index {
             if let Some(st) = &self.view_slots.unit {
                 if st.home == Page::Index {
                     return PageIdentity::new(
-                        Some("216"),
-                        format!("索引 · {} · 普通视图", st.title),
-                        vec!["索引".into(), st.title.clone(), "普通视图".into()],
+                        Some("31.1"),
+                        format!("索引 · {} · 内容块视图", st.title),
+                        vec!["索引".into(), st.title.clone(), "内容块视图".into()],
                     );
                 }
             }
         }
         match self.page {
-            Page::Home => PageIdentity::new(Some("1"), "主页".into(), vec!["主页".into()]),
+            Page::Home => PageIdentity::new(Some("90"), "主页".into(), vec!["主页".into()]),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
+                    // 演示详情 10.1 (renumber 2026-12-01):
+                    // the deck detail is one page kind with
+                    // one dotted number under the showroom
+                    // root 10, whatever zone opened it.
                     let title = s(&st.item, "title");
                     PageIdentity::new(
-                        Some("211"),
+                        Some("10.1"),
                         format!("演示厅 · {title} · 详情页"),
                         vec!["演示厅".to_string(), title, "稿件详情".to_string()],
                     )
                 }
                 SrFrame::Wall => {
-                    let (no, zone) = match self.showroom.zone.as_str() {
-                        // 全部 (user ruling 2026-11-30): the
-                        // 1-10 top segment's only free number —
-                        // 1 主页 / 2 公共 / 3 我的 / 4 分享 /
-                        // 5 群组 / 6 页面 / 7 索引 / 8 设置 /
-                        // 9 回收站 are all taken.
-                        "all" => ("10", "全部"),
-                        "library" => ("3", "我的"),
-                        "inbox" => ("4", "分享"),
-                        "groups" => ("5", "群组"),
-                        _ => ("2", "公共"),
-                    };
-                    PageIdentity::new(
-                        Some(no),
-                        format!("演示厅 · {zone}"),
-                        vec!["演示厅".into(), zone.into()],
-                    )
+                    // Zones take the 10 segment in navigation
+                    // order (renumber 2026-12-01): 全部 10 /
+                    // 公共 11 / 我的 12 / 分享 13 / 群组 14.
+                    // The 我的 and 分享 zones' sidebar
+                    // sub-views dot under their zone (12.1–
+                    // 12.4, 13.1–13.2); the 全部 row of a
+                    // sub-view list is the zone page itself.
+                    let (no, name, path): (&str, String, Vec<String>) =
+                        match self.showroom.zone.as_str() {
+                            "library" => match self.showroom.library_view {
+                                1 => (
+                                    "12.1",
+                                    "演示厅 · 我的 · 收藏".to_string(),
+                                    vec!["演示厅".into(), "我的".into(), "收藏".into()],
+                                ),
+                                2 => (
+                                    "12.2",
+                                    "演示厅 · 我的 · 本地缓存".to_string(),
+                                    vec!["演示厅".into(), "我的".into(), "本地缓存".into()],
+                                ),
+                                3 => (
+                                    "12.3",
+                                    "演示厅 · 我的 · 我的组装".to_string(),
+                                    vec!["演示厅".into(), "我的".into(), "我的组装".into()],
+                                ),
+                                4 => (
+                                    "12.4",
+                                    "演示厅 · 我的 · 本地演示".to_string(),
+                                    vec!["演示厅".into(), "我的".into(), "本地演示".into()],
+                                ),
+                                _ => (
+                                    "12",
+                                    "演示厅 · 我的".to_string(),
+                                    vec!["演示厅".into(), "我的".into()],
+                                ),
+                            },
+                            "inbox" => match self.showroom.share_source {
+                                1 => (
+                                    "13.1",
+                                    "演示厅 · 分享 · 个人分享".to_string(),
+                                    vec!["演示厅".into(), "分享".into(), "个人分享".into()],
+                                ),
+                                2 => (
+                                    "13.2",
+                                    "演示厅 · 分享 · 部门分享".to_string(),
+                                    vec!["演示厅".into(), "分享".into(), "部门分享".into()],
+                                ),
+                                _ => (
+                                    "13",
+                                    "演示厅 · 分享".to_string(),
+                                    vec!["演示厅".into(), "分享".into()],
+                                ),
+                            },
+                            "groups" => (
+                                "14",
+                                "演示厅 · 群组".to_string(),
+                                vec!["演示厅".into(), "群组".into()],
+                            ),
+                            "all" => (
+                                "10",
+                                "演示厅 · 全部".to_string(),
+                                vec!["演示厅".into(), "全部".into()],
+                            ),
+                            _ => (
+                                "11",
+                                "演示厅 · 公共".to_string(),
+                                vec!["演示厅".into(), "公共".into()],
+                            ),
+                        };
+                    PageIdentity::new(Some(no), name, path)
                 }
             },
             Page::Content => {
@@ -507,32 +582,36 @@ impl App {
                     let mut identity =
                         PageIdentity::new(Some(&self.unit_page_no(&top.unit_id)), name, path);
                     // The number belongs to the view (user
-                    // ruling 2026-11-30): while a deck view
-                    // is open on the block — the embedded
-                    // normal view (#216), or a native 缩略
-                    // (#211) / 备注 (#212) view in the detail
-                    // body — the badge takes the view's
-                    // number and name, and returning to the
-                    // detail face restores #101. The overlay
-                    // layer in page_identity resolves after
-                    // this and keeps its priority (a #406
-                    // light over a view still reads 406).
+                    // ruling 2026-11-30): while a view form
+                    // is open on the block — the content
+                    // block's own view （内容块视图 31.1), or
+                    // the detail body's in-page 缩略 (31.2) /
+                    // 备注 (31.3) forms (renumber 2026-12-01:
+                    // the in-page forms hang off the block
+                    // detail 31, they are not the site-wide
+                    // view slots) — the badge takes the
+                    // form's number and name, and returning
+                    // to the detail face restores 31. The
+                    // overlay layer in page_identity resolves
+                    // after this and keeps its priority (a
+                    // 大图预览 105 light over a view still
+                    // reads 105).
                     let view_label = if self
                         .view_slots
                         .unit
                         .as_ref()
                         .is_some_and(|state| state.unit_id == top.unit_id)
                     {
-                        identity.no = Some("216".to_string());
-                        Some("普通视图")
+                        identity.no = Some("31.1".to_string());
+                        Some("内容块视图")
                     } else {
                         match top.deck_view {
                             UnitDeckView::Thumbnails => {
-                                identity.no = Some("211".to_string());
+                                identity.no = Some("31.2".to_string());
                                 Some("缩略视图")
                             }
                             UnitDeckView::Notes => {
-                                identity.no = Some("212".to_string());
+                                identity.no = Some("31.3".to_string());
                                 Some("备注视图")
                             }
                             UnitDeckView::Detail => None,
@@ -545,25 +624,28 @@ impl App {
                     identity
                 } else if self.content.cache_open {
                     PageIdentity::new(
-                        Some("6b"),
+                        Some("32"),
                         "本地缓存".into(),
                         vec!["页面".into(), "本地缓存".into()],
                     )
                 } else {
-                    PageIdentity::new(Some("6"), "页面 · 目录".into(), vec!["页面".into()])
+                    PageIdentity::new(Some("30"), "页面 · 目录".into(), vec!["页面".into()])
                 }
             }
             Page::Index => match self.index.stack.top() {
                 IndexFrame::Detail(st) => {
-                    // User ruling 2026-11-27: the detail is NOT
-                    // the overview's #7 — it splits by view along
-                    // the figcraft census word list (#7c–#7g).
+                    // The detail is one page kind, 20.1
+                    // (renumber 2026-12-01; user ruling
+                    // 2026-11-27 first split it off the
+                    // overview): its five faces register
+                    // dotted under it, 20.1.1–20.1.5 in the
+                    // tab array's order.
                     let (no, view) = match st.view {
-                        IndexDetailView::Wall => ("7c", "条目图墙"),
-                        IndexDetailView::Commits => ("7d", "提交图"),
-                        IndexDetailView::Versions => ("7e", "历史版本"),
-                        IndexDetailView::Exports => ("7f", "导出记录"),
-                        IndexDetailView::Lineage => ("7g", "派生关系"),
+                        IndexDetailView::Wall => ("20.1.1", "条目图墙"),
+                        IndexDetailView::Commits => ("20.1.2", "提交图"),
+                        IndexDetailView::Versions => ("20.1.3", "历史版本"),
+                        IndexDetailView::Exports => ("20.1.4", "导出记录"),
+                        IndexDetailView::Lineage => ("20.1.5", "派生关系"),
                     };
                     let mut iname = s(&st.detail["index"], "name");
                     if iname.is_empty() {
@@ -580,33 +662,30 @@ impl App {
                         vec!["索引总览".into(), iname, view.into()],
                     )
                 }
-                // #7h (user ruling 2026-11-30): the create flow
-                // takes the index family's next letter suffix,
-                // after 7b and the detail views' 7c–7g.
+                // 新建索引 20.2 (renumber 2026-12-01): the
+                // create flow dots under the overview 20,
+                // beside the detail's 20.1.
                 IndexFrame::Create(_) => PageIdentity::new(
-                    Some("7h"),
+                    Some("20.2"),
                     "新建索引".into(),
                     vec!["索引总览".into(), "新建索引".into()],
                 ),
                 IndexFrame::Overview(_) => {
                     if self.index.overview_controls.relationships {
                         PageIdentity::new(
-                            Some("7b"),
+                            Some("21"),
                             "索引页 · 派生关系".into(),
                             vec!["索引总览".into(), "派生关系".into()],
                         )
                     } else {
-                        PageIdentity::new(Some("7"), "索引页".into(), vec!["索引总览".into()])
+                        PageIdentity::new(Some("20"), "索引页".into(), vec!["索引总览".into()])
                     }
                 }
             },
             Page::Products => match self.products.stack.top() {
-                // Product pages (user ruling 2026-11-30, phase
-                // 1): the top segment 1-10 is full (see the
-                // showroom wall arm), so the product family
-                // takes the next top number #11, and its drill
-                // detail the family's first letter suffix #11b
-                // (the #9 -> #9b pattern).
+                // Product pages take the 40 segment
+                // (renumber 2026-12-01): the wall is 40 and
+                // its one drill detail dots under it as 40.1.
                 ProductsFrame::Detail(st) => {
                     let name = s(&st.detail["product"], "name");
                     let name = if name.is_empty() {
@@ -615,25 +694,25 @@ impl App {
                         name
                     };
                     PageIdentity::new(
-                        Some("11b"),
+                        Some("40.1"),
                         format!("产品 · {name} · 详情页"),
                         vec!["产品".into(), name],
                     )
                 }
                 ProductsFrame::Wall => {
-                    PageIdentity::new(Some("11"), "产品".into(), vec!["产品".into()])
+                    PageIdentity::new(Some("40"), "产品".into(), vec!["产品".into()])
                 }
             },
             Page::Trash => match self.trash.stack.top() {
-                // #9b (user ruling 2026-11-30): the preview
-                // frame takes the trash page's letter suffix.
+                // 回收站预览 91.1 (renumber 2026-12-01): the
+                // preview frame dots under the trash page 91.
                 TrashFrame::Preview(st) => PageIdentity::new(
-                    Some("9b"),
+                    Some("91.1"),
                     "回收站预览".into(),
                     vec!["回收站".into(), st.title.clone()],
                 ),
                 TrashFrame::List(_) => {
-                    PageIdentity::new(Some("9"), "回收站".into(), vec!["回收站".into()])
+                    PageIdentity::new(Some("91"), "回收站".into(), vec!["回收站".into()])
                 }
             },
             Page::Settings => {
@@ -643,13 +722,13 @@ impl App {
                     .copied()
                     .unwrap_or_default();
                 // Settings sections carry sub-numbers by
-                // identity — #8.1–#8.16 over settings_ui's
-                // canonical list (user ruling 2026-11-30;
-                // the prototype keeps all of settings under
-                // the single #8). A name the canonical list
-                // does not hold keeps the bare #8.
+                // identity — 92.1–92.16 in sidebar
+                // navigation order (renumber 2026-12-01;
+                // settings_ui's settings_section_no holds
+                // the table). A name the table does not hold
+                // keeps the bare 92.
                 let no = super::settings_ui::settings_section_no(section)
-                    .unwrap_or_else(|| "8".to_string());
+                    .unwrap_or_else(|| "92".to_string());
                 if section == "审批队列" {
                     match self.review.stack.top() {
                         ReviewFrame::Detail(d) => {
@@ -658,11 +737,11 @@ impl App {
                                 .map(|it| s(&it, "title"))
                                 .filter(|t| !t.is_empty())
                                 .unwrap_or_else(|| d.item_id.clone());
-                            // #420 (user ruling 2026-11-30): the
-                            // prototype's rejDlg number, whose
-                            // seat sat empty until now.
+                            // 审批详情 92.9.1 (renumber
+                            // 2026-12-01): the review detail
+                            // dots under its queue page 92.9.
                             PageIdentity::new(
-                                Some("420"),
+                                Some("92.9.1"),
                                 "审批详情".into(),
                                 vec!["设置".into(), "审批队列".into(), title],
                             )
@@ -677,13 +756,12 @@ impl App {
                             if title.is_empty() {
                                 title = st.sub_id.clone();
                             }
-                            // #422 (user ruling 2026-11-30): the
-                            // review family's next seat after
-                            // #420 — #421 is the prototype's
-                            // pushChkDlg, so this one defers a
-                            // seat rather than collide.
+                            // 投稿查看 92.9.2 (renumber
+                            // 2026-12-01): the submission view
+                            // dots under the queue page 92.9,
+                            // beside the detail's 92.9.1.
                             PageIdentity::new(
-                                Some("422"),
+                                Some("92.9.2"),
                                 "投稿查看".into(),
                                 vec!["设置".into(), "审批队列".into(), title],
                             )
@@ -703,11 +781,9 @@ impl App {
                 }
             }
             Page::Messages => {
-                // #412 (user ruling 2026-11-30): the message
-                // center takes the prototype msgDlg number,
-                // even though the client renders it as a full
-                // page rather than a dialog.
-                PageIdentity::new(Some("412"), "消息中心".into(), vec!["消息中心".into()])
+                // 消息中心 93 (renumber 2026-12-01): a full
+                // page in the 90 segment, not a dialog.
+                PageIdentity::new(Some("93"), "消息中心".into(), vec!["消息中心".into()])
             }
         }
     }
@@ -723,18 +799,18 @@ impl App {
         self.unit_name(&st.unit_id)
     }
 
-    /// A drilled block's page number: always #101 (user
-    /// ruling 2026-11-30, option 乙). The prototype numbers
-    /// blocks by their flattened wall order (101 + position,
-    /// with #199 for a block the list does not hold) — that
-    /// made the number follow the object and drift as blocks
-    /// are added or removed. The standing rule is that the
-    /// number belongs to the view, not the object: the block
-    /// detail is one view, so every block shows #101, top
-    /// level and drilled sub-block alike. The unit id is no
-    /// longer consulted; the parameter stays so the single
-    /// call site in page_frame_identity keeps its shape.
+    /// A drilled block's page number: always 31 (user
+    /// ruling 2026-11-30, option 乙; renumber 2026-12-01).
+    /// The prototype numbers blocks by their flattened
+    /// wall order — that made the number follow the object
+    /// and drift as blocks are added or removed. The
+    /// standing rule is that the number belongs to the
+    /// page kind, not the object: the block detail is one
+    /// page kind, so every block shows 31, top level and
+    /// drilled sub-block alike. The unit id is no longer
+    /// consulted; the parameter stays so the single call
+    /// site in page_frame_identity keeps its shape.
     fn unit_page_no(&self, _unit_id: &str) -> String {
-        "101".to_string()
+        "31".to_string()
     }
 }

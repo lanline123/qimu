@@ -1,6 +1,6 @@
 //! 视图槽位：五视图的存活定义（用户裁定 2026-12-01）——
-//! 同一类型的视图全站只存一份：普通（#216）/ 缩略（#211）/
-//! 备注（#212）/ 内容块视图 / 放映（播放与演示者共用一槽）
+//! 同一类型的视图全站只存一份：普通（104）/ 缩略（100）/
+//! 备注（101）/ 内容块视图（31.1）/ 放映（播放与演示者共用一槽）
 //! 各占 App 上的一槽。开着未关，槽位跨页存活（渲染仍认
 //! 宿主页作用域，出画规则在各视图本体）；开一个新的同类
 //! 型视图时，先备齐新视图的数据、再关旧开新（评估 R2：
@@ -15,8 +15,9 @@
 //! 二期（备注）：备注槽落载荷——SrPresentState 连同 home /
 //! host 作用域迁入槽位（构造与渲染在 present.rs），栈帧
 //! SrFrame::Present 就此退役；索引侧补原生入口构造器
-//! （build_index_notes），#7c / #7 总览 / #6 墙面选中进备注
-//! 走同一槽、同一 #212 实现，不再被演示厅链接管、不走托
+//! （build_index_notes），索引详情（20.1）/ 索引总览（20）/
+//! 页面墙（30）选中进备注走同一槽、同一 101 实现，不再被
+//! 演示厅链接管、不走托
 //! 管拒绝、永不外跳。开新关旧时旧视图未提交的编辑先提交
 //! 再回写宿主，保存失败则旧槽保留、新视图不开（R2）。
 //! 其余槽位：普通视图的载荷仍住演示厅栈帧
@@ -39,8 +40,8 @@
 //! （present_local_via_deckcraft）的引擎分支本期一并划
 //! 除。设置字段与设置页保留，划界结果见三期报告。
 //!
-//! 四期（普通 / 内容块）：普通槽与内容块槽已迁入——#216
-//! 的载荷 SrNormalState 自演示厅栈帧收编（SrFrame::Normal
+//! 四期（普通 / 内容块）：普通槽与内容块槽已迁入——普通
+//! 视图（104）的载荷 SrNormalState 自演示厅栈帧收编（SrFrame::Normal
 //! 退役），内容块视图的载荷 UnitNormalState 自
 //! App::embedded_normal 收编（字段已删），两槽各带 home
 //! 作用域、互不关闭。至此五类视图全部入槽，open_view 五
@@ -59,7 +60,7 @@ use super::*;
 
 /// The five view kinds of the slot definition (user ruling
 /// 2026-12-01). UnitView is the content block's view (the
-/// #101-hosted unit view) — NOT the normal view: the two
+/// 31-hosted unit view) — NOT the normal view: the two
 /// are different pages with different definitions (ruling
 /// 2026-12-01 00:16 / 00:29), each with its own slot, and
 /// neither closes the other. Show is one slot shared by
@@ -67,15 +68,15 @@ use super::*;
 /// at a time is the physical fact of the hosted session).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ViewKind {
-    /// 普通视图 (#216, the showroom deck's normal view).
+    /// 普通视图 (104, the showroom deck's normal view).
     Normal,
-    /// 缩略视图 (#211, the native sequence thumbnails).
+    /// 缩略视图 (100, the native sequence thumbnails).
     Thumbnails,
-    /// 备注视图 (#212, the script / notes view).
+    /// 备注视图 (101, the script / notes view).
     Notes,
-    /// 内容块视图 (the unit view hosted on #101).
+    /// 内容块视图 (31.1, the unit view hosted on 31).
     UnitView,
-    /// 放映 (Play / Presenter, one shared slot).
+    /// 放映 (Play 102 / Presenter 103, one shared slot).
     Show,
 }
 
@@ -86,25 +87,26 @@ pub(super) enum ViewKind {
 /// replaces that kind's slot — prepare the new payload
 /// first, then close the old and open the new.
 pub(super) struct ViewSlots {
-    /// 普通视图 #216 — live since phase 4: the
+    /// 普通视图 104 — live since phase 4: the
     /// SrNormalState payload off the retired
     /// SrFrame::Normal, carrying its home page.
     pub(super) normal: Option<SrNormalState>,
-    /// 缩略视图 #211 — live since phase 1: the native
+    /// 缩略视图 100 — live since phase 1: the native
     /// sequence thumbnails state, constructors and renderer
     /// in seq_thumbs.rs.
     pub(super) thumbnails: Option<SeqThumbsState>,
-    /// 备注视图 #212 — live since phase 2: the present /
+    /// 备注视图 101 — live since phase 2: the present /
     /// notes state (SrPresentState with its home scope and
     /// host), constructors and renderer in present.rs.
     pub(super) notes: Option<SrPresentState>,
-    /// 内容块视图 — live since phase 4: the
+    /// 内容块视图 31.1 — live since phase 4: the
     /// UnitNormalState payload off the retired
     /// App::embedded_normal field, carrying its home page.
     /// A separate slot from Normal (ruling 2026-12-01
     /// 00:29): neither view closes the other.
     pub(super) unit: Option<UnitNormalState>,
-    /// 放映 — live since phase 3: the in-process hosted
+    /// 放映 102 / 演示者 103 — live since phase 3: the
+    /// in-process hosted
     /// show session (hosted_show::HostedShow, the old
     /// App::hosted field collected into the slot). Play
     /// and Presenter share this one slot; while it runs,
@@ -250,7 +252,7 @@ impl App {
         }
     }
 
-    /// Open the notes view (#212) for a bar target — the
+    /// Open the notes view (101) for a bar target — the
     /// phase-2 slot path. Every target builds its payload
     /// to completion BEFORE the slot is touched, then
     /// installs it (install_notes_slot: the old opening
@@ -269,7 +271,7 @@ impl App {
                 let (item, pages) = (item.clone(), pages.clone());
                 // Chain exclusivity with the normal slot
                 // (view slots phase 4): the notes page opens
-                // over the deck, so an open #216 closes
+                // over the deck, so an open 104 closes
                 // first, with its full close-out.
                 if self.normal_here() {
                     self.close_normal_slot();
@@ -305,7 +307,7 @@ impl App {
         }
     }
 
-    /// Open the thumbnails view (#211) for a bar target —
+    /// Open the thumbnails view (100) for a bar target —
     /// the phase-1 slot path. Sequence targets (Index /
     /// Pages / Unit) build their payload to completion
     /// BEFORE the slot is touched, then replace it (the old
@@ -316,7 +318,7 @@ impl App {
         match target {
             BarViewTarget::Showroom { .. } => {
                 // A showroom deck's thumbnails face is the
-                // deck page itself (#211): the deck frame is
+                // deck page itself (10.1): the deck frame is
                 // the deck detail page, not a view slot (the
                 // slot holds sequence payloads). Opening it
                 // still closes an open sequence thumbnails
@@ -389,7 +391,7 @@ impl App {
         }
     }
 
-    /// Whether the normal view (#216) is up on the current
+    /// Whether the normal view (104) is up on the current
     /// page: the slot holds a payload whose home is this
     /// page (the seq_thumbs home discipline). The bottom
     /// bar's lit state, the back key and the page identity
@@ -410,14 +412,14 @@ impl App {
             .is_some_and(|st| st.home == self.page)
     }
 
-    /// Open the normal view (#216) for a bar target — the
+    /// Open the normal view (104) for a bar target — the
     /// phase-4 slot path. Every target kind lands in the
     /// one normal slot (a unit target is the unit view's,
     /// rerouted below). The deck route opens natively over
     /// its deck frame; the index and sequence routes build
     /// their payloads to completion BEFORE the slot is
     /// touched, then replace it (open-new-closes-old, the
-    /// close carrying the #216 close-out and its order
+    /// close carrying the 104 close-out and its order
     /// prompt). No route here is hosted and none jumps
     /// externally (ruling 2026-12-01 00:43) — the hosted
     /// attempt the unified opener used to make first, and
@@ -501,10 +503,11 @@ impl App {
     /// the phase-4 unit slot path. A unit target builds
     /// the view into its own slot (present.rs'
     /// constructor, repointed at the slot): from any entry
-    /// (#101, a #7c single entry, the pages wall) the view
-    /// lands in the slot and renders on its home page —
-    /// the embedded_normal orphan (state set, rendered
-    /// only inside #101) is retired with the field. The
+    /// (31, an index-detail single entry, the pages wall)
+    /// the view lands in the slot and renders on its home
+    /// page — the embedded_normal orphan (state set,
+    /// rendered only inside 31) is retired with the field.
+    /// The
     /// slot is the unit view's own: opening it never
     /// touches the normal slot, and the normal view never
     /// touches this one (ruling 2026-12-01 00:29). Any

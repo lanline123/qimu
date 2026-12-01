@@ -2795,16 +2795,36 @@ impl App {
         // page has no right-side element of its own.
         if st.home == Page::Showroom {
             self.std_title(ui, &mut st.item, |_app, _ui| {});
+        } else if st.home == Page::Index && !s(&st.item, "id").is_empty() {
+            // Index host (user ruling 2026-12-01 08:46):
+            // the same std_title row, its double-click
+            // editor riding the index rename channel — the
+            // name is the index's, committed through
+            // POST /v1/indexes/{id}/rename (the #7c backbar
+            // editor's endpoint), never the deck's. The
+            // host reads off the constructors' item shapes:
+            // build_index_normal stamps the index's id
+            // into the item; build_pages_normal stamps an
+            // empty id (the sequence case below).
+            self.std_title_chan(
+                ui,
+                &mut st.item,
+                StdTitleRename::Index,
+                |_app, _ui| {},
+            );
         } else {
-            // Non-deck hosts (an index's view, a temporary
-            // sequence's): the title is the host's name, not
-            // a deck's — the std_title's deck rename channel
-            // does not apply to it, so the row renders the
-            // same std_title text without the rename editor
-            // (the host's name is renamed on its own page).
-            ui.horizontal(|ui| {
-                ui.label(std_title_text(&s(&st.item, "title")));
-            });
+            // Temporary sequence host (a multi-select Pages
+            // opening): the same std_title row in its
+            // display form — a sequence has no single
+            // renamable object behind its title, so the
+            // editor never opens and a double-click is
+            // inert (the conservative line).
+            self.std_title_chan(
+                ui,
+                &mut st.item,
+                StdTitleRename::None,
+                |_app, _ui| {},
+            );
         }
         // B segment (title row -> body row) = 20, composed
         // the #211 way (user ruling 2026-11-30): item_spacing

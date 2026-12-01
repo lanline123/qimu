@@ -1748,7 +1748,7 @@ impl App {
             entry.mine = mine;
         }
         // Opening a row's editor: another row's open editor
-        // commits first (the #216 page-switch rule) — and
+        // commits first (the notes-view (101) page-switch rule) — and
         // if that commit does not file, the old editor
         // stays and the new one does not open (the #212
         // guard). The new editor's base is the row's shown
@@ -4499,6 +4499,25 @@ impl App {
                         self.bigver_chip(ui, &semver_label, is_cur);
                     }
                     // Width budget for the hide ladder using actual chip & button sizes.
+                    // Multi-page marker (user ruling 2026-12-01):
+                    // the card's thumbnail strip runs one thumb
+                    // per row, so a multi-page version reads as
+                    // a long strip with nothing saying why —
+                    // versions with more than one page wear an
+                    // accent-filled 「{n} 页」 badge in the head
+                    // tag family. Accent fill, not the amber
+                    // pair: amber in this row already means
+                    // draft / stale, and a multi-page draft
+                    // would stack two amber chips side by side;
+                    // the row's other accent fills (the in-use
+                    // bigver chip, a synced language chip) carry
+                    // version numbers and language codes, never
+                    // a page count, so the badge stays
+                    // unambiguous. Single-page versions wear
+                    // nothing.
+                    let page_count = i(version, "page_count").max(0) as usize;
+                    let multi_label =
+                        (page_count > 1).then(|| format!("{page_count} 页"));
                     let badges: Vec<(&str, egui::Color32, egui::Color32)> = {
                         let mut v = Vec::new();
                         if is_draft {
@@ -4509,6 +4528,9 @@ impl App {
                         }
                         if is_recalled {
                             v.push(("已撤回", palette_color(ROSE), ROSE_SOFT_BG));
+                        }
+                        if let Some(label) = &multi_label {
+                            v.push((label.as_str(), egui::Color32::WHITE, ACCENT));
                         }
                         v
                     };
@@ -7102,10 +7124,10 @@ mod tests {
 }
 
 
-/// The #101 detail body's active deck view (user ruling
-/// 2026-11-30: the views are pages — thumbnails #211, notes
-/// #212, normal #216 — and the page number follows the
-/// view). Detail is the block's own face (#101); Thumbnails
+/// The 31 detail body's active deck view (user ruling
+/// 2026-11-30: the views are pages — thumbnails 31.2, notes
+/// 31.3, normal 104 — and the page number follows the
+/// view). Detail is the block's own face (31); Thumbnails
 /// / Notes render natively inside the detail body because
 /// the hosted show refuses editor views and the embedded
 /// editor's only embeddable entry is hardcoded to the
@@ -7215,7 +7237,7 @@ pub(super) struct UnitState {
     /// Which of the block's deck views the detail body
     /// shows: the detail face itself, or the native 缩略
     /// (#211) / 备注 (#212) view of the bar version. 普通视图
-    /// (#216) is NOT one of these — it is the unit view
+    /// (104) is NOT one of these — it is the content-block view
     /// slot (App::view_slots.unit, view slots phase 4)
     /// covering the page body. Switching views never
     /// touches the detail's governance state (selection,
