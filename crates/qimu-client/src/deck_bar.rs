@@ -2602,7 +2602,7 @@ impl App {
         {
             return;
         }
-        if self.embedded_normal.is_some() {
+        if self.view_slots.unit.is_some() {
             return;
         }
         if self.pick.is_some() {

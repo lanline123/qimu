@@ -1380,6 +1380,11 @@ impl App {
                 let title = s(&item, "title");
                 if !self.present_via_deckcraft(&id, &title, mode, from) {
                     match mode {
+                        DcMode::Notes => {
+                            // Unreachable: the mode is delegated
+                            // to the native notes slot at the top
+                            // of this function.
+                        }
                         DcMode::Thumbnails => {
                             // The views are pages now (user
                             // ruling 2026-11-30): thumbnails is

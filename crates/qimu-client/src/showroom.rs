@@ -2067,9 +2067,19 @@ impl App {
         self.showroom_normal(ui, &mut st);
         let switch = st.switch_to.take();
         if st.closed || switch.is_some() {
+            // The notes switch lands on the notes slot
+            // (view slots phase 2): the target is read off
+            // the state before its close-out consumes it.
+            let notes_target = (switch == Some(DeckView::Notes)).then(|| {
+                BarViewTarget::Showroom {
+                    item: st.item.clone(),
+                    pages: st.pages.clone(),
+                    from: st.selected_page,
+                }
+            });
             self.close_out_normal(st);
-            if switch == Some(DeckView::Notes) {
-                self.open_showroom_present();
+            if let Some(target) = notes_target {
+                self.open_notes_view(ui, &target);
             }
         } else {
             self.view_slots.normal = Some(st);

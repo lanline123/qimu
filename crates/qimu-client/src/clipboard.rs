@@ -136,6 +136,20 @@ pub(super) fn decrypt_bytes(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
         .decrypt(Nonce::from_slice(&data[..12]), &data[12..])
         .ok()
 }
+/// The three outcomes of taking paste content from the
+/// fragment sources, kept distinct for the Ctrl+V dispatch
+/// (paste plan §2.4): `Empty` is the one outcome that may
+/// fall through to the CF_HDROP file channel; `Failed` has
+/// already reported itself and must not fall through — a
+/// whole-deck import starting right after a clipboard read
+/// error would bury the real failure under a second flow.
+pub(super) enum ClipTake {
+    Bytes(Vec<u8>),
+    Empty,
+    Failed,
+}
+
+
 impl App {
     /// The bottom bar's PPT clipboard chip text; None = chip hidden.
     pub(super) fn clip_badge(&self) -> Option<String> {
@@ -214,18 +228,6 @@ impl App {
         true
     }
 
-    /// The three outcomes of taking paste content from the
-    /// fragment sources, kept distinct for the Ctrl+V dispatch
-    /// (paste plan §2.4): `Empty` is the one outcome that may
-    /// fall through to the CF_HDROP file channel; `Failed` has
-    /// already reported itself and must not fall through — a
-    /// whole-deck import starting right after a clipboard read
-    /// error would bury the real failure under a second flow.
-    pub(super) enum ClipTake {
-        Bytes(Vec<u8>),
-        Empty,
-        Failed,
-    }
 
     /// Take the fragment source: the in-app clipboard first,
     /// adopting whatever PowerPoint last put on the system
