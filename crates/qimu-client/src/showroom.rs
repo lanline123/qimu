@@ -2008,6 +2008,38 @@ impl App {
                 self.msg = "上一视图的草稿保存失败，已另存待恢复".into();
             }
         }
+        // Group-A exclusivity (user ruling 2026-12-01
+        // 14:12: 缩略 / 备注 / 普通 mutually switch): a
+        // same-home sibling slot view would keep covering
+        // this page after the install — the workspace
+        // arbitration draws thumbnails, then notes, ahead
+        // of the normal view — so the click would not
+        // switch anything the user can see. Close the
+        // covering siblings first, each by its standing
+        // close discipline: the notes slot through its
+        // settle-and-fold body (drop_notes_slot, the same
+        // body the bar's other view switches use), the
+        // thumbnails slot by plain drop (it is a read-only
+        // projection with nothing to settle — the mirror
+        // of install_notes_slot clearing a same-home
+        // thumbnails slot). Slots homed on other pages are
+        // not this page's to close and stay alive.
+        if self
+            .view_slots
+            .notes
+            .as_ref()
+            .is_some_and(|n| n.home == st.home)
+        {
+            self.drop_notes_slot();
+        }
+        if self
+            .view_slots
+            .thumbnails
+            .as_ref()
+            .is_some_and(|t| t.home == st.home)
+        {
+            self.view_slots.thumbnails = None;
+        }
         let mut st = st;
         self.restore_normal_recovery(&mut st);
         self.view_slots.normal = Some(st);

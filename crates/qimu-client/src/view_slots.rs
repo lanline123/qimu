@@ -479,6 +479,24 @@ impl App {
                             let last = st.pages.len().saturating_sub(1);
                             st.selected_page = (*from).min(last);
                         }
+                        // A sequence thumbnails slot homed
+                        // on this page would keep covering
+                        // the slot's own view (the workspace
+                        // arbitration draws it first), so
+                        // the switch has to fold it or the
+                        // click changes nothing on screen
+                        // (group-A exclusivity, ruling
+                        // 2026-12-01 14:12 — the install
+                        // path below closes the same
+                        // siblings for the rebuild case).
+                        if self
+                            .view_slots
+                            .thumbnails
+                            .as_ref()
+                            .is_some_and(|t| t.home == Page::Showroom)
+                        {
+                            self.view_slots.thumbnails = None;
+                        }
                         return;
                     }
                 }

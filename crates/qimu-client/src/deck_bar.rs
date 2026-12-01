@@ -359,22 +359,61 @@ impl App {
     }
 
 
+    /// The one group-A view （缩略 100 / 备注 101 / 普通
+    /// 104) the user is actually looking at on the current
+    /// page, if any — the three view buttons' selected
+    /// states all read this single arbitration (user
+    /// ruling 2026-12-01 14:12: the three are mutually
+    /// exclusive, at most one is lit, and the lit one
+    /// follows the view the click switched to). The order
+    /// mirrors the render arbitration (shell.rs
+    /// workspace_ui): a slot view homed on this page
+    /// covers the page body — thumbnails first, then
+    /// notes, then normal — and only when no slot covers
+    /// the page does the host page's own face count: the
+    /// content detail's native deck view, or the deck
+    /// page itself on the showroom page (the deck page IS
+    /// the thumbnails view, ruling 2026-12-01). The show
+    /// group (102 / 103) is separate and never reads or
+    /// feeds this value.
+    fn lit_view(&self) -> Option<ViewKind> {
+        if self.seq_thumbs_here() {
+            return Some(ViewKind::Thumbnails);
+        }
+        if self.notes_here() {
+            return Some(ViewKind::Notes);
+        }
+        if self.normal_here() {
+            return Some(ViewKind::Normal);
+        }
+        match self.top_unit_deck_view() {
+            UnitDeckView::Thumbnails => return Some(ViewKind::Thumbnails),
+            UnitDeckView::Notes => return Some(ViewKind::Notes),
+            UnitDeckView::Detail => {}
+        }
+        if self.page == Page::Showroom
+            && matches!(self.showroom.stack.top(), SrFrame::Deck(_))
+        {
+            return Some(ViewKind::Thumbnails);
+        }
+        None
+    }
+
     fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 6.0;
         // Snapshot of the open deck, cloned out of the frame: the
-        // handlers below need &mut self. `view` names the view
-        // page on top of the deck chain (user ruling 2026-11-30:
-        // the views are pages) — the deck frame is the
-        // thumbnails page. The single-page preview is an
+        // handlers below need &mut self. The deck frame is
+        // the thumbnails page (user ruling 2026-11-30: the
+        // views are pages). The single-page preview is an
         // overlay (the #406 light), not a frame: the
         // snapshot reads the deck frame beneath it, whose
         // selected page the light keeps live. The 普通视图
         // (#216) and 讲稿 (#212) are slots over the deck
         // frame now (phases 4 and 2): the snapshot still
-        // reads the deck frame, and the view word is
-        // overridden from the slots below (their lit states
-        // read the slots' identities, not this snapshot).
-        let (item, pages, from, view, cached) = match self.showroom.stack.top() {
+        // reads the deck frame, but the view buttons' lit
+        // states no longer derive from it — they read the
+        // one arbitration in lit_view above.
+        let (item, pages, from, cached) = match self.showroom.stack.top() {
             SrFrame::Deck(st) => {
                 let cache_key = format!("sr_{}", s(&st.item, "id"));
                 let cached = self
@@ -385,23 +424,12 @@ impl App {
                     Some(st.item.clone()),
                     Some(st.pages.clone()),
                     st.selected_page.unwrap_or(0),
-                    DeckView::Thumbnails,
                     cached,
                 )
             }
-            _ => (None, None, 0, DeckView::Thumbnails, false),
+            _ => (None, None, 0, false),
         };
         let deck_open = item.is_some();
-        // The normal view is a slot now (phase 4): while it
-        // is up on this page, the chain's current view page
-        // reads Normal over the deck frame beneath it (the
-        // snapshot above reads the frame; the slot's own
-        // identity wins for the view name).
-        let view = if self.normal_here() {
-            DeckView::Normal
-        } else {
-            view
-        };
         // The same slot read for the pages and the position:
         // the deck frame's pages / selected page only fold
         // back when the view closes, so while the view is
@@ -437,28 +465,23 @@ impl App {
         let view_target = self.bar_view_target(&item, &pages, from, false);
         let page_view_target = self.bar_view_target(&item, &pages, from, true);
         let views_open = view_target.is_some();
+        // The unit view session is slot state (phase 4),
+        // but it only reads as "the view is open" on the
+        // content page whose top unit frame it belongs
+        // to — and clicking the 普通视图 button there is
+        // the only place it toggles that editor (the
+        // button's enabled read and its click arm below).
         // The view buttons' lit states are scoped to the
-        // page that actually shows the view (user report
-        // 2026-11-30: the 普通视图 button stayed lit on the
-        // index detail after the content block's view had
-        // been opened on a content block). The unit view
-        // session is slot state (phase 4), but it only reads
-        // as "the view is open" on the content page whose
-        // top unit frame it belongs to — and clicking the
-        // button there is the only place it toggles that
-        // editor. The deck chain's view snapshot is scoped
-        // the same way: a Deck frame left
-        // on the showroom stack is the current view only
-        // while the showroom page is the current page. The
-        // unit frame's native deck view needs no extra gate:
-        // top_unit_deck_view already reads Detail off the
-        // content page.
+        // page that actually shows the view by the same
+        // home discipline, inside lit_view (user report
+        // 2026-11-30: the 普通视图 button stayed lit on
+        // the index detail after the content block's view
+        // had been opened on a content block).
         let normal_open = self.view_slots.unit.as_ref().is_some_and(|state| {
             self.page == Page::Content
                 && state.home == Page::Content
                 && matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == state.unit_id)
         });
-        let deck_view_current = self.page == Page::Showroom;
         let unit_deck_view = self.top_unit_deck_view();
         // The native unit deck views live in the #101
         // detail body: their bar route applies only while
@@ -468,22 +491,38 @@ impl App {
         // opener below.
         let unit_frame_top = self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Unit(_));
-        // A show actually in progress, for sdPresent's
-        // selected (triggered) state: the hosted DeckCraft
-        // show lives in the show slot (view slots phase 3;
-        // while it runs it owns the whole window, so the bar
-        // is not even drawn then) and the built-in presenter
-        // is an Overlay::Present on the overlay stack.
-        // External jumps (DeckCraft app, PowerPoint) keep no
-        // live in-client state, so they never light the
+        // The group-A lit view (缩略 / 备注 / 普通), from
+        // the one arbitration: at most one of the three
+        // buttons below is lit, and it is the view on
+        // screen (ruling 2026-12-01 14:12).
+        let lit = self.lit_view();
+        // A show actually in progress, for the show
+        // buttons' selected (triggered) states — split by
+        // mode (ruling 2026-12-01 14:12: Play 102 and
+        // Presenter 103 are their own group, lit on top of
+        // whichever group-A view is lit, at most one of
+        // them): the hosted DeckCraft show lives in the
+        // show slot (view slots phase 3; while it runs it
+        // owns the whole window, so the bar is not even
+        // drawn then) and carries its start mode
+        // (HostedShow::presenter); the built-in presenter
+        // is an Overlay::Present on the overlay stack and
+        // carries its speaker flag. External jumps
+        // (DeckCraft app, PowerPoint) keep no live
+        // in-client state, so they never light either
         // button. The #212 notes view is a slot
         // (view_slots.notes), not a show — deliberately not
         // counted here.
-        let presenting = self.view_slots.show.is_some()
-            || self
-                .overlays
-                .iter()
-                .any(|o| matches!(o, Overlay::Present(_)));
+        let show_presenter = if let Some(show) = &self.view_slots.show {
+            Some(show.presenter())
+        } else {
+            self.overlays.iter().find_map(|o| match o {
+                Overlay::Present(p) => Some(p.speaker),
+                _ => None,
+            })
+        };
+        let presenting_play = show_presenter == Some(false);
+        let presenting_presenter = show_presenter == Some(true);
         // Editor snapshot for sdBlockSave / sdBlockPublish: the
         // two buttons exist only while the page editor is the
         // topmost overlay (prototype: hidden outside the editing
@@ -968,19 +1007,23 @@ impl App {
         // route both retired for these two buttons). The
         // doors under the entry are fenced for show modes:
         // in-process hosted only, no 「放映打开方式」 read,
-        // no external jump. Its selected (accent-filled)
-        // state follows the three-state rule's triggered
-        // state, so it is lit only while a show is actually
-        // in progress (presenting above) — it used to be
-        // hard-wired true as an "accent main button", which
-        // read as triggered on every page.
+        // no external jump. Their selected (accent-filled)
+        // states follow the three-state rule's triggered
+        // state, split by mode (presenting_play /
+        // presenting_presenter above): each is lit only
+        // while a show is actually in progress in its own
+        // mode — Play used to be hard-wired true as an
+        // "accent main button", which read as triggered on
+        // every page, and Presenter's was a constant false,
+        // so a presenter show lit Play instead of it
+        // (ruling 2026-12-01 14:12).
         if ChromeIcons
             .tool(
                 ui,
                 ChromeIcon::Play,
                 "开始演示",
                 page_view_target.is_some(),
-                presenting,
+                presenting_play,
                 true,
             )
             .clicked()
@@ -995,7 +1038,7 @@ impl App {
                 ChromeIcon::Presenter,
                 "演示者视图",
                 page_view_target.is_some(),
-                false,
+                presenting_presenter,
                 true,
             )
             .clicked()
@@ -1010,7 +1053,7 @@ impl App {
                 ChromeIcon::Notes,
                 "备注视图",
                 page_view_target.is_some(),
-                self.notes_here() || unit_deck_view == UnitDeckView::Notes,
+                lit == Some(ViewKind::Notes),
                 true,
             )
             .clicked()
@@ -1042,12 +1085,13 @@ impl App {
                 self.open_view(ui, ViewKind::Notes, target);
             }
         }
-        // sdThumbs selected: the snapshot's view defaults to
-        // DeckView::Thumbnails on every non-Deck frame (the
-        // catch-all arm fills it in), so the bare comparison
-        // lit this button almost everywhere. It counts as
-        // triggered only on an open deck actually showing
-        // thumbnails. The #406 light is an overlay over that
+        // sdThumbs selected: read from the one arbitration
+        // (lit_view) like the other two group-A buttons —
+        // the snapshot comparison this replaces defaulted
+        // to Thumbnails on every non-Deck frame and lit
+        // the button almost everywhere, and each button
+        // computing its own predicate let two light at
+        // once. The #406 light is an overlay over that
         // page, not a page of its own: with the light open
         // the deck beneath still shows thumbnails, and
         // clicking the button closes the light back to it
@@ -1058,9 +1102,7 @@ impl App {
                 ChromeIcon::Thumbs,
                 "缩略视图",
                 page_view_target.is_some(),
-                (deck_open && deck_view_current && view == DeckView::Thumbnails)
-                    || unit_deck_view == UnitDeckView::Thumbnails
-                    || self.seq_thumbs_here(),
+                lit == Some(ViewKind::Thumbnails),
                 true,
             )
             .clicked()
@@ -1088,9 +1130,7 @@ impl App {
                 ChromeIcon::Reading,
                 "普通视图",
                 page_view_target.is_some() || normal_open || self.normal_here(),
-                normal_open
-                    || self.normal_here()
-                    || (deck_view_current && view == DeckView::Normal),
+                lit == Some(ViewKind::Normal),
                 true,
             )
             .clicked()
