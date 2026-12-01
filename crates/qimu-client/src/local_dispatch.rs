@@ -1475,6 +1475,40 @@ impl LocalStore {
                     )?;
                     Ok(json!({ "commit": c }))
                 }
+                ("POST", ["v1", "indexes", id, "merge", "batch", "preview"]) => {
+                    // The GUI only calls the queue endpoints, so without
+                    // these two a local-only library (no server) failed
+                    // every merge at the preview step. Order matters in
+                    // a queue and `from` is an array, not a set.
+                    let from = merge_queue_field(&body);
+                    let store = self.store.lock().unwrap();
+                    let p = store.preview_merge_batch(
+                        id,
+                        &from,
+                        &str_field(&body, "into").unwrap_or_else(|| "main".to_string()),
+                    )?;
+                    Ok(serde_json::to_value(&p).unwrap_or(Value::Null))
+                }
+                ("POST", ["v1", "indexes", id, "merge", "batch"]) => {
+                    let from = merge_queue_field(&body);
+                    let resolutions: std::collections::HashMap<
+                        String,
+                        std::collections::HashMap<String, qimu_core::store::MergeResolution>,
+                    > = match body.get("resolutions") {
+                        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                            .map_err(|e| format!("冲突裁决参数格式无效：{e}"))?,
+                        _ => Default::default(),
+                    };
+                    let store = self.store.lock().unwrap();
+                    let out = store.execute_merge_batch(
+                        id,
+                        &from,
+                        &str_field(&body, "into").unwrap_or_else(|| "main".to_string()),
+                        &self.owner.display_name,
+                        &resolutions,
+                    )?;
+                    Ok(serde_json::to_value(&out).unwrap_or(Value::Null))
+                }
                 ("POST", ["v1", "indexes", id, "folder"]) => {
                     let store = self.store.lock().unwrap();
                     store.move_index_to_folder(id, opt_str_field(&body, "folder_id"))?;
@@ -2141,6 +2175,21 @@ fn opt_str_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(|v| v.as_str())
 }
 
+/// The merge queue's `from` array, in order. Queue order is the
+/// semantics of a serial merge (step N merges into step N−1's result),
+/// so this must never be sorted, deduplicated or read as a set; absent
+/// or malformed entries are skipped rather than shifting positions.
+fn merge_queue_field(body: &Value) -> Vec<String> {
+    body.get("from")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Decode a base64 body field, with the server handler's error
 /// wording.
 /// The `blocks` array of an import request body, in core's
@@ -2772,4 +2821,115 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qimu_core::model::{EntryPolicy, IndexEntry};
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "qimu-local-{tag}-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    /// The merge dialog only ever calls the queue endpoints, so a local
+    /// library must answer them itself. These arms used to be missing,
+    /// which made every merge in local mode (no server) fail at the
+    /// preview step: the dispatcher returned None and the caller fell
+    /// through to REST.
+    #[test]
+    fn local_dispatch_answers_batch_merge_routes() {
+        let root = temp_root("batchmerge");
+        let local = LocalStore::open(&root).unwrap();
+        let index_id = {
+            let store = local.store.lock().unwrap();
+            let unit = store
+                .create_unit(
+                    "封面",
+                    None,
+                    &local.default_group_id,
+                    &local.owner.display_name,
+                    "zh-CN",
+                    "",
+                )
+                .unwrap();
+            let rend = store
+                .get_or_create_rendition(&unit.id, "standard", "zh-CN")
+                .unwrap();
+            let index = store
+                .create_index(
+                    "演示",
+                    None,
+                    &local.default_group_id,
+                    &local.owner.display_name,
+                    "company",
+                    Vec::new(),
+                )
+                .unwrap();
+            store
+                .create_branch(&index.id, "b1", "main", &local.owner.display_name)
+                .unwrap();
+            store
+                .create_commit(
+                    &index.id,
+                    "b1",
+                    &local.owner.display_name,
+                    "加封面",
+                    vec![IndexEntry {
+                        unit_id: qimu_core::model::Id(unit.id.clone()),
+                        rendition_id: qimu_core::model::Id(rend.id.clone()),
+                        policy: EntryPolicy::FollowLatest,
+                        locked_semver: None,
+                        excerpt_slots: None,
+                    }],
+                )
+                .unwrap();
+            index.id
+        };
+
+        let preview = local
+            .dispatch(
+                "POST",
+                &format!("/v1/indexes/{index_id}/merge/batch/preview"),
+                Some(&json!({ "from": ["b1"], "into": "main" })),
+            )
+            .expect("the batch preview must be served locally, not fall through to REST")
+            .expect("batch preview must succeed");
+        assert_eq!(preview["steps"].as_array().map(Vec::len), Some(1));
+        assert!(preview["clean"].as_bool().unwrap_or(false));
+        assert_eq!(preview["blocked_at"], Value::Null);
+
+        let done = local
+            .dispatch(
+                "POST",
+                &format!("/v1/indexes/{index_id}/merge/batch"),
+                Some(&json!({ "from": ["b1"], "into": "main", "resolutions": {} })),
+            )
+            .expect("the batch execute must be served locally")
+            .expect("batch execute must succeed");
+        assert_eq!(done["commits"].as_array().map(Vec::len), Some(1));
+
+        // Queue order survives the round trip: re-running the same queue
+        // is a no-op with a reason, not an error.
+        let again = local
+            .dispatch(
+                "POST",
+                &format!("/v1/indexes/{index_id}/merge/batch"),
+                Some(&json!({ "from": ["b1"], "into": "main" })),
+            )
+            .expect("route stays served")
+            .expect("a fully merged queue is a no-op, not a failure");
+        assert!(again["commits"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(again["skipped"].as_array().map(Vec::len), Some(1));
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
