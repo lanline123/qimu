@@ -478,3 +478,182 @@ impl NormalEditCore {
             .map_err(|e| e.to_string())
     }
 }
+
+/// One save the full editor handed to the host through
+/// `Services::host_save` (106 full replication, S1/S4): the guest
+/// exported its document as PPTX bytes and reported which of the
+/// host's two save channels it means — plain Save is the
+/// overwrite channel (`save_as == false`), Save As is the
+/// new-version channel (`save_as == true`). The queue is drained
+/// by the overlay that owns the editor; the landing itself is a
+/// qimu version-governance call, never a file write.
+pub struct HostSaveRequest {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub save_as: bool,
+}
+
+/// The 106 full editor (user ruling 2026-12-01: 106 replicates
+/// DeckCraft's editing page wholesale): a guest `SlideApp` in the
+/// fork's embedded-full mode (`SlideApp::embedded_full_ui`) —
+/// title bar, ribbon, status bar, task pane, thumbnail pane,
+/// canvas, notes pane, dialogs and command palette, with the app
+/// shell fenced fork-side (no window drag / Present / File tab /
+/// Backstage / shows / document management).
+///
+/// The hosting discipline is the embedded editor's (rules 1–4 in
+/// the module doc): one fresh guest per opening, memory-only
+/// document (`file.openBytes`, no path bound), no recovery dir,
+/// no guest prefs or update checks. The one deliberate difference
+/// from the show shell: saves. The guest's save commands are
+/// rerouted fork-side to `Services::host_save`, which this shell
+/// wires to a queue the owning overlay drains every frame; the
+/// overlay lands the bytes through qimu's version governance
+/// (overwrite / save-as) and re-bases the session on what landed.
+/// Nothing else leaves the session except
+/// [`EmbeddedFullEditor::export_bytes`], which the bottom bar's
+/// save buttons call for the same two landings.
+pub struct EmbeddedFullEditor {
+    app: SlideApp,
+    pub damage: DamageNote,
+    saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>>,
+}
+
+impl EmbeddedFullEditor {
+    /// Build the guest with the save queue wired, switch it to
+    /// embedded-full mode, load `bytes` as its only document and
+    /// go to slide `from`. The notes pane starts open: in 106 the
+    /// editor's notes area is the one script surface (the old
+    /// page editor's right-pane script box is gone).
+    pub fn start(name: &str, bytes: &[u8], from: usize) -> Result<Self, String> {
+        let saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, damage) = Self::build(name, bytes, &saves)?;
+        app.ui.view = ViewMode::Normal;
+        app.ui.presenter_view = false;
+        app.ui.notes = true;
+        let slides = app.session.active().map_or(0, |doc| doc.doc.slides.len());
+        if slides > 0 && from > 0 {
+            app.session
+                .execute("slide.go", &json!({ "index": from.min(slides - 1) }))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Self { app, damage, saves })
+    }
+
+    /// The guest construction shared by start and reload: same
+    /// services as the show shell (audio out unless `QIMU_NO_AUDIO`,
+    /// no display-count wiring) plus the save queue, embedded-full
+    /// mode on, and the memory-only byte load.
+    fn build(
+        name: &str,
+        bytes: &[u8],
+        saves: &std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>>,
+    ) -> Result<(SlideApp, DamageNote), String> {
+        let queue = saves.clone();
+        let mut services = Services::default();
+        services.audio_out = std::env::var_os("QIMU_NO_AUDIO")
+            .is_none()
+            .then(|| Box::new(crate::hosted_audio::CpalOut::default()) as Box<dyn deckcraft_media::AudioOut>);
+        services.host_save = Some(Box::new(
+            move |name: &str, bytes: &[u8], save_as: bool| {
+                queue.borrow_mut().push(HostSaveRequest {
+                    name: name.to_string(),
+                    bytes: bytes.to_vec(),
+                    save_as,
+                });
+                Ok(())
+            },
+        ));
+        let mut app = SlideApp::new(Session::new(), services);
+        app.embedded_full = true;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let opened = app
+            .session
+            .execute("file.openBytes", &json!({ "name": name, "data": data }))
+            .map_err(|e| e.to_string())?;
+        Ok((app, DamageNote::from_open_result(&opened)))
+    }
+
+    /// Rebuild the session from bytes that were just saved (the
+    /// post-save re-base, NormalEditCore::reload's shape): the
+    /// document the user sees afterwards is exactly the document
+    /// that landed, and the dirty flag clears with the fresh load.
+    /// The whole guest UI state (tab, view, pane, zoom, notes)
+    /// survives; the reading position is the caller's.
+    pub fn reload(&mut self, name: &str, bytes: &[u8], at: usize) -> Result<(), String> {
+        let ui_state = self.app.ui.clone();
+        let (mut app, damage) = Self::build(name, bytes, &self.saves)?;
+        app.ui = ui_state;
+        let slides = app.session.active().map_or(0, |doc| doc.doc.slides.len());
+        let current = if slides > 0 {
+            at.min(slides - 1)
+        } else {
+            0
+        };
+        if slides > 0 && current > 0 {
+            app.session
+                .execute("slide.go", &json!({ "index": current }))
+                .map_err(|e| e.to_string())?;
+        }
+        self.app = app;
+        self.damage = damage;
+        Ok(())
+    }
+
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        self.app.logic(ctx);
+    }
+
+    pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.app.raw_input_hook(ctx, raw);
+    }
+
+    /// Draw one frame of the full editor into the host region,
+    /// with the embedded editor's style discipline: the guest
+    /// installs its own fonts/theme for its region, the host's
+    /// global style is put back afterwards.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let host_style = ctx.global_style();
+        self.app.embedded_full_ui(ui);
+        ctx.set_global_style(host_style);
+    }
+
+    /// The slide the guest is currently showing (its selection),
+    /// for the post-save re-base position.
+    pub fn current_slide(&self) -> usize {
+        self.app
+            .session
+            .active()
+            .map_or(0, |doc| doc.selection.slide)
+    }
+
+    pub fn slide_count(&self) -> usize {
+        self.app.session.active().map_or(0, |doc| doc.doc.slides.len())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.app.session.active().is_some_and(|doc| doc.is_dirty())
+    }
+
+    /// Drain the saves the guest handed over since the last
+    /// frame. The owning overlay lands each one through version
+    /// governance in order.
+    pub fn take_saves(&mut self) -> Vec<HostSaveRequest> {
+        std::mem::take(&mut self.saves.borrow_mut())
+    }
+
+    /// The edited document as PPTX bytes — the bottom bar save
+    /// buttons' export, the same bytes a guest save would hand
+    /// over.
+    pub fn export_bytes(&self) -> Result<Vec<u8>, String> {
+        let doc = self
+            .app
+            .session
+            .active()
+            .ok_or_else(|| "编辑器没有活动文档".to_string())?;
+        deckcraft_engine::cmd::file::save_bytes(&doc.doc, "pptx")
+            .map_err(|e| e.to_string())
+    }
+}

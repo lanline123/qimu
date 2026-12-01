@@ -31,7 +31,7 @@ mod menu_bar;
 mod messages;
 mod migration;
 mod normal_view;
-mod page_editor;
+mod full_editor;
 mod palette;
 mod present;
 mod products_ui;
@@ -67,7 +67,7 @@ use local_env::*;
 use messages::*;
 use migration::*;
 use normal_view::*;
-use page_editor::*;
+use full_editor::*;
 #[allow(dead_code)] // T2 spike: hosted-show shell, no call sites yet
 mod hosted_show;
 mod hosted_audio;
@@ -1656,6 +1656,11 @@ impl eframe::App for App {
         if let Some(editor) = &mut self.view_slots.unit {
             editor.core.logic(ctx);
         }
+        // 106 full editor: while it is the topmost overlay its
+        // guest logic drives its clocks, like the hosted show's.
+        if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
+            pe.core.logic(ctx);
+        }
     }
 
     /// T2 frame forwarding, part 2: the guest's input hook, exactly
@@ -1666,6 +1671,9 @@ impl eframe::App for App {
         }
         if let Some(editor) = &mut self.view_slots.unit {
             editor.core.raw_input_hook(ctx, raw);
+        }
+        if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
+            pe.core.raw_input_hook(ctx, raw);
         }
     }
 
@@ -2231,13 +2239,14 @@ impl App {
                     if dirty {
                         self.overlays.push(Overlay::Confirm(ConfirmState {
                             title: "放弃未保存的修改？".into(),
-                            body: "页面编辑尚未保存为新版本，关闭将丢弃这些修改。".into(),
+                            body: "页面编辑尚未保存，关闭将丢弃这些修改。".into(),
                             confirm_label: "放弃修改".into(),
                             danger: true,
                             action: ConfirmAction::DiscardPageEdit,
                         }));
                     } else {
                         self.overlays.pop();
+                        hosted_show::HostedShow::restore_host_ui(ui.ctx());
                     }
                 }
                 Some(Overlay::Present(_)) => {
@@ -2638,6 +2647,9 @@ impl App {
                         .rposition(|o| matches!(o, Overlay::PageEdit(_)))
                     {
                         self.overlays.remove(pos);
+                        if let Some(ctx) = &self.egui_ctx {
+                            hosted_show::HostedShow::restore_host_ui(ctx);
+                        }
                     }
                 }
                 ConfirmAction::DiscardDeckReorder => {

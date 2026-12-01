@@ -218,7 +218,7 @@ impl App {
     /// new truth — titles/scripts fold into the saved (display)
     /// order, the order resets to identity, the session
     /// reloads from exactly what landed, and the detail behind
-    /// the view refreshes (save_page_edit's closing moves).
+    /// the view refreshes.
     /// Returns false when the session reload failed (the save
     /// itself landed; the caller appends the note to its
     /// message instead of masking it).

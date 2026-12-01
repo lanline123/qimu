@@ -1210,14 +1210,15 @@ impl App {
             {
                 self.deckbar_publish_block();
             }
-            // sdBlockSave — the page editor's own save driven
-            // from the bar; one save implementation, not two
-            // (see deckbar_save_block / App::save_page_edit).
+            // sdBlockSave — 覆盖保存 (106 full editor): the
+            // overwrite landing (App::land_overwrite) driven
+            // from the bar; the guest editor's own Save arrives
+            // through the host-save queue into the same landing.
             if ChromeIcons
                 .tool(
                     ui,
                     ChromeIcon::BlockSave,
-                    "保存到索引",
+                    "覆盖保存",
                     edit_dirty,
                     false,
                     true,
@@ -1225,6 +1226,24 @@ impl App {
                 .clicked()
             {
                 self.deckbar_save_block();
+            }
+            // 另存为新版本… — opens the editor's save-as strip
+            // (the §8 bump segment + note, drawn by page_edit_ui);
+            // the strip's 发布新版本 runs App::land_save_as.
+            if ChromeIcons
+                .tool(
+                    ui,
+                    ChromeIcon::Publish,
+                    "另存为新版本…",
+                    edit_dirty,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
+                    pe.save_as_open = !pe.save_as_open;
+                }
             }
         }
         if !editing && self.page == Page::Index {
@@ -1688,14 +1707,14 @@ impl App {
         resp.on_hover_text(tr(label));
     }
 
-    /// sdBlockSave: run the page editor's own save from the
-    /// bottom bar. The editor overlay owns the edit state; the
-    /// save itself is App::save_page_edit — the identical code
-    /// path as the editor footer's 保存并发布新版本 — so the bump
-    /// rule, payload and follow-up refresh exist exactly once.
+    /// sdBlockSave: run the 106 editor's overwrite landing
+    /// (App::land_overwrite) from the bottom bar — the same
+    /// landing the guest's own Save reaches through the
+    /// host-save queue, so the governance exists exactly once.
     /// The overlay is taken out of the stack for the call (the
-    /// save needs &mut App while the state borrows it) and put
-    /// back when the editor must stay open.
+    /// landing needs &mut App while the state borrows it) and
+    /// always put back: the full editor stays open across saves,
+    /// and a failed landing keeps it dirty via save_failed.
     fn deckbar_save_block(&mut self) {
         let Some(pos) = self
             .overlays
@@ -1707,19 +1726,29 @@ impl App {
         if !matches!(self.overlays.last(), Some(Overlay::PageEdit(_))) {
             return; // a confirm dialog sits over the editor
         }
-        let overlay = self.overlays.remove(pos);
-        let Overlay::PageEdit(pe) = &overlay else {
+        let mut overlay = self.overlays.remove(pos);
+        let Overlay::PageEdit(pe) = &mut overlay else {
             self.overlays.insert(pos, overlay);
             return;
         };
-        if !pe.dirty() || self.save_page_edit(pe).is_none() {
-            self.overlays.insert(pos, overlay);
+        if pe.dirty() {
+            match pe.core.export_bytes() {
+                Ok(bytes) => {
+                    pe.save_failed = self.land_overwrite(pe, bytes).is_none();
+                }
+                Err(e) => {
+                    self.msg = format!("覆盖保存失败：{e}");
+                    pe.save_failed = true;
+                }
+            }
         }
+        self.overlays.insert(pos, overlay);
     }
 
-    /// sdBlockPublish: the editor's save (the identical
-    /// App::save_page_edit sdBlockSave runs) followed by the
-    /// publish half P3 §8 step 3 specified — in the local
+    /// sdBlockPublish: the editor's save-as landing
+    /// (App::land_save_as — a publish always lands a new
+    /// version) followed by the publish half P3 §8 step 3
+    /// specified — in the local
     /// library, find the indexes whose main-head entries carry
     /// this block; exactly one, and its published entries
     /// resolving this block to the version the save just
@@ -1741,8 +1770,8 @@ impl App {
         if !matches!(self.overlays.last(), Some(Overlay::PageEdit(_))) {
             return; // a confirm dialog sits over the editor
         }
-        let overlay = self.overlays.remove(pos);
-        let Overlay::PageEdit(pe) = &overlay else {
+        let mut overlay = self.overlays.remove(pos);
+        let Overlay::PageEdit(pe) = &mut overlay else {
             self.overlays.insert(pos, overlay);
             return;
         };
@@ -1750,17 +1779,29 @@ impl App {
             self.overlays.insert(pos, overlay);
             return;
         }
-        let Some(new_version_id) = self.save_page_edit(pe) else {
+        let bytes = match pe.core.export_bytes() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.msg = format!("保存失败：{e}");
+                pe.save_failed = true;
+                self.overlays.insert(pos, overlay);
+                return;
+            }
+        };
+        let Some(new_version_id) = self.land_save_as(pe, bytes) else {
             // Save failed; its message stands and the editor
             // stays open, exactly as sdBlockSave leaves it.
+            pe.save_failed = true;
             self.overlays.insert(pos, overlay);
             return;
         };
-        // Save succeeded — the editor closes (the editor
-        // footer's own save semantics) and the publish half
-        // runs against the message the save left.
+        pe.save_failed = false;
+        // Save landed — the publish half runs against the
+        // message the save left; the editor stays open on its
+        // re-based session (the full editor's posture).
         let saved_msg = self.msg.clone();
         self.publish_saved_block(pe, &new_version_id, &saved_msg);
+        self.overlays.insert(pos, overlay);
     }
 
     /// The deck bar's index-context submit (user rulings
