@@ -422,7 +422,6 @@ impl App {
             st.entry_sel.clear();
             st.entry_anchor = Some(ret.entry_pos);
         }
-        self.msg = "已返回索引编辑".into();
         true
     }
 

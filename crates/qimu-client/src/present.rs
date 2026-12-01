@@ -1943,7 +1943,6 @@ impl App {
                         // still holds the deck), with the flag
                         // settled.
                         self.dc_settle_presenter_flag();
-                        self.msg = "放映已结束（DeckCraft 仍开着这份稿件）".into();
                     }
                 }
                 DcEvent::Gone(gen) => {
@@ -1960,7 +1959,6 @@ impl App {
                         // records the value as owed).
                         self.dc_settle_presenter_flag();
                         self.dc_forget(false);
-                        self.msg = "演示已结束（DeckCraft 已退出）".into();
                     }
                 }
             }
@@ -1974,7 +1972,6 @@ impl App {
             // is gone, so the restore is recorded as owed.
             self.dc_settle_presenter_flag();
             self.dc_forget(false);
-            self.msg = "演示已结束（DeckCraft 已退出）".into();
         }
     }
 
