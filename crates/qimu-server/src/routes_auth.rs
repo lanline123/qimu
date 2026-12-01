@@ -1,0 +1,559 @@
+use super::*;
+
+// ---------------- auth & profile ----------------
+
+#[derive(Deserialize)]
+pub(crate) struct LoginReq {
+    username: String,
+    password: String,
+}
+
+pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): Json<LoginReq>) -> Api<Value> {
+    let ip = peer_ip_str(&headers).unwrap_or_default();
+    let guard_key = format!("{ip}|{}", req.username);
+    // Failure throttle (audit M7): 10 consecutive failures lock
+    // the (ip, username) pair for 5 minutes — online brute force
+    // against a LAN host stops being free.
+    {
+        let now = qimu_core::auth::now_ms();
+        let mut guard = st.login_guard.lock().unwrap();
+        if guard.len() > 4096 {
+            guard.retain(|_, (_, last_ms)| now - *last_ms < 3600 * 1000);
+        }
+        if let Some((fails, last_ms)) = guard.get(&guard_key) {
+            if *fails >= 10 && now - last_ms < 5 * 60 * 1000 {
+                return Err(err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "登录失败次数过多，请 5 分钟后再试",
+                ));
+            }
+        }
+    }
+    let result = {
+        let store = st.store.lock().unwrap();
+        store.login_with_ip(
+            &req.username,
+            &req.password,
+            peer_ip_str(&headers).as_deref(),
+        )
+    };
+    match result {
+        Ok((token, user)) => {
+            st.login_guard.lock().unwrap().remove(&guard_key);
+            // must_change_password rides both at the top level
+            // and inside the user record (audit H6 contract):
+            // while true, the client must force the change
+            // dialog before anything else.
+            Ok(Json(json!({
+                "token": token,
+                "must_change_password": user.must_change_password,
+                "user": user,
+            })))
+        }
+        Err(e) => {
+            let mut guard = st.login_guard.lock().unwrap();
+            let entry = guard.entry(guard_key).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = qimu_core::auth::now_ms();
+            Err(bad(e))
+        }
+    }
+}
+
+/// Anonymous guest session issuance (org-model G1): the client
+/// presents nothing but the server address it is connecting to;
+/// the server returns an opaque guest token (24h, revocable,
+/// IP-stamped — the row doubles as the minimal audit record for
+/// anonymous reads, G4). A guest session reads org_public content
+/// through the entry funnel only; auth() rejects it at every
+/// named-identity door.
+pub(crate) async fn guest_auth(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    // Issuance throttle (audit L1): at most 60 guest tokens per
+    // peer IP per hour — plenty for reconnecting clients, useless
+    // for flooding the session table.
+    {
+        let now = qimu_core::auth::now_ms();
+        let ip = peer_ip_str(&headers).unwrap_or_default();
+        let mut guard = st.guest_guard.lock().unwrap();
+        let entry = guard.entry(ip).or_insert((0, now));
+        if now - entry.1 > 3600 * 1000 {
+            *entry = (0, now);
+        }
+        entry.0 += 1;
+        if entry.0 > 60 {
+            return Err(err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "游客会话签发过于频繁，请稍后再试",
+            ));
+        }
+    }
+    let store = st.store.lock().unwrap();
+    let token = store
+        .create_guest_session(peer_ip_str(&headers).as_deref())
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "token": token,
+        "kind": "guest",
+        "ttl_ms": GUEST_TTL_MS,
+    })))
+}
+
+pub(crate) async fn logout(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    // Any live session may end itself — named or guest (dropping
+    // its guest session is how an anonymous client disconnects
+    // cleanly).
+    let token = bearer_token(&headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))?;
+    let store = st.store.lock().unwrap();
+    match store.session_by_token(&token) {
+        Ok(Some(_)) => {}
+        _ => return Err(err(StatusCode::UNAUTHORIZED, "未登录")),
+    }
+    store.logout(&token).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn me(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    // `me` stays open to a must-change session (audit H6): the
+    // client reads the flag from here to raise the forced-change
+    // dialog.
+    let user = auth_allow_pending(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let profile: HashMap<String, String> =
+        store.profile(&user.id).map_err(bad)?.into_iter().collect();
+    Ok(Json(json!({ "user": user, "profile": profile })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+/// POST /v1/me/password — the one write door open to a
+/// must-change-password session (audit H6 contract): the client
+/// forces this dialog on login while the flag is set. Success
+/// clears the flag, keeps the calling session, and revokes the
+/// user's other sessions.
+pub(crate) async fn change_password(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> Api<Value> {
+    let user = auth_allow_pending(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    store
+        .change_password(&user.id, &req.current_password, &req.new_password)
+        .map_err(bad)?;
+    if let Some(token) = bearer_token(&headers) {
+        store
+            .delete_other_sessions(&user.id, &token)
+            .map_err(bad)?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProfileReq {
+    fields: HashMap<String, String>,
+}
+
+pub(crate) async fn put_profile(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ProfileReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    // Personal fields may not impersonate company placeholders
+    // (audit L3): build_export fills company tokens from the
+    // company profile first and personal fields second, so a
+    // personal key named like a company token would overwrite
+    // the company's value in the exporter's own decks. Company
+    // keys are reserved; key/value sizes are capped.
+    for (k, v) in &req.fields {
+        if k.starts_with("company_")
+            || qimu_core::personalize::COMPANY_FIELDS.contains(&k.as_str())
+        {
+            return Err(bad(format!("「{k}」是公司资料字段，不能写入个人资料")));
+        }
+        if k.chars().count() > 64 || v.chars().count() > 2000 {
+            return Err(bad("资料字段过长"));
+        }
+    }
+    let store = st.store.lock().unwrap();
+    for (k, v) in &req.fields {
+        store.set_profile_field(&user.id, k, v).map_err(bad)?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------- org / groups / settings ----------------
+
+pub(crate) async fn org(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let departments = store.list_departments().map_err(bad)?;
+    let users = if user.role == "member" {
+        Value::Array(vec![])
+    } else {
+        json!(store.list_users().map_err(bad)?)
+    };
+    Ok(Json(json!({ "departments": departments, "users": users })))
+}
+
+pub(crate) fn contact_rows(
+    role: &str,
+    departments: &[DeptRec],
+    mut users: Vec<UserRec>,
+    query: &str,
+) -> Vec<Value> {
+    if role == "member" {
+        return Vec::new();
+    }
+    users.retain(|user| {
+        !user.disabled
+            && (query.is_empty()
+                || user.display_name.to_lowercase().contains(query)
+                || user.username.to_lowercase().contains(query))
+    });
+    users.truncate(50);
+    users
+        .into_iter()
+        .map(|user| {
+            let dept_name = user
+                .dept_id
+                .as_deref()
+                .and_then(|id| departments.iter().find(|dept| dept.id == id))
+                .map(|dept| dept.name.clone())
+                .unwrap_or_default();
+            json!({
+                "id": user.id,
+                "display_name": user.display_name,
+                "username": user.username,
+                "dept_id": user.dept_id,
+                "dept_name": dept_name,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn org_contacts(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let departments = store.list_departments().map_err(bad)?;
+    let query = q
+        .get("q")
+        .map(|q| q.trim().to_lowercase())
+        .unwrap_or_default();
+    let users = contact_rows(
+        &user.role,
+        &departments,
+        store.list_users().map_err(bad)?,
+        &query,
+    );
+    Ok(Json(json!({ "users": users })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeptReq {
+    name: String,
+    parent_id: Option<String>,
+}
+
+pub(crate) async fn create_dept(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<DeptReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role == "member" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    if let Some(pid) = req.parent_id.as_deref() {
+        if !store.list_departments().map_err(bad)?.iter().any(|d| d.id == pid) {
+            return Err(bad("父部门不存在"));
+        }
+        // Department scope (audit H1, same root as create_user):
+        // a dept_admin grows the tree only inside their own
+        // subtree — never at the root, never under another
+        // department.
+        if user.role == "dept_admin" {
+            let own = user.dept_id.as_deref().ok_or_else(forbidden)?;
+            if !store.dept_within(pid, own).map_err(bad)? {
+                return Err(forbidden());
+            }
+        }
+    } else if user.role == "dept_admin" {
+        return Err(forbidden());
+    }
+    let d = store
+        .create_department(&req.name, req.parent_id.as_deref())
+        .map_err(bad)?;
+    Ok(Json(json!(d)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateUserReq {
+    username: String,
+    display_name: String,
+    password: String,
+    dept_id: Option<String>,
+    role: Option<String>,
+}
+
+pub(crate) async fn create_user(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<CreateUserReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role == "member" {
+        return Err(forbidden());
+    }
+    // Role ceiling (audit H1): the requested role is validated
+    // as an enum and clamped by the caller's own role — only a
+    // super may mint another super or a dept_admin; a dept_admin
+    // mints members only, and only into their own department
+    // subtree. (Core create_user re-validates the enum as the
+    // last line.)
+    let role = req.role.as_deref().unwrap_or("member");
+    if !matches!(role, "member" | "dept_admin" | "super") {
+        return Err(bad(format!("未知角色：{role}")));
+    }
+    if role != "member" && user.role != "super" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    if user.role == "dept_admin" {
+        match (req.dept_id.as_deref(), user.dept_id.as_deref()) {
+            (Some(d), Some(own)) => {
+                if !store.dept_within(d, own).map_err(bad)? {
+                    return Err(forbidden());
+                }
+            }
+            (Some(_), None) => return Err(forbidden()),
+            _ => {}
+        }
+    }
+    let u = store
+        .create_user(
+            &req.username,
+            &req.display_name,
+            &req.password,
+            req.dept_id.as_deref(),
+            role,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!(u)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DisableReq {
+    disabled: bool,
+}
+
+pub(crate) async fn disable_user(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<DisableReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    if id == user.id && req.disabled {
+        return Err(bad("不能停用当前登录的超级管理员账号"));
+    }
+    let store = st.store.lock().unwrap();
+    store.set_user_disabled(&id, req.disabled).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RenameDeptReq {
+    name: String,
+}
+
+pub(crate) async fn rename_dept(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RenameDeptReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role == "member" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    if user.role == "dept_admin" {
+        let own = user.dept_id.as_deref().ok_or_else(forbidden)?;
+        if !store.dept_within(&id, own).map_err(bad)? {
+            return Err(forbidden());
+        }
+    }
+    store.rename_department(&id, &req.name).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UpdateUserOrgReq {
+    dept_id: Option<String>,
+    role: String,
+}
+
+pub(crate) async fn update_user_org(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateUserOrgReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    if id == user.id && req.role != "super" {
+        return Err(bad("不能降级当前正在操作的超级管理员自身角色"));
+    }
+    let dept_opt = req
+        .dept_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let store = st.store.lock().unwrap();
+    let updated = store
+        .update_user_org(&id, dept_opt, &req.role)
+        .map_err(bad)?;
+    Ok(Json(json!(updated)))
+}
+
+pub(crate) async fn groups(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let visible = store.visible_groups(&user).map_err(bad)?;
+    let all = store.list_groups().map_err(bad)?;
+    let list: Vec<GroupRec> = match visible {
+        None => all,
+        Some(set) => all.into_iter().filter(|g| set.contains(&g.id)).collect(),
+    };
+    Ok(Json(json!({ "groups": list })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GroupReq {
+    name: String,
+}
+
+pub(crate) async fn create_group(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<GroupReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    Ok(Json(json!(store.create_group(&req.name).map_err(bad)?)))
+}
+
+pub(crate) async fn grants(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role == "member" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    Ok(Json(json!({ "grants": store.list_grants().map_err(bad)? })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GrantReq {
+    group_id: String,
+    subject_type: String,
+    subject_id: String,
+    capability: String,
+}
+
+pub(crate) async fn add_grant(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<GrantReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    let g = store
+        .add_grant(
+            &req.group_id,
+            &req.subject_type,
+            &req.subject_id,
+            &req.capability,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!(g)))
+}
+
+pub(crate) async fn company_profile(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let _ = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let fields: HashMap<String, String> =
+        store.company_profile().map_err(bad)?.into_iter().collect();
+    Ok(Json(json!({ "fields": fields })))
+}
+
+pub(crate) async fn put_company_profile(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ProfileReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    for (k, v) in &req.fields {
+        store.set_company_field(k, v).map_err(bad)?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn languages(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let _ = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let raw = store.get_setting("languages").map_err(bad)?;
+    let langs: Value = raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!(["中文", "英语", "日语"]));
+    Ok(Json(json!({
+        "languages": langs,
+        "codes": load_language_codes(&store),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LanguagesReq {
+    languages: Vec<String>,
+}
+
+pub(crate) async fn put_languages(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<LanguagesReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    store
+        .set_setting("languages", &json!(req.languages).to_string())
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+

@@ -1,0 +1,396 @@
+use super::*;
+
+// ---------------- attachments / showroom / assemblies ----------------
+
+#[derive(Deserialize)]
+pub(crate) struct AttachmentReq {
+    parent_type: String,
+    parent_id: String,
+    filename: String,
+    data_base64: String,
+}
+
+/// Attachment parent ACL (audit M3): an attachment inherits its
+/// parent object's visibility. unit/index parents resolve to
+/// their group; a showroom parent resolves through the item
+/// access rule. Unknown parent types and invisible parents both
+/// answer 404 — attachments never widen access to their parent.
+pub(crate) fn attachment_parent_check(
+    st: &St,
+    user: &UserRec,
+    parent_type: &str,
+    parent_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let store = st.store.lock().unwrap();
+    match parent_type {
+        "unit" => {
+            let unit = store.get_unit(parent_id).map_err(|_| not_found())?;
+            if !store.unit_access(user, &unit).map_err(bad)? {
+                return Err(not_found());
+            }
+        }
+        "index" => {
+            let index = store.get_index(parent_id).map_err(|_| not_found())?;
+            if !store.index_access(user, &index).map_err(bad)? {
+                return Err(not_found());
+            }
+        }
+        "showroom" => {
+            let item = store
+                .get_showroom(parent_id)
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            if !store.showroom_item_access(user, &item).map_err(bad)? {
+                return Err(not_found());
+            }
+        }
+        _ => return Err(bad(format!("未知附件父对象类型：{parent_type}"))),
+    }
+    Ok(())
+}
+
+pub(crate) async fn add_attachment(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<AttachmentReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    attachment_parent_check(&st, &user, &req.parent_type, &req.parent_id)?;
+    let bytes = b64d(&req.data_base64)?;
+    let store = st.store.lock().unwrap();
+    let rec = store
+        .insert_attachment(
+            &req.parent_type,
+            &req.parent_id,
+            &req.filename,
+            &bytes,
+            &user.display_name,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!(rec)))
+}
+
+pub(crate) async fn list_attachments(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let parent = q.get("parent_id").cloned().unwrap_or_default();
+    let rows = {
+        let store = st.store.lock().unwrap();
+        store.list_attachments(&parent).map_err(bad)?
+    };
+    // The list door names only a parent id; the parent type
+    // rides on the rows themselves. An empty list leaks nothing
+    // and needs no check; a non-empty one must pass the parent
+    // ACL before any row is served (audit M3).
+    if let Some(first) = rows.first() {
+        attachment_parent_check(&st, &user, &first.parent_type, &first.parent_id)?;
+    }
+    Ok(Json(json!({ "attachments": rows })))
+}
+
+pub(crate) async fn download_attachment(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let rec = {
+        let store = st.store.lock().unwrap();
+        store.get_attachment(&id).map_err(|_| not_found())?
+    };
+    attachment_parent_check(&st, &user, &rec.parent_type, &rec.parent_id)?;
+    let store = st.store.lock().unwrap();
+    let bytes = store.file_get(&rec.hash).map_err(bad)?;
+    Ok(Json(json!({
+        "filename": rec.filename,
+        "data_base64": b64e(&bytes),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ShowroomReq {
+    title: String,
+    intro: Option<String>,
+    source_index_id: Option<String>,
+    published_tag_id: Option<String>,
+    /// The push summary's confirmed resolution: one version id
+    /// per entry of the published tag's commit, in entry order —
+    /// exactly the set the submitter saw and confirmed. The item
+    /// is pinned to these versions (publish pins), so the formal
+    /// version never drifts from the confirmed set. Absent from
+    /// older clients: the server then captures the resolution at
+    /// submit time instead.
+    pinned_versions: Option<Vec<String>>,
+}
+
+pub(crate) fn showroom_source_commit(
+    store: &Store,
+    index_id: &str,
+    published_tag_id: Option<&str>,
+) -> SResult<String> {
+    let tag = match published_tag_id {
+        Some(tag_id) => store
+            .list_tags(index_id)?
+            .into_iter()
+            .find(|tag| tag.id == tag_id)
+            .ok_or("发布版本不存在或不属于该索引")?,
+        None => latest_published_tag(store, index_id, "main")?
+            .ok_or("请先发布索引版本，再推送到演示厅")?,
+    };
+    if tag.branch != "main" {
+        return Err("只能推送主分支的发布版本".into());
+    }
+    Ok(store.get_commit(&tag.commit_id)?.id)
+}
+
+pub(crate) async fn submit_showroom(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ShowroomReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let source_group = match &req.source_index_id {
+        Some(id) => {
+            let store = st.store.lock().unwrap();
+            Some(store.get_index(id).map_err(|_| not_found())?.group_id)
+        }
+        None => None,
+    };
+    if let Some(group_id) = &source_group {
+        need_cap(&st, &user, group_id, "publish")?;
+    }
+    let store = st.store.lock().unwrap();
+    let commit_id = match &req.source_index_id {
+        Some(iid) => {
+            showroom_source_commit(&store, iid, req.published_tag_id.as_deref()).map_err(bad)?
+        }
+        None => String::new(),
+    };
+    // Publish pins for the new item (unified content model F):
+    // the confirmed version set of the push summary. Supplied
+    // pins are validated against the tag commit exactly the way
+    // the submission-package builder validates them — count,
+    // rendition ownership, formally published status — plus
+    // equality with the resolution the summary displayed (pin
+    // audit N2: the shape checks alone cannot catch a same-shape
+    // swap), and a mismatch rejects the push as a stale summary
+    // rather than pinning something the submitter never saw.
+    // Absent pins (older clients) are captured at submit time
+    // under the same published-status caliber: a resolution
+    // landing on a draft is never pinned.
+    let pins: Vec<String> = if commit_id.is_empty() {
+        Vec::new()
+    } else {
+        let commit = store.get_commit(&commit_id).map_err(bad)?;
+        match &req.pinned_versions {
+            Some(supplied) => {
+                if supplied.len() != commit.entries.len() {
+                    return Err(bad("推送摘要已过期，请重新读取后再提交"));
+                }
+                for (e, vid) in commit.entries.iter().zip(supplied.iter()) {
+                    let v = store.get_version(vid).map_err(bad)?;
+                    if v.rendition_id != e.rendition_id.0 {
+                        return Err(bad("推送摘要与发布版本不匹配，请重新读取后再提交"));
+                    }
+                    if v.status != "normal" {
+                        return Err(bad("推送摘要中的内容块版本已失效，请重新发布后再提交"));
+                    }
+                    // Equality with the resolution the summary
+                    // displayed: a locked entry pins its locked
+                    // version, a follow-latest entry pins the
+                    // version it resolves to at this moment — the
+                    // mirror of the landing transaction's
+                    // follow-latest equality check. Anything else
+                    // is a summary the submitter never confirmed.
+                    let expected = match &e.policy {
+                        EntryPolicy::Locked { version_id } => Some(version_id.0.clone()),
+                        EntryPolicy::FollowLatest => store
+                            .resolve_entry_version(e)
+                            .map_err(bad)?
+                            .map(|rv| rv.id),
+                    };
+                    if expected.as_deref() != Some(vid.as_str()) {
+                        return Err(bad("推送摘要已过期，请重新读取后再提交"));
+                    }
+                }
+                supplied.clone()
+            }
+            None => commit
+                .entries
+                .iter()
+                .map(|e| {
+                    // Same caliber as the supplied path: the
+                    // submit-time capture pins only formally
+                    // published (normal) versions. The bare
+                    // resolution can land on a draft (a
+                    // follow-latest entry whose newest version is
+                    // still a draft); pinning it would make an
+                    // unreviewed draft the item's formal version.
+                    let v = store
+                        .resolve_entry_version(e)
+                        .map_err(bad)?
+                        .ok_or_else(|| bad("内容块尚无已发布版本，请先发布后再推送"))?;
+                    if v.status != "normal" {
+                        return Err(bad("内容块的最新版本仍是草稿，请先发布后再推送"));
+                    }
+                    Ok(v.id)
+                })
+                .collect::<Result<Vec<String>, _>>()?,
+        }
+    };
+    let rec = store
+        .insert_showroom(
+            &req.title,
+            req.intro.as_deref().unwrap_or(""),
+            req.source_index_id.as_deref(),
+            (!commit_id.is_empty()).then_some(commit_id.as_str()),
+            &user.id,
+            "pending",
+        )
+        .map_err(bad)?;
+    if !pins.is_empty() {
+        store.set_showroom_pins(&rec.id, &commit_id, &pins).map_err(bad)?;
+    }
+    // Message center: a reference-style submission also enters
+    // the approval queue — notify the reviewer set. Best-effort.
+    store.notify_supers(
+        "pending_review",
+        "新的演示待审批",
+        &format!("{} 提交了《{}》，等待审批。", user.display_name, req.title),
+        "showroom",
+        &rec.id,
+    );
+    let mut value = serde_json::to_value(&rec).unwrap_or(Value::Null);
+    value["submitted_by"] = json!(user.display_name);
+    value["submitted_by_id"] = json!(user.id);
+    Ok(Json(value))
+}
+
+pub(crate) async fn list_showroom(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api<Value> {
+    // Anonymous-readable (user ruling 2026-11-23): guests only
+    // ever see published (live) items; the own-submissions widening
+    // for non-super users applies to authenticated users only.
+    let user = auth_opt(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let state = q.get("state").map(|s| s.as_str());
+    let mut items = store.list_showroom(state).map_err(bad)?;
+    match &user {
+        None => items.retain(|item| store.guest_item_visible(item)),
+        Some(u) if u.role != "super" => {
+            items.retain(|item| store.showroom_item_access(u, item).unwrap_or(false));
+        }
+        _ => {}
+    }
+    // Wire presentation of the submitter: rows store the stable
+    // user id in submitted_by (ownership checks compare ids);
+    // clients keep seeing the display name, with the id alongside
+    // as submitted_by_id. Legacy rows stamped with a display name
+    // resolve to no id and pass through unchanged.
+    let submitter_names: std::collections::HashMap<String, String> = store
+        .list_users()
+        .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
+        .unwrap_or_default();
+    drop(store);
+    let items = items
+        .into_iter()
+        .map(|item| {
+            let entries = showroom_commit(&st, &item)
+                .map(|commit| resolved_entries_showroom(&st, &item, &commit))
+                .unwrap_or_default();
+            let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
+            value["submitted_by_id"] = json!(item.submitted_by.clone());
+            if let Some(name) = submitter_names.get(&item.submitted_by) {
+                value["submitted_by"] = json!(name);
+            }
+            value["resolved_entries"] = json!(entries);
+            value
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReviewReq {
+    pub(crate) state: String, // live | rejected
+    /// Rejection reason (required when rejecting — the prototype
+    /// sends it back to the submitter verbatim). Approvals may
+    /// carry an optional note too.
+    pub(crate) note: Option<String>,
+}
+
+pub(crate) async fn review_showroom(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReviewReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let note = req.note.as_deref().unwrap_or("");
+    // The review door speaks exactly two states (audit L2).
+    if !matches!(req.state.as_str(), "live" | "rejected") {
+        return Err(bad(format!("未知的审核状态：{}", req.state)));
+    }
+    if req.state == "rejected" && note.trim().is_empty() {
+        return Err(bad("驳回必须填写理由（会原样回到提交人）"));
+    }
+    let store = st.store.lock().unwrap();
+    // The prior state decides what the decision MEANS for the
+    // owner (message center): pending → live is an approval,
+    // pending → rejected a rejection, live → rejected a
+    // takedown （下线）.
+    let prior = store.get_showroom_any(&id).map_err(bad)?;
+    store
+        .review_showroom(&id, &req.state, note, &user.display_name)
+        .map_err(bad)?;
+    if let Some(item) = prior {
+        // Best-effort: the decision already committed. The
+        // row's submitted_by is the owner's user id (the submit
+        // face stores it; only its JSON rendering swaps in the
+        // display name).
+        match (item.state.as_str(), req.state.as_str()) {
+            (_, "live") => {
+                let _ = store.notify_user(
+                    &item.submitted_by,
+                    "approved",
+                    "演示已通过并发布",
+                    &format!("《{}》已通过审批并发布。", item.title),
+                    "showroom",
+                    &id,
+                );
+            }
+            ("live", "rejected") => {
+                let _ = store.notify_user(
+                    &item.submitted_by,
+                    "offline",
+                    "演示已被下线",
+                    &format!("《{}》已被下线。下线理由：{note}", item.title),
+                    "showroom",
+                    &id,
+                );
+            }
+            (_, "rejected") => {
+                let _ = store.notify_user(
+                    &item.submitted_by,
+                    "rejected",
+                    "演示申请被驳回",
+                    &format!("《{}》未通过审批。驳回理由：{note}", item.title),
+                    "showroom",
+                    &id,
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+

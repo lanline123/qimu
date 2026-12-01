@@ -1,0 +1,1034 @@
+use super::*;
+
+// ---------------- indexes ----------------
+
+pub(crate) async fn list_indexes(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let visible = visible_set(&st, &user)?;
+    let store = st.store.lock().unwrap();
+    Ok(Json(json!({
+        "indexes": store.list_indexes(visible.as_ref()).map_err(bad)?
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EntryReq {
+    unit_id: String,
+    rendition_id: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct IndexReq {
+    name: String,
+    folder_id: Option<String>,
+    group_id: String,
+    scope: Option<String>,
+    entries: Vec<EntryReq>,
+}
+
+pub(crate) fn entry_req_to_entry(e: &EntryReq) -> IndexEntry {
+    IndexEntry {
+        unit_id: Id(e.unit_id.clone()),
+        rendition_id: Id(e.rendition_id.clone()),
+        policy: EntryPolicy::FollowLatest,
+        locked_semver: None,
+        excerpt_slots: None,
+    }
+}
+
+pub(crate) async fn create_index(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<IndexReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    need_cap(&st, &user, &req.group_id, "publish")?;
+    let entries: Vec<IndexEntry> = req.entries.iter().map(entry_req_to_entry).collect();
+    // Referenced content must be visible to the caller (audit
+    // H4): publish standing on the target group does not license
+    // embedding another group's private blocks.
+    validate_entries_visible(&st, &user, &entries)?;
+    let store = st.store.lock().unwrap();
+    let idx = store
+        .create_index(
+            &req.name,
+            req.folder_id.as_deref(),
+            &req.group_id,
+            &user.display_name,
+            req.scope.as_deref().unwrap_or("company"),
+            entries,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!(idx)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BranchQuery {
+    branch: Option<String>,
+}
+
+pub(crate) fn resolved_entries(st: &St, commit: &CommitRec) -> Vec<Value> {
+    resolved_entries_for(st, &commit.entries)
+}
+
+pub(crate) fn resolved_entries_for(st: &St, entries: &[IndexEntry]) -> Vec<Value> {
+    resolved_entries_impl(st, entries, None)
+}
+
+/// The showroom face of a commit's entries: the item's publish
+/// pins win over follow-latest, so what displays is the formal
+/// version the push confirmed — never a later drift of the
+/// source index's blocks. The index-layer faces keep using
+/// `resolved_entries` / `resolved_entries_for` and follow as
+/// before.
+pub(crate) fn resolved_entries_showroom(st: &St, item: &ShowroomRec, commit: &CommitRec) -> Vec<Value> {
+    let pins = {
+        let store = st.store.lock().unwrap();
+        store.showroom_pins(&item.id).unwrap_or_default()
+    };
+    resolved_entries_impl(st, &commit.entries, Some(&pins))
+}
+
+pub(crate) fn resolved_entries_impl(st: &St, entries: &[IndexEntry], pins: Option<&[String]>) -> Vec<Value> {
+    let store = st.store.lock().unwrap();
+    entries
+        .iter()
+        .enumerate()
+        .map(|(pos, e)| {
+            let unit = store.get_unit(&e.unit_id.0).ok();
+            let rend = store.get_rendition(&e.rendition_id.0).ok();
+            let resolved = match pins {
+                Some(p) => store
+                    .resolve_showroom_entry(e, p.get(pos).map(|s| s.as_str()))
+                    .ok()
+                    .flatten(),
+                None => store.resolve_entry_version(e).ok().flatten(),
+            };
+            let locked_id = match &e.policy {
+                EntryPolicy::Locked { version_id } => Some(version_id.0.clone()),
+                _ => None,
+            };
+            let substituted = match (&locked_id, &resolved) {
+                (Some(lid), Some(v)) => &v.id != lid,
+                _ => false,
+            };
+            json!({
+                "entry": e,
+                "unit_name": unit.map(|u| u.name),
+                "form": rend.as_ref().map(|r| r.form.clone()),
+                "lang": rend.as_ref().map(|r| r.lang.clone()),
+                "resolved": resolved,
+                "substituted": substituted,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn showroom_commit(st: &St, item: &ShowroomRec) -> Option<CommitRec> {
+    let store = st.store.lock().unwrap();
+    let commit_id = match &item.commit_id {
+        Some(id) => Some(id.clone()),
+        None => item
+            .source_index_id
+            .as_ref()
+            .and_then(|id| store.branch_head(id, "main").ok().flatten()),
+    }?;
+    store.get_commit(&commit_id).ok()
+}
+
+pub(crate) fn latest_published_tag(
+    store: &Store,
+    index_id: &str,
+    branch: &str,
+) -> SResult<Option<IndexTagRec>> {
+    let mut tags = store
+        .list_tags(index_id)?
+        .into_iter()
+        .filter(|tag| tag.branch == branch)
+        .collect::<Vec<_>>();
+    tags.sort_by(|a, b| {
+        SemVer::parse(&b.name)
+            .ok()
+            .cmp(&SemVer::parse(&a.name).ok())
+    });
+    Ok(tags.into_iter().next())
+}
+
+pub(crate) async fn get_index(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<BranchQuery>,
+) -> Api<Value> {
+    let branch = q.branch.unwrap_or_else(|| "main".to_string());
+    let (index, branches, tags, head, guest_item) = match auth(&st, &headers) {
+        Ok(user) => {
+            let store = st.store.lock().unwrap();
+            let index = store.get_index(&id).map_err(|_| not_found())?;
+            if !store.index_access(&user, &index).map_err(bad)? {
+                return Err(not_found());
+            }
+            let branches = store.list_branches(&id).map_err(bad)?;
+            let tags = store.list_tags(&id).map_err(bad)?;
+            let head = match store.branch_head(&id, &branch).map_err(bad)? {
+                Some(cid) => Some(store.get_commit(&cid).map_err(bad)?),
+                None => None,
+            };
+            (index, branches, tags, head, None)
+        }
+        Err(e) => {
+            // Guest entry funnel (org-model G2): a guest session
+            // may resolve an index only as the source chain of a
+            // live org_public showroom item, and only at the item's
+            // pinned commit — branches, tags and the moving head
+            // stay named-session territory. This is what lets
+            // anonymous plaza cards resolve covers and pages.
+            if !has_guest_session(&st, &headers) {
+                return Err(e);
+            }
+            let store = st.store.lock().unwrap();
+            let item = store
+                .guest_source_item(&id)
+                .map_err(bad)?
+                .ok_or_else(|| not_found())?;
+            let index = store.get_index(&id).map_err(|_| not_found())?;
+            let head = store.guest_item_commit(&item).map_err(bad)?;
+            (index, Vec::new(), Vec::new(), head, Some(item))
+        }
+    };
+    // A guest resolves the index only as a showroom item's
+    // source chain, so the guest face resolves with the item's
+    // publish pins; named sessions keep the index-layer face.
+    let entries = match (&head, &guest_item) {
+        (Some(c), Some(item)) => Some(resolved_entries_showroom(&st, item, c)),
+        (Some(c), None) => Some(resolved_entries(&st, c)),
+        _ => None,
+    };
+    Ok(Json(json!({
+        "index": index,
+        "branches": branches,
+        "tags": tags,
+        "head": head,
+        "resolved_entries": entries,
+    })))
+}
+
+pub(crate) async fn index_push_preview(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<BranchQuery>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let branch = q.branch.unwrap_or_else(|| "main".to_string());
+    if branch != "main" {
+        return Err(bad("只能推送主分支的发布版本"));
+    }
+    let store = st.store.lock().unwrap();
+    let index = store.get_index(&id).map_err(|_| not_found())?;
+    if !store.can_see_group(&user, &index.group_id).map_err(bad)? {
+        return Err(not_found());
+    }
+    let published = latest_published_tag(&store, &id, &branch).map_err(bad)?;
+    let current = published
+        .as_ref()
+        .and_then(|tag| store.get_commit(&tag.commit_id).ok());
+    let previous = store
+        .list_showroom(Some("live"))
+        .map_err(bad)?
+        .into_iter()
+        .find(|item| item.source_index_id.as_deref() == Some(id.as_str()));
+    drop(store);
+    let current_entries = current
+        .as_ref()
+        .map(|commit| resolved_entries(&st, commit))
+        .unwrap_or_default();
+    let previous_entries = previous
+        .as_ref()
+        .and_then(|item| {
+            showroom_commit(&st, item).map(|commit| resolved_entries_showroom(&st, item, &commit))
+        })
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "published_version": published.as_ref().map(|tag| tag.name.clone()),
+        "published_tag_id": published.as_ref().map(|tag| tag.id.clone()),
+        "current_entries": current_entries,
+        "previous_entries": previous_entries,
+    })))
+}
+
+pub(crate) async fn list_commits(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<BranchQuery>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let branch = q.branch.unwrap_or_else(|| "main".to_string());
+    let store = st.store.lock().unwrap();
+    // Commit history takes the same visibility bar as the index
+    // itself (audit M5) — entries, authors and messages of an
+    // invisible group's index do not leak through this door.
+    let index = store.get_index(&id).map_err(|_| not_found())?;
+    if !store.can_see_group(&user, &index.group_id).map_err(bad)? {
+        return Err(not_found());
+    }
+    Ok(Json(json!({
+        "commits": store.list_commits(&id, &branch).map_err(bad)?
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CommitReq {
+    branch: Option<String>,
+    message: String,
+    entries: Vec<IndexEntry>,
+}
+
+pub(crate) async fn post_commit(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<CommitReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    // Same reference rule as create_index (audit H4).
+    validate_entries_visible(&st, &user, &req.entries)?;
+    let store = st.store.lock().unwrap();
+    let c = store
+        .create_commit(
+            &id,
+            req.branch.as_deref().unwrap_or("main"),
+            &user.display_name,
+            &req.message,
+            req.entries,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!(c)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BranchReq {
+    name: String,
+    from: Option<String>,
+}
+
+pub(crate) async fn create_branch(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<BranchReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    store
+        .create_branch(&id, &req.name, req.from.as_deref().unwrap_or("main"))
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MergeReq {
+    from: String,
+    into: Option<String>,
+    resolutions: Option<std::collections::HashMap<String, String>>,
+}
+
+pub(crate) async fn merge_preview(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let p = store
+        .preview_merge(&id, &req.from, req.into.as_deref().unwrap_or("main"))
+        .map_err(bad)?;
+    Ok(Json(json!(p)))
+}
+
+pub(crate) async fn merge_execute(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let resolutions = req.resolutions.unwrap_or_default();
+    let c = store
+        .execute_merge(
+            &id,
+            &req.from,
+            req.into.as_deref().unwrap_or("main"),
+            &user.display_name,
+            &resolutions,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!({ "commit": c })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TagReq {
+    branch: Option<String>,
+    name: String,
+}
+
+pub(crate) async fn create_tag(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TagReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let t = store
+        .create_tag(&id, req.branch.as_deref().unwrap_or("main"), &req.name)
+        .map_err(bad)?;
+    Ok(Json(json!(t)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LifecycleReq {
+    lifecycle: String,
+}
+
+pub(crate) async fn set_lifecycle(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<LifecycleReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = {
+        let store = st.store.lock().unwrap();
+        store.get_index(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &index.group_id, "manage")?;
+    let store = st.store.lock().unwrap();
+    store
+        .set_index_lifecycle(&id, &req.lifecycle)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct IndexGraphQuery {
+    index_id: Option<String>,
+}
+
+pub(crate) async fn index_graphs(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(query): Query<IndexGraphQuery>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let visible = visible_set(&st, &user)?;
+    let store = st.store.lock().unwrap();
+    let mut graphs = std::collections::BTreeMap::new();
+    if let Some(id) = query.index_id {
+        let index = store.get_index(&id).map_err(|_| not_found())?;
+        if !store.can_see_group(&user, &index.group_id).map_err(bad)? {
+            return Err(not_found());
+        }
+        graphs.insert(id.clone(), store.index_graph(&id).map_err(bad)?);
+    } else {
+        for index in store.list_indexes(visible.as_ref()).map_err(bad)? {
+            let graph = store.index_graph(&index.id).map_err(bad)?;
+            graphs.insert(index.id, graph);
+        }
+    }
+    Ok(Json(json!({ "graphs": graphs })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MoveIndexReq {
+    folder_id: Option<String>,
+}
+
+pub(crate) async fn move_index_to_folder(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MoveIndexReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = st
+        .store
+        .lock()
+        .unwrap()
+        .get_index(&id)
+        .map_err(|_| not_found())?;
+    need_cap(&st, &user, &index.group_id, "manage")?;
+    st.store
+        .lock()
+        .unwrap()
+        .move_index_to_folder(&id, req.folder_id.as_deref())
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EnglishIndexReq {
+    branch: String,
+    name: String,
+}
+
+pub(crate) async fn create_english_index(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<EnglishIndexReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let index = st
+        .store
+        .lock()
+        .unwrap()
+        .get_index(&id)
+        .map_err(|_| not_found())?;
+    need_cap(&st, &user, &index.group_id, "publish")?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad("请输入英文版索引名称"));
+    }
+    // The derivation lives in core (Store::derive_english_index)
+    // since local-first P1: the desktop client's in-process local
+    // library runs the identical English-version selection, so it
+    // exists exactly once. This handler keeps the auth, capability
+    // and name validation it always had.
+    let store = st.store.lock().unwrap();
+    let derived = store
+        .derive_english_index(&user, &index, &req.branch, name)
+        .map_err(bad)?;
+    Ok(Json(json!(derived)))
+}
+
+// ---------------- export engine ----------------
+
+/// Resolve entries to pages and assemble a deck with an embedded
+/// manifest. Returns (deck bytes, manifest, page count).
+pub(crate) fn build_export(
+    st: &St,
+    user: Option<&UserRec>,
+    entries: &[IndexEntry],
+    source: Option<SourceRef>,
+    kind: &str,
+    include_notes: bool,
+) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
+    let store = st.store.lock().unwrap();
+    let mut pkgs: Vec<Package> = Vec::new();
+    let mut bindings: Vec<Binding> = Vec::new();
+    let mut binding_scripts: Vec<Vec<String>> = Vec::new();
+    for e in entries {
+        let version = store
+            .resolve_entry_version(e)
+            .map_err(bad)?
+            .ok_or_else(|| bad("有条目无法解析到版本（内容块尚无已发布版本）"))?;
+        let singles = store.version_page_packages(&version).map_err(bad)?;
+        let chosen: Vec<usize> = match &e.excerpt_slots {
+            Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
+            None => (0..singles.len()).collect(),
+        };
+        let mut fps = Vec::new();
+        let mut scripts = Vec::new();
+        for i in &chosen {
+            if let Some(p) = version.pages.get(*i) {
+                fps.push(p.fp.clone());
+            }
+            scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
+            pkgs.push(singles[*i].clone());
+        }
+        binding_scripts.push(scripts);
+        bindings.push(Binding {
+            unit_id: e.unit_id.0.clone(),
+            rendition_id: e.rendition_id.0.clone(),
+            version_id: version.id.clone(),
+            version_semver: version.semver.clone(),
+            page_fps: fps,
+        });
+    }
+    if pkgs.is_empty() {
+        return Err(bad("没有可导出的页面"));
+    }
+    let page_count = pkgs.len() as i64;
+    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
+    // Speaker scripts (§3.16): optionally write each version's per-page
+    // 讲稿 back into the deck's notes pages.
+    if include_notes {
+        let mut cursor = 0usize;
+        for scripts in &binding_scripts {
+            for script in scripts {
+                if !script.is_empty() {
+                    qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
+                }
+                cursor += 1;
+            }
+        }
+    }
+    // Personal binding (§3.14): resolve {{placeholders}} per recipient.
+    // 个人版 = exporter's own profile + company data; 公用版 = company
+    // data only, personal placeholders scrubbed blank. A placeholder with
+    // no value blocks the export — never fill with someone else's data.
+    {
+        use qimu_core::personalize;
+        use std::collections::BTreeMap;
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in store.company_profile().map_err(bad)? {
+            let token = match k.as_str() {
+                "phone" => "company_phone",
+                "website" => "company_website",
+                "address" => "company_address",
+                "gongzhonghao" => "company_gongzhonghao",
+                _ => continue,
+            };
+            if !v.is_empty() {
+                values.insert(token.to_string(), v);
+            }
+        }
+        // No named exporter (a guest export through the showroom
+        // funnel) takes the company path: personal placeholders
+        // are scrubbed, never filled from anyone's profile.
+        let scrub: &[&str] = if kind == "company" {
+            personalize::PERSONAL_FIELDS
+        } else if let Some(user) = user {
+            values.insert("name".to_string(), user.display_name.clone());
+            for (k, v) in store.profile(&user.id).map_err(bad)? {
+                if !v.is_empty() {
+                    values.insert(k, v);
+                }
+            }
+            &[]
+        } else {
+            personalize::PERSONAL_FIELDS
+        };
+        let missing = personalize::substitute(&mut assembled, &values, scrub);
+        if !missing.is_empty() {
+            return Err(bad(format!(
+                "导出已拦截：以下占位字段没有值（请先在设置里补全资料）：{}",
+                missing.join("、")
+            )));
+        }
+    }
+    let deck = assembled.to_bytes().map_err(bad)?;
+    let manifest = Manifest {
+        deck_id: qimu_core::auth::new_id("deck"),
+        kind: kind.to_string(),
+        source,
+        exported_ms: qimu_core::auth::now_ms(),
+        bindings,
+    };
+    let deck = qimu_core::manifest::embed_manifest(&deck, &manifest).map_err(bad)?;
+    Ok((deck, manifest, page_count))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExportReq {
+    branch: Option<String>,
+    tag: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) include_notes: Option<bool>,
+}
+
+pub(crate) async fn export_index(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ExportReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let branch = req.branch.clone().unwrap_or_else(|| "main".to_string());
+    let (index, commit) = {
+        let store = st.store.lock().unwrap();
+        let index = store.get_index(&id).map_err(|_| not_found())?;
+        if !store.can_see_group(&user, &index.group_id).map_err(bad)? {
+            return Err(not_found());
+        }
+        let commit = if let Some(tag_name) = &req.tag {
+            let tags = store.list_tags(&id).map_err(bad)?;
+            let tag = tags
+                .iter()
+                .find(|t| &t.name == tag_name && t.branch == branch)
+                .ok_or_else(|| bad("标签不存在"))?;
+            store.get_commit(&tag.commit_id).map_err(bad)?
+        } else {
+            let head = store
+                .branch_head(&id, &branch)
+                .map_err(bad)?
+                .ok_or_else(|| bad("分支尚无提交"))?;
+            store.get_commit(&head).map_err(bad)?
+        };
+        (index, commit)
+    };
+    let kind = req.kind.as_deref().unwrap_or("personal");
+    let source = SourceRef {
+        index_id: id.clone(),
+        branch: branch.clone(),
+        commit_id: commit.id.clone(),
+        tag: req.tag.clone(),
+    };
+    let (deck, manifest, page_count) = build_export(
+        &st,
+        Some(&user),
+        &commit.entries,
+        Some(source),
+        kind,
+        req.include_notes.unwrap_or(false),
+    )?;
+    let export_id = qimu_core::auth::new_id("exp");
+    {
+        let store = st.store.lock().unwrap();
+        let deck_hash = store.file_put(&deck).map_err(bad)?;
+        store
+            .insert_export(&ExportRec {
+                id: export_id.clone(),
+                index_id: id.clone(),
+                branch: branch.clone(),
+                commit_id: commit.id.clone(),
+                tag: req.tag.clone(),
+                user_id: user.id.clone(),
+                created_ms: qimu_core::auth::now_ms(),
+                deck_hash,
+                page_count,
+                kind: kind.to_string(),
+                deck_id: manifest.deck_id.clone(),
+                manifest_json: serde_json::to_string(&manifest).unwrap_or_default(),
+            })
+            .map_err(bad)?;
+    }
+    let _ = index;
+    Ok(Json(json!({
+        "export_id": export_id,
+        "page_count": page_count,
+        "manifest": manifest,
+        "data_base64": b64e(&deck),
+    })))
+}
+
+/// Recover a deck's manifest from the export registry when an editor
+/// stripped the embedded copies; the caller presents only the deck_id
+/// that survived in the file's core keywords. Access: the exporter, or
+/// anyone who can see the source index's group.
+pub(crate) async fn deck_manifest_by_id(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(deck_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let rec = store
+        .export_by_deck_id(&deck_id)
+        .map_err(bad)?
+        .ok_or_else(|| not_found())?;
+    let allowed = rec.user_id == user.id
+        || store
+            .get_index(&rec.index_id)
+            .map(|idx| store.can_see_group(&user, &idx.group_id).unwrap_or(false))
+            .unwrap_or(false);
+    if !allowed {
+        return Err(not_found());
+    }
+    let manifest: Value =
+        serde_json::from_str(&rec.manifest_json).map_err(|e| bad(e.to_string()))?;
+    Ok(Json(json!({ "manifest": manifest })))
+}
+
+pub(crate) async fn list_exports(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    // The export registry is not a public bulletin (audit M4):
+    // a caller sees their own exports plus exports of indexes
+    // whose group they can see — the same bar deck_manifest_by_id
+    // already applies to a single manifest. Super sees all.
+    let mut rows = store
+        .list_exports(q.get("index_id").map(|s| s.as_str()))
+        .map_err(bad)?;
+    if user.role != "super" {
+        let visible = store.visible_groups(&user).map_err(bad)?;
+        rows.retain(|e| {
+            e.user_id == user.id
+                || visible
+                    .as_ref()
+                    .map(|set| {
+                        store
+                            .get_index(&e.index_id)
+                            .map(|idx| set.contains(&idx.group_id))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(true)
+        });
+    }
+    Ok(Json(json!({ "exports": rows })))
+}
+
+// ---------------- update check (the colleague flow) ----------------
+
+#[derive(Deserialize)]
+pub(crate) struct CheckReq {
+    manifest: Manifest,
+}
+
+pub(crate) fn diff_updates(st: &St, manifest: &Manifest) -> Result<Value, (StatusCode, Json<Value>)> {
+    let src = manifest
+        .source
+        .clone()
+        .ok_or_else(|| bad("该文件不是由索引导出的受管文件"))?;
+    let store = st.store.lock().unwrap();
+    let index = match store.get_index(&src.index_id) {
+        Ok(i) => i,
+        Err(_) => {
+            return Ok(json!({
+                "deck_id": manifest.deck_id, "status": "source_gone", "updates": []
+            }))
+        }
+    };
+    if index.lifecycle == "void" {
+        return Ok(json!({
+            "deck_id": manifest.deck_id, "status": "void", "updates": []
+        }));
+    }
+    let head_id = store
+        .branch_head(&src.index_id, &src.branch)
+        .map_err(bad)?
+        .ok_or_else(|| bad("来源分支不存在"))?;
+    let head = store.get_commit(&head_id).map_err(bad)?;
+    let mut updates: Vec<Value> = Vec::new();
+
+    // recalls are a strong, separate category (§5.3)
+    for b in &manifest.bindings {
+        if let Ok(v) = store.get_version(&b.version_id) {
+            if v.status == "recalled" {
+                updates.push(json!({
+                    "type": "recalled",
+                    "unit_id": b.unit_id,
+                    "rendition_id": b.rendition_id,
+                    "version": b.version_semver,
+                }));
+            }
+        }
+    }
+
+    let binding_by_rend: HashMap<&str, &Binding> = manifest
+        .bindings
+        .iter()
+        .map(|b| (b.rendition_id.as_str(), b))
+        .collect();
+
+    for e in &head.entries {
+        if matches!(e.policy, EntryPolicy::Locked { .. }) {
+            continue; // locked entries are silently skipped (§5.3)
+        }
+        let resolved = store.resolve_entry_version(e).map_err(bad)?;
+        let unit_name = store
+            .get_unit(&e.unit_id.0)
+            .map(|u| u.name)
+            .unwrap_or_default();
+        match binding_by_rend.get(e.rendition_id.0.as_str()) {
+            None => updates.push(json!({
+                "type": "added",
+                "unit_id": e.unit_id.0,
+                "unit_name": unit_name,
+                "rendition_id": e.rendition_id.0,
+                "to_version": resolved.as_ref().map(|v| v.semver.clone()),
+                "to_version_id": resolved.as_ref().map(|v| v.id.clone()),
+            })),
+            Some(b) => {
+                if let Some(v) = &resolved {
+                    if v.id != b.version_id {
+                        // per-page diff when the shape allows it
+                        let slots: Vec<usize> = match &e.excerpt_slots {
+                            Some(s) => qimu_core::store::excerpt_positions(&v, s),
+                            None => (0..v.pages.len()).collect(),
+                        };
+                        let mut changed: Vec<usize> = Vec::new();
+                        if slots.len() == b.page_fps.len() {
+                            for (pos, slot) in slots.iter().enumerate() {
+                                let new_fp = v.pages.get(*slot).map(|p| p.fp.as_str());
+                                if new_fp != Some(b.page_fps[pos].as_str()) {
+                                    changed.push(*slot);
+                                }
+                            }
+                        }
+                        updates.push(json!({
+                            "type": "content_update",
+                            "unit_id": e.unit_id.0,
+                            "unit_name": unit_name,
+                            "rendition_id": e.rendition_id.0,
+                            "from_version": b.version_semver,
+                            "to_version": v.semver,
+                            "to_version_id": v.id,
+                            "changed_pages": changed,
+                            "page_count_from": b.page_fps.len(),
+                            "page_count_to": slots.len(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let head_rends: std::collections::HashSet<&str> = head
+        .entries
+        .iter()
+        .map(|e| e.rendition_id.0.as_str())
+        .collect();
+    for b in &manifest.bindings {
+        if !head_rends.contains(b.rendition_id.as_str()) {
+            updates.push(json!({
+                "type": "removed",
+                "unit_id": b.unit_id,
+                "rendition_id": b.rendition_id,
+                "version": b.version_semver,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "deck_id": manifest.deck_id,
+        "status": "ok",
+        "index_id": src.index_id,
+        "branch": src.branch,
+        "exported_commit": src.commit_id,
+        "head_commit": head_id,
+        "up_to_date": updates.is_empty(),
+        "updates": updates,
+    }))
+}
+
+pub(crate) async fn check_updates(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<CheckReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    check_manifest_source_visible(&st, &user, &req.manifest)?;
+    Ok(Json(diff_updates(&st, &req.manifest)?))
+}
+
+/// The server half of in-place acceptance: for a manifest, return the new
+/// version fragments for every content update / addition. The client (or
+/// the PowerPoint COM bridge) performs the surgical in-place replacement
+/// with these fragments.
+pub(crate) async fn update_package(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<CheckReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    check_manifest_source_visible(&st, &user, &req.manifest)?;
+    let diff = diff_updates(&st, &req.manifest)?;
+    let store = st.store.lock().unwrap();
+    let mut pages: Vec<Value> = Vec::new();
+    if let Some(list) = diff.get("updates").and_then(|u| u.as_array()) {
+        for u in list {
+            let t = u.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if t != "content_update" && t != "added" {
+                continue;
+            }
+            if let Some(vid) = u.get("to_version_id").and_then(|v| v.as_str()) {
+                if let Ok(v) = store.get_version(vid) {
+                    if let Ok(bytes) = store.version_fragment_bytes(&v) {
+                        pages.push(json!({
+                            "type": t,
+                            "rendition_id": u.get("rendition_id"),
+                            "version_id": v.id,
+                            "semver": v.semver,
+                            "fragment_base64": b64e(&bytes),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(json!({ "diff": diff, "pages": pages })))
+}
+
+// ---------------- LAN update mirror (craft-update local-mirror) ----------------
+// The server host doubles as the LAN update mirror: drop release files
+// under <data>/update-mirror/ — a releases.json in the GitHub /releases
+// list shape, plus one folder per tag holding that release's assets.
+// Clients poll it with craft-update's protocol layer and only *prompt*
+// (no silent download/install). Read-only and unauthenticated, like a
+// static file host; the JSON is inert metadata and assets are installers
+// the user still runs manually.
+
+pub(crate) async fn update_releases(State(st): State<St>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = st.data_dir.join("update-mirror").join("releases.json");
+    let bytes = std::fs::read(&path).unwrap_or_else(|_| b"[]".to_vec());
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response()
+}
+
+pub(crate) async fn update_asset(
+    State(st): State<St>,
+    Path((tag, name)): Path<(String, String)>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // Path safety (audit H2): axum percent-decodes captured
+    // segments, so a single segment CAN carry '/' after decoding
+    // ("%2Fetc%2Fpasswd"), and PathBuf::join with an absolute
+    // component silently discards the mirror root. Both segments
+    // are therefore required to be plain file names — no
+    // separators of either flavor, no traversal spellings, no
+    // NUL — and the joined path is verified to stay under the
+    // mirror root before anything is read.
+    fn plain_segment(s: &str) -> bool {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains('/')
+            && !s.contains('\\')
+            && !s.contains('\0')
+            && !std::path::Path::new(s).is_absolute()
+    }
+    if !plain_segment(&tag) || !plain_segment(&name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mirror = st.data_dir.join("update-mirror");
+    let path = mirror.join(&tag).join(&name);
+    if !path.starts_with(&mirror) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
