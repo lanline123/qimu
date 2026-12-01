@@ -1959,25 +1959,25 @@ impl App {
                                                     )
                                                     .clicked()
                                                 {
+                                                    let pages = shown
+                                                        .version
+                                                        .get("pages")
+                                                        .and_then(Value::as_array)
+                                                        .cloned()
+                                                        .unwrap_or_default();
                                                     let page_ids: Vec<String> =
                                                         mark_targets
                                                             .iter()
                                                             .filter_map(|&t| {
-                                                                shown
-                                                                    .version
-                                                                    .pages
+                                                                pages
                                                                     .get(t)
-                                                                    .map(|p| {
-                                                                        p.id.clone()
-                                                                    })
+                                                                    .map(|p| s(p, "id"))
                                                             })
                                                             .collect();
                                                     let all_page_ids: Vec<String> =
-                                                        shown
-                                                            .version
-                                                            .pages
+                                                        pages
                                                             .iter()
-                                                            .map(|p| p.id.clone())
+                                                            .map(|p| s(p, "id"))
                                                             .collect();
                                                     if !page_ids.is_empty() {
                                                         let collides =
@@ -1991,10 +1991,10 @@ impl App {
                                                             });
                                                         acts.push(
                                                             DetailAct::MarkLangPages {
-                                                                version_id: shown
-                                                                    .version
-                                                                    .id
-                                                                    .clone(),
+                                                                version_id: s(
+                                                                    &shown.version,
+                                                                    "id",
+                                                                ),
                                                                 rendition_id: shown
                                                                     .rendition_id
                                                                     .clone(),

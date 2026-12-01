@@ -239,7 +239,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for key in row_keys {
                     let (rect, hots) = if key == "working" {
-                        self.hist_working_card_ui(ui, st, &ctx, card_w, target_h, &mut wp_rects, acts)
+                        self.hist_working_card_ui(ui, st, &ctx, &rows, card_w, target_h, &mut wp_rects, acts)
                     } else {
                         let version = versions
                             .iter()
@@ -275,6 +275,7 @@ impl App {
         ui: &mut egui::Ui,
         st: &mut UnitState,
         ctx: &HistCtx,
+        all_rows: &[RendRow],
         card_w: f32,
         target_h: f32,
         wp_rects: &mut Vec<(usize, egui::Rect)>,
@@ -368,7 +369,7 @@ impl App {
                     rendition_id: ctx.row.rendition_id.clone(),
                     form: ctx.row.form.clone(),
                     lang: ctx.row.lang.clone(),
-                    rows: rows.clone(),
+                    rows: all_rows.to_vec(),
                 };
                 self.hist_thumbs_ui(
                     ui,
