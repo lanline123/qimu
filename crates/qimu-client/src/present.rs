@@ -2264,10 +2264,15 @@ impl App {
     /// the old opening closes first under the close-old
     /// discipline (settle_notes_slot): its uncommitted edit
     /// commits, then it folds back into its host; a save
-    /// that fails keeps the OLD view and the new one does
-    /// not open (the evaluation's R2). The thumbnails slot
-    /// on the same home page folds away too — the two
-    /// whole-page views never stack.
+    /// that fails no longer keeps the old view — the
+    /// unfiled draft is stashed into the view-recovery
+    /// area and the new view opens (user ruling
+    /// 2026-12-01 13:17, superseding the evaluation's R2
+    /// blocking branch). A stashed draft for the incoming
+    /// object itself lands back on the fresh payload
+    /// before it installs (restore_notes_recovery). The
+    /// thumbnails slot on the same home page folds away
+    /// too — the two whole-page views never stack.
     pub(super) fn install_notes_slot(&mut self, st: SrPresentState) {
         if let Some(old) = &self.view_slots.notes {
             let same = old.view_key == st.view_key
@@ -2292,6 +2297,8 @@ impl App {
         {
             self.view_slots.thumbnails = None;
         }
+        let mut st = st;
+        self.restore_notes_recovery(&mut st);
         self.view_slots.notes = Some(st);
     }
 
@@ -2318,9 +2325,13 @@ impl App {
 
     /// Close the notes slot's current opening under the
     /// close-old discipline: settle it, fold it back into
-    /// its host, drop it. On a settle failure the opening
-    /// is restored untouched and false comes back — the
-    /// new view must not open over an unsaved old one.
+    /// its host, drop it. On a settle failure the unfiled
+    /// draft is stashed into the view-recovery area and
+    /// the close proceeds — the new view opens anyway
+    /// (user ruling 2026-12-01 13:17). Only when the
+    /// stash itself cannot be written is the opening
+    /// restored untouched with false coming back: a draft
+    /// that cannot even be stashed is never dropped.
     fn settle_notes_slot(&mut self) -> bool {
         let Some(mut st) = self.view_slots.notes.take() else {
             return true;
@@ -2328,10 +2339,177 @@ impl App {
         if self.settle_notes_state(&mut st) {
             self.fold_notes_back(&st);
             true
+        } else if self.stash_notes_recovery(&st) {
+            self.fold_notes_back(&st);
+            self.msg = "上一视图的草稿保存失败，已另存待恢复".into();
+            true
         } else {
             self.view_slots.notes = Some(st);
             false
         }
+    }
+
+    /// The notes opening's unsaved rows, as recovery
+    /// records: the rows a failed settle could not file —
+    /// the open editor's row and a row already carrying a
+    /// failed commit — whose buffer differs from the text
+    /// the row shows (its saved side, present_row_shown).
+    /// Each record keys its page by identity (version id
+    /// + slot) and remembers its track, so a restore can
+    /// land the text on the right page of a fresh payload
+    /// and file it through the right channel.
+    fn unsaved_notes_rows(&self, st: &SrPresentState) -> Vec<Value> {
+        let mut idxs: Vec<usize> = Vec::new();
+        if let Some(idx) = st.editing {
+            idxs.push(idx);
+        }
+        if let Some(idx) = st.edit_failed {
+            if !idxs.contains(&idx) {
+                idxs.push(idx);
+            }
+        }
+        let org_on = self.org_attached();
+        let mut rows = Vec::new();
+        for idx in idxs {
+            let Some(page) = st.pages.get(idx) else {
+                continue;
+            };
+            let text = st.edits.get(idx).cloned().unwrap_or_default();
+            if text == present_row_shown(st, idx, org_on) {
+                continue;
+            }
+            let mine = org_on
+                && st
+                    .note_tracks
+                    .get(&(page.version_id.clone(), page.slot))
+                    .is_some_and(|t| t.mine);
+            rows.push(json!({
+                "version_id": page.version_id,
+                "slot": page.slot,
+                "mine": mine,
+                "text": text,
+            }));
+        }
+        rows
+    }
+
+    /// Stash a notes opening's unfiled rows into the
+    /// view-recovery area (view_slots.rs), keyed by the
+    /// opening's view_key — the slot's own identity
+    /// (deck:{id} / index:{id}:{branch} / pages:{title} /
+    /// unit:{version}). False when there is nothing
+    /// unsaved or the file could not be written.
+    fn stash_notes_recovery(&self, st: &SrPresentState) -> bool {
+        let rows = self.unsaved_notes_rows(st);
+        if rows.is_empty() {
+            return false;
+        }
+        stash_view_recovery(
+            "notes",
+            &json!({
+                "kind": "notes",
+                "key": st.view_key,
+                "title": st.title,
+                "saved_at": view_recovery_now(),
+                "rows": rows,
+            }),
+        )
+    }
+
+    /// Land a stashed notes draft on a freshly built
+    /// opening of the same object (install_notes_slot,
+    /// after the old opening settled): each recovered row
+    /// finds its page by identity, takes its buffer back,
+    /// and gets one commit attempt through the standing
+    /// path — the failure that stashed it was usually
+    /// transient, so most drafts simply file here. A row
+    /// whose page is gone from the new payload cannot
+    /// land; if no row lands, the file stays where it is
+    /// (identity mismatch — unrestored, undeleted). A row
+    /// that still does not file keeps the failure-
+    /// retention state (its buffer plus edit_failed); a
+    /// further row left unfiled without that mark is
+    /// stashed again under the same identity, so its
+    /// text is never the one thing lost.
+    fn restore_notes_recovery(&mut self, st: &mut SrPresentState) {
+        let Some((path, body)) = find_view_recovery("notes", &st.view_key) else {
+            return;
+        };
+        let Some(rows) = body.get("rows").and_then(Value::as_array) else {
+            return;
+        };
+        let mut landed: Vec<usize> = Vec::new();
+        for row in rows {
+            let vid = s(row, "version_id");
+            let slot = row.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let Some(idx) = st
+                .pages
+                .iter()
+                .position(|p| p.version_id == vid && p.slot == slot)
+            else {
+                continue;
+            };
+            if row.get("mine").and_then(Value::as_bool).unwrap_or(false) {
+                // The commit decides the track off this
+                // map: seed it, so a personal text can
+                // never file into the official scripts.
+                st.note_tracks
+                    .entry((vid.clone(), slot))
+                    .or_insert_with(|| {
+                        let my = load_my_note(&vid, slot);
+                        PresentNoteTrack {
+                            mine: true,
+                            my_note: my,
+                        }
+                    });
+            }
+            if idx < st.edits.len() {
+                st.edits[idx] = s(row, "text");
+            }
+            self.commit_present_row(st, idx);
+            landed.push(idx);
+        }
+        if landed.is_empty() {
+            return;
+        }
+        let mut unfiled: Vec<Value> = Vec::new();
+        for &idx in &landed {
+            if st.edit_failed == Some(idx) {
+                continue;
+            }
+            let Some(page) = st.pages.get(idx) else {
+                continue;
+            };
+            let mine = st
+                .note_tracks
+                .get(&(page.version_id.clone(), page.slot))
+                .is_some_and(|t| t.mine);
+            if mine {
+                continue;
+            }
+            if st.edits.get(idx) != Some(&page.note) {
+                unfiled.push(json!({
+                    "version_id": page.version_id,
+                    "slot": page.slot,
+                    "mine": false,
+                    "text": st.edits.get(idx).cloned().unwrap_or_default(),
+                }));
+            }
+        }
+        if !unfiled.is_empty() {
+            stash_view_recovery(
+                "notes",
+                &json!({
+                    "kind": "notes",
+                    "key": st.view_key,
+                    "title": st.title,
+                    "saved_at": view_recovery_now(),
+                    "rows": unfiled,
+                }),
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        self.msg = "已恢复上次未保存的草稿".into();
     }
 
     /// Drop the notes slot's opening outright (an explicit
@@ -2448,7 +2626,13 @@ impl App {
         let Some(mut st) = self.view_slots.notes.take() else {
             return;
         };
-        self.showroom_present(ui, &mut st);
+        // Page margins follow the deck detail page (the
+        // standing body frame: top 20 / sides 22 / bottom
+        // 14, user ruling 2026-12-01) — showroom_present's
+        // header already assumes that frame's top padding;
+        // this mount used to ride the raw panel with none
+        // of it, flush on all four sides.
+        body_frame().show(ui, |ui| self.showroom_present(ui, &mut st));
         self.view_slots.notes = Some(st);
     }
 
@@ -2873,11 +3057,34 @@ impl App {
                                                 );
                                                 if !title.is_empty() {
                                                     ui.add_space(6.0);
-                                                    ui.label(
-                                                        egui::RichText::new(&title)
-                                                            .size(12.0)
-                                                            .color(palette_color(TEXT_WEAK)),
-                                                    );
+                                                    // The title is cut to
+                                                    // the width the two
+                                                    // move buttons leave
+                                                    // (notes-overflow fix,
+                                                    // user ruling
+                                                    // 2026-12-01, plan A):
+                                                    // the unbounded label
+                                                    // here pushed the
+                                                    // buttons out of the
+                                                    // box on long titles.
+                                                    // The full title
+                                                    // rides the hover.
+                                                    let title_w = (ui.available_width()
+                                                        - 8.0
+                                                        - 24.0
+                                                        - 2.0 * ui.spacing().item_spacing.x
+                                                        - 24.0)
+                                                        .max(0.0);
+                                                    ui.add_sized(
+                                                        [title_w, 24.0],
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&title)
+                                                                .size(12.0)
+                                                                .color(palette_color(TEXT_WEAK)),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&title);
                                                 }
                                                 ui.add_space(8.0);
                                                 if row_move_button(
@@ -2950,82 +3157,107 @@ impl App {
                                                 });
                                                 ui.add_space(6.0);
                                             }
-                                            if is_editing {
-                                                let resp = ui.add(
-                                                    egui::TextEdit::multiline(
-                                                        &mut st.edits[idx],
-                                                    )
-                                                    .desired_width(note_w - 28.0)
-                                                    .desired_rows(5)
-                                                    .frame(egui::Frame::NONE)
-                                                    .hint_text("暂无讲稿"),
-                                                );
-                                                if st.edit_focus {
-                                                    resp.request_focus();
-                                                    st.edit_focus = false;
-                                                }
-                                                // S5: Esc while this
-                                                // editor holds focus
-                                                // cancels the edit —
-                                                // the site-wide
-                                                // edit-surface rule
-                                                // (#406's note edit,
-                                                // the unit detail's
-                                                // meta edits). The
-                                                // global back key is
-                                                // focus-gated and
-                                                // never sees this Esc,
-                                                // so the frame takes
-                                                // it itself: surrender
-                                                // focus and let the
-                                                // cancel handling
-                                                // below restore the
-                                                // buffer; the
-                                                // focus-loss save the
-                                                // surrender sets up is
-                                                // suppressed there.
-                                                if resp.has_focus()
-                                                    && ui.input(|i| {
-                                                        i.key_pressed(egui::Key::Escape)
-                                                    })
-                                                {
-                                                    cancel_idx = Some(idx);
-                                                    resp.surrender_focus();
-                                                }
-                                                if resp.lost_focus() {
-                                                    save_idx = Some(idx);
-                                                }
-                                            } else {
-                                                // Display state (the
-                                                // standard box's form):
-                                                // the note as weak
-                                                // text; the editor
-                                                // exists only while
-                                                // the row is being
-                                                // edited.
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(if shown.is_empty() {
-                                                            "这一页暂无备注。"
-                                                        } else {
-                                                            &shown
+                                            // The body region (notes-overflow fix, user
+                                            // ruling 2026-12-01, plan A): everything below
+                                            // the header band lives in a scroll area whose
+                                            // height is what the band leaves of the box —
+                                            // measured here, not estimated, so the meta
+                                            // row (30) and, in org mode, the toggle row
+                                            // (30) are accounted exactly, and the hint
+                                            // line below rides inside the same budget. A
+                                            // long note scrolls inside its box; the box
+                                            // itself never grows past the slide height.
+                                            // drag_to_scroll is off: drags here belong to
+                                            // the long-press row drag and to text
+                                            // selection, never to the body scroll (the
+                                            // wheel still scrolls). The salt is per page,
+                                            // so rows never share a scroll state.
+                                            let body_h = ui.available_height().max(0.0);
+                                            let edit_rows =
+                                                ((body_h / 19.0).floor() as usize).clamp(2, 5);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(("note-body-212", vid.as_str(), slot))
+                                                .max_height(body_h)
+                                                .auto_shrink([false, false])
+                                                .drag_to_scroll(false)
+                                                .show(ui, |ui| {
+                                                if is_editing {
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::multiline(
+                                                            &mut st.edits[idx],
+                                                        )
+                                                        .desired_width(ui.available_width())
+                                                        .desired_rows(edit_rows)
+                                                        .frame(egui::Frame::NONE)
+                                                        .hint_text("暂无讲稿"),
+                                                    );
+                                                    if st.edit_focus {
+                                                        resp.request_focus();
+                                                        st.edit_focus = false;
+                                                    }
+                                                    // S5: Esc while this
+                                                    // editor holds focus
+                                                    // cancels the edit —
+                                                    // the site-wide
+                                                    // edit-surface rule
+                                                    // (#406's note edit,
+                                                    // the unit detail's
+                                                    // meta edits). The
+                                                    // global back key is
+                                                    // focus-gated and
+                                                    // never sees this Esc,
+                                                    // so the frame takes
+                                                    // it itself: surrender
+                                                    // focus and let the
+                                                    // cancel handling
+                                                    // below restore the
+                                                    // buffer; the
+                                                    // focus-loss save the
+                                                    // surrender sets up is
+                                                    // suppressed there.
+                                                    if resp.has_focus()
+                                                        && ui.input(|i| {
+                                                            i.key_pressed(egui::Key::Escape)
                                                         })
-                                                        .size(13.5)
-                                                        .color(palette_color(TEXT_WEAK)),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
-                                            if mine_track && track_my.is_none() {
-                                                ui.add_space(4.0);
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
-                                                    )
-                                                    .size(11.5)
-                                                    .color(palette_color(TEXT_FAINT)),
-                                                );
-                                            }
+                                                    {
+                                                        cancel_idx = Some(idx);
+                                                        resp.surrender_focus();
+                                                    }
+                                                    if resp.lost_focus() {
+                                                        save_idx = Some(idx);
+                                                    }
+                                                } else {
+                                                    // Display state (the
+                                                    // standard box's form):
+                                                    // the note as weak
+                                                    // text; the editor
+                                                    // exists only while
+                                                    // the row is being
+                                                    // edited.
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(if shown.is_empty() {
+                                                                "这一页暂无备注。"
+                                                            } else {
+                                                                &shown
+                                                            })
+                                                            .size(13.5)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if mine_track && track_my.is_none() {
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
+                                                        )
+                                                        .size(11.5)
+                                                        .color(palette_color(TEXT_FAINT)),
+                                                    );
+                                                }
+                                            });
                                         });
                                     box_rect = Some(frame.response.rect);
                                 },

@@ -381,8 +381,14 @@ impl App {
             return;
         };
         let mut open: Option<(String, Value, usize)> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(20.0);
+        // Page margins follow the deck detail page (the
+        // standing body frame: top 20 / sides 22 / bottom
+        // 14, user ruling 2026-12-01): the frame's top
+        // margin replaces this body's own add_space(20),
+        // and the row spacing below now runs between rows
+        // only, so the last row sits on the frame's 14.
+        body_frame().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(
                 egui::RichText::new(st.title.clone())
                     .size(18.0)
@@ -479,8 +485,11 @@ impl App {
                             });
                     }
                 });
-                ui.add_space(12.0);
+                if row_end < total {
+                    ui.add_space(12.0);
+                }
             }
+            });
         });
         self.view_slots.thumbnails = Some(st);
         if let Some((unit_id, version, slot)) = open {

@@ -267,7 +267,7 @@ impl HostedShow {
 
 /// RETAINED, not wired (user ruling 2026-11-30, normal-view
 /// convergence): the unit normal view now runs on
-/// [`NormalEditCore`] + the 10.1-family face in normal_view.rs,
+/// [`NormalEditCore`] + the deck-frame face in normal_view.rs,
 /// which can save. This whole-editor embed stays in the tree
 /// as the fallback reference implementation — do not delete
 /// without a ruling; nothing constructs it.
@@ -314,7 +314,7 @@ impl EmbeddedEditor {
 }
 
 /// The new normal view's editing core (user ruling 2026-11-30:
-/// the 10.1-family normal view with the editor's right detail
+/// the deck-frame normal view with the editor's right detail
 /// pane embedded wholesale). Where [`EmbeddedEditor`] hosted
 /// the editor's thumbs + canvas and dropped every edit on
 /// close, this core hosts ONLY the session + the task pane

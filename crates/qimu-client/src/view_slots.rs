@@ -19,7 +19,10 @@
 //! 页面墙（30）选中进备注走同一槽、同一 101 实现，不再被
 //! 演示厅链接管、不走托
 //! 管拒绝、永不外跳。开新关旧时旧视图未提交的编辑先提交
-//! 再回写宿主，保存失败则旧槽保留、新视图不开（R2）。
+//! 再回写宿主；保存失败不打断（用户裁定 2026-12-01
+//! 13:17，覆盖 R2 的阻塞分支）：失败的草稿另存本模块末尾
+//! 的待恢复区（~/.qimu/view-recovery/），新视图照常打开，
+//! 下次打开同一对象时恢复。
 //! 其余槽位：普通视图的载荷仍住演示厅栈帧
 //! （SrFrame::Normal），内容块视图仍住 App::embedded_normal，
 //! 放映仍住 App::hosted，按评估分期逐期收编（三期放映、
@@ -257,8 +260,11 @@ impl App {
     /// to completion BEFORE the slot is touched, then
     /// installs it (install_notes_slot: the old opening
     /// commits its uncommitted edit and folds back into
-    /// its host first; a failed build or a failed close-old
-    /// save leaves the open view exactly as it was). The
+    /// its host first; a failed build leaves the open view
+    /// exactly as it was, and a failed close-old save no
+    /// longer blocks — the unfiled draft is stashed into
+    /// the view-recovery area and the new view opens,
+    /// ruling 2026-12-01 13:17). The
     /// showroom target is the deck chain's own deck — the
     /// bar resolved it page-scoped, so a chain left open on
     /// the stack is never hijacked by another page's click,
@@ -318,7 +324,7 @@ impl App {
         match target {
             BarViewTarget::Showroom { .. } => {
                 // A showroom deck's thumbnails face is the
-                // deck page itself (10.1): the deck frame is
+                // deck page itself (100): the deck frame is
                 // the deck detail page, not a view slot (the
                 // slot holds sequence payloads). Opening it
                 // still closes an open sequence thumbnails
@@ -526,4 +532,114 @@ impl App {
             _ => self.open_normal_view(target),
         }
     }
+}
+
+/// The view-recovery stash (user ruling 2026-12-01
+/// 13:17): when open-new-closes-old settles the old view
+/// and a save does not file, the new view opens anyway —
+/// the unfiled draft is serialized here instead of
+/// blocking the open (the R2 branch this supersedes
+/// kept the old view and refused the new one). Drafts
+/// live under ~/.qimu/view-recovery/, one JSON file per
+/// stash, named {kind}-{identity}-{unix seconds}.json
+/// with the identity's non-alphanumeric characters
+/// folded to '_'; the JSON body carries the
+/// authoritative identity key, so a file whose name
+/// merely resembles another object's never restores
+/// into it. A draft older than
+/// VIEW_RECOVERY_MAX_AGE_SECS counts as expired: it is
+/// not restored and not deleted, it just stays on disk.
+pub(super) const VIEW_RECOVERY_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+pub(super) fn view_recovery_dir() -> std::path::PathBuf {
+    qimu_home().join("view-recovery")
+}
+
+pub(super) fn view_recovery_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn view_recovery_stem(kind: &str, key: &str) -> String {
+    let mut stem = String::with_capacity(kind.len() + key.len() + 1);
+    stem.push_str(kind);
+    stem.push('-');
+    for ch in key.chars() {
+        stem.push(if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            ch
+        } else {
+            '_'
+        });
+    }
+    stem
+}
+
+/// Write one recovery draft (the payload must carry
+/// "kind", "key" and "saved_at"); false when the file
+/// could not be written — the caller then keeps its old
+/// behaviour, because a draft that cannot even be
+/// stashed must not be dropped on the floor either.
+pub(super) fn stash_view_recovery(kind: &str, payload: &Value) -> bool {
+    let key = s(payload, "key");
+    let dir = view_recovery_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let path = dir.join(format!(
+        "{}-{}.json",
+        view_recovery_stem(kind, &key),
+        view_recovery_now()
+    ));
+    match serde_json::to_string_pretty(payload) {
+        Ok(text) => std::fs::write(path, text).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Find the newest unexpired recovery draft for
+/// (kind, key): the file's path and its parsed body.
+/// The file is NOT removed here — the caller deletes
+/// it only once the draft has actually landed in the
+/// freshly opened view, so an identity mismatch (the
+/// draft's pages are gone from the new payload) leaves
+/// the file in place, unrestored and undeleted.
+pub(super) fn find_view_recovery(
+    kind: &str,
+    key: &str,
+) -> Option<(std::path::PathBuf, Value)> {
+    let dir = view_recovery_dir();
+    let prefix = format!("{}-", view_recovery_stem(kind, key));
+    let mut best: Option<(u64, std::path::PathBuf, Value)> = None;
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(body) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if s(&body, "kind") != kind || s(&body, "key") != key {
+            continue;
+        }
+        let saved_at = body.get("saved_at").and_then(Value::as_u64).unwrap_or(0);
+        if saved_at == 0
+            || view_recovery_now().saturating_sub(saved_at) > VIEW_RECOVERY_MAX_AGE_SECS
+        {
+            continue;
+        }
+        let newer = match &best {
+            None => true,
+            Some((t, _, _)) => saved_at > *t,
+        };
+        if newer {
+            best = Some((saved_at, path, body));
+        }
+    }
+    best.map(|(_, path, body)| (path, body))
 }

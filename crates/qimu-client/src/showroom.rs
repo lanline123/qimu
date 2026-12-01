@@ -1978,12 +1978,122 @@ impl App {
     /// the old view, if any, closes first with its full
     /// close-out (install_normal_slot is the one replace
     /// point — open-new-closes-old, user ruling
-    /// 2026-12-01).
+    /// 2026-12-01). The replace path settles the old
+    /// view's open note editor before the close-out: a
+    /// save that does not file no longer loses the draft
+    /// or blocks the new view — the draft is stashed into
+    /// the view-recovery area and the new view opens
+    /// (ruling 2026-12-01 13:17); only a stash that
+    /// itself cannot be written keeps the old view. A
+    /// stashed draft for the incoming object lands back
+    /// on the fresh payload before it installs
+    /// (restore_normal_recovery).
     pub(super) fn install_normal_slot(&mut self, st: SrNormalState) {
-        if let Some(old) = self.view_slots.normal.take() {
+        if let Some(mut old) = self.view_slots.normal.take() {
+            let mut stashed = false;
+            if old.note_edit.is_some() {
+                self.commit_normal_note(&mut old);
+                if old.note_edit.is_some() {
+                    if self.stash_normal_recovery(&old) {
+                        stashed = true;
+                        old.note_edit = None;
+                    } else {
+                        self.view_slots.normal = Some(old);
+                        return;
+                    }
+                }
+            }
             self.close_out_normal(old);
+            if stashed {
+                self.msg = "上一视图的草稿保存失败，已另存待恢复".into();
+            }
         }
+        let mut st = st;
+        self.restore_normal_recovery(&mut st);
         self.view_slots.normal = Some(st);
+    }
+
+    /// The normal opening's recovery identity (the
+    /// view-recovery key, view_slots.rs): the deck id
+    /// for a deck's view, the index id for an index's,
+    /// the sequence title for a temporary sequence
+    /// (whose item carries no id).
+    fn normal_recovery_key(st: &SrNormalState) -> String {
+        let id = s(&st.item, "id");
+        if id.is_empty() {
+            format!("pages:{}", s(&st.item, "title"))
+        } else if st.home == Page::Index {
+            format!("index:{id}")
+        } else {
+            format!("deck:{id}")
+        }
+    }
+
+    /// Stash a normal opening's unfiled note draft into
+    /// the view-recovery area: the buffer text plus the
+    /// page it belongs to, keyed by page identity
+    /// (version id + slot), so a restore lands it on the
+    /// same page of a fresh payload, never by position.
+    /// False when there is no unfiled draft or the file
+    /// could not be written.
+    fn stash_normal_recovery(&self, st: &SrNormalState) -> bool {
+        let Some(text) = &st.note_edit else {
+            return false;
+        };
+        let Some(page) = st.pages.get(st.note_edit_page) else {
+            return false;
+        };
+        if *text == page.note {
+            return false;
+        }
+        stash_view_recovery(
+            "normal",
+            &json!({
+                "kind": "normal",
+                "key": Self::normal_recovery_key(st),
+                "title": s(&st.item, "title"),
+                "saved_at": view_recovery_now(),
+                "note": {
+                    "version_id": page.version_id,
+                    "slot": page.slot,
+                    "text": text,
+                },
+            }),
+        )
+    }
+
+    /// Land a stashed normal-view draft on a freshly
+    /// built opening of the same object
+    /// (install_normal_slot): the page finds itself by
+    /// identity, becomes the reading page, and its note
+    /// editor reopens with the recovered text — the next
+    /// focus loss files it through the standing commit.
+    /// A page gone from the new payload cannot land: the
+    /// file then stays where it is, unrestored and
+    /// undeleted.
+    fn restore_normal_recovery(&mut self, st: &mut SrNormalState) {
+        let key = Self::normal_recovery_key(st);
+        let Some((path, body)) = find_view_recovery("normal", &key) else {
+            return;
+        };
+        let Some(note) = body.get("note") else {
+            return;
+        };
+        let vid = s(note, "version_id");
+        let slot = note.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let Some(idx) = st
+            .pages
+            .iter()
+            .position(|p| p.version_id == vid && p.slot == slot)
+        else {
+            return;
+        };
+        st.selected_page = idx;
+        st.note_edit_page = idx;
+        st.note_edit = Some(s(note, "text"));
+        st.note_edit_focus = true;
+        let _ = std::fs::remove_file(&path);
+        self.msg = "已恢复上次未保存的草稿".into();
     }
 
     /// Close out a normal view state (explicit close and
@@ -2064,7 +2174,13 @@ impl App {
         let Some(mut st) = self.view_slots.normal.take() else {
             return;
         };
-        self.showroom_normal(ui, &mut st);
+        // Page margins follow the deck detail page (the
+        // standing body frame: top 20 / sides 22 / bottom
+        // 14, user ruling 2026-12-01) — showroom_normal's
+        // title already assumes the shared body top
+        // margin; this mount used to ride the raw panel
+        // with none of it, flush on all four sides.
+        body_frame().show(ui, |ui| self.showroom_normal(ui, &mut st));
         let switch = st.switch_to.take();
         if st.closed || switch.is_some() {
             // The notes switch lands on the notes slot

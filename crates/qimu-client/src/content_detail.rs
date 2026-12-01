@@ -1488,11 +1488,27 @@ impl App {
                                         );
                                         if !title.is_empty() {
                                             ui.add_space(6.0);
-                                            ui.label(
-                                                egui::RichText::new(&title)
-                                                    .size(12.0)
-                                                    .color(palette_color(TEXT_WEAK)),
-                                            );
+                                            // Truncated, the full
+                                            // title on hover (the
+                                            // #212 notes-overflow
+                                            // fix, user ruling
+                                            // 2026-12-01, plan A):
+                                            // nothing follows the
+                                            // title in this row, so
+                                            // it takes the rest of
+                                            // the box width and
+                                            // cuts there instead
+                                            // of widening the
+                                            // frame.
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&title)
+                                                        .size(12.0)
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&title);
                                         }
                                     });
                                     meta_rect = Some(meta_row.response.rect);
@@ -1545,86 +1561,115 @@ impl App {
                                         });
                                         ui.add_space(6.0);
                                     }
-                                    if is_editing {
-                                        // The editor binds the
-                                        // active track's buffer:
-                                        // the mine track's own
-                                        // buffer (seeded from
-                                        // its shown text on
-                                        // first edit), never
-                                        // scripts_edit — the
-                                        // official fold must
-                                        // never see it.
-                                        let buf = if mine_track {
-                                            st.notes_mine_edit
-                                                .entry(slot)
-                                                .or_insert_with(|| shown.clone())
-                                        } else {
-                                            &mut st.scripts_edit[slot]
-                                        };
-                                        let resp = ui.add(
-                                            egui::TextEdit::multiline(buf)
-                                                .desired_width(note_w - 28.0)
-                                                .desired_rows(5)
-                                                .frame(egui::Frame::NONE)
-                                                .hint_text("暂无讲稿"),
-                                        );
-                                        if st.notes_edit_focus {
-                                            resp.request_focus();
-                                            st.notes_edit_focus = false;
-                                        }
-                                        // Esc cancels (the
-                                        // site-wide edit
-                                        // rule): surrender
-                                        // focus and let the
-                                        // cancel handling
-                                        // below restore the
-                                        // buffer; the
-                                        // focus-loss save the
-                                        // surrender sets up is
-                                        // suppressed there.
-                                        if resp.has_focus()
-                                            && ui.input(|i| {
-                                                i.key_pressed(egui::Key::Escape)
-                                            })
-                                        {
-                                            cancel_slot = Some(slot);
-                                            resp.surrender_focus();
-                                        }
-                                        if resp.lost_focus() {
-                                            save_slot = Some(slot);
-                                        }
-                                    } else {
-                                        // Display state (the
-                                        // #212 box's form):
-                                        // the note as weak
-                                        // text; the editor
-                                        // exists only while
-                                        // the row is being
-                                        // edited.
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(if shown.is_empty() {
-                                                    "这一页暂无备注。"
-                                                } else {
-                                                    &shown
+                                    // The body region (the #212 notes-overflow
+                                    // fix, user ruling 2026-12-01, plan A):
+                                    // everything below the header band lives in
+                                    // a scroll area whose height is what the
+                                    // band leaves of the box — measured here,
+                                    // not estimated, so the meta row and, in org
+                                    // mode, the toggle row are accounted
+                                    // exactly, and the hint line below rides
+                                    // inside the same budget. A long note
+                                    // scrolls inside its box; the box itself
+                                    // never grows past the slide height.
+                                    // drag_to_scroll is off so drags stay with
+                                    // text selection. The salt is per version
+                                    // and page, so rows never share a scroll
+                                    // state.
+                                    let body_h = ui.available_height().max(0.0);
+                                    let edit_rows =
+                                        ((body_h / 19.0).floor() as usize).clamp(2, 5);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt((
+                                            "note-body-101",
+                                            version_id.as_str(),
+                                            slot,
+                                        ))
+                                        .max_height(body_h)
+                                        .auto_shrink([false, false])
+                                        .drag_to_scroll(false)
+                                        .show(ui, |ui| {
+                                        if is_editing {
+                                            // The editor binds the
+                                            // active track's buffer:
+                                            // the mine track's own
+                                            // buffer (seeded from
+                                            // its shown text on
+                                            // first edit), never
+                                            // scripts_edit — the
+                                            // official fold must
+                                            // never see it.
+                                            let buf = if mine_track {
+                                                st.notes_mine_edit
+                                                    .entry(slot)
+                                                    .or_insert_with(|| shown.clone())
+                                            } else {
+                                                &mut st.scripts_edit[slot]
+                                            };
+                                            let resp = ui.add(
+                                                egui::TextEdit::multiline(buf)
+                                                    .desired_width(ui.available_width())
+                                                    .desired_rows(edit_rows)
+                                                    .frame(egui::Frame::NONE)
+                                                    .hint_text("暂无讲稿"),
+                                            );
+                                            if st.notes_edit_focus {
+                                                resp.request_focus();
+                                                st.notes_edit_focus = false;
+                                            }
+                                            // Esc cancels (the
+                                            // site-wide edit
+                                            // rule): surrender
+                                            // focus and let the
+                                            // cancel handling
+                                            // below restore the
+                                            // buffer; the
+                                            // focus-loss save the
+                                            // surrender sets up is
+                                            // suppressed there.
+                                            if resp.has_focus()
+                                                && ui.input(|i| {
+                                                    i.key_pressed(egui::Key::Escape)
                                                 })
-                                                .size(13.5)
-                                                .color(palette_color(TEXT_WEAK)),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                    if mine_track && track_my.is_none() {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
-                                            )
-                                            .size(11.5)
-                                            .color(palette_color(TEXT_FAINT)),
-                                        );
-                                    }
+                                            {
+                                                cancel_slot = Some(slot);
+                                                resp.surrender_focus();
+                                            }
+                                            if resp.lost_focus() {
+                                                save_slot = Some(slot);
+                                            }
+                                        } else {
+                                            // Display state (the
+                                            // #212 box's form):
+                                            // the note as weak
+                                            // text; the editor
+                                            // exists only while
+                                            // the row is being
+                                            // edited.
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(if shown.is_empty() {
+                                                        "这一页暂无备注。"
+                                                    } else {
+                                                        &shown
+                                                    })
+                                                    .size(13.5)
+                                                    .color(palette_color(TEXT_WEAK)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        if mine_track && track_my.is_none() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
+                                                )
+                                                .size(11.5)
+                                                .color(palette_color(TEXT_FAINT)),
+                                            );
+                                        }
+                                    });
                                 });
                             box_rect = Some(frame.response.rect);
                         },

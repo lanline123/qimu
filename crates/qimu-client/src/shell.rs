@@ -261,8 +261,8 @@ impl App {
     /// 13.1–13.2), index 20 / 21 (总览·按目录 / 派生关系）,
     /// pages 30–32 （页面墙 30 / 内容块详情 31 / 本地缓存
     /// 32), products 40. Drill-down pages hang off their
-    /// logical parent with dotted numbers: 演示详情 10.1,
-    /// 索引详情 20.1 (its five faces registered
+    /// logical parent with dotted numbers: 索引详情
+    /// 20.1 (its five faces registered
     /// 20.1.1–20.1.5), 新建索引 20.2, 内容块视图 31.1 (the
     /// block detail's in-page 缩略 / 备注 forms 31.2 /
     /// 31.3), 产品详情 40.1, 回收站预览 91.1, 审批详情
@@ -270,7 +270,10 @@ impl App {
     /// carries ONE number, whatever instance or entry
     /// zone opens it — the number belongs to the page
     /// kind, not the object. The site-wide singleton
-    /// views take the 100 segment: 缩略 100 / 备注 101 /
+    /// views take the 100 segment: 缩略 100 (a deck
+    /// opening lands here too — the deck page's face
+    /// is the thumbnails view, and its dotted 10.1
+    /// number was abolished the same day) / 备注 101 /
     /// 放映 102 / 演示者 103 / 普通 104 / 大图预览 105 /
     /// 编辑这一页 106 （内嵌编辑预览 reserved at 107, not
     /// currently assigned an identity). Pages outside the
@@ -474,15 +477,20 @@ impl App {
             Page::Home => PageIdentity::new(Some("90"), "主页".into(), vec!["主页".into()]),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
-                    // 演示详情 10.1 (renumber 2026-12-01):
-                    // the deck detail is one page kind with
-                    // one dotted number under the showroom
-                    // root 10, whatever zone opened it.
+                    // 缩略视图 100 (user ruling 2026-12-01
+                    // 13:22): the deck page's face IS the
+                    // standard thumbnails view — opening a
+                    // deck lands on the 缩略视图 100, the
+                    // same identity the thumbnails slot
+                    // carries from an index or pages home.
+                    // The dotted 10.1 deck-detail number
+                    // from the morning renumber is
+                    // abolished.
                     let title = s(&st.item, "title");
                     PageIdentity::new(
-                        Some("10.1"),
-                        format!("演示厅 · {title} · 详情页"),
-                        vec!["演示厅".to_string(), title, "稿件详情".to_string()],
+                        Some("100"),
+                        format!("演示厅 · {title} · 缩略视图"),
+                        vec!["演示厅".to_string(), title, "缩略视图".to_string()],
                     )
                 }
                 SrFrame::Wall => {

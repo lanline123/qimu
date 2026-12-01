@@ -1,7 +1,7 @@
 //! The converged view for content blocks — the 内容块视图
 //! 31.1 on the unit chain (user ruling 2026-11-30; renumber
-//! 2026-12-01: it is NOT the 普通视图 104): a 演示详情
-//! (10.1)-family page frame — page rail with the wall's
+//! 2026-12-01: it is NOT the 普通视图 104): a deck-frame
+//! page frame — page rail with the wall's
 //! long-press drag reorder,
 //! the full-size stage, the standard notes box — with the
 //! DeckCraft editor's right detail block (the task pane,
@@ -851,7 +851,7 @@ impl App {
                                 );
                                 ui.add_space(8.0);
                             }
-                            // The 10.1 wall's press/drag
+                            // The deck wall's press/drag
                             // resolution against the tile
                             // rects (showroom_normal's block,
                             // on the display order).
