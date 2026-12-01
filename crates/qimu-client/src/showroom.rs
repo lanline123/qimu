@@ -2984,6 +2984,7 @@ impl App {
         let total_w = ui.available_width();
         let max_rail = (total_w - 360.0).max(140.0);
         let mut goto: Option<usize> = None;
+        let mut dbl: Option<usize> = None;
         ui.horizontal_top(|ui| {
             // Rail: the deck's page tiles in a column. The
             // tiles carry the #211 wall's drag (the block
@@ -3014,6 +3015,9 @@ impl App {
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
                                     goto = Some(index);
+                                    if response.double_clicked() {
+                                        dbl = Some(index);
+                                    }
                                 }
                                 ui.label(
                                     egui::RichText::new(format!("第 {} 页", index + 1))
@@ -3386,6 +3390,9 @@ impl App {
             }
             st.selected_page = index;
         }
+        if let Some(index) = dbl {
+            self.open_normal_light(st, index);
+        }
     }
 
     pub(super) fn showroom_page_thumbnail(
@@ -3475,6 +3482,124 @@ impl App {
         };
         light.sync_to(index);
         self.overlays.push(Overlay::Light(light));
+    }
+
+    /// The 104 rail's double-click door (user report
+    /// 2026-12-01: the tiles carry the hover promise
+    /// 「单击选定，双击预览」 and the deck wall honors it,
+    /// but the rail only ever read the click — the
+    /// double-click went nowhere). The construction
+    /// follows the host's own paradigm, over the slot's
+    /// page sequence as it stands — a rail reorder not
+    /// yet folded back into the host is the order the
+    /// user is looking at, and the landing page is the
+    /// tile that was double-clicked:
+    /// - a deck host builds the Deck light the wall's
+    ///   open_deck_light builds: the whole sequence as
+    ///   LightPages, each page's payload resolved with
+    ///   the same three-level discipline, LightCtx::Deck
+    ///   (paging writes the deck frame's selected page
+    ///   back live, as from the wall);
+    /// - an index / temporary-sequence host builds the
+    ///   Plain light the sequence thumbnails (100) and
+    ///   the 20.1 entry cards build: the clicked page's
+    ///   version whole, from the held context, landing
+    ///   on the page's own slot; a version the held
+    ///   context does not cover reports instead of
+    ///   opening a hollow light (the seq_thumbs rule).
+    /// The light is an overlay, not a slot: while it
+    /// stands, the normal slot body hosts it in the
+    /// view's place, and closing it lands back on this
+    /// view exactly as it was left.
+    pub(super) fn open_normal_light(&mut self, st: &SrNormalState, index: usize) {
+        let Some(page) = st.pages.get(index) else {
+            return;
+        };
+        if st.home == Page::Showroom {
+            let item = st.item.clone();
+            let pages = &st.pages;
+            let mut values = version_value_map(&item);
+            let uncovered = |values: &std::collections::HashMap<String, Value>| {
+                pages.iter().any(|p| !values.contains_key(&p.version_id))
+            };
+            if uncovered(&values) {
+                if let Some(cached) = self.cached_index_detail(&s(&item, "id")) {
+                    for (vid, v) in version_value_map(&cached) {
+                        values.entry(vid).or_insert(v);
+                    }
+                }
+            }
+            if uncovered(&values) {
+                let src = s(&item, "source_index_id");
+                if !src.is_empty() {
+                    if let Ok(fresh) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
+                        for (vid, v) in version_value_map(&fresh) {
+                            values.entry(vid).or_insert(v);
+                        }
+                    }
+                }
+            }
+            let light_pages: Vec<LightPage> = pages
+                .iter()
+                .map(|p| LightPage {
+                    version: values
+                        .get(&p.version_id)
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "id": p.version_id })),
+                    slot: p.slot,
+                    note: p.note.clone(),
+                })
+                .collect();
+            self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+            let mut light = LightState {
+                unit_id: String::new(),
+                version: Value::Null,
+                slot: 0,
+                pages: light_pages,
+                index: 0,
+                ctx: LightCtx::Deck { item },
+                bindings: Vec::new(),
+                targets: Vec::new(),
+                target_index: 0,
+                note_edit: None,
+                note_edit_focus: false,
+                note_mine: false,
+                my_note: None,
+                my_note_key: None,
+                variants: None,
+                variants_for: None,
+            };
+            light.sync_to(index);
+            self.overlays.push(Overlay::Light(light));
+        } else {
+            let ctx = self.held_ctx(&st.pages);
+            let Some((unit_id, version)) = ctx.get(&page.version_id) else {
+                self.msg = "该页的版本信息未就绪，无法打开预览".into();
+                return;
+            };
+            let (unit_id, version) = (unit_id.clone(), version.clone());
+            let slot = page.slot;
+            let pages = light_pages_of(&version);
+            self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+            self.overlays.push(Overlay::Light(LightState {
+                unit_id,
+                version,
+                slot,
+                pages,
+                index: slot,
+                ctx: LightCtx::Plain,
+                bindings: Vec::new(),
+                targets: Vec::new(),
+                target_index: 0,
+                note_edit: None,
+                note_edit_focus: false,
+                note_mine: false,
+                my_note: None,
+                my_note_key: None,
+                variants: None,
+                variants_for: None,
+            }));
+        }
     }
 
     /// Drill-align S6 (user ruling 2026-11-30): leaving the
