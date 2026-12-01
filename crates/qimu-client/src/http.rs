@@ -320,6 +320,11 @@ pub(super) fn work_call_thread(
         if let Some(r) = local.dispatch(method, path, body.as_ref()) {
             return r;
         }
+    } else if crate::local_dispatch::claimed_write(method, path) {
+        // The same no-local throat guard as call_work
+        // (session.rs): a claimed write with no local library
+        // open is refused here, never sent to the server.
+        return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());
     }
     raw_call(server, token, method, path, body, false)
 }

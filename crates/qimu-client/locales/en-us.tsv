@@ -649,3 +649,5 @@
 	该版本线暂无已发布版本，无法指定	This version line has no published version to choose
 	插入 PPT 文件…	Insert PPT file…
 	读取「{name}」失败：{e}	Failed to read “{name}”: {e}
+	本地库未打开，无法保存到索引（请重启启幕或检查本地库状态）	The local library is not open, so this cannot be saved into an index (restart Qimu or check the local library state)
+	本地库未打开，本次操作已拦下，不会写入服务器	The local library is not open; this operation was blocked and nothing was written to the server

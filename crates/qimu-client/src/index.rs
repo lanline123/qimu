@@ -2555,6 +2555,22 @@ impl App {
         bytes: &[u8],
         split_into_blocks: bool,
     ) {
+        // Architecture guard (user ruling 2026-12-02): with
+        // no local library open, a paste here would create
+        // the index — and, on the whole-form branch below,
+        // publish its block — on the server. Index content
+        // must never touch the server, so the landing refuses
+        // as a whole, before any branch can write. The
+        // per-page branch is covered by the shared backend's
+        // own refusal as well; this gate is what stops the
+        // whole-form publish path (which never calls the
+        // backend) and the local duplicate lookup that
+        // precedes it, and it keeps the refusal to one
+        // message for every form.
+        if self.local.is_none() {
+            self.msg = tr("本地库未打开，无法保存到索引（请重启启幕或检查本地库状态）").to_string();
+            return;
+        }
         let source = self
             .ppt_clip
             .as_ref()

@@ -600,9 +600,8 @@ pub(super) struct ImportDeckEntries {
     /// `{unit_id, rendition_id, policy: {locked: {version_id}},
     /// locked_semver, excerpt_slots: null}`.
     pub entries: Vec<Value>,
-    /// Pages in the source deck. In the no-local fallback the
-    /// entries are per final block while this stays the
-    /// deck's slide count (see the backend's doc).
+    /// Pages in the source deck; `entries` holds one entry
+    /// per page, in deck order.
     pub page_count: usize,
     /// The deck's file stem (the import channel's own
     /// derivation): the name source when a caller creates an
@@ -612,8 +611,7 @@ pub(super) struct ImportDeckEntries {
     /// pre-existing index whose resolved page sequence equals
     /// this deck's, as the staged open reported it —
     /// `{index_id, index_name, created_ms, page_count,
-    /// branch, tag_name}`. Always None in the no-local
-    /// fallback (the one-shot response carries no such field).
+    /// branch, tag_name}`.
     pub duplicate: Option<Value>,
 }
 
@@ -1150,20 +1148,21 @@ impl App {
     /// index and pushes UndoAction::CreatedIndex (the
     /// paste_into_index_overview caliber).
     ///
-    /// No-local fallback: with no local library open, the
-    /// server exposes no /v1/import/open (its import surface
-    /// is the one-shot /v1/import = open+group composed
-    /// server-side), so this composes through it and the
-    /// entries come back per FINAL BLOCK (section blocks
-    /// where the deck has sections), still in deck order,
-    /// still locked to each block's imported version — and
-    /// that path also builds the import channel's own
-    /// follow-latest deck index (create_import_index), which
-    /// the local path deliberately never triggers (it stops
-    /// at stage 1). A caller creating an index (C) in this
-    /// mode gets that extra index as a known server-mode
-    /// wart; Change::Indexes is marked here so the wall at
-    /// least shows it.
+    /// No-local refusal (architecture guard, user ruling
+    /// 2026-12-02): index content must never touch the
+    /// server — only an index formally published to the
+    /// showroom may be pushed up to apply for public
+    /// release. With no local library open there is nowhere
+    /// local for the pages to land, so this backend refuses
+    /// outright and issues no request at all. (It used to
+    /// fall back to the server's one-shot /v1/import; that
+    /// landed the pages, the blocks AND the import channel's
+    /// own follow-latest index on the server — exactly the
+    /// contact the guard exists to prevent.) The call_work
+    /// throat guard would refuse the same write one layer
+    /// down; the refusal lives here too so the paste entry
+    /// reports the specific reason instead of the generic
+    /// one.
     ///
     /// The caller owns the identity gate (paste_dispatch's
     /// need_identity_local, or the open detail's state) and
@@ -1219,59 +1218,10 @@ impl App {
                 entries,
             });
         }
-        // No local library: the one-shot server import (see
-        // the doc above for the caliber differences).
-        let outcome = self.call_work(
-            "POST",
-            "/v1/import",
-            Some(json!({
-                "filename": filename,
-                "data_base64": b64e(bytes),
-                "folder_id": Value::Null,
-                "group_id": group_id,
-            })),
-        )?;
-        let units = outcome
-            .get("units")
-            .and_then(|u| u.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if units.is_empty() {
-            return Err("导入失败：没有可导入的页面".to_string());
-        }
-        let mut entries = Vec::with_capacity(units.len());
-        for (i, unit) in units.iter().enumerate() {
-            let unit_id = s(unit, "unit_id");
-            let rendition_id = s(unit, "rendition_id");
-            let version_id = s(unit, "version_id");
-            if unit_id.is_empty() || rendition_id.is_empty() || version_id.is_empty() {
-                return Err(format!("导入失败：第 {} 个内容块未解析到版本", i + 1));
-            }
-            entries.push(json!({
-                "unit_id": unit_id,
-                "rendition_id": rendition_id,
-                "policy": { "locked": { "version_id": version_id } },
-                "locked_semver": s(unit, "semver"),
-                "excerpt_slots": Value::Null,
-            }));
-        }
-        self.mark(Change::Units);
-        self.mark(Change::Indexes);
-        Ok(ImportDeckEntries {
-            page_count: outcome
-                .get("slide_count")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0) as usize,
-            stem: filename
-                .rsplit('/')
-                .next()
-                .unwrap_or("未命名")
-                .trim_end_matches(".pptx")
-                .trim_end_matches(".PPTX")
-                .to_string(),
-            duplicate: None,
-            entries,
-        })
+        // No local library open: refuse without issuing any
+        // request (architecture guard — see the doc above).
+        Err(tr("本地库未打开，无法保存到索引（请重启启幕或检查本地库状态）").to_string())
+    }
     }
 
     /// file picker's selection lands in, shared with the

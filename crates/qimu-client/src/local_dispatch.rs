@@ -50,6 +50,122 @@ fn heavy_arm(method: &str, path: &str) -> bool {
         || (method == "POST" && p.starts_with("/v1/indexes/") && p.ends_with("/export"))
 }
 
+/// Whether (method, path) is a WRITE route this dispatcher
+/// claims — the shape-level mirror of dispatch_impl's write
+/// arms, in the same order, for the no-local-library throat
+/// guard (session.rs's call_work, http.rs's work_call_thread):
+/// with no local library open, a write to a claimed route
+/// must never reach the server (user ruling 2026-12-02:
+/// working data — indexes above all — never touches the
+/// server; only an index formally published to the showroom
+/// may be pushed up to apply for public release).
+///
+/// MAINTENANCE BINDING: dispatch_impl's match below is the
+/// authority; this predicate is its write-shape shadow. The
+/// two cannot share one source without restructuring the
+/// dispatcher — its arms decide object ownership against the
+/// live store, which a store-less predicate cannot do — so
+/// when a write route is added to dispatch_impl, add its
+/// shape here too, and vice versa. Family-level shortcuts
+/// are NOT safe: several families mix claimed and
+/// organization shapes (/v1/showroom/{id}/rename is
+/// claimed, /v1/showroom/{id}/review is not;
+/// /v1/settings/languages is claimed, the other
+/// /v1/settings/* routes are organization surfaces).
+pub(super) fn claimed_write(method: &str, path: &str) -> bool {
+    if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+        return false;
+    }
+    let p = path.split('?').next().unwrap_or(path);
+    let seg: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        (method, seg.as_slice()),
+        ("POST", ["v1", "import", "propose"])
+            | ("POST", ["v1", "import", "open"])
+            | ("POST", ["v1", "import", "group"])
+            | ("POST", ["v1", "import", "lazy-open"])
+            | ("POST", ["v1", "import", "lazy-list"])
+            | ("POST", ["v1", "import", "lazy-split"])
+            | ("POST", ["v1", "import", "lazy-fail"])
+            | ("POST", ["v1", "import", "lazy-forget"])
+            | ("POST", ["v1", "import", "lazy-dup-decision"])
+            | ("POST", ["v1", "import"])
+            | ("POST", ["v1", "units"])
+            | ("POST", ["v1", "units", "move"])
+            | ("PATCH", ["v1", "units", _])
+            | ("POST", ["v1", "units", _, "merge-page"])
+            | ("POST", ["v1", "pages", "merge-preview"])
+            | ("POST", ["v1", "pages", "merge"])
+            | ("POST", ["v1", "pages", "unmerge"])
+            | ("POST", ["v1", "pages", "thumb-phash"])
+            | ("POST", ["v1", "units", _, "publish"])
+            | ("POST", ["v1", "units", _, "page-bindings"])
+            | ("POST", ["v1", "units", _, "page-bindings", _, "delete"])
+            | ("POST", ["v1", "versions", _, "recall"])
+            | ("POST", ["v1", "versions", _, "publish-draft"])
+            | ("POST", ["v1", "versions", _, "publish-working"])
+            | ("POST", ["v1", "versions", _, "insert-at"])
+            | ("POST", ["v1", "versions", _, "renumber"])
+            | ("POST", ["v1", "versions", _, "reject"])
+            | ("POST", ["v1", "versions", _, "restore"])
+            | ("POST", ["v1", "renditions", _, "seed-working"])
+            | ("POST", ["v1", "units", _, "use-sel"])
+            | ("POST", ["v1", "renditions", _, "language"])
+            | ("POST", ["v1", "units", _, "move-pages-to-language"])
+            | ("POST", ["v1", "units", _, "lang-mount"])
+            | ("POST", ["v1", "units", _, "line-order"])
+            | ("POST", ["v1", "versions", _, "reorder-pages"])
+            | ("POST", ["v1", "versions", _, "insert-pages"])
+            | ("POST", ["v1", "versions", _, "remove-pages"])
+            | ("POST", ["v1", "versions", _, "delete"])
+            | ("PUT", ["v1", "versions", _, "scripts"])
+            | ("POST", ["v1", "versions", _, "edit-pages"])
+            | ("POST", ["v1", "versions", _, "replace-content"])
+            | ("POST", ["v1", "folders"])
+            | ("POST", ["v1", "folders", _, "rename"])
+            | ("POST", ["v1", "folders", _, "note"])
+            | ("POST", ["v1", "folders", _, "move"])
+            | ("DELETE", ["v1", "folders", _])
+            | ("POST", ["v1", "folders", _, "delete"])
+            | ("POST", ["v1", "folders", _, "color"])
+            | ("PUT", ["v1", "settings", "languages"])
+            | ("POST", ["v1", "trash"])
+            | ("POST", ["v1", "trash", "purge-all"])
+            | ("POST", ["v1", "trash", _, "restore"])
+            | ("POST", ["v1", "trash", _, "purge"])
+            | ("POST", ["v1", "indexes", _, "rename"])
+            | ("POST", ["v1", "showroom", _, "rename"])
+            | ("POST", ["v1", "indexes", _, "note"])
+            | ("POST", ["v1", "indexes"])
+            | ("POST", ["v1", "indexes", _, "commits"])
+            | ("POST", ["v1", "indexes", _, "tags"])
+            | ("POST", ["v1", "indexes", _, "branches"])
+            | ("POST", ["v1", "indexes", _, "merge", "preview"])
+            | ("POST", ["v1", "indexes", _, "merge"])
+            | ("POST", ["v1", "indexes", _, "merge", "batch", "preview"])
+            | ("POST", ["v1", "indexes", _, "merge", "batch"])
+            | ("POST", ["v1", "indexes", _, "folder"])
+            | ("POST", ["v1", "indexes", _, "lifecycle"])
+            | ("POST", ["v1", "indexes", _, "english"])
+            | ("POST", ["v1", "attachments"])
+            | ("POST", ["v1", "indexes", _, "export"])
+            | ("POST", ["v1", "local-messages", "system"])
+            | ("POST", ["v1", "local-messages", "merge"])
+            | ("POST", ["v1", "local-messages", "read"])
+            | ("POST", ["v1", "local-messages", "delete"])
+            | ("POST", ["v1", "local-messages", "clear"])
+            | ("POST", ["v1", "products"])
+            | ("PATCH", ["v1", "products", _])
+            | ("POST", ["v1", "products", _, "delete"])
+            | ("POST", ["v1", "products", _, "cache"])
+            | ("POST", ["v1", "products", _, "uncache"])
+            | ("POST", ["v1", "products", _, "materials"])
+            | ("POST", ["v1", "products", _, "materials", _, "delete"])
+            | ("POST", ["v1", "product-folders"])
+            | ("POST", ["v1", "product-folders", _, "delete"])
+    )
+}
+
 impl LocalStore {
     /// Working-data dispatcher (local-first P1/P4): serves the REST
     /// paths whose data is working data — import, units, indexes,
@@ -108,6 +224,9 @@ impl LocalStore {
         // over the core calls; routes this face does not own — and
         // the server-owned objects above — surface as the UNHANDLED
         // sentinel and become None (REST fallthrough) below.
+        // The write arms' shapes are mirrored by claimed_write
+        // (above) for the no-local throat guard — keep the two
+        // in sync when adding a route.
         let r = (|| -> Result<Value, String> {
             match (method, seg.as_slice()) {
                 // ---- import ----

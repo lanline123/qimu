@@ -114,13 +114,23 @@ impl App {
     /// paths are served by the in-process local library; anything
     /// the local dispatcher does not claim — organization surfaces,
     /// objects that live on the server — falls through to REST
-    /// unchanged. With no local library (its open failed) this is
-    /// exactly `call`.
+    /// unchanged. With no local library (its open failed), reads
+    /// and organization writes still fall through to REST, but a
+    /// WRITE the dispatcher would have claimed is refused on the
+    /// spot (architecture guard, user ruling 2026-12-02): working
+    /// data never touches the server — only an index formally
+    /// published to the showroom may be pushed up to apply for
+    /// public release — so in the degraded state such a write has
+    /// nowhere lawful to land. The startup modal has already told
+    /// the user the library is closed; this refusal is the wall
+    /// behind that notice.
     pub(super) fn call_work(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         if let Some(local) = &self.local {
             if let Some(r) = local.dispatch(method, path, body.as_ref()) {
                 return r;
             }
+        } else if crate::local_dispatch::claimed_write(method, path) {
+            return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());
         }
         self.call(method, path, body)
     }
