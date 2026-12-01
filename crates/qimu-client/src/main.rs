@@ -11,7 +11,10 @@ mod chrome_icons;
 mod clipboard;
 mod community;
 mod content;
+mod content_bind;
 mod content_detail;
+mod content_history;
+mod content_light;
 mod deck_bar;
 mod direct_show;
 mod drag;
@@ -83,11 +86,19 @@ use prototype_dialogs::{
 use cards::*;
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
-use content_detail::{
-    binding_targets, light_pages_of, load_my_note, store_my_note, BindPanelState,
-    DetailAct, LightCtx, LightPage, LightState, PageBindingPick, PageBindingRequest,
-    UnitDeckView, UnitState,
+use content_bind::{
+    binding_targets, exact_binding, occupied_binding, page_bind_state, BindPanelState,
+    PageBindState, PageBindingPick, PageBindingRequest,
 };
+use content_detail::{
+    desc_line, display_versions, lang_display_name, latest_version, load_my_note,
+    my_note_key, page_desc, page_note, page_title, rendition_rows,
+    resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
+    store_my_note, unit_note_shown, unit_notes_payload, unit_versions, DetailAct,
+    RendRow, UnitDeckView, UnitState, UnitVersion, UnitVisualSel,
+};
+use content_history::{dashed_card_border};
+use content_light::{light_pages_of, LightCtx, LightPage, LightState};
 use deck_bar::*;
 use drag::*;
 use ext_open::*;
