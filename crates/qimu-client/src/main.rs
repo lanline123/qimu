@@ -1697,7 +1697,6 @@ impl eframe::App for App {
                 // fullscreen in its finish path, so the window can
                 // go back to the screen and position it came from.
                 self.presenter_restore_main_window();
-                self.msg = "放映结束，已回到启幕".into();
             }
             return;
         }

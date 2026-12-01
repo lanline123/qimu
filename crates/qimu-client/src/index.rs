@@ -2045,7 +2045,7 @@ impl App {
                     }
                 }
                 Some(IndexDetailAction::OpenUnit(unit_id, entry_pos)) => {
-                    let (ret, unit_name, policy) = match self.index.stack.top() {
+                    let (ret, _unit_name, policy) = match self.index.stack.top() {
                         IndexFrame::Detail(st) => {
                             let re = st
                                 .detail
@@ -2083,11 +2083,6 @@ impl App {
                             st.entry_policy = Some(policy);
                         }
                         self.page = Page::Content;
-                        if unit_name.is_empty() {
-                            self.msg = "已到内容页维护".into();
-                        } else {
-                            self.msg = format!("已到内容页维护「{unit_name}」");
-                        }
                     } else {
                         self.index_maintenance_return = None;
                     }

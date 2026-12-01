@@ -1935,7 +1935,6 @@ impl App {
                             }
                         }
                         self.dc_forget(false);
-                        self.msg = "放映结束，已回到启幕".into();
                     } else if self.dc.is_some() {
                         // B3: the show ended; the flag our jump set
                         // must not leak into the user's own
