@@ -625,7 +625,7 @@ impl App {
 /// storage noise, the first 8 characters identify the
 /// commit in every list (the detail card shows the full
 /// id). Mirrors the prototype's short hashes.
-fn commit_short_id(id: &str) -> String {
+pub(super) fn commit_short_id(id: &str) -> String {
     id.strip_prefix("cmt_")
         .unwrap_or(id)
         .chars()
@@ -699,7 +699,10 @@ fn commit_diff_text(
 /// when its input is empty: the branch's highest existing
 /// version bumped one minor (the prototype auto-names the
 /// same way), or 1.0.0 when the branch has no tags yet.
-fn next_tag_name(detail: &Value, branch: &str) -> String {
+/// Shared with the deck bar's 打 tag 发布新版本 button,
+/// which always posts this suggestion (it has no name
+/// input of its own).
+pub(super) fn next_tag_name(detail: &Value, branch: &str) -> String {
     let mut best: Option<(u64, u64, u64)> = None;
     if let Some(tags) = detail["tags"].as_array() {
         for tag in tags {

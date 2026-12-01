@@ -410,7 +410,7 @@ impl App {
                                             // land on an empty deck.
                                             chip(
                                                 ui,
-                                                "离线不可用",
+                                                tr("离线不可用"),
                                                 palette_color(CHIP_ORANGE_FG),
                                                 CHIP_ORANGE_BG,
                                             );
@@ -489,13 +489,13 @@ impl App {
                                         {
                                             chip(
                                                 ui,
-                                                "已过期",
+                                                tr("已过期"),
                                                 palette_color(ROSE),
                                                 ROSE_SOFT_BG,
                                             );
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "正式版已更新或条目已下架",
+                                                    tr("正式版已更新或条目已下架"),
                                                 )
                                                 .small()
                                                 .weak(),
@@ -561,7 +561,7 @@ impl App {
                                     card_tag_row(ui, None, |ui| {
                                         chip(
                                             ui,
-                                            &format!("{} 个条目", i(&a, "entry_count")),
+                                            &craft_i18n::fmt(tr("{n} 个条目"), &[("n", &i(&a, "entry_count").to_string())]),
                                             palette_color(CHIP_GRAY_FG),
                                             CHIP_GRAY_BG,
                                         );
@@ -671,19 +671,19 @@ impl App {
                     match s(e, "state").as_str() {
                         "pending" => chip(
                             ui,
-                            "待审",
+                            tr("待审"),
                             palette_color(CHIP_ORANGE_FG),
                             CHIP_ORANGE_BG,
                         ),
                         "rejected" => chip(
                             ui,
-                            "已驳回",
+                            tr("已驳回"),
                             palette_color(ROSE),
                             ROSE_SOFT_BG,
                         ),
                         _ => chip(
                             ui,
-                            "正式版",
+                            tr("正式版"),
                             palette_color(CHIP_GREEN_FG),
                             CHIP_GREEN_BG,
                         ),
@@ -699,7 +699,7 @@ impl App {
                     // together in the same horizontal.
                     if app.showroom.zone != "all" {
                         ui.label(
-                            egui::RichText::new(format!("演示厅 · {}", s(e, "submitted_by")))
+                            egui::RichText::new(craft_i18n::fmt(tr("演示厅 · {by}"), &[("by", &s(e, "submitted_by"))]))
                                 .size(10.5)
                                 .color(palette_color(TEXT_WEAK)),
                         );
@@ -720,10 +720,10 @@ impl App {
             egui::Sense::click(),
         );
         response.context_menu(|ui| {
-            if ui.button("打开详情").clicked() {
+            if ui.button(tr("打开详情")).clicked() {
                 self.open_showroom_deck(e);
             }
-            if ui.button("开始演示").clicked() {
+            if ui.button(tr("开始演示")).clicked() {
                 self.open_showroom_deck(e);
                 if !self.present_via_deckcraft(
                     &s(e, "id"),
@@ -739,7 +739,7 @@ impl App {
                 let title = s(e, "title");
                 self.open_push_dialog(&src, &title);
             }
-            if ui.button("删除").clicked() {
+            if ui.button(tr("删除")).clicked() {
                 self.trash_add("showroom", &s(e, "id"));
             }
         });
@@ -829,14 +829,14 @@ impl App {
                         // test only speaks for showroom decks.
                         chip(
                             ui,
-                            "离线不可用",
+                            tr("离线不可用"),
                             palette_color(CHIP_ORANGE_FG),
                             CHIP_ORANGE_BG,
                         );
                     } else if saved {
                         chip(
                             ui,
-                            "已在我的库",
+                            tr("已在我的库"),
                             palette_color(CHIP_GRAY_FG),
                             CHIP_GRAY_BG,
                         );
@@ -847,19 +847,19 @@ impl App {
                         let kind = s(item, "item_kind");
                         if (kind == "showroom"
                             || ((kind == "unit" || kind == "index") && app.org_online()))
-                            && ui.small_button("打开详情").clicked()
+                            && ui.small_button(tr("打开详情")).clicked()
                         {
                             app.open_shared_ref(&kind, &id, &title);
                         }
                         if item["item_kind"] == "product"
                             && app.org_online()
-                            && ui.small_button("打开详情").clicked()
+                            && ui.small_button(tr("打开详情")).clicked()
                         {
                             app.open_shared_product(&id);
                         }
                         if !saved
                             && app.org_online()
-                            && ui.small_button("保存到我的库").clicked()
+                            && ui.small_button(tr("保存到我的库")).clicked()
                         {
                             let sid = s(item, "id");
                             app.open_pull_dialog(item, Some(sid));
@@ -1594,7 +1594,7 @@ impl App {
                         src_zone_chip(ui, item);
                         chip(
                             ui,
-                            "离线不可用",
+                            tr("离线不可用"),
                             palette_color(CHIP_ORANGE_FG),
                             CHIP_ORANGE_BG,
                         );
@@ -1605,10 +1605,10 @@ impl App {
                     src_zone_chip(ui, item);
                 });
                 ui.horizontal_wrapped(|ui| {
-                if ui.small_button("打开详情").clicked() {
+                if ui.small_button(tr("打开详情")).clicked() {
                     app.open_showroom_deck(item);
                 }
-                if ui.small_button("开始演示").clicked() {
+                if ui.small_button(tr("开始演示")).clicked() {
                     // The deck frame stays as the return context;
                     // presenting tries the hosted show, then
                     // DeckCraft, and the built-in presenter is the
@@ -1623,7 +1623,7 @@ impl App {
                         .library_refs
                         .iter()
                         .any(|entry| entry["item_id"] == item["id"])
-                    && ui.small_button("保存到我的库").clicked()
+                    && ui.small_button(tr("保存到我的库")).clicked()
                 {
                     app.open_pull_dialog(item, None);
                 }
@@ -1631,9 +1631,9 @@ impl App {
                     let key = format!("sr_{id}");
                     let cached = app.cache_entries.iter().any(|entry| entry["key"] == key);
                     let label = if cached {
-                        "已缓存（点击更新缓存）"
+                        tr("已缓存（点击更新缓存）")
                     } else {
-                        "缓存到本地"
+                        tr("缓存到本地")
                     };
                     if app.tool_slot(ui, true, cached, label, ChromeIcon::Download) {
                         app.cache_showroom_deck(item);
@@ -1646,7 +1646,7 @@ impl App {
                             .as_ref()
                             .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id")))
                 {
-                    if text_action(ui, "删除", palette_color(BADGE_BAD_FG), 12.0) {
+                    if text_action(ui, tr("删除"), palette_color(BADGE_BAD_FG), 12.0) {
                         app.trash_add("showroom", &id);
                     }
                 }

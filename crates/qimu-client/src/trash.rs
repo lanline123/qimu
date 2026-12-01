@@ -2057,7 +2057,7 @@ impl App {
                         let click = if cover_vid.is_empty() {
                             click
                         } else {
-                            click.on_hover_text("双击预览")
+                            click.on_hover_text(tr("双击预览"))
                         };
                         if click.double_clicked() {
                             if !cover_vid.is_empty() {

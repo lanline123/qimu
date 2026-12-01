@@ -2741,53 +2741,25 @@ impl App {
                             // thumbnail; its 1.7 / 2.7 share
                             // was this row's stage-sized
                             // pre-cleanup caliber.)
-                            // Entry-card floor (user ruling
-                            // 2026-12-01, corrected the same
-                            // day): the row stands at least as
-                            // tall as an index-detail entry
-                            // card (20.1.1) actually renders at
-                            // this width. The first pass floored
-                            // at the card's 238 guarantee (220
-                            // content floor + 9 + 9 frame), but
-                            // with a one-row cover the card
-                            // composes taller -- 288 once its
-                            // cover column maxes out -- and the
-                            // row follows the composed height.
-                            // The card's own chain, replayed on
-                            // this row's avail (index.rs, the
-                            // entry card): the painted card
-                            // loses 24 of frame margins and 3
-                            // of stroke ring; the cover column
-                            // is half of what remains past the
-                            // 16 column gap, clamped to
-                            // 240..480; a lone page's tile
-                            // spans the column at 9 / 16 (the
-                            // tile allocation in thumbs.rs);
-                            // the content floor is 220 and the
-                            // frame adds 9 + 9. (The index page
-                            // measures its body width outside
-                            // its scroll area, this row inside
-                            // its own -- at most a scroll bar's
-                            // width of difference, worth under
-                            // 5px of height where the chain is
-                            // sloped and nothing where it is
-                            // clamped.)
-                            let card_inner = (avail - 24.0 - 3.0).max(0.0);
-                            let cover_w =
-                                ((card_inner - 16.0) / 2.0).clamp(240.0, 480.0);
-                            let entry_card_h =
-                                18.0 + (cover_w * 9.0 / 16.0).max(220.0);
+                            // Row height floor (user ruling
+                            // 2026-12-01 19:12): a flat 150.
+                            // An earlier same-day caliber
+                            // floored the row at the composed
+                            // height of an index-detail entry
+                            // card (20.1.1) at this width --
+                            // up to 288 on wide windows -- and
+                            // the user cut it to a plain 150
+                            // minimum. The floor is applied to
+                            // the width, converted back through
+                            // the 9 / 16 ratio, so the slide
+                            // keeps its exact shape and the
+                            // note box keeps the slide's
+                            // height; the note column absorbs
+                            // the difference (its own 160
+                            // floor below still applies).
                             ((avail - gap) * (0.55 / 1.55))
                                 .max(200.0)
-                                // The floor is applied to the
-                                // width, converted back through
-                                // the 9 / 16 ratio, so the slide
-                                // keeps its exact shape and the
-                                // note box keeps the slide's
-                                // height; the note column absorbs
-                                // the difference (its own 160
-                                // floor below still applies).
-                                .max(entry_card_h * 16.0 / 9.0)
+                                .max(150.0 * 16.0 / 9.0)
                         } else {
                             avail
                         };

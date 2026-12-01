@@ -906,14 +906,42 @@ pub(super) fn lineage_detail_graph(
     } else {
         ui.data_mut(|data| data.get_temp(cmp_id))
     };
-    // Main-line version order, for fading whatever follows
-    // the pinned point (graph pills and tree nodes alike).
-    let main_order: std::collections::HashMap<&str, usize> = graph
+    // Main-line tags in TIME order (positions into
+    // graph.tags), the one order every consumer below
+    // reads: vernode rows stack oldest at the top, the
+    // 当前发布版 badge belongs to the newest tag, and
+    // rgPosition fades the versions AFTER the pinned one.
+    // graph.tags arrives newest-first (list_tags is rowid
+    // DESC — the version band's order), so re-sort by each
+    // tag's commit position in graph.commits (rowid ASC:
+    // the shared time axis itself). A tag whose commit is
+    // somehow absent sorts last, keeping its row. Single /
+    // zero-tag graphs come out exactly as before.
+    let commit_pos: std::collections::HashMap<&str, usize> = graph
+        .commits
+        .iter()
+        .enumerate()
+        .map(|(pos, commit)| (commit.id.as_str(), pos))
+        .collect();
+    let mut main_tags: Vec<usize> = graph
         .tags
         .iter()
-        .filter(|tag| tag.branch == "main")
         .enumerate()
-        .map(|(order, tag)| (tag.commit_id.as_str(), order))
+        .filter(|(_, tag)| tag.branch == "main")
+        .map(|(pos, _)| pos)
+        .collect();
+    main_tags.sort_by_key(|&pos| {
+        commit_pos
+            .get(graph.tags[pos].commit_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    // Main-line version order, for fading whatever follows
+    // the pinned point (graph pills and tree nodes alike).
+    let main_order: std::collections::HashMap<&str, usize> = main_tags
+        .iter()
+        .enumerate()
+        .map(|(order, &pos)| (graph.tags[pos].commit_id.as_str(), order))
         .collect();
     let pos_order: Option<usize> = pos_commit
         .as_deref()
@@ -1283,13 +1311,8 @@ pub(super) fn lineage_detail_graph(
     }
     // Group each non-main branch under the main-line version
     // it forked from; the rest land in the 「其他」 bucket.
-    let main_tags: Vec<usize> = graph
-        .tags
-        .iter()
-        .enumerate()
-        .filter(|(_, tag)| tag.branch == "main")
-        .map(|(pos, _)| pos)
-        .collect();
+    // (main_tags is the time-ordered list built at the top
+    // of this function — vernode rows inherit that order.)
     let mut used: Vec<usize> = Vec::new();
     let mut vernodes: Vec<(usize, Vec<usize>)> = Vec::new();
     for &tag_pos in &main_tags {

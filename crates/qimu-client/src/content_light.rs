@@ -910,8 +910,14 @@ impl App {
                 // The #212 row caliber: the slide at the
                 // prototype's 0.55 / 1.55 share of the
                 // post-gap row, 16:9; the note box beside it
-                // matches its height.
-                let slide_w = ((avail - gap) * (0.55 / 1.55)).max(200.0);
+                // matches its height. The row-height floor
+                // matches the notes view's 150 (user ruling
+                // 2026-12-01 19:12), applied to the width
+                // through the 9 / 16 ratio so the slide
+                // keeps its exact shape.
+                let slide_w = ((avail - gap) * (0.55 / 1.55))
+                    .max(200.0)
+                    .max(150.0 * 16.0 / 9.0);
                 let img_h = slide_w * 9.0 / 16.0;
                 // The left column is the slide alone (the
                 // #212 row layout: no caption rides under it).
@@ -1573,9 +1579,12 @@ impl App {
         let mut request = None;
         let mut unbind = None;
         // The module whose 绑定 button was clicked this frame
-        // (its target version); the pick epilogue below arms
-        // the #31 pick for exactly that language.
-        let mut pick_target: Option<UnitVersion> = None;
+        // (language code + display name); the epilogue below
+        // jumps to the #30 bind pick for exactly that language
+        // (user口径 2026-12-01 19:06 — the button no longer
+        // arms the #31 pick, and no longer dead-ends on a
+        // version-less module).
+        let mut bind_jump: Option<(String, String)> = None;
         // A drag-bind drop on the stage / own module: applied
         // directly in the epilogue, WITHOUT the move-bind
         // confirm the click path keeps (drag-bind design §六,
@@ -1584,10 +1593,6 @@ impl App {
         let mut drag_request: Option<PageBindingRequest> = None;
         // A language name chosen in the add-language panel.
         let mut add_lang: Option<String> = None;
-        // A no-version module's 绑定 button was clicked: the
-        // epilogue reports the state (the cross-source picker
-        // is phase 2; phase 1 has nowhere further to go).
-        let mut no_version_note: Option<String> = None;
         // Drag geometry collected while rendering: the stage
         // rect (the primary drop target), each module's rect
         // (secondary targets / invalid dimming), each card's
@@ -1785,12 +1790,32 @@ impl App {
         // one exists. The module set is what replaces the old
         // single-target segctl rail: every language is present
         // whether or not this block has a version in it.
-        let bind_cur_lang = if top_unit.is_some() {
-            cur_lang.clone()
-        } else if !light.cur_lang.is_empty() {
-            light.cur_lang.clone()
-        } else {
-            cur_lang.clone()
+        // The current page's own language, as a CODE: the
+        // derivations above hand back the rendition row's raw
+        // `lang` string, which is not guaranteed code-form (it
+        // may carry a display name — import's normalization
+        // helper exists for exactly those rows — or be empty
+        // when unset). The module codes are codes, so the raw
+        // string can fail to match its own module and the
+        // current language renders a module for itself (user
+        // ruling 2026-12-01: the language rail lists only the
+        // OTHER languages). Normalize with the same table the
+        // import / marking paths use; an unset language is
+        // Chinese by the standing default.
+        let bind_cur_lang = {
+            let raw = if top_unit.is_some() {
+                cur_lang.clone()
+            } else if !light.cur_lang.is_empty() {
+                light.cur_lang.clone()
+            } else {
+                cur_lang.clone()
+            };
+            let code = lang_code_of(&raw);
+            if code.is_empty() {
+                "zh".to_string()
+            } else {
+                code
+            }
         };
         let mut modules: Vec<LangModule> = Vec::new();
         for (code, name) in self.content_language_pairs() {
@@ -1809,7 +1834,9 @@ impl App {
             });
         }
         for t in &light.targets {
-            if t.lang == bind_cur_lang || modules.iter().any(|m| m.code == t.lang) {
+            if lang_code_of(&t.lang) == bind_cur_lang
+                || modules.iter().any(|m| m.code == t.lang)
+            {
                 continue;
             }
             modules.push(LangModule {
@@ -2579,11 +2606,17 @@ impl App {
                                             .count()
                                     });
                                     let status = match &module.target {
-                                        None => "尚无此语言版本".to_string(),
+                                        None => tr("尚无此语言版本").to_string(),
                                         Some(_) if bound_count > 0 => {
-                                            format!("已绑 {bound_count} 页")
+                                            craft_i18n::fmt(
+                                                tr("已绑 {bound_count} 页"),
+                                                &[(
+                                                    "bound_count",
+                                                    bound_count.to_string().as_str(),
+                                                )],
+                                            )
                                         }
-                                        Some(_) => "未绑定".to_string(),
+                                        Some(_) => tr("未绑定").to_string(),
                                     };
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -2712,7 +2745,7 @@ impl App {
                                                                                 {
                                                                                     chip(
                                                                                         ui,
-                                                                                        "已被其他页占用",
+                                                                                        tr("已被其他页占用"),
                                                                                         palette_color(
                                                                                             CHIP_ORANGE_FG,
                                                                                         ),
@@ -2868,15 +2901,21 @@ impl App {
                                                 )
                                                 .clicked()
                                             {
-                                                pick_target = Some(target.clone());
+                                                bind_jump = Some((
+                                                    module.code.clone(),
+                                                    module.name.clone(),
+                                                ));
                                             }
                                         }
                                         None => {
                                             // No version in this language yet:
-                                            // the 绑定 button stays (PLAN §3.1)
-                                            // and reports the state — the
-                                            // cross-source picker that could
-                                            // fill it is phase 2.
+                                            // the 绑定 button still jumps to
+                                            // the same #30 pick (PLAN §3.1
+                                            // keeps the button) — the pages
+                                            // picked there bind TO this
+                                            // page, which needs no version
+                                            // of this block in that
+                                            // language to exist first.
                                             if ui
                                                 .add_sized(
                                                     egui::vec2(side_width, 30.0),
@@ -2891,7 +2930,10 @@ impl App {
                                                 )
                                                 .clicked()
                                             {
-                                                no_version_note = Some(module.name.clone());
+                                                bind_jump = Some((
+                                                    module.code.clone(),
+                                                    module.name.clone(),
+                                                ));
                                             }
                                         }
                                     }
@@ -3463,9 +3505,6 @@ impl App {
             self.apply_page_binding(request);
             self.refresh_light_bindings(&mut light);
         }
-        if let Some(name) = no_version_note {
-            self.msg = format!("该内容块尚无{name}版本");
-        }
         if let Some(name) = add_lang {
             if self.add_content_language(&name) {
                 light.lang_menu_open = false;
@@ -3474,33 +3513,16 @@ impl App {
             // On failure the panel stays open (its state is
             // untouched) so the name can be corrected.
         }
-        if let Some(target) = pick_target {
-            // Arm the #31 pick for the clicked module's
-            // language. The pick lives on the unit frame; with
-            // no matching frame underneath (a Plain light) it
-            // has nowhere to live — keep the light open and say
-            // where picking works, instead of closing into
-            // nothing (the old flow closed the light either
-            // way, arming a pick only when a frame happened to
-            // be on top).
-            let mut armed = false;
-            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                if st.unit_id == light.unit_id {
-                    st.selected_rendition = Some(target.rendition_id);
-                    st.bind_pick = Some(PageBindingPick {
-                        from_version_id: s(&light.version, "id"),
-                        from_slot: light.slot as i64,
-                        to_version_id: s(&target.version, "id"),
-                        target_lang: target.lang.clone(),
-                    });
-                    armed = true;
-                }
-            }
-            if armed {
-                self.msg = format!("为第 {} 页挑对应页——单击缩略图完成绑定", light.slot + 1);
-                return None;
-            }
-            self.msg = "请在内容块详情里为这一页挑选绑定页".into();
+        if let Some((lang, lang_name)) = bind_jump {
+            // Jump to the #30 bind pick (user口径 2026-12-01
+            // 19:06): the light is stashed whole in the pick
+            // state and restored on settle, so the flow works
+            // the same over a unit frame and under a Plain
+            // light — the old #31 arm below this point needed
+            // the frame and dead-ended without one. Returning
+            // None closes the overlay for the jump's duration.
+            self.start_bind_pick(light, lang, lang_name);
+            return None;
         }
         if launch_present {
             match &light.ctx {

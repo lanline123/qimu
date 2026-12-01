@@ -171,3 +171,451 @@
 	内容语言清单	Content languages
 	AI 翻译服务	AI translation service
 	离线缓存总策略（服务器下发）	Offline cache policy (Server)
+	PDF 材料是路径引用：成员打开时按其本机上的该路径读文件。	PDF materials are path references: members open the file from that path on their own computer.
+	PPT 内容管理与索引系统	PPT content management & indexing system
+	URL	URL
+	‹ 返回	‹ Back
+	✕ 关闭	✕ Close
+	「服务器下发」需开启企业订阅（产品下发）：在「企业订阅」设置中开通订阅并打开「产品下发」开关后，服务器下发的产品才会同步到本机。	“Server-distributed” requires an enterprise subscription (product distribution): after subscribing and turning on the “Product distribution” switch in “Enterprise subscription” settings, products distributed by the server will sync to this computer.
+	上一页	Previous page
+	上架取当前发布版，管理员审核通过后生效	Listing uses the current published version and takes effect after admin approval
+	上次落地失败	Last landing failed
+	下一页	Next page
+	下发产品	Distributed products
+	下发文件夹	Distribution folder
+	下方为版本全部页面，落地按摘页选用	All pages of the version are shown below; landing uses the selected excerpt pages
+	下方开关可以预先设置，但订阅开通前不会生效。	The switches below can be set in advance, but they take effect only once the subscription is active.
+	下架	Delist
+	与已选对比	Compare with selected
+	个内容块	content blocks
+	临时预览	Temporary preview
+	主线发布版本	Main-line published version
+	产品	Products
+	产品名称	Product name
+	产品简介	Product summary
+	产品简介（一句话说明这个产品）	Product summary (describe this product in one sentence)
+	从模板新建	New from template
+	从此派生	Derive from here
+	你已在设置中关闭局域网分享：仍可生成，但对方现在无法保存；你在设置里开启后，对方即可保存。	You have turned off LAN sharing in Settings: you can still generate a share, but the other side cannot save it right now; once you turn it on in Settings, they will be able to save.
+	保存	Save
+	保存 AI 设置	Save AI settings
+	保存中…	Saving…
+	保存企业订阅设置	Save enterprise subscription settings
+	保存修改	Save changes
+	保存全局与投稿设置	Save global & submission settings
+	保存公司资料	Save company profile
+	保存到这个目录	Save to this folder
+	保存术语表	Save glossary
+	保存策略	Save policy
+	保存资料	Save profile
+	保存部门名	Save department name
+	保留历史步数	History steps kept
+	修改后在索引详情重新提交即可（会自动关联本次驳回）	After editing, resubmit from the index details (it will be linked to this rejection automatically)
+	修改密码	Change password
+	先备份再接收	Back up first, then receive
+	公司组织架构	Company structure
+	公司通讯录	Company directory
+	共	Total
+	关闭	Close
+	关闭后，工具栏与「视图」菜单不再显示「产品」入口；本机已保存的产品数据不会被删除，重新开启即可继续使用。	After turning this off, the toolbar and the “View” menu no longer show the “Products” entry; product data saved on this computer is not deleted, and you can turn it back on to keep using it.
+	其他	Other
+	内容块版本没有变化 · 将按当前发布版重新申请。	The content block version has not changed · the application will use the current published version.
+	内容组授权清单	Group permission list
+	再次输入新密码	Re-enter the new password
+	分享	Share
+	分享已发送	Share sent
+	分享码	Share code
+	分享这套演示稿	Share this presentation
+	分享链接	Share link
+	分叉	Fork
+	分叉后	After fork
+	分叉提交	Fork commit
+	分支	Branch
+	切到这个分支 →	Switch to this branch →
+	切回 main 主线	Back to the main line
+	切换服务器	Switch server
+	创建	Create
+	创建下发产品	Create distributed product
+	创建产品	Create product
+	创建账号	Create account
+	初次上架 · 全部条目	First listing · all entries
+	初次纳入	First included
+	删除	Delete
+	删除产品	Delete product
+	删除当前文件夹（产品保留）	Delete current folder (products are kept)
+	到期后，群组成员将看不到这份分享。	After it expires, group members will no longer see this share.
+	刷新授权列表	Refresh permission list
+	刷新状态	Refresh status
+	功能可用	Feature available
+	加入待保存	Add to pending saves
+	匿名进入	Enter anonymously
+	匿名连接无需设置或修改密码。	Anonymous connections do not need a password to be set or changed.
+	匿名连接：仅显示公开内容，发布与审批需实名登录	Anonymous connection: only public content is shown; publishing and approvals require a named sign-in
+	原位置	Original location
+	去演示厅查看	View in Showroom
+	去连接服务器	Connect to a server
+	发布说明	Release notes
+	发起迁移（生成链接）	Start migration (generate link)
+	发送分享	Send share
+	取消	Cancel
+	取消常驻	Remove pinned copy
+	取消迁移	Cancel migration
+	取消选择	Clear selection
+	只填服务器地址可「匿名进入」：浏览公开内容；发布、审批需实名登录。	With only a server address you can “Enter anonymously”: browse public content; publishing and approvals require a named sign-in.
+	可见范围	Visibility
+	同一局域网内、没有服务器也能分享。生成后把分享码或链接告诉同事，对方在演示厅「输入分享码」里输入即可加入待保存。	Share within the same LAN, no server needed. After generating, tell your colleague the share code or link; they enter it under “Enter share code” in the Showroom to add it to pending saves.
+	同步服务器目录	Sync server directory
+	名称	Name
+	回收站中的	In Trash:
+	回收站加载失败	Failed to load Trash
+	在索引详情重新提交即可（会自动关联本次过期）	Resubmit from the index details (it will be linked to this expiry automatically)
+	基于	Based on
+	复制分享码	Copy share code
+	复制自	Copied from
+	复制链接	Copy link
+	天	days
+	完成	Done
+	官方备注	Official note
+	定位	Locate
+	审批人	Approver
+	审批队列	Approval queue
+	容量上限（MB）	Capacity limit (MB)
+	对方保存前，请保持启幕运行且局域网分享开启。	Before the other side saves, keep Qimu running with LAN sharing turned on.
+	对方在线时可保存	Can be saved while the other side is online
+	对比	Compare
+	对比起点	Compare start
+	将被永久删除（全部版本与绑定），不可恢复。	Will be permanently deleted (all versions and bindings) and cannot be recovered.
+	尚未发布索引版本，请先发布后再申请。	No index version has been published yet; publish first, then apply.
+	尚未通过界面触发过服务器备份。	No server backup has been triggered from the interface yet.
+	局域网分享	LAN share
+	已下发	Distributed
+	已下架	Delisted
+	已处理记录	Processed records
+	已彻底删除	Permanently deleted
+	已恢复	Restored
+	已缓存	Cached
+	已缓存 · 常驻本地	Cached · kept locally
+	已落地	Landed
+	已过期	Expired
+	已选	Selected
+	已通过	Approved
+	已钉住	Pinned
+	已钉住派生结构。	Lineage structure pinned.
+	已驳回	Rejected
+	常用联系人：	Frequent contacts:
+	开启产品功能	Enable Products feature
+	开启局域网分享	Enable LAN sharing
+	开启成员自维护与申请公开功能	Enable member self-maintenance and public-release applications
+	开通企业订阅	Activate enterprise subscription
+	当前	Current
+	当前发布版	Current published version
+	当前密码	Current password
+	当前账号仍在使用初始或临时密码，必须先修改密码才能继续使用。	The current account is still using an initial or temporary password; you must change the password before continuing.
+	彻底删除	Delete permanently
+	待保存 · 局域网分享	Pending save · LAN share
+	待审	Pending review
+	待审批	Pending approval
+	待审投稿保留天数	Days to keep pending submissions
+	待审队列	Review queue
+	恢复	Restore
+	悬停预览 · 点击卡片上的按钮可钉住	Hover preview · click the button on the card to pin
+	我的备注	My notes
+	或输入新目录	Or enter a new folder
+	打开	Open
+	打开完整派生关系	Open the full lineage
+	打开这个祖先索引	Open this ancestor index
+	打开这个索引 →	Open this index →
+	批量彻底删除	Delete selected permanently
+	批量恢复	Restore selected
+	把分享码告诉同事，对方在演示厅「分享」左栏「粘贴链接 / 分享码」粘贴即可保存或打开	Tell your colleague the share code; they paste it under “Paste link / share code” in the left column of “Share” in the Showroom to save or open it
+	把链接发给同事，对方在演示厅「粘贴链接 / 分享码」获取即可保存或打开，30 天内有效。	Send the link to a colleague; they fetch it under “Paste link / share code” in the Showroom to save or open it. Valid for 30 days.
+	指向	Points to
+	接收迁移（输入链接）	Receive migration (enter link)
+	接收迁移：把另一台电脑生成的链接粘贴到下面（需与对方登录同一账号）：	Receive migration: paste the link generated on the other computer below (you must be signed in with the same account as the other side):
+	提交人	Submitter
+	提交包	Submission package
+	提交说明	Submission note
+	提示：「产品下发」尚未生效（需开通企业订阅并打开上方开关），成员端暂时拉不到本目录；目录本身可以先维护。	Note: “Product distribution” is not active yet (an enterprise subscription and the switch above are required), so members cannot fetch this folder for now; the folder itself can still be maintained.
+	搜索产品	Search products
+	搜索公司通讯录姓名或账号	Search the company directory by name or account
+	摘页条目	Excerpt entries
+	撤回	Recall
+	收起材料	Collapse materials
+	收起编辑	Collapse editor
+	文件夹	Folder
+	文件夹名称	Folder name
+	文件夹：	Folder:
+	文件路径	File path
+	文档标题	Document title
+	断开当前服务器	Disconnect from the current server
+	新密码	New password
+	新建下发产品	New distributed product
+	新建下发文件夹	New distribution folder
+	新建产品	New product
+	新建文件夹	New folder
+	新建索引	New index
+	新建群组	New group
+	新目录名称	New folder name
+	新索引名称	New index name
+	无需登录，把文件发给同事后导入即可打开。	No sign-in needed: send the file to a colleague and they can import it to open it.
+	智能分块导入	Smart split import
+	智能分块导入（AI 即将上线）	Smart split import (AI coming soon)
+	暂无下发产品。	No distributed products yet.
+	暂无产品。点左下角「新建产品」创建第一个产品。	No products yet. Click “New product” at the bottom left to create the first one.
+	暂无保存的服务器	No saved servers
+	暂无分支 · 独立主线	No branches · standalone main line
+	暂无可添加的公司成员（需要组织连接且有权限）。	No company members available to add (an organization connection and permission are required).
+	暂无可用模板：先创建一个索引，之后就能以它为模板新建。	No templates available: create an index first, then you can use it as a template.
+	暂无可选演示	No presentations to choose from
+	暂无可选索引	No indexes to choose from
+	暂无授权记录。	No permission records yet.
+	暂无材料	No materials
+	暂无简介	No summary
+	暂无部门	No departments
+	最近使用	Recently used
+	有效期	Validity
+	服务器尚未开启本地迁移功能，请联系管理员在企业订阅设置中开启。	The server has not enabled local migration; ask an admin to enable it in the enterprise subscription settings.
+	服务器未开启	Not enabled on the server
+	未分类	Uncategorized
+	未分组	Ungrouped
+	未登录	Not signed in
+	本功能为企业订阅功能，需开启企业订阅后可用。	This is an enterprise subscription feature and requires an active enterprise subscription.
+	本地分享文件	Local share file
+	本地缓存	Local cache
+	本地迁移需要先连接组织服务器。	Local migration requires connecting to the organization server first.
+	本地迁移需要登录组织账号后使用，游客身份不能发起或接收迁移。	Local migration requires signing in with an organization account; guests cannot start or receive a migration.
+	本条目选用	This entry uses
+	本次申请说明	Note for this application
+	材料	Materials
+	条提交	commits
+	来源索引暂不可用，无法预览页面。	The source index is unavailable, so pages cannot be previewed.
+	查看	View
+	查看内容	View content
+	查看这个版本 →	View this version →
+	标题	Title
+	欢迎使用启幕	Welcome to Qimu
+	正在新建 · 点此收起	Creating · click to collapse
+	正在查看	Viewing
+	正在生成分享链接…	Generating share link…
+	正在管理 · 点此返回	Managing · click to go back
+	正在读取提交包…	Reading submission package…
+	此功能需要开启企业订阅。本服务器尚未开通企业订阅，请联系管理员在「企业订阅」设置中开通。	This feature requires an enterprise subscription. This server has not activated one; ask an admin to activate it in the “Enterprise subscription” settings.
+	步	steps
+	没有匹配的同事	No matching colleagues
+	派生	Derive
+	派生出	Derived
+	派生结构	Lineage structure
+	派生结构速览	Lineage overview
+	派生自	Derived from
+	添加内容组	Add content group
+	添加到清单	Add to list
+	添加到通讯录	Add to contacts
+	添加备注	Add note
+	添加授权	Add permission
+	添加文档	Add document
+	添加服务器…	Add server…
+	添加材料	Add material
+	添加部门	Add department
+	添加链接	Add link
+	清空回收站	Empty Trash
+	清除放映缓存	Clear presentation cache
+	清除消息	Clear messages
+	演示/索引 ID	Presentation / index ID
+	演示稿信息	Presentation info
+	演示（点一行添加）	Presentations (click a row to add)
+	演讲者视图	Presenter view
+	演讲者视图 ✓	Presenter view ✓
+	版本共	Versions in total:
+	版本锁定	Version locked
+	独立仓库，与源仓库互不干扰	A separate repository that does not interfere with the source repository
+	理由	Reason
+	生成局域网分享	Generate LAN share
+	由此分叉	Forked here
+	由超级管理员维护	Maintained by the super admin
+	相关材料	Related materials
+	确认	Confirm
+	确认修改	Confirm changes
+	确认修改密码	Confirm password change
+	确认删除	Confirm deletion
+	确认删除产品	Confirm product deletion
+	确认删除文件夹	Confirm folder deletion
+	确认新密码	Confirm new password
+	确认申请	Confirm application
+	确认驳回	Confirm rejection
+	祖先链	Ancestor chain
+	移除	Remove
+	移除缓存	Remove cache
+	移除联系人	Remove contact
+	立即备份服务器一次	Back up the server now
+	第	No.
+	简介	Summary
+	管理员已禁止本地离线缓存，无法开启自动缓存。	The admin has disabled local offline caching, so automatic caching cannot be turned on.
+	粘贴分享链接，或输入如 K7QX-9MDP 的分享码	Paste a share link, or enter a share code such as K7QX-9MDP
+	粘贴同事发来的分享链接或 8 位分享码，获取后保存到你的库或直接打开	Paste a share link or 8-character share code from a colleague; after fetching, save it to your library or open it directly
+	粘贴新建	Paste as new
+	粘贴链接 / 分享码	Paste link / share code
+	索引（点一行添加）	Indexes (click a row to add)
+	绑定	Bind
+	结束放映	End presentation
+	给收件人补充说明	Add a note for the recipient
+	缓存模式	Cache mode
+	群组全体成员可见可用。	Visible and available to all group members.
+	自上次发布以来的内容块变化	Content block changes since the last publish
+	至少 8 位	At least 8 characters
+	获取	Fetch
+	落地索引	Landing index
+	被驳回	Was rejected
+	讲稿	Speaker notes
+	设为封面	Set as cover
+	设为常驻	Keep local copy
+	设置分区	Settings section
+	该范围暂无成员。	No members in this scope yet.
+	读取提交包失败	Failed to read the submission package
+	账号用于访问组织已公开的内容，并使用提交、审批、群组与分享等组织功能；你的素材和文件夹只保存在本机，不会同步到服务器。	The account is used to access content the organization has made public and to use organization features such as submissions, approvals, groups and sharing; your materials and folders are stored only on this computer and are not synced to the server.
+	跟随最新（落地钉为审核版本）	Follow latest (landing pins the reviewed version)
+	输入同事姓名或账号添加	Enter a colleague’s name or account to add
+	输入新部门名称	Enter the new department name
+	过期说明	Expiry note
+	还没有常用联系人。	No frequent contacts yet.
+	这份内容不在演示厅中，个人 / 部门 / 群组分享暂不支持，请使用链接分享。	This content is not in the Showroom; personal / department / group sharing is not supported for it yet — use link sharing.
+	这条提交已不在队列中（可能已被处理或删除）。	This submission is no longer in the queue (it may have been processed or deleted).
+	选中的	selected
+	选择 PDF 文件…	Choose a PDF file…
+	选择“我的哪个目录”	Choose one of your folders
+	选择收件人	Choose recipients
+	选择模板（现有索引将作为模板）	Choose a template (an existing index will be used as the template)
+	选择目录立即备份本地库…	Choose a folder to back up the local library now…
+	选择群组	Choose a group
+	选择部门	Choose a department
+	通过	Approve
+	部门全体成员（含子部门）可见。	Visible to all department members (including subdepartments).
+	部门管理员当前只读查看，无权修改公司级全局配置。	Department admins are currently read-only and cannot change company-wide global settings.
+	重命名选中部门	Rename the selected department
+	重新上架	Relist
+	重新生成	Regenerate
+	重试	Retry
+	链接 30 分钟内有效、只能使用一次；接收端必须登录与源机相同的账号。	The link is valid for 30 minutes and can be used only once; the receiving side must sign in with the same account as the source computer.
+	链接地址（https://…）	Link URL (https://…)
+	链接或分享码	Link or share code
+	链接标题	Link title
+	附言（可选）	Note (optional)
+	需先开通企业订阅	Requires an enterprise subscription first
+	需要企业订阅	Enterprise subscription required
+	需要先连接组织服务器，并以超级管理员身份登录。	You must first connect to the organization server and sign in as a super admin.
+	非实质修改	Non-substantive change
+	页	pages
+	项	items
+	项 · 原版本与语言绑定原样保留	items · original versions and language bindings preserved
+	项将被永久删除，不可恢复。	items will be permanently deleted and cannot be recovered.
+	首次开启时，系统防火墙可能询问是否允许启幕联网，请允许。	When enabled for the first time, the system firewall may ask whether to allow Qimu to access the network; please allow it.
+	驳回…	Reject…
+	驳回理由	Rejection reason
+	驳回理由（必填，会原样回到提交人）	Rejection reason (required, sent back to the submitter as-is)
+	驳回理由（必填，将随结果一并记录）	Rejection reason (required, recorded with the result)
+	黑屏	Black screen
+	黑屏 ✓	Black screen ✓
+	默认公开方式	Default visibility
+	（最后一页）	(Last page)
+	（本页无讲稿）	(No speaker notes on this page)
+	＋ 加入术语表	＋ Add to glossary
+	＋ 在所选部门下新建子部门	＋ New subdepartment under the selected department
+	＋ 新建一级部门	＋ New top-level department
+	{lang} · 已挂译文到该版	{lang} · translation attached to this version
+	{lang} · 已标缺译（点击取消）	{lang} · Marked as missing translation (click to cancel)
+	{lang} · 译文落后于该版	{lang} · translation behind this version
+	{lang} · 该版未挂译文	{lang} · no translation attached to this version
+	{n} 个材料	{n} materials
+	{n} 个条目	{n} entries
+	{n} 页	{n} pages
+	中文	Chinese
+	主索引	Main index
+	仅自己	Only me
+	使用	Use
+	全组织公开	Organization-wide public
+	公共	Public
+	刚刚 · 我	Just now · Me
+	刚刚 · 我（{name}）	Just now · Me ({name})
+	原版已删 · 已替代	Original deleted · replaced
+	双击预览	Double-click to preview
+	双语	Bilingual
+	发布	Publish
+	发布为最新版本	Publish as latest version
+	取消缓存	Cancel caching
+	同语言	Same language
+	已作废	Voided
+	已在我的库	Already in my library
+	已撤回	Recalled
+	已绑	Bound
+	已绑 {bound_count} 页	Bound {bound_count} pages
+	已缓存（点击更新缓存）	Cached (click to update cache)
+	已被其他页占用	Used by another page
+	开始演示	Start presenting
+	待拆分	To be split
+	我的	Mine
+	我的未公开	My private
+	打开详情	Open details
+	指定成员	Specified members
+	改号	Renumber
+	放弃	Discard
+	日语	Japanese
+	暂无版本	No version yet
+	更多 · +{n}	More · +{n}
+	更换版本	Change version
+	服务器下发	Server-distributed
+	未定号	Unnumbered
+	未定号草稿	Unnumbered draft
+	未通过	Not passed
+	未通过理由：{r}（{by} · {t}）	Rejection reason: {r} ({by} · {t})
+	来源页已不可用	Source page unavailable
+	来自服务器	From the server
+	正式版	Official version
+	正式版已更新或条目已下架	The official version was updated or the entry was delisted
+	清除	Clear
+	离线不可用	Unavailable offline
+	第 {n} 页	Page {n}
+	第 {n} 项	Item {n}
+	缓存到本地	Cache locally
+	群组	Group
+	英语	English
+	草稿	Draft
+	跟随索引最新	Follow the index’s latest
+	选用	Select
+	部门范围	Department scope
+	锚点部门	Anchor department
+	锚点部门及下级	Anchor department and below
+	{lang} · 已绑定 ↔ 第 {page} 页（点击解绑）	{lang} · Bound ↔ page {page} (click to unbind)
+	{lang} · 未绑定（点击绑定到第 {page} 页）	{lang} · Unbound (click to bind to page {page})
+	{lang} · 第 {page} 页	{lang} · Page {page}
+	· {n} 份（仅自己可见）	· {n} items (visible only to me)
+	单击选择 · 再点取消	Click to select · click again to deselect
+	双击打开编辑 · {maintainer} · {scope} · {time}	Double-click to edit · {maintainer} · {scope} · {time}
+	将所选两页合并为同一页	Merge the two selected pages into one page
+	打开版本管理，切换这个条目引用的版本	Open version management to switch the version this entry references
+	提交 {id}	Commit {id}
+	标记语言	Mark language
+	演示厅 · {by}	Showroom · {by}
+	版本管理	Version management
+	第 {n} 个插入	Insertion {n}
+	解除绑定	Unbind
+	页面墙 · {name}	Page wall · {name}
+	打 tag 发布新版本	Tag & publish new version
+	当前分支尚无提交	The current branch has no commits yet
+	最新提交已有 tag	The latest commit already has a tag
+	先打开一个索引	Open an index first
+	为第 {page} 页绑定{lang}页 · 已选 {n} 页	Bind {lang} pages for page {page} · {n} selected
+	确认绑定	Confirm binding
+	本内容块	This content block
+	内容块 · {name}	Content block · {name}
+	页面墙	Page wall
+	没有可选的页	No selectable pages
+	这是{lang}页，本次为当前页绑{target}页，不能选	This page is in {lang}; this pick binds {target} pages for the current page, so it can't be selected
+	这一页已绑在其他页上	This page is already bound to another page
+	已绑到当前页	Already bound to the current page
+	页面绑定	Page binding
+	已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页。	Bound: page {from} · {lang} ↔ page {to}.
+	已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（{unit}）。	Bound: page {from} · {lang} ↔ page {to} ({unit}).
+	已绑定 {n} 页到当前页。	Bound {n} pages to the current page.
+	已绑定 {n} 页，{failed} 页失败。	Bound {n} pages, {failed} failed.
+	绑定失败：{error}	Binding failed: {error}
+	尚无此语言版本	No version in this language yet
+	未绑定	Not bound

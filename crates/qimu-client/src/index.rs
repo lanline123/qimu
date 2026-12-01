@@ -352,7 +352,11 @@ impl Default for CreateState {
 /// Temporary index-initiated modes hosted on the content page (§3.10):
 /// picking an entry's pages, or inserting a new entry, both start from
 /// the index detail and return there — confirm writes one index commit,
-/// cancel writes nothing.
+/// cancel writes nothing. The Bind variant is the #105-initiated
+/// sibling (user口径 2026-12-01 19:06): a language module's 绑定
+/// button jumps here to pick the counterpart pages on the page wall;
+/// confirm binds them and returns to the stashed light, cancel
+/// returns without binding.
 #[derive(Clone)]
 pub(super) enum PickState {
     Pages {
@@ -371,6 +375,29 @@ pub(super) enum PickState {
         /// Some(pos) = the confirm REPLACES the entry at pos
         /// instead of inserting beside it; None = plain insert.
         replace: Option<usize>,
+    },
+    Bind {
+        /// The #105 light the button was clicked in, stashed
+        /// whole: settle restores it verbatim (bindings
+        /// refreshed), so the return lands on the same page of
+        /// the same light whatever host rendered it.
+        light: LightState,
+        /// The page the light was opened over — the return
+        /// address (the pick itself lives on Page::Content).
+        home_page: Page,
+        /// The clicked module's language: code + display name.
+        /// Candidate pages are selectable only in this language
+        /// (a page's language is its own; other languages render
+        /// as inert invalid targets, the drag-bind rule).
+        lang: String,
+        lang_name: String,
+        /// The shared wall selection model (select.rs), keyed by
+        /// page entity id — the drawer's keying, reused.
+        anchor: Option<String>,
+        selected: Vec<String>,
+        /// The subject unit's binding rows at pick start: the
+        /// 已绑 / 已被其他页占用 tests read them.
+        bindings: Vec<Value>,
     },
 }
 
@@ -748,10 +775,12 @@ impl App {
         let Some(pick) = self.pick.clone() else {
             return;
         };
+        let is_bind = matches!(pick, PickState::Bind { .. });
         let mut confirm = false;
         let mut insert = false;
         let mut order = false;
         let mut cancel = false;
+        let mut bind_confirm = false;
         egui::Frame::NONE
             .fill(palette_color(CHIP_BLUE_BG))
             .corner_radius(8)
@@ -786,6 +815,38 @@ impl App {
                                         selected.len()
                                     ),
                                 })
+                                .strong()
+                                .size(13.0),
+                            );
+                        }
+                        PickState::Bind {
+                            light,
+                            lang_name,
+                            anchor,
+                            selected,
+                            ..
+                        } => {
+                            // The effective-set rule, counted the
+                            // way the wall renders it: the multi
+                            // set when it holds anything, else the
+                            // anchor alone. Only selectable pages
+                            // enter the order the face feeds the
+                            // model, so the count is the bindable
+                            // count.
+                            let n = if selected.is_empty() {
+                                usize::from(anchor.is_some())
+                            } else {
+                                selected.len()
+                            };
+                            ui.label(
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("为第 {page} 页绑定{lang}页 · 已选 {n} 页"),
+                                    &[
+                                        ("page", (light.slot + 1).to_string().as_str()),
+                                        ("lang", lang_name.as_str()),
+                                        ("n", n.to_string().as_str()),
+                                    ],
+                                ))
                                 .strong()
                                 .size(13.0),
                             );
@@ -838,12 +899,44 @@ impl App {
                                     order = true;
                                 }
                             }
+                            PickState::Bind {
+                                anchor, selected, ..
+                            } => {
+                                let n = if selected.is_empty() {
+                                    usize::from(anchor.is_some())
+                                } else {
+                                    selected.len()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        n > 0,
+                                        egui::Button::new(
+                                            egui::RichText::new(tr("确认绑定"))
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    bind_confirm = true;
+                                }
+                            }
                         }
                     });
                 });
             });
         ui.add_space(10.0);
-        if cancel {
+        if is_bind {
+            // The Bind pick settles through its own pair: both
+            // exits return to the stashed #105 light, confirm
+            // after writing the bindings (content_drawer.rs).
+            if cancel {
+                self.cancel_bind_pick();
+            } else if bind_confirm {
+                self.confirm_bind_pick();
+            }
+        } else if cancel {
             self.cancel_pick();
         } else if insert {
             self.confirm_insert_pick();
@@ -1747,16 +1840,21 @@ impl App {
                                                         CHIP_BLUE_BG,
                                                     );
                                                     ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{} 页",
-                                                            i(&latest, "page_count")
+                                                        egui::RichText::new(craft_i18n::fmt(
+                                                            tr("{n} 页"),
+                                                            &[(
+                                                                "n",
+                                                                i(&latest, "page_count")
+                                                                    .to_string()
+                                                                    .as_str(),
+                                                            )],
                                                         ))
                                                         .small()
                                                         .color(palette_color(TEXT_WEAK)),
                                                     );
                                                 } else {
                                                     ui.label(
-                                                        egui::RichText::new("暂无版本")
+                                                        egui::RichText::new(tr("暂无版本"))
                                                             .small()
                                                             .color(palette_color(TEXT_WEAK)),
                                                     );
@@ -1768,7 +1866,15 @@ impl App {
                                                     |ui| {
                                                         chip(
                                                             ui,
-                                                            &format!("第 {} 项", card_pos + 1),
+                                                            &craft_i18n::fmt(
+                                                                tr("第 {n} 项"),
+                                                                &[(
+                                                                    "n",
+                                                                    (card_pos + 1)
+                                                                        .to_string()
+                                                                        .as_str(),
+                                                                )],
+                                                            ),
                                                             palette_color(CHIP_GREEN_FG),
                                                             CHIP_GREEN_BG,
                                                         );
@@ -2320,7 +2426,7 @@ impl App {
                     if is_main {
                         chip(
                             ui,
-                            "主索引",
+                            tr("主索引"),
                             palette_color(ACCENT_DEEP),
                             CHIP_BLUE_BG,
                         );
@@ -2328,13 +2434,13 @@ impl App {
                     match s(x, "lifecycle").as_str() {
                         "history" => chip(
                             ui,
-                            "历史",
+                            tr("历史"),
                             palette_color(TEXT_WEAK),
                             palette_color(CHIP_GRAY_BG),
                         ),
                         "void" => chip(
                             ui,
-                            "已作废",
+                            tr("已作废"),
                             palette_color(ROSE),
                             ROSE_SOFT_BG,
                         ),
@@ -2368,11 +2474,13 @@ impl App {
                 ui.scope_id().with(("idx_card", &xid)),
                 egui::Sense::click(),
             )
-            .on_hover_text(format!(
-                "双击打开编辑 · {} · {} · {}",
-                s(x, "maintainer"),
-                scope.label(),
-                fmt_time(i(x, "created_ms"))
+            .on_hover_text(craft_i18n::fmt(
+                tr("双击打开编辑 · {maintainer} · {scope} · {time}"),
+                &[
+                    ("maintainer", s(x, "maintainer").as_str()),
+                    ("scope", scope.label()),
+                    ("time", fmt_time(i(x, "created_ms")).as_str()),
+                ],
             ));
         let stroke = if !selected && (click.hovered() || click.has_focus()) {
             Some(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
@@ -2606,13 +2714,16 @@ impl App {
                     .show(ui, |ui| {
                         let unpub_hdr = ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("我的未公开")
+                                egui::RichText::new(tr("我的未公开"))
                                     .strong()
                                     .size(13.5)
                                     .color(palette_color(TEXT_MAIN)),
                             );
                             ui.label(
-                                egui::RichText::new(format!("· {} 份（仅自己可见）", unpub.len()))
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("· {n} 份（仅自己可见）"),
+                                    &[("n", unpub.len().to_string().as_str())],
+                                ))
                                     .size(12.0)
                                     .color(palette_color(TEXT_WEAK)),
                             );
@@ -3376,11 +3487,11 @@ impl App {
                                         }
                                         let version_resp = ui
                                             .button(
-                                                egui::RichText::new("更换版本")
+                                                egui::RichText::new(tr("更换版本"))
                                                     .size(11.5)
                                                     .color(palette_color(ACCENT_DEEP)),
                                             )
-                                            .on_hover_text("打开版本管理，切换这个条目引用的版本");
+                                            .on_hover_text(tr("打开版本管理，切换这个条目引用的版本"));
                                         blocked_rects.push(version_resp.rect);
                                         if version_resp.clicked() {
                                             self.overlays.push(Overlay::AllVersions {
@@ -3397,7 +3508,7 @@ impl App {
                                 // 照常写入、照常决定条目播放哪些页，
                                 // 只是界面上不再打这个标签。
                                 if re.get("substituted").and_then(|x| x.as_bool()) == Some(true) {
-                                    chip(ui, "原版已删 · 已替代", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                    chip(ui, tr("原版已删 · 已替代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
                                 }
                             });
                             if st.confirm_remove_entry == Some(pos) {
@@ -3535,9 +3646,12 @@ impl App {
                                         });
                                     }
                                     if shown < versions.len() {
-                                        let more_resp = ui.button(format!(
-                                            "更多 · +{}",
-                                            versions.len() - shown
+                                        let more_resp = ui.button(craft_i18n::fmt(
+                                            tr("更多 · +{n}"),
+                                            &[(
+                                                "n",
+                                                (versions.len() - shown).to_string().as_str(),
+                                            )],
                                         ));
                                         blocked_rects.push(more_resp.rect);
                                         if more_resp.clicked() {

@@ -300,7 +300,7 @@ impl App {
                         ui.set_min_size(egui::vec2(width, h));
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                egui::RichText::new(format!("第 {} 页", page + 1))
+                                egui::RichText::new(craft_i18n::fmt(tr("第 {n} 页"), &[("n", &(page + 1).to_string())]))
                                     .color(palette_color(TEXT_WEAK)),
                             );
                         });
@@ -384,9 +384,9 @@ impl App {
                                 ui.set_min_size(size);
                                 ui.centered_and_justified(|ui| {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "第 {} 页",
-                                            page + 1
+                                        egui::RichText::new(craft_i18n::fmt(
+                                            tr("第 {n} 页"),
+                                            &[("n", &(page + 1).to_string())],
                                         ))
                                         .color(palette_color(TEXT_WEAK)),
                                     );
@@ -473,7 +473,7 @@ impl App {
                         ui.set_min_size(egui::vec2(width, h));
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                egui::RichText::new(format!("第 {} 页", page + 1))
+                                egui::RichText::new(craft_i18n::fmt(tr("第 {n} 页"), &[("n", &(page + 1).to_string())]))
                                     .color(palette_color(TEXT_WEAK)),
                             );
                         });

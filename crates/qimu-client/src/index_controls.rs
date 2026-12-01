@@ -59,11 +59,11 @@ impl IndexScope {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Company => "全公司",
-            Self::ParentOrg => "上级组织",
-            Self::DepartmentTree => "本部门及子部门",
-            Self::Department => "仅本部门",
-            Self::Private => "未公开",
+            Self::Company => tr("全公司"),
+            Self::ParentOrg => tr("上级组织"),
+            Self::DepartmentTree => tr("本部门及子部门"),
+            Self::Department => tr("仅本部门"),
+            Self::Private => tr("未公开"),
         }
     }
 

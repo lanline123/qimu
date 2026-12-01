@@ -365,12 +365,16 @@ pub(super) fn desc_line(desc: &str, max_chars: usize) -> String {
 
 /// The light view's bind head names the target language
 /// (prototype .lb-bind-head: 英语）, not its code.
+/// i18n wiring boundary: only the preset system names
+/// below are UI text and go through `tr`; the fallback arm
+/// renders an unrecognized code (custom language names are
+/// their own code) as data, exactly as before.
 pub(super) fn lang_display_name(code: &str) -> String {
     match code {
-        "en" => "英语".to_string(),
-        "zh" => "中文".to_string(),
-        "ja" => "日语".to_string(),
-        "bi" => "双语".to_string(),
+        "en" => tr("英语").to_string(),
+        "zh" => tr("中文").to_string(),
+        "ja" => tr("日语").to_string(),
+        "bi" => tr("双语").to_string(),
         other => other.to_uppercase(),
     }
 }
@@ -1720,7 +1724,7 @@ impl App {
         // card's label, unfilled.
         let shown_semver = s(&shown.version, "semver");
         let shown_tag_label = if shown_semver.is_empty() {
-            "未定号".to_string()
+            tr("未定号").to_string()
         } else {
             format!("v{shown_semver}")
         };
@@ -2406,18 +2410,23 @@ impl App {
                 ),
             };
             let tip = match &state {
-                Some(PageBindState::Bound(b)) => format!(
-                    "{} · 已绑定 ↔ 第 {} 页（点击解绑）",
-                    lang_display_name(lang),
-                    i(b, "to_slot") + 1
+                Some(PageBindState::Bound(b)) => craft_i18n::fmt(
+                    tr("{lang} · 已绑定 ↔ 第 {page} 页（点击解绑）"),
+                    &[
+                        ("lang", &lang_display_name(lang)),
+                        ("page", &(i(b, "to_slot") + 1).to_string()),
+                    ],
                 ),
-                Some(PageBindState::Missing(_)) => {
-                    format!("{} · 已标缺译（点击取消）", lang_display_name(lang))
-                }
-                _ => format!(
-                    "{} · 未绑定（点击绑定到第 {} 页）",
-                    lang_display_name(lang),
-                    slot + 1
+                Some(PageBindState::Missing(_)) => craft_i18n::fmt(
+                    tr("{lang} · 已标缺译（点击取消）"),
+                    &[("lang", &lang_display_name(lang))],
+                ),
+                _ => craft_i18n::fmt(
+                    tr("{lang} · 未绑定（点击绑定到第 {page} 页）"),
+                    &[
+                        ("lang", &lang_display_name(lang)),
+                        ("page", &(slot + 1).to_string()),
+                    ],
                 ),
             };
             let chip = egui::Button::new(
@@ -2470,7 +2479,7 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.page == slot);
         let pill = egui::Button::new(
-            egui::RichText::new("绑定")
+            egui::RichText::new(tr("绑定"))
                 .size(11.0)
                 .strong()
                 .color(if panel_here {

@@ -82,7 +82,7 @@ pub(super) fn card_tag_row(ui: &mut egui::Ui, pages: Option<i64>, add: impl FnOn
             if n > 0 {
                 chip(
                     ui,
-                    &format!("{n} 页"),
+                    &craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
                     palette_color(CHIP_GRAY_FG),
                     CHIP_GRAY_BG,
                 );
@@ -98,11 +98,15 @@ pub(super) fn card_tag_row(ui: &mut egui::Ui, pages: Option<i64>, add: impl FnOn
 /// it, so a card on the merged wall says where it lives
 /// （公共 / 我的 / 分享 / 群组）. Zone walls never stamp
 /// `_src`, so this is a no-op there. The chip rides the tag
-/// row only — the content area grows no zone heading.
+/// row only — the content area grows no zone heading. The
+/// stored label stays the Chinese zone literal (written at
+/// merge time); translation happens here, at read time, so
+/// the four zone labels render in the UI language while any
+/// other value passes through `tr`'s fallback unchanged.
 pub(super) fn src_zone_chip(ui: &mut egui::Ui, item: &Value) {
     let label = s(item, "_src");
     if !label.is_empty() {
-        chip(ui, &label, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+        chip(ui, tr(&label), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
     }
 }
 
@@ -332,7 +336,7 @@ impl App {
         if !cover.is_empty() {
             let font = egui::TextStyle::Body.resolve(ui.style());
             let g = painter.layout_no_wrap(
-                format!("第 {} 页", 1),
+                craft_i18n::fmt(tr("第 {n} 页"), &[("n", "1")]),
                 font,
                 palette_color(TEXT_WEAK),
             );

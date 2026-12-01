@@ -133,7 +133,7 @@ impl App {
         // layouter centers the glyphs in the taller line box);
         // the 2026-12-01 line-height attempt is replaced by
         // this direct spacing.
-        ui.label(egui::RichText::new("版本管理").strong().size(16.0));
+        ui.label(egui::RichText::new(tr("版本管理")).strong().size(16.0));
         ui.add_space(10.0);
         let rows = rendition_rows(&st.detail);
         let Some(row) = rows
@@ -328,13 +328,13 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
-                        self.bigver_chip(ui, "未定号", false);
-                        vh_badge(ui, "草稿", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                        self.bigver_chip(ui, tr("未定号"), false);
+                        vh_badge(ui, tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let pub_resp = vh_btn_primary(ui, "发布");
+                                let pub_resp = vh_btn_primary(ui, tr("发布"));
                                 hots.push(pub_resp.rect);
                                 if pub_resp.clicked() {
                                     acts.push(DetailAct::OpenDraftPublish(DraftPublishState {
@@ -386,13 +386,16 @@ impl App {
                 );
                 ui.add_space(8.0);
                 let meta = if ctx.my_name.is_empty() {
-                    "刚刚 · 我".to_string()
+                    tr("刚刚 · 我").to_string()
                 } else {
-                    format!("刚刚 · 我（{}）", ctx.my_name)
+                    craft_i18n::fmt(
+                        tr("刚刚 · 我（{name}）"),
+                        &[("name", &ctx.my_name)],
+                    )
                 };
                 vh_caption_line(ui, &meta, palette_color(TEXT_FAINT));
                 ui.add_space(2.0);
-                vh_caption_line(ui, "未定号草稿", palette_color(TEXT_FAINT));
+                vh_caption_line(ui, tr("未定号草稿"), palette_color(TEXT_FAINT));
                 // H2: absorb the stretch pad at the card's
                 // foot — the box grows, the content stays
                 // top-aligned (flex stretch semantics).
@@ -558,18 +561,19 @@ impl App {
                     // unambiguous. Single-page versions wear
                     // nothing.
                     let page_count = i(version, "page_count").max(0) as usize;
-                    let multi_label =
-                        (page_count > 1).then(|| format!("{page_count} 页"));
+                    let multi_label = (page_count > 1).then(|| {
+                        craft_i18n::fmt(tr("{n} 页"), &[("n", &page_count.to_string())])
+                    });
                     let badges: Vec<(&str, egui::Color32, egui::Color32)> = {
                         let mut v = Vec::new();
                         if is_draft {
-                            v.push(("草稿", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG));
+                            v.push((tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG));
                         }
                         if is_rejected {
-                            v.push(("未通过", palette_color(ROSE), ROSE_SOFT_BG));
+                            v.push((tr("未通过"), palette_color(ROSE), ROSE_SOFT_BG));
                         }
                         if is_recalled {
-                            v.push(("已撤回", palette_color(ROSE), ROSE_SOFT_BG));
+                            v.push((tr("已撤回"), palette_color(ROSE), ROSE_SOFT_BG));
                         }
                         if let Some(label) = &multi_label {
                             v.push((label.as_str(), egui::Color32::WHITE, ACCENT));
@@ -620,17 +624,17 @@ impl App {
                                 // layer's set_lang_mount API
                                 // remains, UI-less).
                                 let tip = match state {
-                                    "synced" => format!(
-                                        "{} · 已挂译文到该版",
-                                        lang_display_name(lang)
+                                    "synced" => craft_i18n::fmt(
+                                        tr("{lang} · 已挂译文到该版"),
+                                        &[("lang", &lang_display_name(lang))],
                                     ),
-                                    "stale" => format!(
-                                        "{} · 译文落后于该版",
-                                        lang_display_name(lang)
+                                    "stale" => craft_i18n::fmt(
+                                        tr("{lang} · 译文落后于该版"),
+                                        &[("lang", &lang_display_name(lang))],
                                     ),
-                                    _ => format!(
-                                        "{} · 该版未挂译文",
-                                        lang_display_name(lang)
+                                    _ => craft_i18n::fmt(
+                                        tr("{lang} · 该版未挂译文"),
+                                        &[("lang", &lang_display_name(lang))],
                                     ),
                                 };
                                 // A hand-painted chip in the head
@@ -692,7 +696,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ctx.is_super && !is_draft && !is_recalled {
-                            let resp = vh_btn(ui, "改号");
+                            let resp = vh_btn(ui, tr("改号"));
                             hots.push(resp.rect);
                             if resp.clicked() {
                                 st.renum_edit =
@@ -701,12 +705,12 @@ impl App {
                             }
                         }
                         if is_draft {
-                            let drop_resp = vh_btn(ui, "放弃");
+                            let drop_resp = vh_btn(ui, tr("放弃"));
                             hots.push(drop_resp.rect);
                             if drop_resp.clicked() {
                                 acts.push(DetailAct::DropVersion(vid.clone()));
                             }
-                            let pub_resp = vh_btn_primary(ui, "发布为最新版本");
+                            let pub_resp = vh_btn_primary(ui, tr("发布为最新版本"));
                             hots.push(pub_resp.rect);
                             if pub_resp.clicked() {
                                 let added =
@@ -731,7 +735,7 @@ impl App {
                             }
                         } else if !is_recalled && !is_rejected {
                             if is_using {
-                                let resp = vh_btn_primary(ui, "使用");
+                                let resp = vh_btn_primary(ui, tr("使用"));
                                 hots.push(resp.rect);
                                 if resp.clicked() {
                                     acts.push(DetailAct::UseSel {
@@ -741,7 +745,7 @@ impl App {
                                     });
                                 }
                             } else {
-                                let resp = vh_btn(ui, "选用");
+                                let resp = vh_btn(ui, tr("选用"));
                                 hots.push(resp.rect);
                                 if resp.clicked() {
                                     acts.push(DetailAct::UseSel {
@@ -788,11 +792,13 @@ impl App {
                     ui.add_space(2.0);
                     vh_caption_line(
                         ui,
-                        &format!(
-                            "未通过理由：{}（{} · {}）",
-                            s(version, "pub_reason"),
-                            s(version, "pub_by"),
-                            fmt_time(i(version, "pub_at"))
+                        &craft_i18n::fmt(
+                            tr("未通过理由：{r}（{by} · {t}）"),
+                            &[
+                                ("r", &s(version, "pub_reason")),
+                                ("by", &s(version, "pub_by")),
+                                ("t", &fmt_time(i(version, "pub_at"))),
+                            ],
                         ),
                         palette_color(ROSE),
                     );
@@ -1016,7 +1022,7 @@ impl App {
                         let mark_options = self.mark_lang_options();
                         let mark_targets = unit_page_targets(st, page_count);
                         resp.context_menu(|ui| {
-                            ui.menu_button("标记语言", |ui| {
+                            ui.menu_button(tr("标记语言"), |ui| {
                                 ui.set_min_width(140.0);
                                 for (code, label) in &mark_options {
                                     let current = mark.lang == *code;
@@ -1386,10 +1392,10 @@ impl App {
                 // ink-centred text).
                 let (chip_text, chip_fill, chip_fg, badge) = if drag_key == "working" {
                     (
-                        "未定号".to_string(),
+                        tr("未定号").to_string(),
                         palette_color(PRESSED_BG),
                         palette_color(TEXT_MAIN),
-                        Some(("草稿", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG)),
+                        Some((tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG)),
                     )
                 } else {
                     let status = version.as_ref().map(|v| s(v, "status")).unwrap_or_default();
@@ -1399,9 +1405,9 @@ impl App {
                     // dragged version is the one in use.
                     let is_using = ctx.using_id.as_deref() == Some(drag_key.as_str());
                     let badge = match status.as_str() {
-                        "draft" => Some(("草稿", palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG)),
-                        "rejected" => Some(("未通过", palette_color(ROSE), ROSE_SOFT_BG)),
-                        "recalled" => Some(("已撤回", palette_color(ROSE), ROSE_SOFT_BG)),
+                        "draft" => Some((tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG)),
+                        "rejected" => Some((tr("未通过"), palette_color(ROSE), ROSE_SOFT_BG)),
+                        "recalled" => Some((tr("已撤回"), palette_color(ROSE), ROSE_SOFT_BG)),
                         _ => None,
                     };
                     (

@@ -202,12 +202,12 @@ fn entry_label(e: &Value) -> String {
 fn scope_label(scope: &str) -> String {
     match scope {
         "" => "—".into(),
-        "org_public" => "全组织公开".into(),
-        "private" => "仅自己".into(),
-        _ if scope.starts_with("users:") => "指定成员".into(),
-        _ if scope.starts_with("scoped:") && scope.contains("subtree") => "锚点部门及下级".into(),
-        _ if scope.starts_with("scoped:") && scope.contains("node") => "锚点部门".into(),
-        _ if scope.starts_with("scoped:") => "部门范围".into(),
+        "org_public" => tr("全组织公开").into(),
+        "private" => tr("仅自己").into(),
+        _ if scope.starts_with("users:") => tr("指定成员").into(),
+        _ if scope.starts_with("scoped:") && scope.contains("subtree") => tr("锚点部门及下级").into(),
+        _ if scope.starts_with("scoped:") && scope.contains("node") => tr("锚点部门").into(),
+        _ if scope.starts_with("scoped:") => tr("部门范围").into(),
         _ => scope.to_string(),
     }
 }

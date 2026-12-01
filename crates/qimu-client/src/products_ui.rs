@@ -35,9 +35,9 @@ fn pd_cloud_tag(ui: &mut egui::Ui) {
     ChromeIcon::Globe
         .image(11.0, palette_color(ICON_TINT))
         .paint_at(ui, icon_rect);
-    resp.on_hover_text("来自服务器");
+    resp.on_hover_text(tr("来自服务器"));
     ui.label(
-        egui::RichText::new("服务器下发")
+        egui::RichText::new(tr("服务器下发"))
             .size(11.0)
             .color(palette_color(TEXT_WEAK)),
     );
@@ -593,18 +593,18 @@ impl App {
         let mc = i(p, "material_count");
         let kinds = p["material_kinds"].clone();
         let info = if mc > 0 {
-            let mut parts = vec![format!("{mc} 个材料")];
-            for (key, label) in [("ppt", "演示"), ("pdf", "文档"), ("link", "链接")] {
+            let mut parts = vec![craft_i18n::fmt(tr("{n} 个材料"), &[("n", &mc.to_string())])];
+            for (key, template) in [("ppt", "{n} 演示"), ("pdf", "{n} 文档"), ("link", "{n} 链接")] {
                 let n = i(&kinds, key);
                 if n > 0 {
-                    parts.push(format!("{n} {label}"));
+                    parts.push(craft_i18n::fmt(tr(template), &[("n", &n.to_string())]));
                 }
             }
             parts.join(" · ")
         } else if !intro.is_empty() {
             intro.clone()
         } else {
-            "暂无材料".to_string()
+            tr("暂无材料").to_string()
         };
         let folder_name = {
             let fid = s(p, "folder_id");
@@ -660,18 +660,18 @@ impl App {
                                 ui,
                                 true,
                                 true,
-                                "已缓存（点击更新缓存）",
+                                tr("已缓存（点击更新缓存）"),
                                 ChromeIcon::Download,
                             ) {
                                 app.pd_cache_product(&id, &name);
                             }
-                            if text_action(ui, "取消缓存", palette_color(TEXT_WEAK), 12.0) {
+                            if text_action(ui, tr("取消缓存"), palette_color(TEXT_WEAK), 12.0) {
                                 app.pd_uncache_product(&id, &name);
                             }
                         });
                     } else if app.org_online() {
                         ui.horizontal(|ui| {
-                            if app.tool_slot(ui, true, false, "缓存到本地", ChromeIcon::Download)
+                            if app.tool_slot(ui, true, false, tr("缓存到本地"), ChromeIcon::Download)
                             {
                                 app.pd_cache_product(&id, &name);
                             }

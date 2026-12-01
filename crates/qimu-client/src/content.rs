@@ -909,7 +909,16 @@ impl App {
                         if self.pick.is_some() {
                             page_side_frame().show(ui, |ui| self.pick_bar(ui));
                         }
-                        self.unit_detail(ui, st);
+                        if matches!(self.pick, Some(PickState::Bind { .. })) {
+                            // The #105 bind pick covers the frame
+                            // (user口径 2026-12-01 19:06): the
+                            // frame stays on the stack untouched
+                            // underneath; settle restores the
+                            // light over it.
+                            page_side_frame().show(ui, |ui| self.bind_pick_body(ui));
+                        } else {
+                            self.unit_detail(ui, st);
+                        }
                     });
                 self.rendering_unit = None;
                 st.closed
@@ -1206,6 +1215,16 @@ impl App {
                         bottom: 0,
                     })
                     .show(ui, |ui| self.pick_bar(ui));
+            }
+            if matches!(self.pick, Some(PickState::Bind { .. })) {
+                // The #105 bind pick replaces the wall body
+                // (user口径 2026-12-01 19:06): returning here
+                // skips the folder wall AND its click / drag
+                // epilogue wholesale — the pick face owns every
+                // interaction while it is up, the same way the
+                // drawer's face owns the light's rail.
+                self.bind_pick_body(ui);
+                return;
             }
             // The toolbar row renders ONLY when it has content —
             // the home deep-jump's back link (user ruling
@@ -2899,7 +2918,7 @@ impl App {
                     if unsplit {
                         chip(
                             ui,
-                            "待拆分",
+                            tr("待拆分"),
                             palette_color(CHIP_ORANGE_FG),
                             CHIP_ORANGE_BG,
                         );
@@ -2936,10 +2955,11 @@ impl App {
                         // (user ruling 2026-12-01): a 1-page
                         // block's card shows no "{n} 页" text.
                         if i(&latest, "page_count") > 1 {
+                            let count = i(&latest, "page_count").to_string();
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{} 页",
-                                    i(&latest, "page_count")
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("{n} 页"),
+                                    &[("n", &count)],
                                 ))
                                 .small()
                                 .color(palette_color(TEXT_WEAK)),
@@ -2947,7 +2967,7 @@ impl App {
                         }
                     } else {
                         ui.label(
-                            egui::RichText::new("暂无版本")
+                            egui::RichText::new(tr("暂无版本"))
                                 .small()
                                 .color(palette_color(TEXT_WEAK)),
                         );
@@ -2962,13 +2982,16 @@ impl App {
                         {
                             chip(
                                 ui,
-                                &format!("第 {} 个插入", order + 1),
+                                &craft_i18n::fmt(
+                                    tr("第 {n} 个插入"),
+                                    &[("n", &(order + 1).to_string())],
+                                ),
                                 palette_color(CHIP_GREEN_FG),
                                 CHIP_GREEN_BG,
                             );
                         } else {
                             ui.label(
-                                egui::RichText::new("单击选择 · 再点取消")
+                                egui::RichText::new(tr("单击选择 · 再点取消"))
                                     .small()
                                     .color(palette_color(TEXT_WEAK)),
                             );
@@ -3248,13 +3271,13 @@ impl App {
             let lang_options = self.mark_lang_options();
             click.context_menu(|ui| {
                 if let Some((pa, pb)) = &merge_pair {
-                    if ui.button("将所选两页合并为同一页").clicked() {
+                    if ui.button(tr("将所选两页合并为同一页")).clicked() {
                         self.open_page_merge(pa, pb);
                         ui.close();
                     }
                     ui.separator();
                 }
-                ui.menu_button("标记语言", |ui| {
+                ui.menu_button(tr("标记语言"), |ui| {
                     ui.set_min_width(140.0);
                     for (code, label) in &lang_options {
                         let current = uniform_lang.as_deref() == Some(code.as_str());

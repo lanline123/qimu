@@ -1298,6 +1298,63 @@ impl App {
                 self.deckbar_submit_indexes();
             }
         }
+        if !editing && self.page == Page::Index {
+            // The prototype index toolbar's publishBtn
+            // （打 tag 发布新版本）, restored beside
+            // 提交到演示 (the bar lays out right-to-left, so
+            // this slot reads immediately LEFT of it; the
+            // glyph is the prototype's own tag icon, already
+            // in the icon set as ChromeIcon::Publish). One
+            // click tags the open index's current-branch HEAD
+            // with the suggested next name — the same
+            // next_tag_name rule and the same POST /tags the
+            // commit detail card uses. 提交到演示 above is a
+            // different act (pin into the local showroom) and
+            // stays untouched. The button greys, with the
+            // reason on hover, whenever there is nothing to
+            // publish: no index open, a branch with no
+            // commits, or a HEAD that already carries a tag
+            // (create_tag pins to the branch head, so a
+            // tagged head has nothing newer to release).
+            let (tag_ready, tag_reason) = match self.index.stack.top() {
+                IndexFrame::Detail(d) => {
+                    let head = s(&d.detail["head"], "id");
+                    if head.is_empty() {
+                        (false, "当前分支尚无提交")
+                    } else if d.detail["tags"].as_array().is_some_and(|tags| {
+                        tags.iter().any(|tag| s(tag, "commit_id") == head)
+                    }) {
+                        (false, "最新提交已有 tag")
+                    } else {
+                        (true, "")
+                    }
+                }
+                _ => (false, "先打开一个索引"),
+            };
+            let resp = if tag_ready {
+                ChromeIcons.tool(
+                    ui,
+                    ChromeIcon::Publish,
+                    "打 tag 发布新版本",
+                    true,
+                    false,
+                    true,
+                )
+            } else {
+                ChromeIcons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Publish,
+                    "打 tag 发布新版本",
+                    tag_reason,
+                    false,
+                    false,
+                    true,
+                )
+            };
+            if resp.clicked() {
+                self.deckbar_publish_tag();
+            }
+        }
         // The selection / PPT-clipboard group (2026-11-25
         // consolidation ruling): the content wall's own
         // selection strip is gone — this group is the only
@@ -1927,6 +1984,53 @@ impl App {
     /// shared LOCAL submit （提交到演示）. Always clickable
     /// while an index page is showing; an empty target set
     /// prompts inside the shared action.
+    /// 打 tag 发布新版本 (the prototype toolbar's
+    /// publishBtn, restored in the deck bar's index
+    /// context): tag the open index's current-branch HEAD
+    /// with the suggested next name — the same rule
+    /// (index_history::next_tag_name) and the same
+    /// POST /tags the commit detail card's 打 tag 发布
+    /// button uses; core pins the tag to the branch head.
+    /// Success reloads the detail (load_index_detail also
+    /// drops the commit-graph and lineage caches), so the
+    /// new version pill and vernode appear on 20.1.2 /
+    /// 20.1.5 at once. The bar greys the button whenever
+    /// this state cannot hold (see deckbar_actions), so
+    /// the early return here is only a race guard.
+    fn deckbar_publish_tag(&mut self) {
+        let (id, branch, detail) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (
+                d.index_id.clone(),
+                if d.branch.is_empty() {
+                    "main".to_string()
+                } else {
+                    d.branch.clone()
+                },
+                d.detail.clone(),
+            ),
+            _ => return,
+        };
+        let head = s(&detail["head"], "id");
+        if head.is_empty() {
+            return;
+        }
+        let name = super::index_history::next_tag_name(&detail, &branch);
+        match self.call_work(
+            "POST",
+            &format!("/v1/indexes/{id}/tags"),
+            Some(json!({ "branch": branch, "name": name })),
+        ) {
+            Ok(_) => {
+                self.msg = format!(
+                    "已在提交 {} 打 tag V{name} 并发布。",
+                    super::index_history::commit_short_id(&head)
+                );
+                self.load_index_detail();
+            }
+            Err(e) => self.msg = format!("打 tag 失败：{e}"),
+        }
+    }
+
     fn deckbar_submit_indexes(&mut self) {
         let targets: Vec<(String, String)> = match self.index.stack.top() {
             IndexFrame::Detail(d) => {
@@ -2834,6 +2938,14 @@ impl App {
     /// the interaction AND pop the frame behind it.
     fn esc_interaction_active(&self) -> bool {
         if self.card_press.is_some() || self.folder_press.is_some() {
+            return true;
+        }
+        // The #105 bind pick on the page wall (user口径
+        // 2026-12-01 19:06): Esc cancels the pick and returns
+        // to the light — the pick face consumes the key in its
+        // own render pass (the drawer precedent below), so the
+        // app-level back key stands down while it is live.
+        if matches!(self.pick, Some(PickState::Bind { .. })) {
             return true;
         }
         // The #105 bind drawer (phase 2): while it matches the

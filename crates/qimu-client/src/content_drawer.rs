@@ -479,7 +479,10 @@ impl App {
                                 .find(|r| s(&r["unit"], "id") == *owner_id);
                             match owner_row {
                                 Some(r) if is_wall_unit(r) => {
-                                    format!("页面墙 · {unit_name}")
+                                    craft_i18n::fmt(
+                                        tr("页面墙 · {name}"),
+                                        &[("name", unit_name.as_str())],
+                                    )
                                 }
                                 _ => unit_name.clone(),
                             }
@@ -584,7 +587,7 @@ impl App {
                                 *unbind = Some(binding.clone());
                             }
                             let _ = u_resp
-                                .on_hover_text("解除绑定")
+                                .on_hover_text(tr("解除绑定"))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                         }
                     }
@@ -607,7 +610,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            egui::RichText::new("来源页已不可用")
+                                            egui::RichText::new(tr("来源页已不可用"))
                                                 .size(13.0)
                                                 .strong()
                                                 .color(palette_color(TEXT_FAINT)),
@@ -624,7 +627,7 @@ impl App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if btn_default(ui, "清除").clicked() {
+                                            if btn_default(ui, tr("清除")).clicked() {
                                                 *unbind = Some(binding.clone());
                                             }
                                         },
@@ -892,10 +895,12 @@ impl App {
                 lang_display_name(&page.lang)
             )
         } else {
-            format!(
-                "{} · 第 {} 页",
-                lang_display_name(&page.lang),
-                page.slot + 1
+            craft_i18n::fmt(
+                tr("{lang} · 第 {page} 页"),
+                &[
+                    ("lang", &lang_display_name(&page.lang)),
+                    ("page", &(page.slot + 1).to_string()),
+                ],
             )
         };
         let title_color = if inert {
@@ -949,7 +954,7 @@ impl App {
                                     if bound {
                                         chip(
                                             ui,
-                                            "已绑",
+                                            tr("已绑"),
                                             palette_color(ACCENT_DEEP),
                                             CHIP_BLUE_BG,
                                         );
@@ -957,7 +962,7 @@ impl App {
                                     if same_lang {
                                         chip(
                                             ui,
-                                            "同语言",
+                                            tr("同语言"),
                                             palette_color(TEXT_WEAK),
                                             palette_color(HOVER_BG),
                                         );
@@ -1000,5 +1005,644 @@ impl App {
             }
         }
         let _ = card_resp;
+    }
+}
+
+// ----------------------------------------------------------------
+// #105 绑定按钮 → #30 选页 (user口径 2026-12-01 19:06): a
+// language module's 绑定 button no longer arms the #31 pick
+// (and no longer dead-ends on a version-less module) — it
+// jumps to the page wall in a dedicated bind pick
+// (PickState::Bind, hosted by content.rs under the shared
+// pick bar). The pick face below reuses this file's
+// candidate stock and card form; the write path is the
+// drawer's own group-bind shape (plain inserts through the
+// page-bindings route, one undo entry for the batch) — the
+// single-click replacement / move-confirm semantics of
+// content_bind.rs stay with the module-card click path,
+// which this flow does not touch. Drag-bind and the docked
+// drawer are likewise untouched: the drawer keeps its own
+// entry button in the light.
+// ----------------------------------------------------------------
+
+/// One candidate page's state on the bind-pick face. A page
+/// binds only as its own language's correspondence, so a
+/// page of any other language is an invalid target — inert
+/// and dimmed, the drag-bind rule for foreign modules —
+/// and a same-unit page already bound from another source
+/// page is occupied (the group bind never steals it; moving
+/// a binding stays the single-click path's confirmed act).
+#[derive(Clone, Copy, PartialEq)]
+enum BindPickPageState {
+    Selectable,
+    Bound,
+    Occupied,
+    WrongLang,
+}
+
+fn bind_pick_page_state(
+    bindings: &[Value],
+    light: &LightState,
+    lang: &str,
+    page: &DrawerPageRef,
+) -> BindPickPageState {
+    if page.lang != lang {
+        return BindPickPageState::WrongLang;
+    }
+    if page.unit_id == light.unit_id {
+        let request = PageBindingRequest {
+            unit_id: light.unit_id.clone(),
+            from_version_id: s(&light.version, "id"),
+            from_slot: light.slot as i64,
+            to_version_id: page.version_id.clone(),
+            to_slot: page.slot as i64,
+        };
+        if exact_binding(bindings, &request).is_some() {
+            return BindPickPageState::Bound;
+        }
+        if occupied_binding(bindings, &request).is_some() {
+            return BindPickPageState::Occupied;
+        }
+    } else if bindings.iter().any(|b| {
+        s(b, "from_version_id") == s(&light.version, "id")
+            && i(b, "from_slot") == light.slot as i64
+            && s(b, "to_page_id") == page.page_id
+            && s(b, "kind") != "missing"
+    }) {
+        return BindPickPageState::Bound;
+    }
+    BindPickPageState::Selectable
+}
+
+impl App {
+    /// Enter the bind pick from a module's 绑定 button: the
+    /// light is stashed whole in the pick state (its bindings
+    /// snapshot rides along for the face's state tests), the
+    /// page it was opened over is the return address, and the
+    /// pick itself lives on the content page. The docked
+    /// drawer belongs to the light session being left; drop
+    /// it rather than letting a stale state meet the restored
+    /// light.
+    pub(super) fn start_bind_pick(
+        &mut self,
+        light: LightState,
+        lang: String,
+        lang_name: String,
+    ) {
+        let bindings = light.bindings.clone();
+        let home_page = self.page;
+        self.bind_drawer = None;
+        self.pick = Some(PickState::Bind {
+            light,
+            home_page,
+            lang,
+            lang_name,
+            anchor: None,
+            selected: Vec::new(),
+            bindings,
+        });
+        self.page = Page::Content;
+    }
+
+    /// The pick face's candidate stock: the subject unit's
+    /// own target-language version first (the module that was
+    /// clicked — its pages lead, as the module's own cards
+    /// lead in the light), then the drawer's cross-source
+    /// stock. Own pages without an entity id stay listed
+    /// under a synthetic key: a same-unit bind names its
+    /// target by (version, slot) and needs no id — only the
+    /// selection model keys on it.
+    fn bind_pick_stock(
+        &self,
+        light: &LightState,
+        lang: &str,
+    ) -> (
+        Vec<DrawerPageRef>,
+        Vec<(String, Vec<DrawerPageRef>)>,
+        Vec<DrawerPageRef>,
+    ) {
+        let mut own: Vec<DrawerPageRef> = Vec::new();
+        if let Some(target) = light.targets.iter().find(|t| t.lang == lang) {
+            let version_id = s(&target.version, "id");
+            let page_rows = target
+                .version
+                .get("pages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for (slot, page) in page_rows.iter().enumerate() {
+                let page_id = s(page, "id");
+                own.push(DrawerPageRef {
+                    unit_id: light.unit_id.clone(),
+                    unit_name: String::new(),
+                    version_id: version_id.clone(),
+                    slot,
+                    page_id: if page_id.is_empty() {
+                        format!("{version_id}#{slot}")
+                    } else {
+                        page_id
+                    },
+                    lang: lang.to_string(),
+                    title: page_title(&target.version, slot),
+                    desc: page_desc(&target.version, slot),
+                    wall: false,
+                });
+            }
+        }
+        let (blocks, wall) = collect_drawer_pages(&self.units, &light.unit_id);
+        (own, blocks, wall)
+    }
+
+    /// The bind-pick face on the page wall: the drawer's
+    /// sections and card form at wall width, click-only (the
+    /// shared wall selection model — plain click re-selects,
+    /// Ctrl toggles, Shift ranges over the selectable order).
+    /// Esc cancels back to the light; the app-level back key
+    /// stands down for the pick (deck_bar.rs), and the pick
+    /// bar above carries the context and the settle buttons.
+    pub(super) fn bind_pick_body(&mut self, ui: &mut egui::Ui) {
+        let Some(PickState::Bind {
+            light,
+            lang,
+            lang_name,
+            anchor,
+            selected,
+            bindings,
+            ..
+        }) = self.pick.clone()
+        else {
+            return;
+        };
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_bind_pick();
+            return;
+        }
+        let (own, blocks, wall) = self.bind_pick_stock(&light, &lang);
+        // Page states, and the range order: selectable pages
+        // only, in display order — a Shift range can never
+        // sweep an inert card into the selection.
+        let state_of = |page: &DrawerPageRef| {
+            bind_pick_page_state(&bindings, &light, &lang, page)
+        };
+        let mut order: Vec<String> = Vec::new();
+        for page in own
+            .iter()
+            .chain(blocks.iter().flat_map(|(_, pages)| pages.iter()))
+            .chain(wall.iter())
+        {
+            if state_of(page) == BindPickPageState::Selectable {
+                order.push(page.page_id.clone());
+            }
+        }
+        let effective: Vec<String> = if selected.is_empty() {
+            anchor.iter().cloned().collect()
+        } else {
+            selected.clone()
+        };
+        let mut clicks: Vec<(String, egui::Modifiers)> = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("bind-pick-wall")
+            .show(ui, |ui| {
+                let mut any_shown = false;
+                if !own.is_empty() {
+                    any_shown = true;
+                    ui.label(egui::RichText::new(tr("本内容块")).strong().size(12.5));
+                    ui.add_space(6.0);
+                    self.bind_pick_grid(
+                        ui,
+                        &own,
+                        false,
+                        &light,
+                        &lang,
+                        &lang_name,
+                        &bindings,
+                        &effective,
+                        &mut clicks,
+                    );
+                    ui.add_space(4.0);
+                }
+                for (unit_name, pages) in &blocks {
+                    any_shown = true;
+                    ui.label(
+                        egui::RichText::new(craft_i18n::fmt(
+                            tr("内容块 · {name}"),
+                            &[("name", unit_name.as_str())],
+                        ))
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.add_space(6.0);
+                    self.bind_pick_grid(
+                        ui,
+                        pages,
+                        false,
+                        &light,
+                        &lang,
+                        &lang_name,
+                        &bindings,
+                        &effective,
+                        &mut clicks,
+                    );
+                    ui.add_space(4.0);
+                }
+                if !wall.is_empty() {
+                    any_shown = true;
+                    ui.label(egui::RichText::new(tr("页面墙")).strong().size(12.5));
+                    ui.add_space(6.0);
+                    self.bind_pick_grid(
+                        ui,
+                        &wall,
+                        true,
+                        &light,
+                        &lang,
+                        &lang_name,
+                        &bindings,
+                        &effective,
+                        &mut clicks,
+                    );
+                }
+                if !any_shown {
+                    ui.label(
+                        egui::RichText::new(tr("没有可选的页"))
+                            .size(13.0)
+                            .color(palette_color(TEXT_FAINT)),
+                    );
+                }
+            });
+        if !clicks.is_empty() {
+            if let Some(PickState::Bind {
+                anchor, selected, ..
+            }) = &mut self.pick
+            {
+                for (id, mods) in &clicks {
+                    apply_wall_select(anchor, selected, &order, id, *mods);
+                }
+            }
+        }
+    }
+
+    /// One section of the pick face: the section's pages in
+    /// wall rows of the standard card width.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_pick_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        pages: &[DrawerPageRef],
+        wall_list: bool,
+        light: &LightState,
+        lang: &str,
+        lang_name: &str,
+        bindings: &[Value],
+        effective: &[String],
+        clicks: &mut Vec<(String, egui::Modifiers)>,
+    ) {
+        let card_w = 280.0;
+        let gap = 12.0;
+        let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
+        for chunk in pages.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for page in chunk {
+                    let state = bind_pick_page_state(bindings, light, lang, page);
+                    self.bind_pick_card(
+                        ui,
+                        page,
+                        wall_list,
+                        state,
+                        effective.contains(&page.page_id),
+                        lang_name,
+                        card_w,
+                        clicks,
+                    );
+                }
+            });
+            ui.add_space(gap);
+        }
+    }
+
+    /// One pick-face card: the drawer card's form (cover,
+    /// eyebrow, title, state chips) at wall width, with a
+    /// plain click instead of the drawer's press — the pick
+    /// face has no drag of its own (drag-bind lives on the
+    /// light's stage). Inert cards take no click and explain
+    /// themselves on hover.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_pick_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &DrawerPageRef,
+        wall_list: bool,
+        state: BindPickPageState,
+        ring: bool,
+        lang_name: &str,
+        card_w: f32,
+        clicks: &mut Vec<(String, egui::Modifiers)>,
+    ) {
+        let selectable = state == BindPickPageState::Selectable;
+        let bound = state == BindPickPageState::Bound;
+        let eyebrow = if wall_list {
+            format!(
+                "{} · {}",
+                page.unit_name,
+                lang_display_name(&page.lang)
+            )
+        } else {
+            craft_i18n::fmt(
+                tr("{lang} · 第 {page} 页"),
+                &[
+                    ("lang", &lang_display_name(&page.lang)),
+                    ("page", &(page.slot + 1).to_string()),
+                ],
+            )
+        };
+        let title_color = if selectable {
+            palette_color(TEXT_MAIN)
+        } else {
+            palette_color(TEXT_FAINT)
+        };
+        let card_resp = standard_card_v(
+            ui,
+            ring || bound,
+            None,
+            true,
+            CardVariant::Normal,
+            |ui| {
+                ui.set_width(card_w - 2.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.thumb_response_art(
+                    ui,
+                    &page.version_id,
+                    page.slot,
+                    card_w - 2.0,
+                    false,
+                    &eyebrow,
+                    &page.title,
+                );
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(card_w - 26.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(page.title.clone())
+                                        .strong()
+                                        .size(13.0)
+                                        .color(title_color),
+                                )
+                                .truncate(),
+                            );
+                            if bound
+                                || state == BindPickPageState::Occupied
+                                || state == BindPickPageState::WrongLang
+                                || !page.desc.is_empty()
+                            {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                    if bound {
+                                        chip(
+                                            ui,
+                                            tr("已绑"),
+                                            palette_color(ACCENT_DEEP),
+                                            CHIP_BLUE_BG,
+                                        );
+                                    }
+                                    if state == BindPickPageState::Occupied {
+                                        chip(
+                                            ui,
+                                            tr("已被其他页占用"),
+                                            palette_color(TEXT_WEAK),
+                                            palette_color(HOVER_BG),
+                                        );
+                                    }
+                                    if state == BindPickPageState::WrongLang {
+                                        chip(
+                                            ui,
+                                            &lang_display_name(&page.lang),
+                                            palette_color(TEXT_WEAK),
+                                            palette_color(HOVER_BG),
+                                        );
+                                    }
+                                    if !page.desc.is_empty() {
+                                        chip(
+                                            ui,
+                                            &desc_line(&page.desc, 26),
+                                            palette_color(ACCENT_DEEP),
+                                            CHIP_BLUE_BG,
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    });
+            },
+        );
+        if selectable {
+            let resp = ui.interact(
+                card_resp.response.rect,
+                egui::Id::new(("bind-pick-card", page.page_id.as_str())),
+                egui::Sense::click(),
+            );
+            if resp.clicked() {
+                clicks.push((page.page_id.clone(), ui.input(|i| i.modifiers)));
+            }
+        } else {
+            let hover = match state {
+                BindPickPageState::WrongLang => craft_i18n::fmt(
+                    tr("这是{lang}页，本次为当前页绑{target}页，不能选"),
+                    &[
+                        ("lang", &lang_display_name(&page.lang)),
+                        ("target", lang_name),
+                    ],
+                ),
+                BindPickPageState::Occupied => tr("这一页已绑在其他页上").to_string(),
+                _ => tr("已绑到当前页").to_string(),
+            };
+            ui.interact(
+                card_resp.response.rect,
+                egui::Id::new(("bind-pick-card", page.page_id.as_str())),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(hover);
+        }
+    }
+
+    /// Confirm: bind the effective selection as one group
+    /// (the drawer's group shape — plain inserts, no
+    /// replacement pass), refresh the unit so the restored
+    /// light reads fresh rows, and return to the light.
+    pub(super) fn confirm_bind_pick(&mut self) {
+        let Some(PickState::Bind {
+            light,
+            home_page,
+            lang,
+            anchor,
+            selected,
+            bindings,
+            ..
+        }) = self.pick.take()
+        else {
+            return;
+        };
+        let effective: Vec<String> = if selected.is_empty() {
+            anchor.into_iter().collect()
+        } else {
+            selected
+        };
+        let (own, blocks, wall) = self.bind_pick_stock(&light, &lang);
+        let pages: Vec<DrawerPageRef> = own
+            .into_iter()
+            .chain(blocks.into_iter().flat_map(|(_, pages)| pages))
+            .chain(wall)
+            .filter(|p| {
+                effective.contains(&p.page_id)
+                    && bind_pick_page_state(&bindings, &light, &lang, p)
+                        == BindPickPageState::Selectable
+            })
+            .collect();
+        if !pages.is_empty() {
+            self.apply_bind_pick_pages(&light, &pages);
+            self.reload_unit_detail_if_open(&light.unit_id);
+            self.changed(Change::Units);
+        }
+        self.finish_bind_pick(light, home_page);
+    }
+
+    /// The group write itself: one insert per page through
+    /// the page-bindings route — cross-unit pages name their
+    /// page by entity id, same-unit pages bind by (version,
+    /// slot) exactly as the single-bind route posts them —
+    /// and ONE undo entry covering every row the batch
+    /// minted (the before/after id diff, the cross bind's
+    /// own bookkeeping widened to the batch).
+    fn apply_bind_pick_pages(&mut self, light: &LightState, pages: &[DrawerPageRef]) {
+        let unit_id = light.unit_id.clone();
+        let from_version_id = s(&light.version, "id");
+        let from_slot = light.slot as i64;
+        let before_ids: Vec<String> = self
+            .fetch_page_bindings(&unit_id)
+            .map(|rows| rows.iter().map(|b| s(b, "id")).collect())
+            .unwrap_or_default();
+        let mut landed = 0usize;
+        let mut first_error = String::new();
+        for page in pages {
+            let mut body = json!({
+                "from_version_id": from_version_id,
+                "from_slot": from_slot,
+                "to_version_id": page.version_id,
+                "to_slot": page.slot as i64,
+            });
+            if page.unit_id != unit_id {
+                body["to_page_id"] = json!(page.page_id);
+            }
+            match self.call_work(
+                "POST",
+                &format!("/v1/units/{unit_id}/page-bindings"),
+                Some(body),
+            ) {
+                Ok(_) => landed += 1,
+                Err(error) => {
+                    if first_error.is_empty() {
+                        first_error = error;
+                    }
+                }
+            }
+        }
+        if landed > 0 {
+            if let Ok(rows) = self.fetch_page_bindings(&unit_id) {
+                let added_ids: Vec<String> = rows
+                    .iter()
+                    .filter(|b| {
+                        !before_ids.contains(&s(b, "id"))
+                            && s(b, "from_version_id") == from_version_id
+                            && i(b, "from_slot") == from_slot
+                    })
+                    .map(|b| s(b, "id"))
+                    .collect();
+                if !added_ids.is_empty() {
+                    self.push_undo(
+                        tr("页面绑定").to_string(),
+                        UndoAction::PageBindings {
+                            unit_id: unit_id.clone(),
+                            removed: Vec::new(),
+                            added_ids,
+                        },
+                    );
+                }
+            }
+        }
+        let failed = pages.len() - landed;
+        if pages.len() == 1 && landed == 1 {
+            let page = &pages[0];
+            self.msg = if page.unit_id == unit_id {
+                craft_i18n::fmt(
+                    tr("已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页。"),
+                    &[
+                        ("from", (from_slot + 1).to_string().as_str()),
+                        ("lang", &lang_display_name(&page.lang)),
+                        ("to", (page.slot + 1).to_string().as_str()),
+                    ],
+                )
+            } else {
+                craft_i18n::fmt(
+                    tr("已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（{unit}）。"),
+                    &[
+                        ("from", (from_slot + 1).to_string().as_str()),
+                        ("lang", &lang_display_name(&page.lang)),
+                        ("to", (page.slot + 1).to_string().as_str()),
+                        ("unit", page.unit_name.as_str()),
+                    ],
+                )
+            };
+        } else if failed == 0 {
+            self.msg = craft_i18n::fmt(
+                tr("已绑定 {n} 页到当前页。"),
+                &[("n", landed.to_string().as_str())],
+            );
+        } else if landed > 0 {
+            self.msg = craft_i18n::fmt(
+                tr("已绑定 {n} 页，{failed} 页失败。"),
+                &[
+                    ("n", landed.to_string().as_str()),
+                    ("failed", failed.to_string().as_str()),
+                ],
+            );
+        } else {
+            self.msg = craft_i18n::fmt(
+                tr("绑定失败：{error}"),
+                &[("error", first_error.as_str())],
+            );
+        }
+    }
+
+    /// Cancel: no write, straight back to the light.
+    pub(super) fn cancel_bind_pick(&mut self) {
+        let Some(PickState::Bind {
+            light, home_page, ..
+        }) = self.pick.take()
+        else {
+            return;
+        };
+        self.finish_bind_pick(light, home_page);
+    }
+
+    /// The shared return: refresh the light's bindings (a
+    /// confirm's new rows show in the module at once), go
+    /// back to the page the light was opened over, and put
+    /// the light back — every host that rendered it before
+    /// the jump renders it again, because page, stacks and
+    /// overlays are exactly the pre-jump state.
+    fn finish_bind_pick(&mut self, mut light: LightState, home_page: Page) {
+        self.refresh_light_bindings(&mut light);
+        self.page = home_page;
+        self.overlays
+            .retain(|o| !matches!(o, Overlay::Light(_)));
+        self.overlays.push(Overlay::Light(light));
     }
 }

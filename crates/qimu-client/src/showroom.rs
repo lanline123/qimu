@@ -1830,7 +1830,7 @@ impl App {
                                     open = response.double_clicked();
                                 }
                                 ui.label(
-                                    egui::RichText::new(format!("第 {} 页", index + 1))
+                                    egui::RichText::new(craft_i18n::fmt(tr("第 {n} 页"), &[("n", &(index + 1).to_string())]))
                                         .size(11.0)
                                         .color(palette_color(TEXT_FAINT)),
                                 );
@@ -2095,7 +2095,7 @@ impl App {
                                     }
                                 }
                                 ui.label(
-                                    egui::RichText::new(format!("第 {} 页", index + 1))
+                                    egui::RichText::new(craft_i18n::fmt(tr("第 {n} 页"), &[("n", &(index + 1).to_string())]))
                                         .size(11.0)
                                         .color(palette_color(TEXT_FAINT)),
                                 );
@@ -3049,7 +3049,7 @@ impl App {
     pub(super) fn deck_commit_label(&self, item: &Value) -> String {
         let cid = s(item, "commit_id");
         if cid.is_empty() {
-            return "跟随索引最新".to_string();
+            return tr("跟随索引最新").to_string();
         }
         if let IndexFrame::Detail(d) = self.index.stack.top() {
             if d.index_id == s(item, "source_index_id") {
@@ -3063,7 +3063,8 @@ impl App {
                 }
             }
         }
-        format!("提交 {}", cid.chars().take(8).collect::<String>())
+        let short: String = cid.chars().take(8).collect();
+        craft_i18n::fmt(tr("提交 {id}"), &[("id", &short)])
     }
 
     /// sdInfo click: snapshot the target item's metadata and
