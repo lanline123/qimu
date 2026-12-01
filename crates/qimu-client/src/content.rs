@@ -2627,7 +2627,7 @@ impl App {
         if let Some((kind, text)) = &mut st.idx_edit {
             let font = egui::FontId::new(
                 match *kind {
-                    IdxEditKind::Name => 14.5,
+                    IdxEditKind::Name => 13.5,
                     IdxEditKind::Note => 12.5,
                 },
                 egui::FontFamily::Proportional,

@@ -126,9 +126,24 @@ pub(super) struct IndexDetailState {
     pub(super) commits: Option<Value>,
     pub(super) exports: Option<Value>,
     pub(super) lineage: Option<Result<IndexGraph, String>>,
+    /// Every index's graph, loaded lazily by the lineage
+    /// face (20.1.5) for its ancestor chain and its
+    /// derived-index （派生出） section; the face's own
+    /// graph stays in `lineage` above.
+    pub(super) lineage_all: Option<Result<IndexGraphs, String>>,
     pub(super) more_action: Option<IndexMoreAction>,
     pub(super) view: IndexDetailView,
     pub(super) selected_commit: Option<String>,
+    /// Commit-graph face (#20.1.2): the all-branch merged
+    /// commit list, lazily loaded by the face itself as
+    /// `{ "commits": [...], "heads": { branch: commit_id } }`
+    /// (the per-branch `commits` field above stays the
+    /// current branch's own walk). None until the face first
+    /// renders; reset with the other related loads.
+    pub(super) commit_graph: Option<Result<Value, String>>,
+    /// Commit detail's new-branch name input (branch
+    /// creation lives in the commit detail).
+    pub(super) new_branch_name: String,
     /// Entry-wall remove confirmation (prototype .del-pop
     /// inrow, drill re-audit N2): the entry position whose
     /// inline 删除 confirmation is armed. The card's × only
@@ -191,9 +206,12 @@ impl IndexDetailState {
             commits: None,
             exports: None,
             lineage: None,
+            lineage_all: None,
             more_action: None,
             view: IndexDetailView::Wall,
             selected_commit: None,
+            commit_graph: None,
+            new_branch_name: String::new(),
             confirm_remove_entry: None,
             insert_choice: None,
             entry_anchor: None,
@@ -246,15 +264,10 @@ impl IndexDetailState {
     }
 
     /// Whether the card at `pos` renders in the selected state:
-    /// the effective-set rule — the multi set decides when it
-    /// holds anything, else the anchor alone (a Ctrl-toggled-off
-    /// anchor must not keep its ring while out of the set).
+    /// the anchor card and every multi-set card show it (the
+    /// content wall's ring rule).
     pub(super) fn entry_is_selected(&self, pos: usize) -> bool {
-        if self.entry_sel.is_empty() {
-            self.entry_anchor == Some(pos)
-        } else {
-            self.entry_sel.contains(&pos)
-        }
+        self.entry_anchor == Some(pos) || self.entry_sel.contains(&pos)
     }
 }
 
@@ -577,6 +590,8 @@ impl App {
             d.commits = commits;
             d.exports = exports;
             d.lineage = None;
+            d.lineage_all = None;
+            d.commit_graph = None;
         }
     }
 
@@ -2156,11 +2171,8 @@ impl App {
     ) -> Option<String> {
         let mut open = None;
         let xid = s(x, "id");
-        let selected = if ov.multi.is_empty() {
-            ov.selected.as_deref() == Some(xid.as_str())
-        } else {
-            ov.multi.contains(&xid)
-        };
+        let selected = ov.selected.as_deref() == Some(xid.as_str())
+            || ov.multi.contains(&xid);
         let scope = IndexScope::of(x);
         let title = s(x, "name");
         let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
@@ -2708,33 +2720,36 @@ impl App {
         // 2026-11-27 prototype-render audit — their prototype
         // renderers are dead code that never paints.)
 
-        // ── 1. idx-backbar：索引名称 + 备注 | flex:1 | 5标签切换 ──────────
+        // ── 1. idx-backbar：索引名称 | flex:1 | 5标签切换 ──────────
         // 对应原型 HTML line 1729–1733，backbar 里不放分支/发布控件，这些在全局工具栏
         let mut edit_commit = false;
         let mut edit_cancel = false;
         page_title_bar(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // 索引名称 + 备注（双击就地编辑，用户口径
+                    // 索引名称（双击就地编辑，用户口径
                     // 2026-11-27，与页面文件夹流的 flow_edit 同
                     // 一套：双击进入、Enter/失焦提交、Esc 取消、
-                    // 文字垂直居中）。备注跟在名称右侧小字显示，
-                    // 空备注显示浅色「添加备注」作双击靶。
+                    // 文字垂直居中）。标题栏不再带备注（用户
+                    // 2026-12-01 裁定：备注从标题栏删掉——只动
+                    // 本栏呈现，备注数据与端点一概不动）。
                     if matches!(st.idx_edit, Some((IdxEditKind::Name, _))) {
                         let (c, x) = self.idx_edit_field(ui, st);
                         edit_commit = c;
                         edit_cancel = x;
                     } else {
-                        // Hand-painted name (2026-11-30 fix ①): a
-                        // Label's box is already centred in the
-                        // bar, but the glyph ink rides high inside
-                        // it (baseline placed by ascent), so the
-                        // name read as shifted up. The galley is
+                        // Hand-painted name: the galley is
                         // laid out through the Label's own job
                         // path — the strong face survives
                         // verbatim — allocated the full 28px row
-                        // height, and painted centred in it,
-                        // shifted down by TITLE_NAME_INK_DY so
-                        // the ink centre meets the bar centre.
+                        // height, and painted at the slot's
+                        // exact vertical centre (chip()'s
+                        // construction; user ruling 2026-12-01:
+                        // the title sits vertically centred in
+                        // the bar at the area's standard title
+                        // size 13.5 — the 2026-11-30
+                        // TITLE_NAME_INK_DY eyeball shift, an
+                        // estimate made at 17px for the old
+                        // 14.5 face, is dropped).
                         // Declared difference from the Label: the
                         // text no longer wraps (chip()'s
                         // no-wrap measure); an over-long name
@@ -2744,7 +2759,7 @@ impl App {
                             egui::WidgetText::from(
                                 egui::RichText::new(&name)
                                     .strong()
-                                    .size(14.5)
+                                    .size(13.5)
                                     .color(palette_color(TEXT_MAIN)),
                             )
                             .into_layout_job(
@@ -2762,69 +2777,13 @@ impl App {
                         ui.painter().galley(
                             egui::pos2(
                                 rect.min.x,
-                                rect.center().y - galley.size().y / 2.0
-                                    + TITLE_NAME_INK_DY,
+                                rect.center().y - galley.size().y / 2.0,
                             ),
                             galley,
                             palette_color(TEXT_MAIN),
                         );
                         if resp.double_clicked() {
                             st.idx_edit = Some((IdxEditKind::Name, name));
-                            st.idx_edit_focus = true;
-                        }
-                    }
-                    ui.add_space(8.0);
-                    if matches!(st.idx_edit, Some((IdxEditKind::Note, _))) {
-                        let (c, x) = self.idx_edit_field(ui, st);
-                        edit_commit = c;
-                        edit_cancel = x;
-                    } else {
-                        let note = s(&index, "note");
-                        let (txt, col) = if note.is_empty() {
-                            ("添加备注", TEXT_FAINT)
-                        } else {
-                            (note.as_str(), TEXT_WEAK)
-                        };
-                        // Bottom-aligned slot (2026-11-30 fix ③,
-                        // option A): the name stays centred; the
-                        // note alone is pinned to the bar's inner
-                        // bottom — a 28px slot laid out
-                        // Align::BOTTOM (the #101 unit head's
-                        // construction), so the note's bottom
-                        // edge rides on the title bar's bottom
-                        // edge. The slot is exactly the label's
-                        // measured width, so the row's horizontal
-                        // spacing is unchanged. (The note's edit
-                        // state needs no slot: its field is 28px
-                        // tall after fix ② and fills the row.)
-                        let note_w = ui
-                            .painter()
-                            .layout_no_wrap(
-                                txt.to_string(),
-                                egui::FontId::new(12.5, egui::FontFamily::Proportional),
-                                palette_color(col),
-                            )
-                            .size()
-                            .x;
-                        let mut note_dbl = false;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(note_w, 28.0),
-                            egui::Layout::left_to_right(egui::Align::BOTTOM),
-                            |ui| {
-                                let resp = ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(txt)
-                                            .size(12.5)
-                                            .color(palette_color(col)),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                );
-                                note_dbl = resp.double_clicked();
-                            },
-                        );
-                        if note_dbl {
-                            st.idx_edit =
-                                Some((IdxEditKind::Note, s(&index, "note")));
                             st.idx_edit_focus = true;
                         }
                     }
@@ -3087,15 +3046,6 @@ impl App {
                                             );
                                             blocked_rects.push(tile_resp.rect);
                                             if tile_resp.double_clicked() {
-                                                // Bind data rides along
-                                                // (language module phase 1,
-                                                // PLAN §2.6): read directly
-                                                // for the entry's unit.
-                                                let (bindings, targets, cur_lang) = self
-                                                    .light_bind_data(
-                                                        &s(&entry, "unit_id"),
-                                                        &s(&ver, "id"),
-                                                    );
                                                 self.overlays.retain(|o| {
                                                     !matches!(o, Overlay::Light(_))
                                                 });
@@ -3107,8 +3057,8 @@ impl App {
                                                         pages: light_pages_of(&ver),
                                                         index: page,
                                                         ctx: LightCtx::Plain,
-                                                        bindings,
-                                                        targets,
+                                                        bindings: Vec::new(),
+                                                        targets: Vec::new(),
                                                         target_index: 0,
                                                         note_edit: None,
                                                         note_edit_focus: false,
@@ -3117,10 +3067,6 @@ impl App {
                                                         my_note_key: None,
                                                         variants: None,
                                                         variants_for: None,
-                                                        cur_lang,
-                                                        bind_press: None,
-                                                        lang_menu_open: false,
-                                                        lang_input: String::new(),
                                                     },
                                                 ));
                                             }
@@ -3374,15 +3320,6 @@ impl App {
                                             // order is the arbitration); a
                                             // single click keeps switching.
                                             if thumb_resp.double_clicked() {
-                                                // Bind data rides along
-                                                // (language module phase 1,
-                                                // PLAN §2.6): read directly
-                                                // for the entry's unit.
-                                                let (bindings, targets, cur_lang) = self
-                                                    .light_bind_data(
-                                                        &s(&entry, "unit_id"),
-                                                        &s(v, "id"),
-                                                    );
                                                 self.overlays.retain(|o| {
                                                     !matches!(o, Overlay::Light(_))
                                                 });
@@ -3394,8 +3331,8 @@ impl App {
                                                         pages: light_pages_of(&v),
                                                         index: 0,
                                                         ctx: LightCtx::Plain,
-                                                        bindings,
-                                                        targets,
+                                                        bindings: Vec::new(),
+                                                        targets: Vec::new(),
                                                         target_index: 0,
                                                         note_edit: None,
                                                         note_edit_focus: false,
@@ -3404,10 +3341,6 @@ impl App {
                                                         my_note_key: None,
                                                         variants: None,
                                                         variants_for: None,
-                                                        cur_lang,
-                                                        bind_press: None,
-                                                        lang_menu_open: false,
-                                                        lang_input: String::new(),
                                                     },
                                                 ));
                                             } else if thumb_resp.clicked() {
@@ -3518,38 +3451,12 @@ impl App {
                                 }
                             }
                         } else if multi_key {
-                            // Seed the set with the anchor's
-                            // implicit membership before
-                            // toggling: a plain click leaves
-                            // the selection in the anchor alone
-                            // (set empty), and toggling against
-                            // the bare set dropped that entry
-                            // from the effective selection —
-                            // a Ctrl+click read as a plain
-                            // click (user report 2026-12-01;
-                            // same fix as select.rs).
-                            if st.entry_sel.is_empty() {
-                                if let Some(a) =
-                                    st.entry_anchor.filter(|a| *a < entries.len())
-                                {
-                                    st.entry_sel.push(a);
-                                }
-                            }
                             if let Some(ix) = st.entry_sel.iter().position(|p| *p == pos) {
                                 st.entry_sel.remove(ix);
                             } else {
                                 st.entry_sel.push(pos);
                             }
-                            // Toggling the last selected entry
-                            // off empties the selection — the
-                            // anchor goes too, or the
-                            // entry_targets fallback would
-                            // resurrect it.
-                            st.entry_anchor = if st.entry_sel.is_empty() {
-                                None
-                            } else {
-                                Some(pos)
-                            };
+                            st.entry_anchor = Some(pos);
                         } else {
                             st.entry_sel.clear();
                             st.entry_anchor = Some(pos);
