@@ -123,7 +123,7 @@ impl App {
             unit_name,
             version_id: s(v, "id"),
             semver: s(v, "semver"),
-            status: if status.is_empty {
+            status: if status.is_empty() {
                 "normal".to_string()
             } else {
                 status
