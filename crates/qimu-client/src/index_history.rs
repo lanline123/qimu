@@ -399,22 +399,55 @@ impl App {
             ui.label(format!("提交 ID：{id}"));
             ui.label(parent_line.clone());
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("查看快照").clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("查看快照").size(12.5))
+                            .fill(palette_color(BTN_BG))
+                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                            .corner_radius(6)
+                            .min_size(egui::vec2(0.0, 28.0)),
+                    )
+                    .clicked()
+                {
                     open_snapshot = true;
                 }
                 match pick.as_deref() {
                     Some(p) if p != cid => {
-                        if ui.small_button("与起点对比").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("与起点对比").size(12.5))
+                                    .fill(palette_color(BTN_BG))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        palette_color(FIELD_BORDER),
+                                    ))
+                                    .corner_radius(6)
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
                             open_compare_from = Some(p.to_string());
                         }
                     }
                     _ => {
                         if ui
-                            .small_button(if pick.as_deref() == Some(cid.as_str()) {
-                                "已设为对比起点（点击取消）"
-                            } else {
-                                "设为对比起点"
-                            })
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if pick.as_deref() == Some(cid.as_str()) {
+                                        "已设为对比起点（点击取消）"
+                                    } else {
+                                        "设为对比起点"
+                                    })
+                                    .size(12.5),
+                                )
+                                .fill(palette_color(BTN_BG))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    palette_color(FIELD_BORDER),
+                                ))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0, 28.0)),
+                            )
                             .clicked()
                         {
                             toggle_pick = true;
@@ -546,13 +579,31 @@ impl App {
                             .color(palette_color(ACCENT_DEEP)),
                     );
                     ui.label(s(tag, "branch"));
-                    if ui.small_button("查看提交").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("查看提交").size(12.5))
+                                .fill(palette_color(BTN_BG))
+                                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
                         *action = Some(IndexDetailAction::FocusCommit {
                             branch: s(tag, "branch"),
                             id: s(tag, "commit_id"),
                         });
                     }
-                    if ui.small_button("查看快照").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("查看快照").size(12.5))
+                                .fill(palette_color(BTN_BG))
+                                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
                         *action = Some(IndexDetailAction::OpenSnapshot {
                             commit_id: s(tag, "commit_id"),
                             label: format!("V{}", s(tag, "name")),
@@ -604,7 +655,16 @@ impl App {
                         egui::RichText::new(fmt_time(i(record, "created_ms")))
                             .color(palette_color(TEXT_WEAK)),
                     );
-                    if ui.small_button("查看提交").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("查看提交").size(12.5))
+                                .fill(palette_color(BTN_BG))
+                                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
                         *action = Some(IndexDetailAction::FocusCommit {
                             branch: s(record, "branch"),
                             id: s(record, "commit_id"),

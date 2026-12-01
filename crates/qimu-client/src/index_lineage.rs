@@ -642,6 +642,29 @@ struct LineageRowOutcome {
     rect: egui::Rect,
 }
 
+/// The 「从此派生」 .btn on its own, for the two main-line
+/// rows that are not lineage_row frames (the treehead and
+/// the branchless note row): same fill, stroke, radius and
+/// height as the rows' second slot. A main line without a
+/// single commit has nothing to fork from, so there the
+/// button greys instead of vanishing (the client's
+/// disabled style) and its hover says why. Reports the
+/// click and the button's rect — the treehead's whole-row
+/// click excludes the rect, the lineage_row discipline.
+fn rg_derive_btn(ui: &mut egui::Ui, enabled: bool) -> (bool, egui::Rect) {
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(egui::RichText::new(tr("从此派生")).size(12.5))
+                .fill(palette_color(BTN_BG))
+                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                .corner_radius(6)
+                .min_size(egui::vec2(0.0, 28.0)),
+        )
+        .on_disabled_hover_text(tr("暂无提交"));
+    (response.clicked(), response.rect)
+}
+
 /// One .rg-branch row of the relationship tree: panel2 fill,
 /// separator border (accent + accent-soft fill when `cur`),
 /// 8/12 padding, a 9px lane dot, a title/meta column, any
@@ -1287,6 +1310,23 @@ pub(super) fn lineage_detail_graph(
             }
         });
 
+    // Zero-tag hint (our addition, user ruling 2026-12-01
+    // 19:21): with commits on the graph but not one tag,
+    // the main line carries no version pill and no vernode
+    // exists — say why, and where a version comes from.
+    // Any tag at all retires the line; a commit-less index
+    // keeps its existing empty states untouched.
+    if !graph.commits.is_empty() && graph.tags.is_empty() {
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(tr(
+                "暂无发布版本 · 在工具栏点「打 tag 发布新版本」，或到提交图（20.1.2）打 tag 后，这里会显示版本号",
+            ))
+            .size(13.0)
+            .color(palette_color(TEXT_WEAK)),
+        );
+    }
+
     // ── Relationship tree (.rg-tree) ────────────────────────
     // 「从此派生」 clicks collect here, apart from the
     // navigation selection; a frame reports at most one hit
@@ -1297,17 +1337,42 @@ pub(super) fn lineage_detail_graph(
         return selection.map(LineageHit::Target);
     };
     let root_lane = lanes["main"];
+    // The main line's head commit: the main rows' 「从此
+    // 派生」 forks there (the create_branch_at Some path —
+    // a vernode derive's semantics at the line's tip).
+    // None while main carries no commit at all; the button
+    // greys then.
+    let main_head = graph.branches[root_pos].head_commit.clone();
     let others: Vec<usize> = (0..graph.branches.len())
         .filter(|&lane| lane != root_pos)
         .collect();
     if others.is_empty() {
         ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(tr("暂无分支 · 独立主线"))
-                .size(13.0)
-                .color(palette_color(TEXT_WEAK)),
-        );
-        return selection.map(LineageHit::Target);
+        // No vernode or branch row exists yet to carry a
+        // 「从此派生」, so the note row carries the main
+        // line's: the first branch forks from here instead
+        // of detouring through the commit graph (user
+        // ruling 2026-12-01).
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(tr("暂无分支 · 独立主线"))
+                        .size(13.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (clicked, _) = rg_derive_btn(ui, main_head.is_some());
+                    if clicked {
+                        derive = Some(LineageHit::Derive {
+                            from: "main".into(),
+                            from_commit: main_head.clone(),
+                            at: "main".into(),
+                        });
+                    }
+                });
+            });
+        });
+        return derive.or_else(|| selection.map(LineageHit::Target));
     }
     // Group each non-main branch under the main-line version
     // it forked from; the rest land in the 「其他」 bucket.
@@ -1382,7 +1447,14 @@ pub(super) fn lineage_detail_graph(
     ui.add_space(10.0);
     // .rg-treehead: lane dot + main + the current badge; the
     // whole row selects the main line, like the pill before it.
+    // The row's right end carries the main line's own
+    // 「从此派生」 (the tree rows' second slot, same form):
+    // forking at the main head needs no vernode, so the
+    // first branch can start here too (user ruling
+    // 2026-12-01). The button's rect is excluded from the
+    // whole-row click below, the lineage_row discipline.
     ui.add_space(4.0);
+    let mut head_derive_rect = egui::Rect::NOTHING;
     let head = ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1399,8 +1471,20 @@ pub(super) fn lineage_detail_graph(
             if current == Some("main") {
                 rg_cur_badge(ui, tr("当前"));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (clicked, rect) = rg_derive_btn(ui, main_head.is_some());
+                head_derive_rect = rect;
+                if clicked {
+                    derive = Some(LineageHit::Derive {
+                        from: "main".into(),
+                        from_commit: main_head.clone(),
+                        at: "main".into(),
+                    });
+                }
+            });
         });
     });
+    let head_click_pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
     if ui
         .interact(
             head.response.rect,
@@ -1409,6 +1493,7 @@ pub(super) fn lineage_detail_graph(
         )
         .on_hover_text(tr("切回 main 主线"))
         .clicked()
+        && head_click_pos.map_or(true, |pos| !head_derive_rect.contains(pos))
     {
         selection = Some(GraphTarget {
             branch: "main".into(),

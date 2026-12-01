@@ -3,11 +3,13 @@
 //! does not land — so everything lives in this one module and
 //! the wiring elsewhere is a handful of marked call sites).
 //!
-//! On the index overview card wall (#20), an index that takes
-//! part in derivation (prototype `hasDerivation`: it is a
-//! branch/clone of another index, or other indexes / branches
-//! derive from it) carries a small 「派生结构」 button on its
-//! card. Dwelling on the card for 300 ms opens a temporary
+//! On the index overview card wall (#20), every card
+//! carries a small 「派生结构」 button on its cover. (The
+//! prototype gated that button on `hasDerivation` — the
+//! index being a branch/clone or having derived children;
+//! the gate was dropped after the user's 2026-12-01
+//! report that the dock never appeared on plain main-only
+//! indexes.) Dwelling on the card for 300 ms opens a temporary
 //! preview dock at the bottom of the overview; clicking the
 //! button pins the dock (clicking it again unpins); while a
 //! pin exists, dwelling on another card previews that card
@@ -112,32 +114,6 @@ impl DeriveDockState {
     }
 }
 
-/// Prototype `hasDerivation`, in the client's graph model:
-/// the index's own graph has a non-main branch or its main
-/// line was cloned from another index (it has a parent), or
-/// any graph carries a branch sourced from this index (it
-/// has children). Cards failing this get no button and no
-/// hover preview, exactly like the prototype.
-pub(super) fn has_derivation(id: &str, graphs: &IndexGraphs) -> bool {
-    if let Some(own) = graphs.get(id) {
-        let cloned_from = own
-            .branches
-            .iter()
-            .find(|branch| branch.name == "main")
-            .and_then(|main| main.source_index_id.as_deref())
-            .is_some_and(|source| source != id);
-        if cloned_from || own.branches.iter().any(|branch| branch.name != "main") {
-            return true;
-        }
-    }
-    graphs.values().any(|graph| {
-        graph
-            .branches
-            .iter()
-            .any(|branch| branch.source_index_id.as_deref() == Some(id))
-    })
-}
-
 /// The cross-index links of one focus index, for the dock's
 /// chip row: its clone source (the prototype's .rg-clone
 /// direction) and the indexes derived from it. Names resolve
@@ -208,11 +184,15 @@ impl App {
         rect: egui::Rect,
         hovered: bool,
     ) -> bool {
-        let derivable = match &ov.graphs {
-            Some(Ok(graphs)) => has_derivation(id, graphs),
-            _ => false,
-        };
-        if !derivable {
+        // Trigger caliber (user report 2026-12-01: the dock
+        // never popped on plain indexes): EVERY overview
+        // card arms the dwell + button once the graph map is
+        // in. The prototype's `hasDerivation` gate silently
+        // disabled the whole feature on main-only indexes —
+        // most of a real library — and the dock body renders
+        // the card's own graph either way, so a branchless
+        // index simply previews its main line.
+        if !matches!(&ov.graphs, Some(Ok(_))) {
             return false;
         }
         let dock = &mut ov.dock;
@@ -589,12 +569,12 @@ impl App {
     /// (prototype `deriveBtnLeave` + the dock's mouseleave —
     /// leaving both the origin card and the dock starts a
     /// 280 ms clock, entering the dock cancels it), and
-    /// retiring a show whose index no longer takes part in
-    /// derivation (deleted / merged away elsewhere).
+    /// retiring a show whose index no longer exists in the
+    /// graph map (deleted / merged away elsewhere).
     pub(super) fn derive_dock_tick(&mut self, ui: &mut egui::Ui, ov: &mut OverviewState) {
         let hover_card = ov.dock.hover_card.take();
         // A dwell only counts while the pointer stays on the
-        // same card; leaving to blank wall / a non-derive card
+        // same card; leaving to blank wall / another card
         // disarms it, so coming back starts a fresh 300 ms.
         if hover_card.as_deref() != ov.dock.hover_id.as_deref() {
             ov.dock.hover_id = None;
@@ -624,7 +604,7 @@ impl App {
             for show in [&mut ov.dock.temp, &mut ov.dock.pinned] {
                 let stale = show
                     .as_ref()
-                    .is_some_and(|show| !has_derivation(&show.origin, graphs));
+                    .is_some_and(|show| !graphs.contains_key(show.origin.as_str()));
                 if stale {
                     *show = None;
                 }

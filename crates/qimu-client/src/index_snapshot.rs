@@ -349,7 +349,7 @@ impl App {
         };
         egui::Frame::NONE
             .fill(palette_color(CHIP_ORANGE_BG))
-            .stroke(egui::Stroke::new(1.5, palette_color(CHIP_ORANGE_FG)))
+            .stroke(egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)))
             .corner_radius(6)
             .inner_margin(egui::Margin {
                 left: 14,
