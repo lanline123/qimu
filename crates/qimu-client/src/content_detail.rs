@@ -2766,6 +2766,34 @@ impl App {
         })() else {
             return;
         };
+        // Duplicate guard (paste phase 2 item 3): the
+        // whole segment already sits in the shown version's
+        // page sequence, in order — the insert channel
+        // would double it in silence. The shown version is
+        // the insert's base (the held draft is seeded from
+        // it, or IS it), so its sequence is the one the
+        // pages would join. Checked before the seam is
+        // consumed, so a refused paste keeps the seam armed
+        // for a different fragment.
+        if let Some(frag) = fragment_page_ids(bytes) {
+            if frag.len() >= 2 {
+                let target = (|| {
+                    let ContentFrame::Unit(st) = self.content.stack.top() else {
+                        return Vec::new();
+                    };
+                    unit_wall_shown_version(st)
+                        .map(|v| version_page_ids(&v))
+                        .unwrap_or_default()
+                })();
+                if seq_has_run(&target, &frag) {
+                    self.msg = format!(
+                        "这 {} 页已在该内容块中（同序），未重复插入",
+                        frag.len()
+                    );
+                    return;
+                }
+            }
+        }
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             st.pinned_seam = None;
             st.seam_press = None;

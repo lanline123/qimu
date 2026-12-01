@@ -1148,6 +1148,39 @@ impl App {
         true
     }
 
+    /// The open index detail's flattened page-entity id
+    /// sequence (every entry's resolved pages, in entry
+    /// order) — the duplicate guard's view of the index.
+    /// A page whose version payload carries no entity id
+    /// contributes "" and can never be part of a verified
+    /// duplicate run.
+    fn index_detail_page_ids(&self) -> Vec<String> {
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => &d.detail,
+            _ => return Vec::new(),
+        };
+        let values: std::collections::HashMap<String, Vec<String>> =
+            version_value_map(detail)
+                .iter()
+                .map(|(vid, v)| (vid.clone(), version_page_ids(v)))
+                .collect();
+        let count = detail["resolved_entries"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let positions: Vec<usize> = (0..count).collect();
+        detail_entry_pages(detail, &positions)
+            .iter()
+            .map(|p| {
+                values
+                    .get(&p.version_id)
+                    .and_then(|ids| ids.get(p.slot))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
     /// Paste into the open index detail: publish the clipboard
     /// fragment as content block(s) (clip_paste's own split /
     /// group shapes and page naming), then append entries for
@@ -1188,6 +1221,24 @@ impl App {
         let Some(bytes) = self.clip_source_bytes() else {
             return;
         };
+        // Duplicate guard (paste phase 2 item 3): the
+        // whole segment already sits in this index's
+        // flattened page sequence, in order — pasting it
+        // again would double it in silence. Checked before
+        // anything is published, so a refused paste leaves
+        // no orphan blocks.
+        if let Some(frag) = fragment_page_ids(&bytes) {
+            if frag.len() >= 2 {
+                let target = self.index_detail_page_ids();
+                if seq_has_run(&target, &frag) {
+                    self.msg = format!(
+                        "这 {} 页已在该索引中（同序），未重复粘贴",
+                        frag.len()
+                    );
+                    return;
+                }
+            }
+        }
         let source = self
             .ppt_clip
             .as_ref()
@@ -1300,6 +1351,15 @@ impl App {
     /// takes the clipboard's source label when it names one
     /// (a bridge capture reads 「PowerPoint 剪贴板」).
     pub(super) fn paste_into_index_overview(&mut self, bytes: &[u8]) {
+        // Whole-sequence duplicate guard (paste phase 2
+        // item 3, plan §4.4): a fragment whose page
+        // sequence exactly matches an existing index's
+        // must not silently become a second index of the
+        // same deck.
+        if let Some(name) = self.seq_fp_duplicate_name(bytes) {
+            self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
+            return;
+        }
         let source = self
             .ppt_clip
             .as_ref()

@@ -1626,6 +1626,22 @@ impl LocalStore {
             .collect()
     }
 
+    /// Whole-sequence duplicate lookup for the paste
+    /// channels (paste phase 2): the first existing index
+    /// whose branch head — or a published tag — resolves
+    /// to exactly this page-sequence fingerprint, if any.
+    pub fn find_index_by_seq_fp(
+        &self,
+        seq_fp: &str,
+    ) -> Option<qimu_core::store::IndexSeqMatch> {
+        let store = self.store.lock().unwrap();
+        store
+            .find_indexes_by_seq_fp(seq_fp)
+            .ok()?
+            .into_iter()
+            .next()
+    }
+
     /// N4 personal reorder copy (user ruling 2026-11-25):
     /// save a reordered page sequence of an open deck as a NEW
     /// item of THIS library — the composition lives in core

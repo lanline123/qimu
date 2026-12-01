@@ -149,6 +149,63 @@ pub(super) enum ClipTake {
     Failed,
 }
 
+/// The ordered per-page fingerprints of a fragment: split
+/// into single-page packages first, then fingerprint each
+/// one. The fingerprint deliberately ignores part names
+/// (assembly renames them), so a page's fingerprint is the
+/// same read from the fragment or from a stored version.
+/// None when the fragment cannot be read at all — callers
+/// treat that as "no opinion", never as a match.
+pub(super) fn fragment_page_fps(bytes: &[u8]) -> Option<Vec<String>> {
+    let pkg = qimu_core::pptx::Package::load(bytes).ok()?;
+    let singles = qimu_core::pptx::split(&pkg).ok()?;
+    let mut fps = Vec::with_capacity(singles.len());
+    for one in &singles {
+        let slides = qimu_core::pptx::slides(one).ok()?;
+        let first = slides.first()?;
+        fps.push(qimu_core::pptx::page_fingerprint(one, &first.part));
+    }
+    Some(fps)
+}
+
+/// The fragment's page-entity id sequence (the store's
+/// page_id_for_fp derivation) — the currency the sequence
+/// duplicate guard compares in.
+pub(super) fn fragment_page_ids(bytes: &[u8]) -> Option<Vec<String>> {
+    fragment_page_fps(bytes).map(|fps| {
+        fps.iter()
+            .map(|fp| qimu_core::store::page_id_for_fp(fp))
+            .collect()
+    })
+}
+
+/// Whether `frag` already occurs in `target` as one
+/// contiguous run, in order (paste phase 2's duplicate
+/// guard): a whole pasted segment that is already there
+/// must not be inserted a second time in silence.
+/// Fragments of fewer than two pages never match — a
+/// single page is a reference, and one page legitimately
+/// occurs at several places of a sequence; that is the
+/// entity model's normal shape, not a duplicate segment.
+pub(super) fn seq_has_run(target: &[String], frag: &[String]) -> bool {
+    if frag.len() < 2 || target.len() < frag.len() {
+        return false;
+    }
+    target.windows(frag.len()).any(|w| w == frag)
+}
+
+/// One version JSON's page-entity ids in slot order (""
+/// where a page predates entity-ization and carries
+/// none — such a page can never be part of a verified
+/// duplicate run).
+pub(super) fn version_page_ids(version: &Value) -> Vec<String> {
+    version
+        .get("pages")
+        .and_then(|p| p.as_array())
+        .map(|arr| arr.iter().map(|p| s(p, "id")).collect())
+        .unwrap_or_default()
+}
+
 
 impl App {
     /// The bottom bar's PPT clipboard chip text; None = chip hidden.
@@ -338,6 +395,101 @@ impl App {
         (created, total, failed)
     }
 
+    /// Split a fragment and publish every page as its own
+    /// single-page block homed in 未分类 (the showroom has
+    /// no folder context — plan §5.3), resolving each
+    /// block's current version into the (version id, slot)
+    /// page ref the showroom channels speak: the shared
+    /// engine of the two phase-2 showroom landings (the
+    /// deck working-order insert and paste-creates-a-local
+    /// -deck). Returns (page refs in page order, pages in
+    /// the fragment, pages that failed): a page fails when
+    /// its block cannot be published OR its version cannot
+    /// be resolved — counted, never silently skipped
+    /// (paste_pages_as_blocks' accounting discipline).
+    pub(super) fn paste_pages_as_refs(
+        &mut self,
+        bytes: &[u8],
+    ) -> (Vec<(String, usize)>, usize, usize) {
+        let pkg = match qimu_core::pptx::Package::load(bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                self.msg = format!("粘贴失败：{e}");
+                return (Vec::new(), 0, 1);
+            }
+        };
+        let singles = match qimu_core::pptx::split(&pkg) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("粘贴失败：{e}");
+                return (Vec::new(), 0, 1);
+            }
+        };
+        let total = singles.len();
+        let mut refs = Vec::new();
+        let mut failed = 0usize;
+        for (idx, one) in singles.iter().enumerate() {
+            let name = clip_page_name(one, idx);
+            let Ok(b) = one.to_bytes() else {
+                failed += 1;
+                continue;
+            };
+            let Some(uid) =
+                self.publish_bytes_as_unit_to(&b, &name, "剪贴板逐页成块", None)
+            else {
+                failed += 1;
+                continue;
+            };
+            match self.resolve_published_version(&uid) {
+                Some(vid) => refs.push((vid, 0)),
+                None => failed += 1,
+            }
+        }
+        (refs, total, failed)
+    }
+
+    /// The version a freshly published block currently
+    /// resolves to: the unit detail's first rendition row,
+    /// working draft first, then the latest published
+    /// version (unit_wall_shown_version's discipline),
+    /// then the row's last listed version.
+    fn resolve_published_version(&mut self, unit_id: &str) -> Option<String> {
+        let detail = self
+            .call_work("GET", &format!("/v1/units/{unit_id}"), None)
+            .ok()?;
+        let row = detail.get("renditions")?.as_array()?.first()?;
+        for key in ["working", "latest"] {
+            let id = row.get(key).map(|v| s(v, "id")).unwrap_or_default();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+        row.get("versions")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.last())
+            .map(|v| s(v, "id"))
+            .filter(|id| !id.is_empty())
+    }
+
+    /// The name of an existing index whose page sequence
+    /// is EXACTLY the fragment's (same pages, same order —
+    /// seq_fp over the fragment's page fingerprints, the
+    /// import channel's whole-deck duplicate test), or
+    /// None. The lookup reads the local store: in the
+    /// standalone library that is the whole index set; a
+    /// connected client's local store holds only its local
+    /// indexes, so there the guard is best-effort by data
+    /// availability — it can miss, it cannot falsely hit.
+    pub(super) fn seq_fp_duplicate_name(&mut self, bytes: &[u8]) -> Option<String> {
+        let fps = fragment_page_fps(bytes)?;
+        let seq_fp = qimu_core::store::seq_fp_of_fps(&fps);
+        if seq_fp.is_empty() {
+            return None;
+        }
+        let local = self.local.clone()?;
+        local.find_index_by_seq_fp(&seq_fp).map(|m| m.index_name)
+    }
+
     /// Ctrl+V landing dispatch (paste plan §2.4): the current
     /// page decides the landing, and a page without one never
     /// touches the clipboard at all (silent no-op — no capture
@@ -346,8 +498,10 @@ impl App {
     /// PowerPoint capture (both inside clip_take), then
     /// CF_HDROP files into the whole-deck import channel — the
     /// file channel opens only where the plan gives it a
-    /// landing (#6 / #7); on #101 / #7c a file-only clipboard
-    /// earns the plan's redirect line. Ctrl+V is always the
+    /// landing (#6 / #7); on #101 / #7c and on the phase-2
+    /// showroom landings (the deck wall, the 我的 / 全部
+    /// walls) a file-only clipboard earns the plan's
+    /// redirect line. Ctrl+V is always the
     /// per-page form (the whole-form stays on the deck-bar
     /// button, the plan's pending-item ruling).
     pub(super) fn paste_dispatch(&mut self) {
@@ -364,6 +518,8 @@ impl App {
             Unit,
             IndexDetail,
             IndexOverview,
+            DeckWall,
+            LocalWall { from_all: bool },
         }
         let landing = match self.page {
             Page::Content => match self.content.stack.top() {
@@ -383,6 +539,33 @@ impl App {
                 IndexFrame::Overview(_) => Landing::IndexOverview,
                 IndexFrame::Create(_) => return,
             },
+            Page::Showroom => {
+                // The 104 slot over a deck owns the surface
+                // (its rail folds back into the deck frame
+                // on close); pasting behind it would fight
+                // that fold-back.
+                if self.normal_here() {
+                    return;
+                }
+                match self.showroom.stack.top() {
+                    // The deck's page wall (phase 2): the
+                    // fragment joins the working order.
+                    SrFrame::Deck(_) => Landing::DeckWall,
+                    SrFrame::Wall => match self.showroom.zone.as_str() {
+                        // The 我的 wall: the fragment
+                        // becomes a new local deck.
+                        "library" => Landing::LocalWall { from_all: false },
+                        // The 全部 wall follows 我的 (plan
+                        // §3): same creation, the product
+                        // homed in 我的 and the completion
+                        // line names the destination.
+                        "all" => Landing::LocalWall { from_all: true },
+                        // The other zones are read walls of
+                        // other people's decks: no landing.
+                        _ => return,
+                    },
+                }
+            }
             _ => return,
         };
         if !self.need_identity_local("粘贴") {
@@ -394,6 +577,10 @@ impl App {
                 Landing::Unit => self.paste_into_unit_detail(&bytes),
                 Landing::IndexDetail => self.clip_paste_into_index(true),
                 Landing::IndexOverview => self.paste_into_index_overview(&bytes),
+                Landing::DeckWall => self.paste_into_deck_wall(&bytes),
+                Landing::LocalWall { from_all } => {
+                    self.paste_create_local_deck(&bytes, from_all)
+                }
             },
             ClipTake::Failed => {}
             ClipTake::Empty => {
@@ -411,7 +598,10 @@ impl App {
                     Landing::IndexOverview => {
                         self.paste_import_files(files, None);
                     }
-                    Landing::Unit | Landing::IndexDetail => {
+                    Landing::Unit
+                    | Landing::IndexDetail
+                    | Landing::DeckWall
+                    | Landing::LocalWall { .. } => {
                         self.msg = "整份 PPT 请到页面或索引页粘贴".into();
                     }
                 }

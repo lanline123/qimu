@@ -3630,6 +3630,189 @@ impl App {
         }
     }
 
+    /// Ctrl+V landing on an open deck's page wall (paste
+    /// phase 2, plan §3 #211): the fragment's pages join
+    /// the deck's WORKING order after the selected page
+    /// (the end when nothing is selected) — the same
+    /// working order the drag seam rearranges, saved
+    /// through the same 另存为我的演示 channel, so the
+    /// pinned deck itself is never written. Each pasted
+    /// page first becomes its own block （未分类） and
+    /// enters the order as a reference to that block's
+    /// current version.
+    pub(super) fn paste_into_deck_wall(&mut self, bytes: &[u8]) {
+        let Some((seat, item, display)) = (|| {
+            let SrFrame::Deck(st) = self.showroom.stack.top() else {
+                return None;
+            };
+            let display = deck_display_pages(st);
+            let seat = st
+                .selected_page
+                .map(|sel| (sel + 1).min(display.len()))
+                .unwrap_or(display.len());
+            Some((seat, st.item.clone(), display))
+        })() else {
+            return;
+        };
+        // Duplicate guard (phase 2 item 3): the whole
+        // segment already sits in the working order, in
+        // order — inserting it again would double it in
+        // silence. Checked before anything is published,
+        // so a refused paste leaves no orphan blocks.
+        if let Some(frag) = fragment_page_ids(bytes) {
+            if frag.len() >= 2 {
+                let target = self.deck_pages_entity_ids(&item, &display);
+                if seq_has_run(&target, &frag) {
+                    self.msg = format!(
+                        "这 {} 页已在该演示中（同序），未重复插入",
+                        frag.len()
+                    );
+                    return;
+                }
+            }
+        }
+        let (refs, total, failed) = self.paste_pages_as_refs(bytes);
+        if refs.is_empty() {
+            if total > 0 {
+                self.say("粘贴失败：页面未能成块");
+            }
+            return;
+        }
+        let n = refs.len();
+        if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
+            let mut order = deck_display_pages(st);
+            let at = seat.min(order.len());
+            for (k, (version_id, slot)) in refs.into_iter().enumerate() {
+                order.insert(
+                    at + k,
+                    ShowroomPage {
+                        version_id,
+                        slot,
+                        note: String::new(),
+                    },
+                );
+            }
+            st.reorder = Some(order);
+            st.selected_page = Some(at + n - 1);
+            // A fresh change retires the previous save's
+            // note (deck_move_page's discipline).
+            st.saved_copy = None;
+        }
+        if failed > 0 {
+            self.say(format!(
+                "已插入 {n} 页到工作序（另有 {failed} 页失败）；点「另存为我的演示」生成新稿，原稿不变"
+            ));
+        } else {
+            self.say(format!(
+                "已插入 {n} 页到工作序；点「另存为我的演示」生成新稿，原稿不变"
+            ));
+        }
+    }
+
+    /// Ctrl+V landing on the 我的 wall — and, by the plan's
+    /// §3 ruling, on the 全部 wall too (paste phase 2 item
+    /// 2, user ruling 2026-12-01): a paste on a deck wall
+    /// has no sequence to land in, so the fragment BECOMES
+    /// a new local deck — pages to blocks, blocks to a
+    /// locked page sequence, the sequence into the local
+    /// library through the same composition
+    /// save_reordered_copy saves through. On the 全部 wall
+    /// the product still lands in 我的 (that wall mixes
+    /// every zone's sources; a deck created there would
+    /// have no clear home), and the completion line names
+    /// the destination either way — the 明示 the plan asks
+    /// for. On the 我的 wall the view switches to 本地演示
+    /// so the new deck is on screen when the paste lands.
+    pub(super) fn paste_create_local_deck(&mut self, bytes: &[u8], from_all: bool) {
+        // Whole-sequence duplicate guard (phase 2 item 3):
+        // a fragment whose page sequence exactly matches an
+        // existing index's must not silently become a
+        // second deck of the same pages.
+        if let Some(name) = self.seq_fp_duplicate_name(bytes) {
+            self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
+            return;
+        }
+        let Some(local) = self.local.clone() else {
+            self.msg = "本地库不可用，无法新建本地演示".into();
+            return;
+        };
+        let (refs, total, failed) = self.paste_pages_as_refs(bytes);
+        if refs.is_empty() {
+            if total > 0 {
+                self.say("粘贴失败：页面未能成块");
+            }
+            return;
+        }
+        // The name takes the clipboard's source label (the
+        // #7 fragment-index naming, one object kind over):
+        // a named source reads 「{source} 剪贴板演示」, an
+        // unnamed one just 「剪贴板演示」.
+        let source = self
+            .ppt_clip
+            .as_ref()
+            .map(|m| s(m, "source"))
+            .unwrap_or_default();
+        let name = if source.is_empty() || source.contains("剪贴板") {
+            "剪贴板演示".to_string()
+        } else {
+            format!("{source} 剪贴板演示")
+        };
+        match local.save_reordered_showroom_copy(&name, "", &refs) {
+            Ok(_) => {
+                if !from_all {
+                    self.showroom.library_view = 4;
+                }
+                self.refresh_local();
+                if failed > 0 {
+                    self.say(format!(
+                        "已新建本地演示「{name}」（{} 页，另有 {failed} 页失败），在演示厅「我的」· 本地演示",
+                        refs.len()
+                    ));
+                } else {
+                    self.say(format!(
+                        "已新建本地演示「{name}」（{} 页），在演示厅「我的」· 本地演示",
+                        refs.len()
+                    ));
+                }
+            }
+            Err(e) => self.msg = format!("新建本地演示失败：{e}"),
+        }
+    }
+
+    /// The page-entity ids of a deck's display pages, in
+    /// order — the duplicate guard's view of the working
+    /// order. Version payloads resolve the way the deck
+    /// light resolves them (the item's own rows first, the
+    /// cached source index next); a page whose version
+    /// payload cannot be had contributes "" and can never
+    /// be part of a verified duplicate run.
+    fn deck_pages_entity_ids(
+        &mut self,
+        item: &Value,
+        pages: &[ShowroomPage],
+    ) -> Vec<String> {
+        let mut values = version_value_map(item);
+        if pages.iter().any(|p| !values.contains_key(&p.version_id)) {
+            if let Some(cached) = self.cached_index_detail(&s(item, "id")) {
+                for (vid, v) in version_value_map(&cached) {
+                    values.entry(vid).or_insert(v);
+                }
+            }
+        }
+        pages
+            .iter()
+            .map(|p| {
+                values
+                    .get(&p.version_id)
+                    .and_then(|v| v.get("pages"))
+                    .and_then(|a| a.as_array())
+                    .and_then(|arr| arr.get(p.slot))
+                    .map(|pg| s(pg, "id"))
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
     /// N4 save-as (user ruling 2026-11-25): materialize the
     /// deck frame's working page order as a NEW item of the
     /// local library （本地演示） — "调整只动自己": the source
