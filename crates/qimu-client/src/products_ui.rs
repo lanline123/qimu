@@ -205,16 +205,26 @@ impl App {
                 .desired_width(ui.available_width()),
         );
         ui.add_space(10.0);
-        // Folder tree.
+        // Folder header row, in the folder-tree sidebars'
+        // form (sr_folder_header; user ruling 2026-12-01):
+        // a weak 12px label on the left and the create action
+        // at the row's right end as the same FolderPlus icon
+        // button the page board uses (28x28, 15px glyph,
+        // 「新建文件夹」 on hover) — not a text small_button.
+        // The page header's second button （同步服务器目录）
+        // has no product counterpart: product folders live in
+        // their own /v1/product-folders domain, outside the
+        // shared folder-sync system, so there is nothing to
+        // sync from here. The label keeps the product
+        // domain's own word 文件夹.
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(tr("文件夹"))
                     .size(12.0)
-                    .strong()
-                    .color(palette_color(TEXT_MAIN)),
+                    .color(palette_color(TEXT_WEAK)),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(tr("新建")).clicked() {
+                if self.small_icon_button(ui, ChromeIcon::FolderPlus, tr("新建文件夹")) {
                     self.products.folder_create_open = !self.products.folder_create_open;
                 }
             });
@@ -397,15 +407,99 @@ impl App {
             return;
         }
         let order: Vec<String> = items.iter().map(|p| s(p, "id")).collect();
+        // Folder-grouped flow (user ruling 2026-12-01): the
+        // wall takes the page board's content-box form — each
+        // folder's products render as one block under a folder
+        // title row, instead of one flat grid. The sidebar
+        // selection keeps its filtering semantics (it stays
+        // the create target and the delete focus); what
+        // changes is only that the shown set carries its
+        // folder titles: 全部 shows every non-empty folder
+        // group in sidebar order plus the unfiled products as
+        // one untitled closing group (the page flow's
+        // folder-less group wears no fake title either), a
+        // selected folder shows its own title row, and 未分组
+        // shows no title. A product whose folder_id points at
+        // a folder the list no longer holds joins the unfiled
+        // group, so 全部 never drops a card the flat grid
+        // showed.
+        let groups: Vec<(Option<String>, Vec<Value>)> = match &self.products.folder_sel {
+            None => {
+                let mut out: Vec<(Option<String>, Vec<Value>)> = Vec::new();
+                for f in &self.products.folders {
+                    let fid = s(f, "id");
+                    let group: Vec<Value> = items
+                        .iter()
+                        .filter(|p| s(p, "folder_id") == fid)
+                        .cloned()
+                        .collect();
+                    if !group.is_empty() {
+                        out.push((Some(s(f, "name")), group));
+                    }
+                }
+                let unfiled: Vec<Value> = items
+                    .iter()
+                    .filter(|p| {
+                        let fid = s(p, "folder_id");
+                        fid.is_empty()
+                            || !self
+                                .products
+                                .folders
+                                .iter()
+                                .any(|f| s(f, "id") == fid)
+                    })
+                    .cloned()
+                    .collect();
+                if !unfiled.is_empty() {
+                    out.push((None, unfiled));
+                }
+                out
+            }
+            Some(fid) if fid.is_empty() => vec![(None, items.clone())],
+            Some(fid) => {
+                let name = self.product_folder_name(fid);
+                let title = if name.is_empty() { None } else { Some(name) };
+                vec![(title, items.clone())]
+            }
+        };
         egui::ScrollArea::vertical().show(ui, |ui| {
             let (columns, width) = showroom_columns(ui, 280.0);
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-            for row in items.chunks(columns.max(1)) {
-                ui.horizontal_top(|ui| {
-                    for p in row {
-                        self.pd_product_card(ui, p, width, &order);
-                    }
-                });
+            for (gi, (title, group)) in groups.iter().enumerate() {
+                if gi > 0 {
+                    ui.add_space(14.0);
+                }
+                if let Some(name) = title {
+                    // The folder title row, in the page wall's
+                    // flow_folder_header form at depth 0: the
+                    // folder name strong at 15px, then 6px and
+                    // a full-width 1px separator rule under it.
+                    // Product folders carry no note field and
+                    // no wall rename, so the header's note slot
+                    // and double-click editor have no product
+                    // counterpart and are not fabricated here.
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(name)
+                                .strong()
+                                .size(15.0)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(rect, 0.0, palette_color(SEPARATOR));
+                }
+                for row in group.chunks(columns.max(1)) {
+                    ui.horizontal_top(|ui| {
+                        for p in row {
+                            self.pd_product_card(ui, p, width, &order);
+                        }
+                    });
+                }
             }
             if blank_click_clear(ui, &self.products.frame_rects) {
                 self.products.selected = None;
