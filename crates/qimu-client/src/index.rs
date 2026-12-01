@@ -46,6 +46,12 @@ pub(super) enum IndexDetailAction {
     /// two-way choice resolved to the clipboard — paste the
     /// clipboard's pages as entries at this position.
     PasteAt(usize),
+    /// 插入 PPT 文件到此位 (B line, user ruling 2026-12-02):
+    /// the insert strip's choice resolved to a whole .pptx
+    /// file — pick one and insert its pages as entries at
+    /// this position, through the whole-PPT insertion the
+    /// CF_HDROP paste route also lands through.
+    InsertPptxAt(usize),
     /// Arm (Some) or cancel (None) the insert strip's two-way
     /// choice at a position (paste plan §2.3).
     ArmInsertChoice(Option<usize>),
@@ -190,6 +196,19 @@ pub(super) struct IndexDetailState {
     /// user picks one or cancels. Any entry commit clears it
     /// (positions may have shifted under it).
     pub(super) insert_choice: Option<usize>,
+    /// Pinned insertion seam (B line, user ruling 2026-12-02 —
+    /// the #30 wall's pinned seam carried to the entry wall):
+    /// an entry position (0..=entry_count) whose insert strip
+    /// stays lit and which position-less insertions (paste,
+    /// whole-PPT file insertion) land at. A strip click pins
+    /// its own position as it arms/opens (the dispatch arms
+    /// set it); Esc retires it (the app-level back key stands
+    /// down for it — esc_interaction_active), a blank click
+    /// retires it with the selection, an arming entry drag
+    /// stands it down, and any entry commit retires it
+    /// (positions may have shifted under it — the
+    /// insert_choice rule, same place).
+    pub(super) pinned_seam: Option<usize>,
     /// Entry-wall selection (user ruling 2026-11-27): the SAME
     /// model as the content wall — `entry_anchor` is the range
     /// anchor every plain/Ctrl click moves, `entry_sel` is the
@@ -248,6 +267,7 @@ impl IndexDetailState {
             commit_graph: None,
             confirm_remove_entry: None,
             insert_choice: None,
+            pinned_seam: None,
             entry_anchor: None,
             entry_sel: Vec::new(),
             entry_press: None,
@@ -335,6 +355,14 @@ pub(super) enum PickState {
         /// Some(pos) = the confirm REPLACES the entry at pos
         /// instead of inserting beside it; None = plain insert.
         replace: Option<usize>,
+        /// Per-block version choices from the version-dive
+        /// (double-click a wall card into its #31 and confirm
+        /// a version there — user ruling 2026-12-02), shared
+        /// with the CreateIndex variant: a choice overrides
+        /// the block's default latest resolution when the
+        /// entries are written, and lives and dies with the
+        /// block's selection (the feeds prune it).
+        versions: Vec<PickVersion>,
     },
     Bind {
         /// The #105 light the button was clicked in, stashed
@@ -403,6 +431,14 @@ pub(super) enum PickState {
         /// by unit id — the Bind variant's keying, reused.
         anchor: Option<String>,
         selected: Vec<String>,
+        /// Per-block version choices from the version-dive
+        /// (double-click a wall card into its #31 and confirm
+        /// a version there — user ruling 2026-12-02), shared
+        /// with the Insert variant: a choice overrides the
+        /// block's default latest resolution when the entries
+        /// are written, and lives and dies with the block's
+        /// selection (the feeds prune it).
+        versions: Vec<PickVersion>,
     },
 }
 
@@ -444,6 +480,10 @@ pub(super) struct CreateIndexDialog {
     pub(super) scope: String,
     pub(super) folder: Option<String>,
     pub(super) picks: Vec<InsertPick>,
+    /// The picked blocks' version choices (the dive's
+    /// records, filtered to the picks): the submit writes
+    /// their entries locked / on their line.
+    pub(super) versions: Vec<PickVersion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -451,6 +491,57 @@ pub(super) struct InsertPick {
     pub(super) unit_id: String,
     pub(super) rendition_id: String,
     pub(super) version_id: String,
+}
+
+/// One block's version choice from the version-dive shared
+/// by the Insert and CreateIndex picks (user ruling
+/// 2026-12-02): the rendition line and the version the user
+/// confirmed in the block's #31. `locked` mirrors
+/// switch_entry_version's entry semantics — a historical
+/// version locks the entry to it; the line's latest keeps
+/// the entry on follow-latest for that line (the line
+/// itself is still the choice: it replaces the default
+/// resolution's line).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PickVersion {
+    pub(super) unit_id: String,
+    pub(super) rendition_id: String,
+    pub(super) version_id: String,
+    pub(super) semver: String,
+    pub(super) locked: bool,
+}
+
+/// The entry JSON for one picked block, written by both
+/// confirms (create-index submit, insert confirm): the
+/// block's version choice when one exists — its rendition
+/// line, locked to the version when historical, on
+/// follow-latest for that line when the choice is the
+/// line's latest — else the plain default resolution. The
+/// shapes are switch_entry_version's, verbatim.
+pub(super) fn pick_entry_json(pick: &InsertPick, ver: Option<&PickVersion>) -> Value {
+    match ver {
+        Some(v) if v.locked => json!({
+            "unit_id": pick.unit_id,
+            "rendition_id": v.rendition_id,
+            "policy": { "locked": { "version_id": v.version_id } },
+            "locked_semver": v.semver,
+            "excerpt_slots": Value::Null,
+        }),
+        Some(v) => json!({
+            "unit_id": pick.unit_id,
+            "rendition_id": v.rendition_id,
+            "policy": "follow_latest",
+            "locked_semver": Value::Null,
+            "excerpt_slots": Value::Null,
+        }),
+        None => json!({
+            "unit_id": pick.unit_id,
+            "rendition_id": pick.rendition_id,
+            "policy": "follow_latest",
+            "locked_semver": Value::Null,
+            "excerpt_slots": Value::Null,
+        }),
+    }
 }
 
 #[derive(Clone)]
@@ -732,9 +823,12 @@ impl App {
                 self.msg = "已提交".into();
                 // An armed insert-strip choice refers to
                 // pre-commit positions; any entry commit
-                // retires it (paste plan §2.3).
+                // retires it (paste plan §2.3). The pinned
+                // seam is a pre-commit position in the same
+                // way; the same commit retires it (B line).
                 if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                     st.insert_choice = None;
+                    st.pinned_seam = None;
                 }
                 self.load_index_detail();
             }
@@ -822,6 +916,77 @@ impl App {
         let Some(pick) = self.pick.clone() else {
             return;
         };
+        // The version-dive's bar (user ruling 2026-12-02):
+        // while a block's #31 is open for the Insert /
+        // CreateIndex pick, the bar is the dive's own — 确定
+        // records the version the detail points at and
+        // returns to the wall pick, 取消 / Esc returns
+        // recording nothing (an earlier confirmed choice for
+        // the block stands). A target whose frame has
+        // already closed (the back button pops the detail
+        // without asking the bar) is stale: drop it and
+        // render the pick's own bar below.
+        if self.pick_version_for.is_some() && self.pick_version_target().is_none() {
+            self.pick_version_for = None;
+        }
+        if self.pick_version_target().is_some() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.cancel_pick_version();
+                return;
+            }
+            let name = match self.content.stack.top() {
+                ContentFrame::Unit(st) => {
+                    s(&st.detail.get("unit").cloned().unwrap_or(json!({})), "name")
+                }
+                _ => String::new(),
+            };
+            let mut confirm_ver = false;
+            let mut cancel_ver = false;
+            egui::Frame::NONE
+                .fill(palette_color(CHIP_BLUE_BG))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(craft_i18n::fmt(
+                                tr("为「{name}」选择版本"),
+                                &[("name", name.as_str())],
+                            ))
+                            .strong()
+                            .size(13.0),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.button("取消").clicked() {
+                                    cancel_ver = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(tr("确定"))
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm_ver = true;
+                                }
+                            },
+                        );
+                    });
+                });
+            ui.add_space(10.0);
+            if confirm_ver {
+                self.confirm_pick_version();
+            } else if cancel_ver {
+                self.cancel_pick_version();
+            }
+            return;
+        }
         // The create pick's Esc (user ruling 2026-12-02):
         // cancel the whole flow back to #20, nothing created.
         // The face consumes the key here, in its own render
@@ -871,6 +1036,7 @@ impl App {
                             at,
                             selected,
                             replace,
+                            ..
                         } => {
                             ui.label(
                                 egui::RichText::new(match replace {
@@ -1223,6 +1389,8 @@ impl App {
 
     pub(super) fn cancel_pick(&mut self) {
         self.pick = None;
+        self.pick_version_for = None;
+        self.pick_click_snap = None;
         self.close_unit_detail();
         self.page = Page::Index;
     }
@@ -1299,6 +1467,236 @@ impl App {
             })
     }
 
+    /// The active pick's version choice for one block (the
+    /// Insert and CreateIndex picks share the version-dive;
+    /// the other variants never carry choices).
+    pub(super) fn pick_version(&self, unit_id: &str) -> Option<PickVersion> {
+        let versions = match &self.pick {
+            Some(PickState::Insert { versions, .. }) => versions,
+            Some(PickState::CreateIndex { versions, .. }) => versions,
+            _ => return None,
+        };
+        versions.iter().find(|v| v.unit_id == unit_id).cloned()
+    }
+
+    fn set_pick_version(&mut self, ver: PickVersion) {
+        let versions = match &mut self.pick {
+            Some(PickState::Insert { versions, .. }) => versions,
+            Some(PickState::CreateIndex { versions, .. }) => versions,
+            _ => return,
+        };
+        if let Some(slot) = versions.iter_mut().find(|v| v.unit_id == ver.unit_id) {
+            *slot = ver;
+        } else {
+            versions.push(ver);
+        }
+    }
+
+    fn clear_pick_version(&mut self, unit_id: &str) {
+        let versions = match &mut self.pick {
+            Some(PickState::Insert { versions, .. }) => versions,
+            Some(PickState::CreateIndex { versions, .. }) => versions,
+            _ => return,
+        };
+        versions.retain(|v| v.unit_id != unit_id);
+    }
+
+    /// Drop the version choices of blocks no longer in the
+    /// pick's selection — a choice lives and dies with its
+    /// block's selection (user ruling 2026-12-02). Both
+    /// selection feeds call this after every change.
+    fn prune_pick_versions(&mut self, keep: &[String]) {
+        let versions = match &mut self.pick {
+            Some(PickState::Insert { versions, .. }) => versions,
+            Some(PickState::CreateIndex { versions, .. }) => versions,
+            _ => return,
+        };
+        versions.retain(|v| keep.iter().any(|id| id == &v.unit_id));
+    }
+
+    /// The version-dive's target when it is live: the block
+    /// whose #31 stands open on top of the wall for the
+    /// Insert / CreateIndex pick (the pick bar renders the
+    /// dive's confirm bar there). A target whose frame has
+    /// closed — the ordinary back button pops the detail
+    /// without consulting the bar — reads inactive, which
+    /// IS the dive's cancel semantics: nothing is recorded
+    /// on any exit but 确定.
+    pub(super) fn pick_version_target(&self) -> Option<String> {
+        let uid = self.pick_version_for.as_ref()?;
+        if !matches!(
+            self.pick,
+            Some(PickState::Insert { .. }) | Some(PickState::CreateIndex { .. })
+        ) {
+            return None;
+        }
+        match self.content.stack.top() {
+            ContentFrame::Unit(st) if st.unit_id == *uid => Some(uid.clone()),
+            _ => None,
+        }
+    }
+
+    /// Double-click on a wall card in the Insert /
+    /// CreateIndex pick: dive into the block's #31 to
+    /// choose the version its entry will take (user ruling
+    /// 2026-12-02). The click that opened the dive already
+    /// fed the selection once — a plain feed converges the
+    /// set — so the pre-click snapshot (taken by the card's
+    /// dispatch just before the feed) is restored first:
+    /// the dive never costs the user their other picks. The
+    /// block itself is then ensured selected,
+    /// non-destructively, and the detail is landed on the
+    /// line the entry will take (the recorded choice when
+    /// one exists, its version preselected; else the
+    /// default resolution's line).
+    pub(super) fn pick_version_dive(&mut self, item: &Value, now: f64) {
+        let uid = s(&item.get("unit").cloned().unwrap_or(json!({})), "id");
+        if self.insert_pick_for_item(item).is_none() {
+            self.msg = "该内容块暂无可用版本".into();
+            return;
+        }
+        if let Some((snap_uid, at, snap)) = self.pick_click_snap.take() {
+            if snap_uid == uid && now - at <= 0.5 {
+                self.pick = Some(snap);
+            }
+        }
+        let mut insert_add = false;
+        match &mut self.pick {
+            Some(PickState::CreateIndex {
+                anchor, selected, ..
+            }) => {
+                let in_set = if selected.is_empty() {
+                    anchor.as_deref() == Some(uid.as_str())
+                } else {
+                    selected.iter().any(|x| x == &uid)
+                };
+                if !in_set {
+                    // The Ctrl-click materialization, minus
+                    // the toggle: seed the set with the
+                    // anchor's implicit membership, then add.
+                    if selected.is_empty() {
+                        if let Some(a) = anchor.clone() {
+                            selected.push(a);
+                        }
+                    }
+                    selected.push(uid.clone());
+                    *anchor = Some(uid.clone());
+                }
+            }
+            Some(PickState::Insert { .. }) => {
+                insert_add = !self.insert_pick_selected(&uid);
+            }
+            _ => return,
+        }
+        if insert_add {
+            self.toggle_insert_pick_item(item);
+        }
+        let prior = self.pick_version(&uid);
+        let default_rend = self.insert_pick_for_item(item).map(|p| p.rendition_id);
+        self.open_unit_detail(&uid);
+        let opened = matches!(
+            self.content.stack.top(),
+            ContentFrame::Unit(st) if st.unit_id == uid
+        );
+        if !opened {
+            return;
+        }
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if let Some(v) = &prior {
+                st.selected_rendition = Some(v.rendition_id.clone());
+                st.selected_version = Some(v.version_id.clone());
+                st.selected_working_card = false;
+            } else if let Some(rend) = &default_rend {
+                st.selected_rendition = Some(rend.clone());
+            }
+        }
+        self.pick_version_for = Some(uid);
+    }
+
+    /// The version the open #31 currently points at, in the
+    /// dive's terms: the shown rendition line (the segctl's
+    /// line, else the first row), and within it the
+    /// selected version card — the working card and no
+    /// selection both resolve to the line's latest published
+    /// version (the switch_entry_version rule: the latest
+    /// is a follow, not a lock). None when the line has no
+    /// published version at all.
+    fn detail_pick_version(&self, uid: &str) -> Option<PickVersion> {
+        let ContentFrame::Unit(st) = self.content.stack.top() else {
+            return None;
+        };
+        if st.unit_id != uid {
+            return None;
+        }
+        let rows = rendition_rows(&st.detail);
+        let row = rows
+            .iter()
+            .find(|r| Some(&r.rendition_id) == st.selected_rendition.as_ref())
+            .or_else(|| rows.first())?;
+        let latest = row.latest.clone()?;
+        let chosen = if st.selected_working_card {
+            latest.clone()
+        } else if let Some(vid) = &st.selected_version {
+            row.versions
+                .iter()
+                .find(|v| s(v, "id") == *vid)
+                .cloned()
+                .unwrap_or_else(|| latest.clone())
+        } else {
+            latest.clone()
+        };
+        Some(PickVersion {
+            unit_id: uid.to_string(),
+            rendition_id: row.rendition_id.clone(),
+            version_id: s(&chosen, "id"),
+            semver: s(&chosen, "semver"),
+            locked: s(&chosen, "id") != s(&latest, "id"),
+        })
+    }
+
+    /// The dive's 确定 (the pick bar in #31): record the
+    /// pointed-at version as the block's choice and return
+    /// to the wall pick. A choice identical to the default
+    /// resolution — the default line, at its latest — is
+    /// NOT recorded: the block simply follows the default
+    /// again and any earlier choice for it clears (the
+    /// switch_entry_version rule, extended to the line).
+    /// When the shown line has no published version the
+    /// dive stays open and says why.
+    pub(super) fn confirm_pick_version(&mut self) {
+        let Some(uid) = self.pick_version_for.clone() else {
+            return;
+        };
+        let Some(pv) = self.detail_pick_version(&uid) else {
+            self.msg = tr("该版本线暂无已发布版本，无法指定").to_owned();
+            return;
+        };
+        let default = self
+            .units
+            .iter()
+            .find(|u| s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == uid)
+            .and_then(|u| self.insert_pick_for_item(u));
+        let is_default = !pv.locked
+            && default
+                .as_ref()
+                .is_some_and(|d| d.rendition_id == pv.rendition_id);
+        if is_default {
+            self.clear_pick_version(&uid);
+        } else {
+            self.set_pick_version(pv);
+        }
+        self.pick_version_for = None;
+        self.close_unit_detail();
+    }
+
+    /// The dive's 取消 (the pick bar's button, and Esc):
+    /// leave #31 recording nothing — an earlier confirmed
+    /// choice for the block stands.
+    pub(super) fn cancel_pick_version(&mut self) {
+        self.pick_version_for = None;
+        self.close_unit_detail();
+    }
+
     pub(super) fn insert_pick_selected(&self, unit_id: &str) -> bool {
         matches!(
             &self.pick,
@@ -1317,6 +1715,13 @@ impl App {
         };
         if let Some(PickState::Insert { selected, .. }) = &mut self.pick {
             toggle_insert_pick(selected, pick);
+        }
+        // A block toggled out of the selection takes its
+        // version choice with it (the choice lives and dies
+        // with the selection).
+        if let Some(PickState::Insert { selected, .. }) = &self.pick {
+            let keep: Vec<String> = selected.iter().map(|p| p.unit_id.clone()).collect();
+            self.prune_pick_versions(&keep);
         }
     }
 
@@ -1369,6 +1774,20 @@ impl App {
         {
             apply_wall_select(anchor, selected, &order, &uid, mods);
         }
+        // Blocks that left the effective set take their
+        // version choices with them (a choice lives and dies
+        // with the selection).
+        if let Some(PickState::CreateIndex {
+            anchor, selected, ..
+        }) = &self.pick
+        {
+            let keep: Vec<String> = if selected.is_empty() {
+                anchor.iter().cloned().collect()
+            } else {
+                selected.clone()
+            };
+            self.prune_pick_versions(&keep);
+        }
     }
 
     /// The create pick's confirm: resolve the effective set
@@ -1382,6 +1801,7 @@ impl App {
             folder,
             anchor,
             selected,
+            versions,
         }) = self.pick.clone()
         else {
             return;
@@ -1411,7 +1831,16 @@ impl App {
                 .iter()
                 .find(|u| s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == *id)
             {
-                if let Some(p) = self.insert_pick_for_item(item) {
+                // A block with a version choice resolves to
+                // the choice (its line + version); the rest
+                // take the default latest resolution.
+                if let Some(v) = versions.iter().find(|v| &v.unit_id == id) {
+                    picks.push(InsertPick {
+                        unit_id: id.clone(),
+                        rendition_id: v.rendition_id.clone(),
+                        version_id: v.version_id.clone(),
+                    });
+                } else if let Some(p) = self.insert_pick_for_item(item) {
                     picks.push(p);
                 }
             }
@@ -1429,6 +1858,10 @@ impl App {
             scope: "company".into(),
             folder,
             picks,
+            versions: versions
+                .into_iter()
+                .filter(|v| ids.contains(&v.unit_id))
+                .collect(),
         });
     }
 
@@ -1525,13 +1958,8 @@ impl App {
                 .picks
                 .iter()
                 .map(|p| {
-                    json!({
-                        "unit_id": p.unit_id,
-                        "rendition_id": p.rendition_id,
-                        "policy": "follow_latest",
-                        "locked_semver": Value::Null,
-                        "excerpt_slots": Value::Null,
-                    })
+                    let ver = dlg.versions.iter().find(|v| v.unit_id == p.unit_id);
+                    pick_entry_json(p, ver)
                 })
                 .collect();
             let r = self.call_work(
@@ -1580,6 +2008,7 @@ impl App {
             at,
             selected,
             replace,
+            versions,
             index_name: _,
         }) = self.pick.clone()
         else {
@@ -1609,16 +2038,11 @@ impl App {
             None => (at.min(es.len()), "插入条目"),
         };
         for pick in selected {
-            es.insert(
-                at,
-                json!({
-                    "unit_id": pick.unit_id,
-                    "rendition_id": pick.rendition_id,
-                    "policy": "follow_latest",
-                    "locked_semver": Value::Null,
-                    "excerpt_slots": Value::Null,
-                }),
-            );
+            // A block with a version choice enters on its
+            // choice (locked to the version, or on its
+            // chosen line); the rest follow the latest.
+            let ver = versions.iter().find(|v| v.unit_id == pick.unit_id);
+            es.insert(at, pick_entry_json(&pick, ver));
             at += 1;
         }
         self.pick = None;
@@ -1828,13 +2252,32 @@ impl App {
     /// (paste plan §2.4 — the #7c caliber change): just after
     /// the effective selection, else the end. The append this
     /// used to be survives only as the no-selection default.
+    /// A pinned insertion seam (B line, user ruling
+    /// 2026-12-02) outranks the selection rule: while a pin
+    /// stands, the paste lands at the seam.
     pub(super) fn clip_paste_into_index(&mut self, split_into_blocks: bool) {
-        let at = self
-            .idx_entry_targets()
-            .into_iter()
-            .max()
-            .map(|m| m + 1);
+        let at = self.idx_seam_landing();
         self.clip_paste_into_index_inner(split_into_blocks, at);
+    }
+
+    /// The open index detail's pinned insertion seam, if one
+    /// stands (B line): the position a strip click pinned,
+    /// read from the detail frame.
+    pub(super) fn idx_pinned_seam(&self) -> Option<usize> {
+        match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.pinned_seam,
+            _ => None,
+        }
+    }
+
+    /// The landing every position-less insertion into the
+    /// open index detail resolves through (B line): the
+    /// pinned seam when one stands, else the paste plan
+    /// §2.4 rule (just after the effective selection), else
+    /// None — the end.
+    pub(super) fn idx_seam_landing(&self) -> Option<usize> {
+        self.idx_pinned_seam()
+            .or_else(|| self.idx_entry_targets().into_iter().max().map(|m| m + 1))
     }
 
     /// Paste into the open index at an explicit entry
@@ -1848,6 +2291,87 @@ impl App {
         self.clip_paste_into_index_inner(split_into_blocks, Some(at));
     }
 
+    /// Whole-PPT file insertion into the open index detail
+    /// (B line, user ruling 2026-12-02): one .pptx file's
+    /// pages go through the import channel — the A line's
+    /// shared backend (import_deck_pinned_entries: pages
+    /// land in the page library deduped, uncategorized) —
+    /// and the pinned entries it returns are spliced into
+    /// THIS index at the seam landing (idx_seam_landing),
+    /// in file page order. The index only ever holds the
+    /// entries; the content lives in the library. A backend
+    /// Err is atomic (nothing imported, nothing committed)
+    /// and is said as it stands.
+    pub(super) fn clip_insert_pptx_bytes_into_index(&mut self, filename: &str, bytes: &[u8]) {
+        let deck = match self.import_deck_pinned_entries(filename, bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                self.say(format!("导入 PPT 失败：{e}"));
+                return;
+            }
+        };
+        if deck.entries.is_empty() {
+            return;
+        }
+        let mut es = self.current_entries();
+        let mut seat = self
+            .idx_seam_landing()
+            .map(|a| a.min(es.len()))
+            .unwrap_or(es.len());
+        for e in deck.entries {
+            es.insert(seat, e);
+            seat += 1;
+        }
+        self.commit_entries(es, "插入 PPT");
+    }
+
+    /// The file-shaped callers of the insertion above: the
+    /// CF_HDROP paste route (clipboard.rs) and the insert
+    /// strip's file choice. Files validate one by one
+    /// (paste_import_files' rule: a moved/deleted or
+    /// non-.pptx path is named and skipped, never a batch
+    /// rollback); each good file inserts through its own
+    /// commit, in the order given.
+    pub(super) fn clip_insert_pptx_files_into_index(&mut self, files: Vec<std::path::PathBuf>) {
+        let mut bad: Vec<String> = Vec::new();
+        for f in files {
+            let ok = f
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
+                && f.is_file();
+            if !ok {
+                bad.push(
+                    f.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                );
+                continue;
+            }
+            match std::fs::read(&f) {
+                Ok(bytes) => {
+                    let name = f
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.clip_insert_pptx_bytes_into_index(&name, &bytes);
+                }
+                Err(e) => {
+                    let name = f
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.say(craft_i18n::fmt(
+                        tr("读取「{name}」失败：{e}"),
+                        &[("name", name.as_str()), ("e", e.to_string().as_str())],
+                    ));
+                }
+            }
+        }
+        if !bad.is_empty() {
+            self.say(format!("{} 不是可导入的 PPT 文件，已跳过", bad.join("、")));
+        }
+    }
+
     fn clip_paste_into_index_inner(
         &mut self,
         split_into_blocks: bool,
@@ -1856,13 +2380,41 @@ impl App {
         let Some(bytes) = self.clip_source_bytes() else {
             return;
         };
+        self.clip_paste_bytes_into_index(&bytes, split_into_blocks, at);
+    }
+
+    /// The entry-insertion body the index detail's FRAGMENT
+    /// routes land through (clipboard paste, strip paste):
+    /// the duplicate guard, the per-page (or whole-form)
+    /// publish, the entry derivation and the commit at `at`.
+    ///
+    /// ALIGNMENT POINT (A line shared backend, user ruling
+    /// 2026-12-02): whole-PPT FILE insertion already goes
+    /// through the backend (clip_insert_pptx_bytes_into_index
+    /// -> import_deck_pinned_entries: import channel, dedup,
+    /// pinned entries). This body is still today's paste
+    /// machinery — pages publish as NEW blocks through
+    /// publish_bytes_as_unit and the entries follow-latest —
+    /// because the fragment routes carry ruled semantics of
+    /// their own (the 2026-11-27 entry copy channel, the
+    /// whole-form shape, the same-order duplicate guard
+    /// above). Rerouting them through the backend is a
+    /// separate decision; this function is the swap point,
+    /// and its callers and the seam landing resolution stay
+    /// as they are either way.
+    fn clip_paste_bytes_into_index(
+        &mut self,
+        bytes: &[u8],
+        split_into_blocks: bool,
+        at: Option<usize>,
+    ) {
         // Duplicate guard (paste phase 2 item 3): the
         // whole segment already sits in this index's
         // flattened page sequence, in order — pasting it
         // again would double it in silence. Checked before
         // anything is published, so a refused paste leaves
         // no orphan blocks.
-        if let Some(frag) = fragment_page_ids(&bytes) {
+        if let Some(frag) = fragment_page_ids(bytes) {
             if frag.len() >= 2 {
                 let target = self.index_detail_page_ids();
                 if seq_has_run(&target, &frag) {
@@ -1881,7 +2433,7 @@ impl App {
             .unwrap_or_default();
         let mut created: Vec<String> = Vec::new();
         if split_into_blocks {
-            let pkg = match qimu_core::pptx::Package::load(&bytes) {
+            let pkg = match qimu_core::pptx::Package::load(bytes) {
                 Ok(p) => p,
                 Err(e) => {
                     self.msg = format!("粘贴失败：{e}");
@@ -1923,7 +2475,7 @@ impl App {
             } else {
                 source.clone()
             };
-            match self.publish_bytes_as_unit(&bytes, &name, "剪贴板整组成块") {
+            match self.publish_bytes_as_unit(bytes, &name, "剪贴板整组成块") {
                 Some(nid) => created.push(nid),
                 None => return,
             }
@@ -1975,76 +2527,151 @@ impl App {
         self.commit_entries(es, "粘贴条目");
     }
 
-    /// Ctrl+V landing on the index overview (paste plan §3
-    /// #7): the overview has no page sequence of its own, so
-    /// a paste is always a creation — every clipboard page
-    /// becomes a block homed in 未分类， and the blocks become
-    /// a NEW index in page order: entries follow-latest, the
-    /// index itself homed in the index tree's 未分类
-    /// (folder_id None — the plan's §5.4 caliber), scoped
-    /// company like the combine path's creation. The name
-    /// takes the clipboard's source label when it names one
-    /// (a bridge capture reads 「PowerPoint 剪贴板」).
-    pub(super) fn paste_into_index_overview(&mut self, bytes: &[u8]) {
-        // Whole-sequence duplicate guard (paste phase 2
-        // item 3, plan §4.4): a fragment whose page
-        // sequence exactly matches an existing index's
-        // must not silently become a second index of the
-        // same deck.
-        if let Some(name) = self.seq_fp_duplicate_name(bytes) {
-            self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
-            return;
-        }
+    /// Paste landing on the index overview (#20, paste plan
+    /// §3 #7; extended by the user caliber of 2026-12-02 —
+    /// 「复制一整个 PPT 文件，或者 PPT 内的某几页，粘贴进来，
+    /// 成为一个新的索引」): the overview has no page sequence
+    /// of its own, so a paste is always a creation — the
+    /// pages land in the page library and become a NEW index
+    /// in page order, scoped company like the combine path's
+    /// creation. Both paste entries land here: Ctrl+V (always
+    /// the per-page form, resolved through the shared import
+    /// backend — pages import folder-less into 未分类 and
+    /// each entry pins the version the import resolved) and
+    /// the deck-bar buttons (their own split flag — the
+    /// 整组 form publishes the fragment as ONE multi-page
+    /// block homed in 未分类 and the index holds its single
+    /// entry). The index's folder home is the sidebar folder context,
+    /// captured the way act_new_index captures it: a real
+    /// folder is an explicit choice and becomes the home;
+    /// 全部 / 未分类 (None / Some("")) fall through to
+    /// folder_id None （未分类）. The name takes the
+    /// clipboard's source label when it names one (a bridge
+    /// capture reads 「PowerPoint 剪贴板」). On success the
+    /// paste lands on the new index's detail — the landing
+    /// the create-index confirm takes.
+    pub(super) fn paste_into_index_overview(
+        &mut self,
+        bytes: &[u8],
+        split_into_blocks: bool,
+    ) {
         let source = self
             .ppt_clip
             .as_ref()
             .map(|m| s(m, "source"))
             .unwrap_or_default();
-        let (created, total, failed) =
-            self.paste_pages_as_blocks(bytes, None);
-        if created.is_empty() {
-            if total > 0 {
-                self.say(format!("粘贴失败：{total} 页均未能成块"));
-            }
-            return;
-        }
-        // Resolve the new blocks' list items into entries (the
-        // same derivation clip_paste_into_index uses).
-        let list = match self.call_work("GET", "/v1/units", None) {
-            Ok(v) => v,
-            Err(e) => {
-                self.msg = format!("粘贴失败：{e}");
+        // Resolve the fragment into the new index's entries;
+        // the two forms resolve differently (see each branch)
+        // and share only the creation tail below.
+        let entries: Vec<Value> = if split_into_blocks {
+            // Per-page form — the shared index-PPT backend
+            // (indexseam A-line, importing.rs): the fragment
+            // runs through the PPT import channel, whose stage
+            // 1 registers every page as a content-addressed
+            // entity in the page library (folder-less —
+            // 未分类; a page the library already holds is
+            // reused, never stored twice; a page held by an
+            // older version resolves to THAT version), and
+            // every page comes back as an entry PINNED to the
+            // version the import resolved it to. Consumed
+            // verbatim — this landing never re-derives
+            // entries, and the backend's failure caliber is
+            // atomic (no per-page partial success).
+            let resolved =
+                match self.import_deck_pinned_entries("剪贴板.pptx", bytes) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.msg = if e.starts_with("导入失败") {
+                            e
+                        } else {
+                            format!("粘贴失败：{e}")
+                        };
+                        return;
+                    }
+                };
+            // Whole-deck duplicate, reported by the backend's
+            // staged open on RESOLVED page sequences: the same
+            // sequence already lives in an index, so minting
+            // this one would twin it in silence — refused,
+            // with the existing index named (the caliber the
+            // fingerprint seq guard set for this landing; the
+            // pasted pages themselves stay imported — the
+            // import channel's landing is the library's,
+            // independent of this index).
+            if let Some(dup) = &resolved.duplicate {
+                self.msg = format!(
+                    "同样的页序已存在索引「{}」，未重复新建",
+                    s(dup, "index_name")
+                );
                 return;
             }
-        };
-        let items = list
-            .get("units")
-            .and_then(|u| u.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut entries = Vec::new();
-        for uid in &created {
-            let Some(item) = items.iter().find(|it| {
-                it.get("unit")
-                    .map(|u| s(u, "id") == *uid)
-                    .unwrap_or(false)
-            }) else {
-                continue;
-            };
-            if let Some(pick) = self.insert_pick_for_item(item) {
-                entries.push(json!({
-                    "unit_id": pick.unit_id,
-                    "rendition_id": pick.rendition_id,
-                    "policy": "follow_latest",
-                    "locked_semver": Value::Null,
-                    "excerpt_slots": Value::Null,
-                }));
+            resolved.entries
+        } else {
+            // Whole form: the fragment publishes as ONE
+            // multi-page block homed in 未分类
+            // (clip_paste_into_index's whole-form naming and
+            // note) and the index holds its single entry,
+            // derived the way the insert pick derives it. The
+            // fingerprint sequence guard stays on this form:
+            // a fragment whose page sequence exactly matches
+            // an existing index's must not silently become a
+            // second index of the same deck (paste phase 2
+            // item 3, plan §4.4).
+            if let Some(name) = self.seq_fp_duplicate_name(bytes) {
+                self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
+                return;
             }
-        }
-        if entries.is_empty() {
-            self.msg = "粘贴失败：新建内容块暂无可用版本".into();
-            return;
-        }
+            let block_name = if source.is_empty() {
+                "剪贴板内容块".to_string()
+            } else {
+                source.clone()
+            };
+            let Some(uid) = self.publish_bytes_as_unit_to(
+                bytes,
+                &block_name,
+                "剪贴板整组成块",
+                None,
+            ) else {
+                // The publish left the failure in self.msg.
+                return;
+            };
+            let list = match self.call_work("GET", "/v1/units", None) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.msg = format!("粘贴失败：{e}");
+                    return;
+                }
+            };
+            let items = list
+                .get("units")
+                .and_then(|u| u.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let entry = items
+                .iter()
+                .find(|it| {
+                    it.get("unit")
+                        .map(|u| s(u, "id") == uid)
+                        .unwrap_or(false)
+                })
+                .and_then(|item| self.insert_pick_for_item(item))
+                .map(|pick| {
+                    json!({
+                        "unit_id": pick.unit_id,
+                        "rendition_id": pick.rendition_id,
+                        "policy": "follow_latest",
+                        "locked_semver": Value::Null,
+                        "excerpt_slots": Value::Null,
+                    })
+                });
+            match entry {
+                Some(e) => vec![e],
+                None => {
+                    self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+                    return;
+                }
+            }
+        };
         let name = if source.is_empty() || source.contains("剪贴板") {
             "剪贴板索引".to_string()
         } else {
@@ -2052,13 +2679,21 @@ impl App {
         };
         let group_id =
             self.groups.first().map(|g| s(g, "id")).unwrap_or_default();
+        // Folder home: the sidebar context at paste time,
+        // captured with act_new_index's rule (see the doc
+        // comment above).
+        let folder_id = self
+            .index
+            .overview_folder
+            .clone()
+            .filter(|f| !f.is_empty());
         match self.call_work(
             "POST",
             "/v1/indexes",
             Some(json!({
                 "name": name,
                 "group_id": group_id,
-                "folder_id": Value::Null,
+                "folder_id": folder_id,
                 "scope": "company",
                 "entries": entries,
             })),
@@ -2079,16 +2714,16 @@ impl App {
                     self.mark_index_meta(&new_id);
                 }
                 self.flush_dirty_now();
-                if failed > 0 {
-                    self.say(format!(
-                        "已新建索引「{name}」（{} 个条目，另有 {failed} 页成块失败）",
-                        entries.len()
-                    ));
-                } else {
-                    self.say(format!(
-                        "已新建索引「{name}」（{} 个条目）",
-                        entries.len()
-                    ));
+                self.say(format!(
+                    "已新建索引「{name}」（{} 个条目）",
+                    entries.len()
+                ));
+                // Land on the new index's detail (the
+                // create-index confirm's landing). A failed
+                // load leaves its own line in self.msg and
+                // the user stays on the overview.
+                if !new_id.is_empty() {
+                    self.open_index_detail_as(&new_id, "main".into());
                 }
             }
             Err(e) => {
@@ -2551,6 +3186,7 @@ impl App {
             folder,
             anchor: None,
             selected: Vec::new(),
+            versions: Vec::new(),
         });
         // The pick face is the wall: any unit detail left open
         // on the content stack folds back to it (the Insert
@@ -2736,12 +3372,14 @@ impl App {
                 Some(IndexDetailAction::Insert(at)) => {
                     if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                         st.insert_choice = None;
+                        st.pinned_seam = Some(at);
                     }
                     self.pick = Some(PickState::Insert {
                         index_name: self.current_index_name(),
                         at,
                         selected: Vec::new(),
                         replace: None,
+                        versions: Vec::new(),
                     });
                     self.close_unit_detail();
                     self.page = Page::Content;
@@ -2749,12 +3387,34 @@ impl App {
                 Some(IndexDetailAction::PasteAt(at)) => {
                     if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                         st.insert_choice = None;
+                        st.pinned_seam = Some(at);
                     }
                     self.clip_paste_into_index_at(at, true);
+                }
+                Some(IndexDetailAction::InsertPptxAt(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                        st.pinned_seam = Some(at);
+                    }
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PowerPoint", &["pptx"])
+                        .pick_file()
+                    {
+                        self.clip_insert_pptx_files_into_index(vec![path]);
+                    }
                 }
                 Some(IndexDetailAction::ArmInsertChoice(choice)) => {
                     if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                         st.insert_choice = choice;
+                        // Arming the strip's choice pins its
+                        // seam (B line): the strip the user
+                        // clicked is the insertion line until
+                        // it is spent or retired. Cancelling
+                        // the choice leaves the pin standing —
+                        // Esc retires it.
+                        if let Some(at) = choice {
+                            st.pinned_seam = Some(at);
+                        }
                     }
                 }
                 Some(IndexDetailAction::RePick(pos)) => {
@@ -2763,6 +3423,7 @@ impl App {
                         at: pos,
                         selected: Vec::new(),
                         replace: Some(pos),
+                        versions: Vec::new(),
                     });
                     self.close_unit_detail();
                     self.page = Page::Content;
@@ -3434,11 +4095,22 @@ impl App {
         // the choice: probing the bridge capture would grab
         // PowerPoint's clipboard as a side effect of a mere
         // strip click.)
+        // Pinned seam (B line, user ruling 2026-12-02 — the
+        // #30 wall's pinned seam carried to this wall): a
+        // strip click also pins its position (the dispatch
+        // arms set it); the pinned strip paints its affordance
+        // active without hover, and position-less insertions
+        // (paste, whole-PPT files) land there until the pin
+        // is spent by a commit or retired by Esc / a blank
+        // click. The armed choice gains a third way out — the
+        // whole-PPT file choice — the file counterpart of the
+        // clipboard-pages choice.
         let has_clip = self.ppt_clip.is_some();
         let insert_bar = |ui: &mut egui::Ui,
                           at: usize,
                           action: &mut Option<IndexDetailAction>,
-                          choice: Option<usize>|
+                          choice: Option<usize>,
+                          pinned: bool|
          -> egui::Rect {
             let width = ui.available_width();
             if choice == Some(at) {
@@ -3457,6 +4129,10 @@ impl App {
                                 *action =
                                     Some(IndexDetailAction::PasteAt(at));
                             }
+                            if ui.button(tr("插入 PPT 文件…")).clicked() {
+                                *action =
+                                    Some(IndexDetailAction::InsertPptxAt(at));
+                            }
                             if ui.button("取消").clicked() {
                                 *action = Some(
                                     IndexDetailAction::ArmInsertChoice(None),
@@ -3469,7 +4145,7 @@ impl App {
             }
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
-            paint_insert_affordance(ui, rect, resp.hovered());
+            paint_insert_affordance(ui, rect, resp.hovered() || pinned);
             if resp.clicked() {
                 *action = Some(if has_clip {
                     IndexDetailAction::ArmInsertChoice(Some(at))
@@ -3507,7 +4183,8 @@ impl App {
             // 计算 columns_width，set_min_width/set_width 直接用
             // card_inner_width。
             let thumb_gap = ui.spacing().item_spacing.x;
-            let first_insert = insert_bar(ui, 0, action, st.insert_choice);
+            let first_insert =
+                insert_bar(ui, 0, action, st.insert_choice, st.pinned_seam == Some(0));
             insert_rects.push((0, first_insert));
             content_rects.push(first_insert);
             for (pos, re) in resolved.iter().enumerate() {
@@ -4057,7 +4734,13 @@ impl App {
                     }
                 }
                 ui.add_space(4.0);
-                let next_insert = insert_bar(ui, pos + 1, action, st.insert_choice);
+                let next_insert = insert_bar(
+                    ui,
+                    pos + 1,
+                    action,
+                    st.insert_choice,
+                    st.pinned_seam == Some(pos + 1),
+                );
                 insert_rects.push((pos + 1, next_insert));
                 content_rects.push(next_insert);
                 ui.add_space(4.0);
@@ -4073,6 +4756,14 @@ impl App {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 st.entry_drag = None;
                 st.entry_press = None;
+                // The pinned seam retires with the same press
+                // (B line — the #30 wall's rule for its pin);
+                // the app-level back key stands down while a
+                // pin stands (esc_interaction_active). A
+                // focused field keeps its Esc, as there.
+                if ui.ctx().memory(|m| m.focused().is_none()) {
+                    st.pinned_seam = None;
+                }
             }
             // Blank click (press + release inside the viewport,
             // neither on any card or insert bar, ≤ 6 pt of
@@ -4095,6 +4786,10 @@ impl App {
                     {
                         st.entry_anchor = None;
                         st.entry_sel.clear();
+                        // The pin retires with the selection
+                        // (B line — the #30 wall's blank-click
+                        // rule for its pinned seam).
+                        st.pinned_seam = None;
                     }
                 }
             }
@@ -4199,6 +4894,10 @@ impl App {
                         vec![press_pos]
                     };
                     st.entry_drop = press_pos;
+                    // The drag's own seam takes over the
+                    // gesture: the pin stands down (B line —
+                    // the #30 wall's rule).
+                    st.pinned_seam = None;
                     st.entry_drag = Some(moving);
                     st.entry_suppress_click = true;
                 }

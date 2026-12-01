@@ -2807,6 +2807,13 @@ impl App {
     /// while any of them is live, or one Esc would both cancel
     /// the interaction AND pop the frame behind it.
     fn esc_interaction_active(&self) -> bool {
+        // The version-dive's Esc belongs to the pick bar's
+        // confirm bar in #31 (it cancels the dive and
+        // returns to the wall pick), never to the app's
+        // back chain.
+        if self.pick_version_target().is_some() {
+            return true;
+        }
         if self.card_press.is_some() || self.folder_press.is_some() {
             return true;
         }
@@ -2862,6 +2869,15 @@ impl App {
         // A pinned paste seam on the content wall retires with
         // this same press in the render pass (paste plan §2.2).
         if let ContentFrame::Wall(st) = self.content.stack.top() {
+            if st.pinned_seam.is_some() {
+                return true;
+            }
+        }
+        // A pinned insertion seam on the index detail's entry
+        // wall retires with this same press in the render pass
+        // (B line — the content wall's rule above, carried to
+        // the entry wall's pin).
+        if let IndexFrame::Detail(st) = self.index.stack.top() {
             if st.pinned_seam.is_some() {
                 return true;
             }

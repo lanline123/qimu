@@ -585,6 +585,38 @@ pub(super) fn lazy_background_pick(
     }
     None
 }
+
+/// The resolved output of the shared index-PPT backend
+/// (`import_deck_pinned_entries`, indexseam A-line): the
+/// deck's pages have landed in the page library through the
+/// import channel, and each one resolved to the index entry
+/// that pins the version the import resolved it to. The two
+/// callers are the index-detail seam insertion (B-line) and
+/// the #20-wall paste-creates-an-index flow (C-line); both
+/// consume this shape verbatim and never re-derive entries.
+pub(super) struct ImportDeckEntries {
+    /// Entry JSON objects in deck page order — the exact
+    /// shape `commit_entries` and POST /v1/indexes consume:
+    /// `{unit_id, rendition_id, policy: {locked: {version_id}},
+    /// locked_semver, excerpt_slots: null}`.
+    pub entries: Vec<Value>,
+    /// Pages in the source deck. In the no-local fallback the
+    /// entries are per final block while this stays the
+    /// deck's slide count (see the backend's doc).
+    pub page_count: usize,
+    /// The deck's file stem (the import channel's own
+    /// derivation): the name source when a caller creates an
+    /// index for the deck.
+    pub stem: String,
+    /// Whole-deck duplicate (fingerprint dedup phase 1): the
+    /// pre-existing index whose resolved page sequence equals
+    /// this deck's, as the staged open reported it —
+    /// `{index_id, index_name, created_ms, page_count,
+    /// branch, tag_name}`. Always None in the no-local
+    /// fallback (the one-shot response carries no such field).
+    pub duplicate: Option<Value>,
+}
+
 impl App {
     /// The org sweep's tail side effect: a default import group
     /// from the first local group, when none was ever chosen.
@@ -1064,6 +1096,182 @@ impl App {
         }
         let (path, folder_id) = self.paste_import_queue.remove(0);
         self.import_ppt_path(path, folder_id, None);
+    }
+
+    /// Shared backend of the two index PPT-insertion flows
+    /// (indexseam A-line; B = insert a whole PPT into the open
+    /// index at a seam, C = paste on the #20 wall creating a
+    /// new index): run a whole deck — a .pptx file's bytes, or
+    /// a bridge capture's copied pages, which arrive as the
+    /// same kind of bytes — through the PPT import channel
+    /// and resolve every page to a pinned index entry.
+    ///
+    /// What the import does (the channel's standing rules,
+    /// nothing re-invented here): stage 1 (`import_open` via
+    /// POST /v1/import/open) splits and verifies the deck,
+    /// registers every page as a content-addressed page
+    /// entity (a page the library already holds is reused,
+    /// never stored twice), and wraps each page in its own
+    /// one-page unit in deck order. The wrappers land
+    /// folder-less — 未分类 — because neither caller has a
+    /// folder context (the caliber paste_into_index_overview
+    /// set for its blocks); the group is the standing import
+    /// group. A page whose entity already sits in an adopted
+    /// wrapper's 1.0.0 version resolves to THAT version —
+    /// the historical-version case: the entry pins the
+    /// version that holds the page, not the wrapper's
+    /// latest. Grouping (stage 2) deliberately does NOT run:
+    /// the callers' entries are per page by the user's
+    /// caliber, and a sectionless import's standing result
+    /// is exactly these wrappers.
+    ///
+    /// Entry shape: one per page, in deck order, policy
+    /// `{"locked": {"version_id": …}}` with `locked_semver`
+    /// set — switch_entry_version's pin write, so a later
+    /// edit of the page can never drift what the entry plays.
+    ///
+    /// Failure caliber: the staged open is atomic — a deck
+    /// that fails its split/verify gate imports nothing and
+    /// the error returns verbatim; there is no per-page
+    /// partial success on this path (the lazy channel is the
+    /// per-page one, and it is asynchronous by design, so it
+    /// cannot serve a paste landing). A page that somehow
+    /// resolves without ids fails the whole call the same
+    /// way, before any entry is handed out. The caller
+    /// surfaces the error; nothing is committed anywhere.
+    ///
+    /// Undo caliber: this backend records NO undo entry and
+    /// writes NO index commit — the library landing is an
+    /// import, and imports are not undoable anywhere in the
+    /// app. What the caller does with the entries carries
+    /// the undo: B splices them through commit_entries (the
+    /// index's own commit graph is the history — the caliber
+    /// clip_paste_into_index already runs on), C creates the
+    /// index and pushes UndoAction::CreatedIndex (the
+    /// paste_into_index_overview caliber).
+    ///
+    /// No-local fallback: with no local library open, the
+    /// server exposes no /v1/import/open (its import surface
+    /// is the one-shot /v1/import = open+group composed
+    /// server-side), so this composes through it and the
+    /// entries come back per FINAL BLOCK (section blocks
+    /// where the deck has sections), still in deck order,
+    /// still locked to each block's imported version — and
+    /// that path also builds the import channel's own
+    /// follow-latest deck index (create_import_index), which
+    /// the local path deliberately never triggers (it stops
+    /// at stage 1). A caller creating an index (C) in this
+    /// mode gets that extra index as a known server-mode
+    /// wart; Change::Indexes is marked here so the wall at
+    /// least shows it.
+    ///
+    /// The caller owns the identity gate (paste_dispatch's
+    /// need_identity_local, or the open detail's state) and
+    /// every index-side mark/flush; this function marks
+    /// Change::Units for the pages it landed.
+    pub(super) fn import_deck_pinned_entries(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<ImportDeckEntries, String> {
+        self.default_import_group();
+        let group_id = self.content.import_group.clone();
+        if self.local.is_some() {
+            let opened = self.call_work(
+                "POST",
+                "/v1/import/open",
+                Some(json!({
+                    "filename": filename,
+                    "data_base64": b64e(bytes),
+                    "folder_id": Value::Null,
+                    "group_id": group_id,
+                })),
+            )?;
+            let pages = opened
+                .get("pages")
+                .and_then(|p| p.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if pages.is_empty() {
+                return Err("导入失败：没有可导入的页面".to_string());
+            }
+            let mut entries = Vec::with_capacity(pages.len());
+            for (i, page) in pages.iter().enumerate() {
+                let unit_id = s(page, "unit_id");
+                let rendition_id = s(page, "rendition_id");
+                let version_id = s(page, "version_id");
+                if unit_id.is_empty() || rendition_id.is_empty() || version_id.is_empty() {
+                    return Err(format!("导入失败：第 {} 页未解析到版本", i + 1));
+                }
+                entries.push(json!({
+                    "unit_id": unit_id,
+                    "rendition_id": rendition_id,
+                    "policy": { "locked": { "version_id": version_id } },
+                    "locked_semver": s(page, "semver"),
+                    "excerpt_slots": Value::Null,
+                }));
+            }
+            self.mark(Change::Units);
+            return Ok(ImportDeckEntries {
+                page_count: entries.len(),
+                stem: s(&opened, "stem"),
+                duplicate: opened.get("duplicate").cloned().filter(|d| !d.is_null()),
+                entries,
+            });
+        }
+        // No local library: the one-shot server import (see
+        // the doc above for the caliber differences).
+        let outcome = self.call_work(
+            "POST",
+            "/v1/import",
+            Some(json!({
+                "filename": filename,
+                "data_base64": b64e(bytes),
+                "folder_id": Value::Null,
+                "group_id": group_id,
+            })),
+        )?;
+        let units = outcome
+            .get("units")
+            .and_then(|u| u.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if units.is_empty() {
+            return Err("导入失败：没有可导入的页面".to_string());
+        }
+        let mut entries = Vec::with_capacity(units.len());
+        for (i, unit) in units.iter().enumerate() {
+            let unit_id = s(unit, "unit_id");
+            let rendition_id = s(unit, "rendition_id");
+            let version_id = s(unit, "version_id");
+            if unit_id.is_empty() || rendition_id.is_empty() || version_id.is_empty() {
+                return Err(format!("导入失败：第 {} 个内容块未解析到版本", i + 1));
+            }
+            entries.push(json!({
+                "unit_id": unit_id,
+                "rendition_id": rendition_id,
+                "policy": { "locked": { "version_id": version_id } },
+                "locked_semver": s(unit, "semver"),
+                "excerpt_slots": Value::Null,
+            }));
+        }
+        self.mark(Change::Units);
+        self.mark(Change::Indexes);
+        Ok(ImportDeckEntries {
+            page_count: outcome
+                .get("slide_count")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0) as usize,
+            stem: filename
+                .rsplit('/')
+                .next()
+                .unwrap_or("未命名")
+                .trim_end_matches(".pptx")
+                .trim_end_matches(".PPTX")
+                .to_string(),
+            duplicate: None,
+            entries,
+        })
     }
 
     /// file picker's selection lands in, shared with the

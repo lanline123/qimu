@@ -888,6 +888,21 @@ struct App {
     local_open_error: Option<String>,
     share_dialog: Option<ShareDialogState>,
     create_index_dialog: Option<CreateIndexDialog>,
+    /// The version-dive's target block (the Insert /
+    /// CreateIndex wall picks): Some while the block's #31
+    /// stands open for its version choice — the pick bar
+    /// renders the dive's confirm bar there. Set only by
+    /// the dive itself, after its own opening of the detail
+    /// returns; cleared on every settle and by any fresh
+    /// unit opening that is not the dive's.
+    pick_version_for: Option<String>,
+    /// The wall pick's state snapshot taken just before a
+    /// card click feeds the selection (Insert / CreateIndex
+    /// picks): if the click turns out to be the first half
+    /// of a double-click, the version-dive restores it, so
+    /// diving never converges the set the user had built.
+    /// (unit id, click time, pick state).
+    pick_click_snap: Option<(String, f64, PickState)>,
     pull_dialog: Option<PullDialogState>,
     push_dialog: Option<PushDialogState>,
     share_code_dialog: Option<ShareCodeState>,
@@ -1154,6 +1169,8 @@ impl App {
             local_open_error,
             share_dialog: None,
             create_index_dialog: None,
+            pick_version_for: None,
+            pick_click_snap: None,
             pull_dialog: None,
             push_dialog: None,
             share_code_dialog: None,
@@ -1449,6 +1466,7 @@ impl App {
                                 at,
                                 selected: Vec::new(),
                                 replace: None,
+                                versions: Vec::new(),
                             });
                             app.content.stack.pop_to(0);
                             app.page = Page::Content;

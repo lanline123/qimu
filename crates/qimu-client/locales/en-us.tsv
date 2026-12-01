@@ -643,3 +643,9 @@
 	先在 PowerPoint 或 WPS 里复制页面，再点「粘贴 PPT 页新建」	Copy slides in PowerPoint or WPS first, then click "Paste PPT Pages as New Block"
 	{host} 未运行，取不回复制的页（请保持 {host} 打开后重试）	{host} is not running, so the copied pages cannot be retrieved (keep {host} open and try again)
 	没有从 {host} 取到页面（请确认已在 {host} 中复制页面）	No pages could be taken from {host} (make sure you have copied pages in {host} first)
+	为「{name}」选择版本	Choose a version for "{name}"
+	确定	OK
+	已指定 v{semver}	v{semver} chosen
+	该版本线暂无已发布版本，无法指定	This version line has no published version to choose
+	插入 PPT 文件…	Insert PPT file…
+	读取「{name}」失败：{e}	Failed to read “{name}”: {e}

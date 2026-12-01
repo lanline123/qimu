@@ -564,7 +564,10 @@ impl App {
     /// host capture (both inside clip_take), then
     /// CF_HDROP files into the whole-deck import channel — the
     /// file channel opens only where the plan gives it a
-    /// landing (#6 / #7); on #101 / #7c and on the phase-2
+    /// landing (#6 / #7, and the open index detail since the
+    /// B line, user ruling 2026-12-02: there the files' pages
+    /// become entries of the open index instead); on #101
+    /// and on the phase-2
     /// showroom landings (the deck wall, the 我的 / 全部
     /// walls) a file-only clipboard earns the plan's
     /// redirect line. Ctrl+V is always the
@@ -641,7 +644,7 @@ impl App {
                 Landing::Wall => self.paste_into_content_wall(&bytes),
                 Landing::Unit => self.paste_into_unit_detail(&bytes),
                 Landing::IndexDetail => self.clip_paste_into_index(true),
-                Landing::IndexOverview => self.paste_into_index_overview(&bytes),
+                Landing::IndexOverview => self.paste_into_index_overview(&bytes, true),
                 Landing::DeckWall => self.paste_into_deck_wall(&bytes),
                 Landing::LocalWall { from_all } => {
                     self.paste_create_local_deck(&bytes, from_all)
@@ -663,10 +666,16 @@ impl App {
                     Landing::IndexOverview => {
                         self.paste_import_files(files, None);
                     }
-                    Landing::Unit
-                    | Landing::IndexDetail
-                    | Landing::DeckWall
-                    | Landing::LocalWall { .. } => {
+                    Landing::IndexDetail => {
+                        // Whole-PPT files into the OPEN index
+                        // (B line, user ruling 2026-12-02): the
+                        // files' pages become entries of this
+                        // index at the seam landing — the detail
+                        // is a file landing in its own right,
+                        // not the redirect below.
+                        self.clip_insert_pptx_files_into_index(files);
+                    }
+                    Landing::Unit | Landing::DeckWall | Landing::LocalWall { .. } => {
                         self.msg = "整份 PPT 请到页面或索引页粘贴".into();
                     }
                 }
@@ -696,6 +705,36 @@ impl App {
             && matches!(self.index.stack.top(), IndexFrame::Detail(_))
         {
             self.clip_paste_into_index(split_into_blocks);
+            return;
+        }
+        // On the index overview (#20) the buttons take the
+        // same landing as Ctrl+V (user caliber 2026-12-02:
+        // pasting copied pages or a copied file on the index
+        // wall creates a NEW index): fragment bytes go to the
+        // overview creation with the button's own split form,
+        // and a file-only clipboard falls through to the
+        // whole-deck import channel, exactly paste_dispatch's
+        // split. Without this divert the buttons fell into
+        // the generic path below and pasted content blocks
+        // into the content wall's folder instead.
+        if self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
+        {
+            match self.clip_take() {
+                ClipTake::Bytes(bytes) => {
+                    self.paste_into_index_overview(&bytes, split_into_blocks)
+                }
+                ClipTake::Failed => {}
+                ClipTake::Empty(miss) => {
+                    let files =
+                        qimu_bridge::platform_bridge().read_clipboard_files();
+                    if files.is_empty() {
+                        self.say_clip_miss(&miss);
+                    } else {
+                        self.paste_import_files(files, None);
+                    }
+                }
+            }
             return;
         }
         let Some(bytes) = self.clip_source_bytes() else {
