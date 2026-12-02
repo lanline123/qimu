@@ -78,13 +78,10 @@ pub fn parse_link_token(text: &str) -> Option<String> {
 }
 
 fn qimu_home() -> std::path::PathBuf {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(home).join(".qimu")
+    crate::local::qimu_home()
 }
 
-/// 客户端设置文件（~/.qimu/client-settings.json）：与客户端
+/// 客户端设置文件（数据根下 client-settings.json）：与客户端
 /// 同一文件、同一键；CLI 只读写 `lan_pending_shares` 与
 /// `lan_device_id`，不碰其余键。
 fn client_settings_path() -> std::path::PathBuf {

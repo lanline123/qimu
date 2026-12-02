@@ -4,14 +4,274 @@ use super::*;
 
 
 
-/// Local per-machine state lives under ~/.qimu: the saved server
-/// connections (servers.json), small client settings (client-settings.json)
-/// and — unless the user moves it — the offline cache.
-pub(super) fn qimu_home() -> std::path::PathBuf {
+/// The legacy per-user qimu home: `~/.qimu` (HOME, falling back
+/// to USERPROFILE). Still the root on non-Windows platforms,
+/// the fallback on Windows machines without a D: drive, and the
+/// place pre-D-drive installs keep their data until the one-time
+/// migration in `resolve_data_root` moves it.
+fn legacy_qimu_home() -> std::path::PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".into());
     std::path::Path::new(&home).join(".qimu")
+}
+
+/// Does `dir` hold anything at all? A missing or unreadable
+/// directory reads as empty.
+fn dir_has_content(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false)
+}
+
+/// The preferred data root on Windows (user ruling 2026-12-02:
+/// qimu's data directories do not belong on the system disk):
+/// `D:\QimuData` whenever a D: drive exists. An established root
+/// (one that already holds data) is adopted as-is; a fresh one
+/// must pass the writability probe — a D: drive that cannot be
+/// written degrades to the legacy home instead of failing.
+/// `None` off Windows or without a usable D: drive.
+#[cfg(target_os = "windows")]
+fn preferred_data_root() -> Option<std::path::PathBuf> {
+    if !std::path::Path::new("D:\\").is_dir() {
+        return None;
+    }
+    let cand = std::path::PathBuf::from("D:\\QimuData");
+    if dir_has_content(&cand) || dir_writable_probe(&cand) {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn preferred_data_root() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// `YYYYMMDD` for today (backup directory naming), computed
+/// from the unix day count — the client carries no date library.
+fn today_stamp() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}{m:02}{d:02}")
+}
+
+/// Copy the data root for the one-time migration: everything
+/// travels except the standard library's transient holdings —
+/// the advisory lock, the instance registry and the SQLite
+/// shared-memory sidecar (the same COPY_SKIP set
+/// `relocate_library` uses: copied, they would name stale pids
+/// and stale shared state for the library's new home).
+fn copy_data_root(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+    const SKIP: [&str; 3] = ["qimu-local.lock", "qimu-instances", "qimu.db-shm"];
+    std::fs::create_dir_all(new)?;
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let to = new.join(entry.file_name());
+        if entry.file_type()?.is_dir() && entry.file_name() == "library" {
+            std::fs::create_dir_all(&to)?;
+            for sub in std::fs::read_dir(entry.path())? {
+                let sub = sub?;
+                if SKIP
+                    .iter()
+                    .any(|s| *s == sub.file_name().to_string_lossy().as_ref())
+                {
+                    continue;
+                }
+                let sub_to = to.join(sub.file_name());
+                if sub.file_type()?.is_dir() {
+                    copy_dir_recursive(&sub.path(), &sub_to)?;
+                } else {
+                    std::fs::copy(sub.path(), &sub_to)?;
+                }
+            }
+        } else if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// The one-time move of the whole data root (Windows, user
+/// ruling 2026-12-02): copy the legacy home into the new root,
+/// verify the copy (full path+size manifest, plus — when the
+/// standard library travels with the root — a probe of the
+/// copied library against the source's counts), then rename
+/// the legacy home aside as a dated backup. Any failure reports
+/// Err: the caller drops the partial copy and keeps using the
+/// legacy home, so a half-moved root can never strand the data.
+/// The old home is renamed aside only when nothing else lives
+/// in it: a `server-data` directory there belongs to the
+/// standalone server's own fallback root (its resolution is
+/// independent of the client's), and renaming the home would
+/// move the server's data out from under it — in that case the
+/// old home stays in place, untouched, as the backup.
+fn migrate_data_root(old: &std::path::Path, new: &std::path::Path) -> Result<String, String> {
+    copy_data_root(old, new).map_err(|e| format!("复制失败：{e}"))?;
+    let skip = |rel: &str| {
+        let rel = rel.replace('\\', "/");
+        rel == "library/qimu-local.lock"
+            || rel == "library/qimu.db-shm"
+            || rel.starts_with("library/qimu-instances/")
+    };
+    let want: Vec<(String, u64)> = dir_manifest(old)
+        .into_iter()
+        .filter(|(rel, _)| !skip(rel))
+        .collect();
+    let got = dir_manifest(new);
+    if want != got {
+        return Err(format!(
+            "核对不一致（源 {} 个文件，副本 {} 个文件）",
+            want.len(),
+            got.len()
+        ));
+    }
+    // Library openability, apples-to-apples: when the standard
+    // library travels with the root, the copy must probe to the
+    // same counts as the source. A source that will not probe
+    // (a crashed writer's hot journal) proves nothing either
+    // way — the manifest above already vouches for its copy.
+    // The copy is settled first (the same wal checkpoint a
+    // library relocation performs), so the probe reads the
+    // recovered state rather than refusing a hot copy.
+    let old_lib = old.join("library");
+    let new_lib = new.join("library");
+    if old_lib.join("qimu.db").is_file() {
+        if let Ok(conn) = rusqlite::Connection::open(new_lib.join("qimu.db")) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        if let Some(src_counts) = crate::library_discovery::probe_library(&old_lib) {
+            match crate::library_discovery::probe_library(&new_lib) {
+                Some(c) if c == src_counts => {}
+                _ => return Err("副本中的本地库无法打开或计数不一致".to_string()),
+            }
+        }
+    }
+    // Verified: rename the legacy home aside as a dated backup.
+    let mut note = format!(
+        "数据目录已从 {} 迁移到 {}（内容核对通过）",
+        old.display(),
+        new.display()
+    );
+    if dir_has_content(&old.join("server-data")) {
+        note.push_str("；旧目录因含服务器数据而原地保留，未改名");
+        return Ok(note);
+    }
+    let home_dir = old.parent().unwrap_or(old);
+    let stamp = today_stamp();
+    let mut backup = home_dir.join(format!(".qimu-backup-{stamp}"));
+    let mut n = 2;
+    while backup.exists() {
+        backup = home_dir.join(format!(".qimu-backup-{stamp}-{n}"));
+        n += 1;
+    }
+    match std::fs::rename(old, &backup) {
+        Ok(()) => note.push_str(&format!("；旧目录已改名为备份 {}", backup.display())),
+        Err(e) => note.push_str(&format!("；旧目录改名备份失败（{e}），原地保留")),
+    }
+    Ok(note)
+}
+
+/// A one-line account of how the data root was resolved, when
+/// there is something worth telling (a migration, a fallback).
+/// Written to the startup log by `qimu_home` once the root is
+/// fixed — the resolution itself cannot log through
+/// `startup_log`, which reads the root it is resolving.
+static DATA_ROOT_NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn resolve_data_root() -> std::path::PathBuf {
+    let legacy = legacy_qimu_home();
+    let Some(new_root) = preferred_data_root() else {
+        return legacy;
+    };
+    if new_root == legacy || dir_has_content(&new_root) {
+        // An established new root (or no move at all): adopt
+        // it; an existing root is never merged into.
+        return new_root;
+    }
+    if !dir_has_content(&legacy) {
+        // Fresh install: start on the new root directly.
+        let _ = DATA_ROOT_NOTE.set(Some(format!(
+            "数据目录：{}（新安装，默认根目录）",
+            new_root.display()
+        )));
+        return new_root;
+    }
+    match migrate_data_root(&legacy, &new_root) {
+        Ok(note) => {
+            eprintln!("[qimu] {note}");
+            let _ = DATA_ROOT_NOTE.set(Some(note));
+            new_root
+        }
+        Err(e) => {
+            // Another process may have completed the move
+            // meanwhile (its rename took the legacy home away):
+            // adopt the new root rather than "falling back" to
+            // a home that no longer exists.
+            if !legacy.exists() && dir_has_content(&new_root) {
+                return new_root;
+            }
+            // Never strand the data: drop the partial copy and
+            // keep using the legacy home; the next launch
+            // retries the move.
+            let _ = std::fs::remove_dir_all(&new_root);
+            let note = format!(
+                "数据目录迁移到 {} 失败（{e}），本次继续使用原目录 {}，数据未做任何改动",
+                new_root.display(),
+                legacy.display()
+            );
+            eprintln!("[qimu] {note}");
+            let _ = DATA_ROOT_NOTE.set(Some(note));
+            legacy
+        }
+    }
+}
+
+/// Local per-machine state lives under the data root: the saved
+/// server connections (servers.json), small client settings
+/// (client-settings.json), the bootstrap config, the standard
+/// library directory, the logs and the temporary caches —
+/// unless the user moves a piece (the library via the bootstrap
+/// config, the offline cache via its own setting). The root
+/// itself is resolved once per process: on Windows it is
+/// `D:\QimuData` when a D: drive exists (user ruling 2026-12-02:
+/// data does not belong on the system disk), with a one-time
+/// verified migration of the legacy `~/.qimu` home; everywhere
+/// else — and on Windows machines without a D: drive — it
+/// stays the legacy home.
+pub(super) fn qimu_home() -> std::path::PathBuf {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let root = ROOT.get_or_init(resolve_data_root).clone();
+    // Flush the resolution note into the startup log exactly
+    // once (deferred: the log lives under the root itself).
+    // The flag is swapped BEFORE logging: startup_log itself
+    // calls qimu_home, and the swap keeps that re-entrant call
+    // from logging (or deadlocking on a lock) a second time.
+    static NOTE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !NOTE_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if let Some(Some(note)) = DATA_ROOT_NOTE.get() {
+            startup_log(note);
+        }
+    }
+    root
 }
 
 pub(super) fn exe_dir() -> std::path::PathBuf {
@@ -430,6 +690,25 @@ pub(super) fn save_folder_collapsed(set: &std::collections::HashSet<String>) {
         .map(|id| Value::String(id.clone()))
         .collect();
     save_client_settings(json!({ "folder_collapsed_items": arr }));
+}
+
+/// The left fixed sidebar's width (sidebar resize, user
+/// ruling 2026-12-02): persisted in client-settings.json
+/// under `sidebar_width` as a plain number — one width for
+/// every page's panel, in the same settings family as
+/// `folder_collapsed_items` above. A missing or unreadable
+/// value falls back to the default; a stored value is
+/// clamped to the drag limits, so a hand-edited settings
+/// file cannot strand the panel at an unusable width.
+pub(super) fn load_sidebar_width() -> f32 {
+    match client_settings()["sidebar_width"].as_f64() {
+        Some(w) => (w as f32).clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
+        None => SIDEBAR_WIDTH_DEFAULT,
+    }
+}
+
+pub(super) fn save_sidebar_width(width: f32) {
+    save_client_settings(json!({ "sidebar_width": width }));
 }
 
 /// The materialized local copies of server decks (org-copy

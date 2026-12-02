@@ -1271,6 +1271,16 @@ impl App {
             .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
             .color(palette_color(TEXT_WEAK)),
         );
+        ui.label(
+            egui::RichText::new(format!(
+                "{}：{}",
+                tr("数据根目录（设置、日志与临时缓存）"),
+                crate::qimu_home().display()
+            ))
+            .size(11.5)
+            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
+            .color(palette_color(TEXT_WEAK)),
+        );
         if let Some(pend) = local_store::read_bootstrap().pending_relocate {
             ui.label(
                 egui::RichText::new(format!(

@@ -149,7 +149,7 @@ use std::collections::BTreeMap;
 
 /// Layout tokens: page content inset inside a dock frame — the
 /// prototype's main padding (20px top / 22px sides); the sidebar
-/// column is 268px on every page (.appbody grid).
+/// column is 268px by default on every page (.appbody grid).
 pub const PAGE_PAD_L: f32 = 22.0;
 
 fn spawn_open(path: &std::path::Path) -> std::io::Result<std::process::Child> {
@@ -533,6 +533,13 @@ struct App {
     /// flat set serves every scope tree because folder ids
     /// are globally unique.
     folder_collapsed: std::collections::HashSet<String>,
+    /// The left fixed sidebar's width (sidebar resize, user
+    /// ruling 2026-12-02): one width shared by every page,
+    /// dragged at the panel's right edge (see
+    /// sidebar_resize_stripe), persisted in client-settings
+    /// (see load_sidebar_width) and clamped to
+    /// SIDEBAR_WIDTH_MIN..=SIDEBAR_WIDTH_MAX.
+    sidebar_width: f32,
     /// The content-wall card currently being pressed (long-press
     /// card drag gate); see CardPress.
     card_press: Option<CardPress>,
@@ -1172,6 +1179,7 @@ impl App {
             trash_org_inflight: None,
             folder_press: None,
             folder_collapsed: load_folder_collapsed(),
+            sidebar_width: load_sidebar_width(),
             card_press: None,
             bind_drawer: None,
             cross_cache: std::collections::HashMap::new(),

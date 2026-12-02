@@ -1,4 +1,4 @@
-//! The left fixed sidebar frame: the 268px panel that hosts each
+//! The left fixed sidebar frame: the panel that hosts each
 //! page's navigation fill, its resident per-page action slot and
 //! the community foot slot (see community.rs). The fills
 //! themselves — the per-page `*_nav_body` trees and lists — stay
@@ -9,13 +9,23 @@
 
 use super::*;
 
-const SIDEBAR_WIDTH: f32 = 268.0;
+/// Sidebar width contract (sidebar resize, user ruling
+/// 2026-12-02): one width shared by every page's left fixed
+/// panel, dragged at the panel's right edge (see
+/// `sidebar_resize_stripe`), double-click on the stripe
+/// restores the default. The live width rides on App
+/// (`sidebar_width`), persists in client-settings (see
+/// load_sidebar_width in local_env.rs); these three are its
+/// default and its drag limits.
+pub(super) const SIDEBAR_WIDTH_DEFAULT: f32 = 268.0;
+pub(super) const SIDEBAR_WIDTH_MIN: f32 = 180.0;
+pub(super) const SIDEBAR_WIDTH_MAX: f32 = 520.0;
 
 impl App {
     pub(super) fn shell_sidebar(&mut self, ui: &mut egui::Ui) {
         let page = self.page;
-        egui::Panel::left("workspace_sidebar")
-            .exact_size(SIDEBAR_WIDTH)
+        let panel = egui::Panel::left("workspace_sidebar")
+            .exact_size(self.sidebar_width)
             .resizable(false)
             .frame(egui::Frame::NONE.fill(palette_color(PANEL_BG)))
             .show(ui, |ui| {
@@ -73,9 +83,6 @@ impl App {
                     // one-button pages.
                     Page::Messages => 52.0,
                     Page::Settings => 0.0,
-                    // Media tool page: its sidebar is filters
-                    // and totals only — no bottom action slot.
-                    Page::Media => 0.0,
                 };
                 if action_height > 0.0 {
                     egui::Panel::bottom("sidebar_actions")
@@ -109,11 +116,64 @@ impl App {
                                 Page::Trash => self.trash_nav_body(ui),
                                 Page::Settings => self.st_nav_body(ui),
                                 Page::Messages => self.msg_nav_body(ui),
-                                Page::Media => self.media_nav_body(ui),
                             }
                         });
                 });
             });
+        self.sidebar_resize_stripe(ui, panel.response.rect);
+    }
+
+    /// The sidebar's right-edge resize stripe (sidebar
+    /// resize, user ruling 2026-12-02): a 7px hot zone
+    /// straddling the panel's right edge — drag to resize
+    /// the one site-wide sidebar width (the central panel
+    /// and every nav fill follow in the same frame),
+    /// double-click to restore the default width. The
+    /// width is saved to client-settings when a drag ends
+    /// (and on a double-click reset), never per frame.
+    ///
+    /// Conflict discipline: the stripe's inside half stops
+    /// 8px short of the folder rows (the panel's content
+    /// frame carries a 12px inner margin), so it never
+    /// overlaps a row's click / right-click / long-press
+    /// surface, and card drops keep targeting the rows'
+    /// own rects exactly as before. A resize can only
+    /// start from a press inside the stripe itself
+    /// (click_and_drag press origin): a card or folder
+    /// drag already in flight — whose press began on a
+    /// card or a row — never engages it, and a press on
+    /// the stripe arms no press gesture anywhere else.
+    fn sidebar_resize_stripe(&mut self, ui: &mut egui::Ui, panel_rect: egui::Rect) {
+        let stripe = egui::Rect::from_min_max(
+            egui::pos2(panel_rect.max.x - 4.0, panel_rect.min.y),
+            egui::pos2(panel_rect.max.x + 3.0, panel_rect.max.y),
+        );
+        let resp = ui.interact(
+            stripe,
+            egui::Id::new("sidebar_resize_stripe"),
+            egui::Sense::click_and_drag(),
+        );
+        if resp.dragged() {
+            self.sidebar_width = (self.sidebar_width + resp.drag_delta().x)
+                .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+        }
+        if resp.drag_stopped() {
+            save_sidebar_width(self.sidebar_width);
+        }
+        if resp.double_clicked() {
+            self.sidebar_width = SIDEBAR_WIDTH_DEFAULT;
+            save_sidebar_width(self.sidebar_width);
+        }
+        if resp.hovered() || resp.dragged() {
+            ui.ctx()
+                .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            ui.painter().vline(
+                panel_rect.max.x - 0.5,
+                panel_rect.y_range(),
+                egui::Stroke::new(2.0, ACCENT),
+            );
+        }
+        resp.on_hover_text(tr("拖动调整侧栏宽度，双击恢复默认"));
     }
 
     fn sidebar_actions(&mut self, ui: &mut egui::Ui, page: Page) {

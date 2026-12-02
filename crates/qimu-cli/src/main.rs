@@ -28,7 +28,7 @@ struct Cli {
     /// Local face only: library directory override. Default resolution
     /// follows the client: bootstrap.json data_dir →
     /// client-settings.json library_dir → $QIMU_CLIENT_DATA_DIR /
-    /// $QIMU_DATA_DIR → ~/.qimu/library.
+    /// $QIMU_DATA_DIR → 数据根下 library。
     #[arg(long, global = true)]
     library: Option<String>,
     #[command(subcommand)]
@@ -37,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Log in and store the session token in ~/.qimu/session.json.
+    /// Log in and store the session token in the data root's session.json.
     Login {
         username: String,
         password: String,
@@ -813,14 +813,11 @@ enum LanPendingCommand {
 // ---------------- session / HTTP ----------------
 
 fn session_path() -> std::path::PathBuf {
-    // Audit2 X11: HOME alone left Windows without USERPROFILE set
-    // (services, some shells) writing the session into the CWD.
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(home)
-        .join(".qimu")
-        .join("session.json")
+    // The session lives under the same per-user data root the
+    // client resolves (see local::qimu_home — including its
+    // Windows D-drive rule; the Audit2 X11 HOME/USERPROFILE
+    // fallback lives there now).
+    local::qimu_home().join("session.json")
 }
 
 fn load_session() -> Value {

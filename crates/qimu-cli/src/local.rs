@@ -65,12 +65,33 @@ fn require_yes(yes: bool, what: &str) -> Result<(), String> {
 
 // ---------------- 库定位 ----------------
 
-/// 客户端的每用户主目录 `~/.qimu`（与客户端 qimu_home 同口径）。
-fn qimu_home() -> PathBuf {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    Path::new(&home).join(".qimu")
+/// 客户端的每用户数据根（与客户端 qimu_home 同口径）：Windows
+/// 上 D 盘存在时为 `D:\QimuData`，否则为旧根 `~/.qimu`。与
+/// 客户端的差别：CLI 只读定位、从不执行迁移——新根尚无数据
+/// 而旧根有数据时（客户端还没在新版本上启动过），CLI 按旧根
+/// 读，客户端下次启动完成迁移后 CLI 自然跟随新根。
+pub(crate) fn qimu_home() -> PathBuf {
+    let legacy = {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
+        Path::new(&home).join(".qimu")
+    };
+    #[cfg(target_os = "windows")]
+    {
+        if Path::new("D:\\").is_dir() {
+            let cand = PathBuf::from("D:\\QimuData");
+            let has = |p: &Path| {
+                std::fs::read_dir(p)
+                    .map(|mut d| d.next().is_some())
+                    .unwrap_or(false)
+            };
+            if has(&cand) || !has(&legacy) {
+                return cand;
+            }
+        }
+    }
+    legacy
 }
 
 fn read_json_file(path: &Path) -> Value {
@@ -119,7 +140,7 @@ pub fn resolve_library(explicit: &Option<String>) -> (PathBuf, &'static str) {
             }
         }
     }
-    (home.join("library"), "标准目录 ~/.qimu/library")
+    (home.join("library"), "标准目录（数据根下 library）")
 }
 
 // ---------------- 咨询锁（与客户端 LocalStore::open 同协议） ----------------

@@ -811,3 +811,5 @@
 	PNG	PNG
 	JPEG	JPEG
 另有 {n} 处无法建立工作草稿，其引用页将跳过本次原件压缩：{reasons}	{n} further spots cannot take a working draft; their referencing pages will be skipped in this original compression: {reasons}
+拖动调整侧栏宽度，双击恢复默认	Drag to resize the sidebar; double-click to reset
+数据根目录（设置、日志与临时缓存）	Data root (settings, logs and temporary caches)
