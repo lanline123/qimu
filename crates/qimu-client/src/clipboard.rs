@@ -1798,7 +1798,11 @@ impl App {
             }
             PasteLanding::Unit => {
                 if let Some(cut) = self.pending_cut_validate() {
-                    self.move_cut_into_unit_detail(cut);
+                    // Ctrl+V carries the per-page form
+                    // (the standing Ctrl+V rule; on the
+                    // version face it births one version
+                    // per page at a pinned seam).
+                    self.move_cut_into_unit_detail(cut, true);
                     return;
                 }
             }
@@ -1829,7 +1833,7 @@ impl App {
                     // seat and scrolls via scroll_to_unit.
                     self.paste_into_content_wall(&bytes);
                 }
-                PasteLanding::Unit => self.paste_into_unit_detail(&bytes),
+                PasteLanding::Unit => self.paste_into_unit_detail_form(&bytes, true),
                 PasteLanding::IndexDetail => self.clip_paste_into_index(true),
                 PasteLanding::IndexOverview => self.paste_into_index_overview(&bytes, true),
                 PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
@@ -1914,7 +1918,7 @@ impl App {
                 PasteLanding::Wall => {
                     self.paste_into_content_wall(&bytes);
                 }
-                PasteLanding::Unit => self.paste_into_unit_detail(&bytes),
+                PasteLanding::Unit => self.paste_into_unit_detail_form(&bytes, true),
                 PasteLanding::IndexDetail => self.clip_paste_into_index(true),
                 PasteLanding::IndexOverview => self.paste_into_index_overview(&bytes, true),
                 PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
@@ -2055,7 +2059,12 @@ impl App {
             };
             if unit_landing {
                 if let Some(cut) = self.pending_cut_validate() {
-                    self.move_cut_into_unit_detail(cut);
+                    // The buttons' own form rides along
+                    // (split = per-page, group = whole):
+                    // at a pinned version seam it decides
+                    // whether the move births one version
+                    // per page or a single version.
+                    self.move_cut_into_unit_detail(cut, split_into_blocks);
                     return;
                 }
             }
@@ -2081,7 +2090,7 @@ impl App {
             if seam_armed {
                 match self.clip_take() {
                     ClipTake::Bytes(bytes) => {
-                        self.paste_into_unit_detail(&bytes)
+                        self.paste_into_unit_detail_form(&bytes, split_into_blocks)
                     }
                     ClipTake::Failed => {}
                     ClipTake::Pending => {}
@@ -2400,6 +2409,45 @@ impl App {
         Ok((before_ids, removed))
     }
 
+    /// Remove already-snapshotted pages from an editable
+    /// (draft / working) version through the governed
+    /// remove-pages channel and register the removal on
+    /// the undo stack — clip_delete_working_pages' tail,
+    /// shared with the cut-move completions (a cut whose
+    /// pages have landed at their destination removes
+    /// them from the source endpoint through this same
+    /// channel, so a Ctrl+Z puts every page back at its
+    /// recorded slot through the governed insert channel).
+    /// The caller owns the message line and any detail
+    /// reload; the snapshot pair must come from
+    /// cut_move_snapshot over THIS version.
+    pub(super) fn remove_pages_with_undo(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+        before_ids: Vec<String>,
+        removed: Vec<RemovedPageSnap>,
+    ) -> Result<(), String> {
+        let page_ids: Vec<String> = removed.iter().map(|r| r.page_id.clone()).collect();
+        let count = removed.len();
+        self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/remove-pages"),
+            Some(json!({ "page_ids": page_ids })),
+        )?;
+        self.push_undo(
+            format!("移除 {count} 页"),
+            UndoAction::RemoveVersionPages {
+                version_id: version_id.to_string(),
+                unit_id: unit_id.to_string(),
+                before_ids,
+                removed,
+            },
+        );
+        self.changed(Change::Units);
+        Ok(())
+    }
+
     /// create_blank_unit without the navigation: the wall
     /// move's receiving blocks are born quietly at the
     /// seat (the gesture stays on the wall). Same payload
@@ -2494,7 +2542,7 @@ impl App {
         let dst_version = self
             .local
             .as_ref()
-            .and_then(|l| l.undo_snapshot_working_version(&new_unit))
+            .and_then(|l| l.ensure_snapshot_working_version(&new_unit))
             .map(|snap| snap.id);
         let Some(dst_version) = dst_version else {
             // No receiving version: the shell must not stay
@@ -2639,7 +2687,7 @@ impl App {
             let dst_version = self
                 .local
                 .as_ref()
-                .and_then(|l| l.undo_snapshot_working_version(&unit_id))
+                .and_then(|l| l.ensure_snapshot_working_version(&unit_id))
                 .map(|snap| snap.id);
             let Some(dst_version) = dst_version else {
                 // No receiving version: the shell must not

@@ -718,6 +718,45 @@ pub(crate) enum DetailAct {
         lang: String,
         collides: bool,
     },
+    /// Page-wall context menu （剪切 / 复制 / 删除）: the
+    /// bottom-bar buttons' page arms on the card menu —
+    /// the run side calls the very machines the bar calls
+    /// (deferred-cut registration, page copy, the governed
+    /// page delete with its published-version refusal).
+    CutPages {
+        version_id: String,
+        slots: Vec<usize>,
+    },
+    CopyPages {
+        version_id: String,
+        slots: Vec<usize>,
+    },
+    DeletePages {
+        version_id: String,
+        slots: Vec<usize>,
+    },
+    /// Page-wall drag dropped on a version card (user
+    /// supplement 2026-12-02): the one dragged page moves
+    /// into the target version's editable endpoint,
+    /// appended at its end. `slot` is the page's wall
+    /// slot, for the selection shift the commit leaves.
+    PageDropOnVersion {
+        version_id: String,
+        page_id: String,
+        slot: usize,
+        target_version_id: String,
+    },
+    /// Page-wall drag dropped on a version seam band:
+    /// the seam births a new version holding only the
+    /// dragged page, and the page leaves the source —
+    /// the drag form of the seam paste's move completion.
+    PageDropOnSeam {
+        version_id: String,
+        page_id: String,
+        slot: usize,
+        rendition_id: String,
+        seat: usize,
+    },
     /// Version-use marker set / clear (USE_SEL).
     UseSel {
         rendition_id: String,
@@ -1134,6 +1173,70 @@ impl App {
                     }
                     Err(e) => self.msg = format!("改号失败：{e}"),
                 }
+            }
+            DetailAct::CutPages { version_id, slots } => {
+                self.clip_register_pending_cut(unit_id, &version_id, &slots);
+            }
+            DetailAct::CopyPages { version_id, slots } => {
+                let source = self.unit_name(unit_id);
+                self.clip_copy_pages(&version_id, &slots, &source);
+            }
+            DetailAct::DeletePages { version_id, slots } => {
+                // The bottom-bar page delete, verbatim: a
+                // draft / working shown version gives its
+                // pages up; a published selection is
+                // explained, never fallen through.
+                let editable = match self.content.stack.top() {
+                    ContentFrame::Unit(st) if st.unit_id == unit_id => {
+                        find_version(&st.detail, &version_id)
+                            .map(|v| {
+                                let status = s(v, "status");
+                                status == "draft" || status == "working"
+                            })
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if !editable {
+                    self.say("已发布版本的页面不能删除（请在草稿中操作）");
+                } else if self.clip_delete_working_pages(unit_id, &version_id, &slots) {
+                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                        if st.unit_id == unit_id {
+                            st.page_anchor = None;
+                            st.page_sel.clear();
+                        }
+                    }
+                }
+            }
+            DetailAct::PageDropOnVersion {
+                version_id,
+                page_id,
+                slot,
+                target_version_id,
+            } => {
+                self.drag_move_page_to_version(
+                    unit_id,
+                    &version_id,
+                    &page_id,
+                    slot,
+                    &target_version_id,
+                );
+            }
+            DetailAct::PageDropOnSeam {
+                version_id,
+                page_id,
+                slot,
+                rendition_id,
+                seat,
+            } => {
+                self.drag_move_page_to_seam(
+                    unit_id,
+                    &version_id,
+                    &page_id,
+                    slot,
+                    &rendition_id,
+                    seat,
+                );
             }
             DetailAct::UseSel {
                 rendition_id,
@@ -1635,7 +1738,25 @@ impl App {
     /// entry: the insert is a version-content write like the
     /// governed reorder's own drop, which records none either
     /// (its undo lives in the version history itself).
+    /// The paste landing in its whole-fragment form (one
+    /// birth at a version seam): every pre-form call site
+    /// keeps its exact behavior through this wrapper.
     pub(super) fn paste_into_unit_detail(&mut self, bytes: &[u8]) {
+        self.paste_into_unit_detail_form(bytes, false);
+    }
+
+    /// The #31 paste landing with the paste FORM the
+    /// gesture carries (user supplement 2026-12-02): the
+    /// form governs only the version-seam birth — per-page
+    /// births one version per pasted page at the seam,
+    /// whole births a single version holding them all
+    /// (the #30 wall's 逐页成块 / 整组成块 pair, mirrored).
+    /// Ctrl+V and the host channel carry per-page (the
+    /// standing Ctrl+V rule); the bottom-bar buttons carry
+    /// their own form. The page landing below (pages
+    /// joining the shown sequence) has no form: a sequence
+    /// insert is neither.
+    pub(super) fn paste_into_unit_detail_form(&mut self, bytes: &[u8], per_page: bool) {
         // Version-seam landing (user ruling 2026-12-02): a
         // pinned VERSION-wall seam outranks the page landing
         // — the paste births a new version at the seam
@@ -1664,7 +1785,7 @@ impl App {
             Some((st.unit_id.clone(), rid, seat))
         })();
         if let Some((unit_id, rid, seat)) = vh_seam {
-            self.paste_into_unit_version_seam(bytes, unit_id, rid, seat);
+            self.paste_birth_at_seam(bytes, unit_id, rid, seat, per_page);
             return;
         }
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
@@ -1754,6 +1875,64 @@ impl App {
                 self.msg = format!("插入页面失败：{e}");
             }
         }
+    }
+
+    /// Birth version(s) at a version seam from a fragment,
+    /// in the gesture's form (user supplement 2026-12-02):
+    /// whole form — one birth holding every page (the
+    /// standing seam landing); per-page form — one birth
+    /// per page, each at the next seat down, so the born
+    /// versions stand in the fragment's page order (every
+    /// birth re-resolves the line, so seat + born keeps
+    /// the sequence). Returns how many versions were born;
+    /// the single-birth primitive speaks for itself on
+    /// self.msg either way, and a multi-birth run replaces
+    /// the last birth's line with the run's summary. A
+    /// birth's success is read off its own summary line
+    /// (the primitive's failure lines never carry it).
+    pub(super) fn paste_birth_at_seam(
+        &mut self,
+        bytes: &[u8],
+        unit_id: String,
+        rendition_id: String,
+        seat: usize,
+        per_page: bool,
+    ) -> usize {
+        let total = qimu_core::pptx::Package::load(bytes)
+            .ok()
+            .and_then(|p| qimu_core::pptx::slides(&p).ok())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        if !per_page || total <= 1 {
+            self.paste_into_unit_version_seam(bytes, unit_id, rendition_id, seat);
+            return if self.msg.contains("已在缝位新建版本") {
+                1
+            } else {
+                0
+            };
+        }
+        let mut born = 0usize;
+        for i in 0..total {
+            let single = match self.clip_pick_pages(bytes, &[i]) {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            self.paste_into_unit_version_seam(
+                &single,
+                unit_id.clone(),
+                rendition_id.clone(),
+                seat + born,
+            );
+            if self.msg.contains("已在缝位新建版本") {
+                born += 1;
+            } else {
+                break;
+            }
+        }
+        if born > 1 {
+            self.msg = format!("已在缝位逐页新建 {born} 个版本");
+        }
+        born
     }
 
     /// The version-seam paste landing (user ruling
@@ -1903,12 +2082,15 @@ impl App {
     /// position is the page seam / just after the selected
     /// page / the end — with move semantics at each seat:
     ///
-    /// - Version seam: the seam births a NEW version, and
-    ///   a not-yet-existing version cannot be a move
-    ///   target, so the cut degrades to the ordinary seam
-    ///   copy (the fragment the record pairs with, stage
-    ///   2): the source pages stay, the record stands, and
-    ///   the landing's own summary line says so.
+    /// - Version seam: the seam births the cut pages as
+    ///   new version(s) in the gesture's form (per-page:
+    ///   one version per page; whole: a single version),
+    ///   and the cut then completes — the pages leave the
+    ///   source endpoint through the governed remove
+    ///   channel (user supplement 2026-12-02, superseding
+    ///   the stage-3 degrade-to-copy at this seat). The
+    ///   move's pre-flight runs before any birth, and the
+    ///   removal leg runs only when every birth landed.
     /// - Page landing: the move runs source -> the shown
     ///   line's editable endpoint (the shown draft/working
     ///   version itself, or the working draft a sealed
@@ -1916,11 +2098,14 @@ impl App {
     ///   resolved position clamped to the target's length.
     ///   Source and target resolving to the same version
     ///   collapse into the primitive's same-version form.
+    ///   A version card selected on the displayed line
+    ///   retargets the landing to that version, appended
+    ///   at its end (same supplement).
     ///
     /// The record is consumed only when the move has
     /// landed; every refusal keeps it and says the source
     /// pages did not move.
-    pub(super) fn move_cut_into_unit_detail(&mut self, cut: PendingCut) {
+    pub(super) fn move_cut_into_unit_detail(&mut self, cut: PendingCut, per_page: bool) {
         // Version-seam resolution, the copy path's head
         // hook verbatim (keep in step with
         // paste_into_unit_detail): a pin fires only on the
@@ -1941,19 +2126,80 @@ impl App {
             }
             Some((st.unit_id.clone(), rid, seat))
         })();
-        if vh_seam.is_some() {
-            // Degrade to the ordinary seam copy: the
-            // record's OWN fragment supplies the bytes
-            // (clip_cut_fragment_bytes, internalclip fix
-            // 2026-12-02 — never a fresh take), and
-            // paste_into_unit_detail's own head hook
-            // routes it to the seam birth (consuming the
-            // pin). The degrade note joins the birth's
-            // summary line when the birth landed.
-            if let Some(bytes) = self.clip_cut_fragment_bytes() {
-                self.paste_into_unit_detail(&bytes);
-                if self.msg.contains("已在缝位新建版本") {
-                    self.msg = format!("{} · 剪切按复制处理：源页保留，待剪切未消费", self.msg);
+        if let Some((unit_id, rid, seat)) = vh_seam {
+            // Seam landing of a cut (user supplement
+            // 2026-12-02): the seam births the cut pages
+            // as new version(s) — per-page or whole, the
+            // gesture's form — and the cut then COMPLETES:
+            // the pages leave the source endpoint through
+            // the governed remove channel, so the gesture
+            // is a move, not the copy the stage-3 landing
+            // degraded to. The move's pre-flight (endpoint,
+            // snapshot, never-empty) runs BEFORE any
+            // birth: a refused move births nothing and
+            // keeps both the record and the pin. The
+            // removal leg runs only when every birth
+            // landed; a partial run keeps the record and
+            // says the source pages stayed (the born
+            // versions stand as copies).
+            let eff_src = match self.move_editable_endpoint(&cut.version_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.say(format!("移动失败：{e}（源页未动）"));
+                    return;
+                }
+            };
+            let (src_before_ids, moved_snaps) =
+                match self.cut_move_snapshot(&eff_src, &cut.page_ids) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.say(format!("移动失败：{e}（源页未动）"));
+                        return;
+                    }
+                };
+            if src_before_ids.len() == cut.page_ids.len() {
+                self.say("移动失败：不能把源版本的页面全部移走（至少保留一页）");
+                return;
+            }
+            let Some(bytes) = self.clip_cut_fragment_bytes() else {
+                return;
+            };
+            let total = qimu_core::pptx::Package::load(&bytes)
+                .ok()
+                .and_then(|p| qimu_core::pptx::slides(&p).ok())
+                .map(|v| v.len())
+                .unwrap_or(cut.page_ids.len());
+            let born =
+                self.paste_birth_at_seam(&bytes, unit_id.clone(), rid, seat, per_page);
+            if born == 0 {
+                // The birth spoke for itself; the record
+                // stands and the source is untouched.
+                return;
+            }
+            if born < total {
+                self.msg = format!("{} · 剪切未完成：源页未移走，待剪切保留", self.msg);
+                return;
+            }
+            match self.remove_pages_with_undo(
+                &cut.unit_id,
+                &eff_src,
+                src_before_ids,
+                moved_snaps,
+            ) {
+                Ok(()) => {
+                    self.clear_pending_cut();
+                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                        st.page_anchor = None;
+                        st.page_sel.clear();
+                    }
+                    self.msg = format!("{} · 源页已移走，剪切完成", self.msg);
+                    self.reload_unit_detail(&unit_id);
+                }
+                Err(e) => {
+                    self.msg = format!(
+                        "{} · 剪切按复制处理：源页保留，待剪切未消费（移除失败：{e}）",
+                        self.msg
+                    );
                 }
             }
             return;
@@ -1967,8 +2213,14 @@ impl App {
         // Page landing position, the copy path's
         // resolution verbatim: the shown version, the
         // pinned page seam else just after the selected
-        // page else the end.
-        let Some((unit_id, shown_version_id, at)) = (|| {
+        // page else the end — unless a version card is
+        // selected on the displayed line (user supplement
+        // 2026-12-02): the card is the gesture's most
+        // recent, most specific aim, so the move targets
+        // THAT version and appends at its end; the wall's
+        // page seam pin yields to the card (and is
+        // consumed with the commit, as on every landing).
+        let Some((unit_id, _shown_version_id, dst_input, at)) = (|| {
             let ContentFrame::Unit(st) = self.content.stack.top() else {
                 return None;
             };
@@ -1978,12 +2230,40 @@ impl App {
                 return None;
             }
             let page_count = i(&shown, "page_count").max(0) as usize;
-            let at = st
-                .pinned_seam
-                .map(|seat| seat.min(page_count))
-                .or_else(|| st.selected_page.map(|sel| (sel + 1).min(page_count)))
-                .unwrap_or(page_count);
-            Some((st.unit_id.clone(), version_id, at))
+            let rows = rendition_rows(&st.detail);
+            let row = rows
+                .iter()
+                .find(|r| Some(&r.rendition_id) == st.selected_rendition.as_ref())
+                .or_else(|| rows.first());
+            let card_target: Option<(String, usize)> = (|| {
+                let row = row?;
+                if st.selected_working_card {
+                    return row
+                        .working
+                        .as_ref()
+                        .map(|v| (s(v, "id"), i(v, "page_count").max(0) as usize));
+                }
+                let vid = st.selected_version.clone()?;
+                let v = row
+                    .working
+                    .iter()
+                    .chain(row.versions.iter())
+                    .find(|v| s(v, "id") == vid)?;
+                Some((vid, i(v, "page_count").max(0) as usize))
+            })();
+            match card_target {
+                Some((target_id, target_len)) => {
+                    Some((st.unit_id.clone(), version_id, target_id, target_len))
+                }
+                None => {
+                    let at = st
+                        .pinned_seam
+                        .map(|seat| seat.min(page_count))
+                        .or_else(|| st.selected_page.map(|sel| (sel + 1).min(page_count)))
+                        .unwrap_or(page_count);
+                    Some((st.unit_id.clone(), version_id.clone(), version_id, at))
+                }
+            }
         })() else {
             return;
         };
@@ -1998,7 +2278,7 @@ impl App {
                 return;
             }
         };
-        let eff_dst = match self.move_editable_endpoint(&shown_version_id) {
+        let eff_dst = match self.move_editable_endpoint(&dst_input) {
             Ok(v) => v,
             Err(e) => {
                 self.say(format!("移动失败：{e}（源页未动）"));
@@ -2020,7 +2300,11 @@ impl App {
             // shifts left by the moved pages that stood
             // before it.
             let moved_before = moved_snaps.iter().filter(|r| r.slot < at).count();
-            let dst_pos = at - moved_before;
+            // The clamp keeps a card-targeted append (its
+            // `at` names the CARD's length, which a seeded
+            // endpoint's sequence need not share) inside
+            // the post-removal sequence.
+            let dst_pos = (at - moved_before).min(src_before_ids.len() - page_count);
             // Already standing as one block exactly at
             // the landing: the gesture is satisfied
             // without a write.
@@ -2139,7 +2423,7 @@ impl App {
                 }
                 self.reload_unit_detail(&unit_id);
                 self.changed(Change::Units);
-                if eff_dst != shown_version_id {
+                if eff_dst != dst_input {
                     self.say(format!(
                         "已移动 {page_count} 页 · 已存入未定号草稿，发布时定号"
                     ));
@@ -2149,6 +2433,205 @@ impl App {
             }
             Err(e) => {
                 self.say(format!("移动失败：{e}（源页未动）"));
+            }
+        }
+    }
+
+    /// After a page leaves the open block's shown version
+    /// through a drag move: the wall's slot-addressed
+    /// selections retire or shift down past the removed
+    /// slot (the folder drop's tail, verbatim — the
+    /// reorder drop's discipline).
+    fn shift_wall_selection_after_removal(&mut self, unit_id: &str, slot: usize) {
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id == unit_id {
+                st.page_anchor = None;
+                st.page_sel.clear();
+                if let Some(sel) = st.selected_page {
+                    st.selected_page = match sel.cmp(&slot) {
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(sel - 1),
+                        std::cmp::Ordering::Less => Some(sel),
+                    };
+                }
+                if let Some(UnitVisualSel::Page(s)) = st.visual_sel {
+                    st.visual_sel = match s.cmp(&slot) {
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => {
+                            Some(UnitVisualSel::Page(s - 1))
+                        }
+                        std::cmp::Ordering::Less => Some(UnitVisualSel::Page(s)),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Page-wall drag dropped on a version card (user
+    /// supplement 2026-12-02): the one dragged page moves
+    /// into the target version — through both versions'
+    /// editable endpoints (a published target receives
+    /// through its seeded working draft; the page lands
+    /// in the draft only), appended at the target's end —
+    /// with the folder drop's discipline verbatim:
+    /// atomic move or nothing, the never-empty source
+    /// refused up front, one MovedVersionPages undo
+    /// entry, the wall's selection shifting with the
+    /// commit.
+    pub(super) fn drag_move_page_to_version(
+        &mut self,
+        unit_id: &str,
+        src_version_id: &str,
+        page_id: &str,
+        slot: usize,
+        target_version_id: &str,
+    ) {
+        let page_ids = [page_id.to_string()];
+        let eff_src = match self.move_editable_endpoint(src_version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        let eff_dst = match self.move_editable_endpoint(target_version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        if eff_src == eff_dst {
+            self.say("页面已在此版本，未移动");
+            return;
+        }
+        let (src_before_ids, moved_snaps) =
+            match self.cut_move_snapshot(&eff_src, &page_ids) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.say(format!("移动失败：{e}（源页未动）"));
+                    return;
+                }
+            };
+        if src_before_ids.len() == 1 {
+            self.say("移动失败：不能把源版本的页面全部移走（至少保留一页）");
+            return;
+        }
+        let Some(dst_before_ids) = self
+            .local
+            .as_ref()
+            .and_then(|l| l.redo_snapshot_version_page_ids(&eff_dst))
+        else {
+            self.say("移动失败：目标版本不在本地库中（源页未动）");
+            return;
+        };
+        let dst_pos = dst_before_ids.len();
+        if let Err(e) = self.call_move_pages(&eff_src, &eff_dst, &page_ids, None) {
+            self.say(format!("移动失败：{e}（源页未动）"));
+            return;
+        }
+        let mut dst_after_ids = dst_before_ids.clone();
+        dst_after_ids.push(page_id.to_string());
+        self.push_undo(
+            "移动 1 页".to_string(),
+            UndoAction::MovedVersionPages {
+                src_version_id: eff_src.clone(),
+                src_unit_id: unit_id.to_string(),
+                src_before_ids,
+                moved: moved_snaps,
+                legs: vec![MovedPageLeg {
+                    dst_version_id: eff_dst.clone(),
+                    dst_unit_id: unit_id.to_string(),
+                    dst_before_ids,
+                    dst_after_ids,
+                    dst_pos,
+                    page_ids: page_ids.to_vec(),
+                    dst_created_unit: false,
+                }],
+            },
+        );
+        self.shift_wall_selection_after_removal(unit_id, slot);
+        self.reload_unit_detail(unit_id);
+        self.changed(Change::Units);
+        if eff_dst != target_version_id {
+            self.say("已移动 1 页 · 已存入未定号草稿，发布时定号");
+        } else {
+            self.say("已移动 1 页");
+        }
+    }
+
+    /// Page-wall drag dropped on a version seam band
+    /// (user supplement 2026-12-02): the seam births a
+    /// new version holding only the dragged page, and
+    /// the page then leaves the source endpoint through
+    /// the governed remove channel — the drag form of
+    /// the cut seam paste's move completion, with the
+    /// same pre-flight (endpoint, snapshot, never-empty)
+    /// before any birth and the same honest degrade (a
+    /// failed removal leaves the page in the source and
+    /// the born version standing as a copy).
+    pub(super) fn drag_move_page_to_seam(
+        &mut self,
+        unit_id: &str,
+        src_version_id: &str,
+        page_id: &str,
+        slot: usize,
+        rendition_id: &str,
+        seat: usize,
+    ) {
+        let page_ids = [page_id.to_string()];
+        let eff_src = match self.move_editable_endpoint(src_version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        let (src_before_ids, moved_snaps) =
+            match self.cut_move_snapshot(&eff_src, &page_ids) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.say(format!("移动失败：{e}（源页未动）"));
+                    return;
+                }
+            };
+        if src_before_ids.len() == 1 {
+            self.say("移动失败：不能把源版本的页面全部移走（至少保留一页）");
+            return;
+        }
+        let Some(snap) = moved_snaps.first() else {
+            return;
+        };
+        let bytes = match b64d(&snap.frag_b64) {
+            Ok(b) => b,
+            Err(_) => {
+                self.say("移动失败：页面片段损坏（源页未动）");
+                return;
+            }
+        };
+        let born = self.paste_birth_at_seam(
+            &bytes,
+            unit_id.to_string(),
+            rendition_id.to_string(),
+            seat,
+            false,
+        );
+        if born == 0 {
+            // The birth spoke for itself; the source is
+            // untouched.
+            return;
+        }
+        match self.remove_pages_with_undo(unit_id, &eff_src, src_before_ids, moved_snaps) {
+            Ok(()) => {
+                self.shift_wall_selection_after_removal(unit_id, slot);
+                self.msg = format!("{} · 源页已移走，移动完成", self.msg);
+                self.reload_unit_detail(unit_id);
+            }
+            Err(e) => {
+                self.msg = format!(
+                    "{} · 源页移除失败（{e}），该页按复制处理",
+                    self.msg
+                );
             }
         }
     }
@@ -2725,6 +3208,39 @@ impl App {
                                     let mark_targets =
                                         unit_page_targets(st, page_count);
                                     response.context_menu(|ui| {
+                                        // Cut / copy / delete
+                                        // (user supplement
+                                        // 2026-12-02): the
+                                        // bottom-bar page
+                                        // arms on the card
+                                        // menu — the acts
+                                        // run the very
+                                        // machines the bar
+                                        // buttons call, on
+                                        // the effective
+                                        // page selection.
+                                        if ui.button("剪切").clicked() {
+                                            acts.push(DetailAct::CutPages {
+                                                version_id: version_id.clone(),
+                                                slots: mark_targets.clone(),
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button("复制").clicked() {
+                                            acts.push(DetailAct::CopyPages {
+                                                version_id: version_id.clone(),
+                                                slots: mark_targets.clone(),
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button("删除").clicked() {
+                                            acts.push(DetailAct::DeletePages {
+                                                version_id: version_id.clone(),
+                                                slots: mark_targets.clone(),
+                                            });
+                                            ui.close();
+                                        }
+                                        ui.separator();
                                         ui.menu_button("标记语言", |ui| {
                                             ui.set_min_width(140.0);
                                             for (code, label) in &mark_options {
@@ -2995,6 +3511,14 @@ impl App {
                     // tree did not consume the drop.
                     let over_body = ui.clip_rect().contains(pos);
                     let target = deck_drag_target(&cell_rects, pos);
+                    // Version-face drop target under the
+                    // pointer (user supplement 2026-12-02):
+                    // resolved against the history face's
+                    // previous-frame card rects. While one
+                    // is lit the wall's own seam stands
+                    // down — the release belongs to the
+                    // version face, not to a reorder.
+                    let vh_drop = vh_drop_at(st, rows, &shown.rendition_id, pos);
                     let painter = ui.painter();
                     // Insertion seam at the target cell: the
                     // shared seam painting (drag.rs's
@@ -3004,7 +3528,7 @@ impl App {
                     // line. The target computation above
                     // (deck_drag_target) is unchanged; only
                     // the inks converged.
-                    if over_body {
+                    if over_body && vh_drop.is_none() {
                         let clip = ui.clip_rect();
                         if let Some((_, r)) = cell_rects.get(target) {
                             paint_seam_line_before(&painter, *r, clip);
@@ -3047,85 +3571,162 @@ impl App {
                         );
                         paint_drag_ghost_on(&ghost_painter, ghost, &press.title, 1);
                     }
+                    // The version-face target's highlight,
+                    // on the ghost's own Foreground layer
+                    // and over the same previous-frame
+                    // rects the release resolves against,
+                    // so the card / seam framed here is the
+                    // one that receives the drop: the
+                    // folder drop's dashed frame over a
+                    // card, the seam face's own line at a
+                    // seam band (left of its card, right of
+                    // the last at the tail seat).
+                    if let Some(drop) = &vh_drop {
+                        match drop {
+                            VhDrop::Card { rect, .. } => {
+                                let r = rect.shrink(0.5);
+                                let stroke = egui::Stroke::new(1.0, ACCENT);
+                                let corners = [
+                                    r.left_top(),
+                                    r.right_top(),
+                                    r.right_bottom(),
+                                    r.left_bottom(),
+                                    r.left_top(),
+                                ];
+                                for shape in egui::Shape::dashed_line(
+                                    &corners, stroke, 5.0, 4.0,
+                                ) {
+                                    ghost_painter.add(shape);
+                                }
+                            }
+                            VhDrop::Seam { tail, rect, .. } => {
+                                let x = if *tail {
+                                    rect.right() + 6.0
+                                } else {
+                                    rect.left() - 6.0
+                                };
+                                ghost_painter.line_segment(
+                                    [
+                                        egui::pos2(x, rect.top()),
+                                        egui::pos2(x, rect.bottom()),
+                                    ],
+                                    egui::Stroke::new(2.5, ACCENT),
+                                );
+                            }
+                        }
+                    }
                 }
                 if primary_released {
                     if let Some(from) = st.page_drag.take() {
-                        // A release outside the detail body
-                        // that the folder tree did not consume
-                        // (a consumed drop clears page_drag on
-                        // the frame itself, so this take comes
-                        // back empty) missed every folder: the
-                        // gesture cancels. Targeting the drag's
-                        // own slot makes the reorder computation
-                        // below a no-op, so nothing is pushed.
-                        let target = if ui.clip_rect().contains(pos) {
-                            deck_drag_target(&cell_rects, pos)
-                        } else {
-                            from
-                        };
-                        // Move semantics mirror deck_move_page:
-                        // the seam indexes the pre-move sequence.
-                        let mut order: Vec<usize> = (0..page_count).collect();
-                        if from < order.len() {
-                            let moved = order.remove(from);
-                            let mut at = target;
-                            if at > from {
-                                at -= 1;
+                        // Version-face drop (user supplement
+                        // 2026-12-02): a release over a
+                        // version card or a version seam band
+                        // — the same previous-frame
+                        // resolution the drag painted — is a
+                        // move into the version face, never a
+                        // wall reorder.
+                        let vh_drop = vh_drop_at(st, rows, &shown.rendition_id, pos);
+                        if let Some(drop) = vh_drop {
+                            match drop {
+                                VhDrop::Card {
+                                    version_id: target_version_id,
+                                    ..
+                                } => {
+                                    acts.push(DetailAct::PageDropOnVersion {
+                                        version_id: version_id.clone(),
+                                        page_id: page_id_at(&shown.version, from),
+                                        slot: from,
+                                        target_version_id,
+                                    });
+                                }
+                                VhDrop::Seam { seat, .. } => {
+                                    acts.push(DetailAct::PageDropOnSeam {
+                                        version_id: version_id.clone(),
+                                        page_id: page_id_at(&shown.version, from),
+                                        slot: from,
+                                        rendition_id: shown.rendition_id.clone(),
+                                        seat,
+                                    });
+                                }
                             }
-                            at = at.min(order.len());
-                            order.insert(at, moved);
-                            if order.iter().enumerate().any(|(n, o)| n != *o) {
-                                let pages = shown
-                                    .version
-                                    .get("pages")
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let page_ids: Vec<String> = order
-                                    .iter()
-                                    .map(|&old| {
-                                        pages.get(old).map(|p| s(p, "id")).unwrap_or_default()
-                                    })
-                                    .collect();
-                                // The pre-drag sequence, for the
-                                // undo entry the run side records.
-                                let old_page_ids: Vec<String> = pages
-                                    .iter()
-                                    .map(|p| s(p, "id"))
-                                    .collect();
-                                st.selected_page = Some(at);
-                                st.visual_sel = Some(UnitVisualSel::Page(at));
-                                // The drop renumbers the slots
-                                // behind it: the page
-                                // multi-selection clears with
-                                // the commit (the entry wall's
-                                // discipline).
-                                st.page_anchor = None;
-                                st.page_sel.clear();
-                                // Cross-face single activation
-                                // (user ruling 2026-12-02): the
-                                // drop commits a fresh single
-                                // page selection, so the version
-                                // face's selection retires.
-                                st.selected_version = None;
-                                st.selected_working_card = false;
-                                // Seam/selection mutual
-                                // exclusion: the version seam
-                                // pin retires with the commit
-                                // (the page pin already
-                                // retired when the drag
-                                // armed).
-                                st.vh_pinned_seam = None;
-                                st.vh_seam_press = None;
-                                // The panel addresses pages of
-                                // the pre-reorder sequence; it
-                                // closes with the drop.
-                                st.bind_panel = None;
-                                acts.push(DetailAct::ReorderPages {
-                                    version_id: version_id.clone(),
-                                    page_ids,
-                                    old_page_ids,
-                                });
+                        } else {
+                            // A release outside the detail body
+                            // that the folder tree did not consume
+                            // (a consumed drop clears page_drag on
+                            // the frame itself, so this take comes
+                            // back empty) missed every folder: the
+                            // gesture cancels. Targeting the drag's
+                            // own slot makes the reorder computation
+                            // below a no-op, so nothing is pushed.
+                            let target = if ui.clip_rect().contains(pos) {
+                                deck_drag_target(&cell_rects, pos)
+                            } else {
+                                from
+                            };
+                            // Move semantics mirror deck_move_page:
+                            // the seam indexes the pre-move sequence.
+                            let mut order: Vec<usize> = (0..page_count).collect();
+                            if from < order.len() {
+                                let moved = order.remove(from);
+                                let mut at = target;
+                                if at > from {
+                                    at -= 1;
+                                }
+                                at = at.min(order.len());
+                                order.insert(at, moved);
+                                if order.iter().enumerate().any(|(n, o)| n != *o) {
+                                    let pages = shown
+                                        .version
+                                        .get("pages")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let page_ids: Vec<String> = order
+                                        .iter()
+                                        .map(|&old| {
+                                            pages.get(old).map(|p| s(p, "id")).unwrap_or_default()
+                                        })
+                                        .collect();
+                                    // The pre-drag sequence, for the
+                                    // undo entry the run side records.
+                                    let old_page_ids: Vec<String> = pages
+                                        .iter()
+                                        .map(|p| s(p, "id"))
+                                        .collect();
+                                    st.selected_page = Some(at);
+                                    st.visual_sel = Some(UnitVisualSel::Page(at));
+                                    // The drop renumbers the slots
+                                    // behind it: the page
+                                    // multi-selection clears with
+                                    // the commit (the entry wall's
+                                    // discipline).
+                                    st.page_anchor = None;
+                                    st.page_sel.clear();
+                                    // Cross-face single activation
+                                    // (user ruling 2026-12-02): the
+                                    // drop commits a fresh single
+                                    // page selection, so the version
+                                    // face's selection retires.
+                                    st.selected_version = None;
+                                    st.selected_working_card = false;
+                                    // Seam/selection mutual
+                                    // exclusion: the version seam
+                                    // pin retires with the commit
+                                    // (the page pin already
+                                    // retired when the drag
+                                    // armed).
+                                    st.vh_pinned_seam = None;
+                                    st.vh_seam_press = None;
+                                    // The panel addresses pages of
+                                    // the pre-reorder sequence; it
+                                    // closes with the drop.
+                                    st.bind_panel = None;
+                                    acts.push(DetailAct::ReorderPages {
+                                        version_id: version_id.clone(),
+                                        page_ids,
+                                        old_page_ids,
+                                    });
+                                }
                             }
                         }
                     }
@@ -3792,6 +4393,100 @@ pub(super) enum UnitVisualSel {
     Page(usize),
     /// An embedded child block card, by child unit id.
     Kid(String),
+}
+
+/// A page drag's drop target on the version face,
+/// resolved against the history face's PREVIOUS-frame
+/// card rects (st.hist_card_rects — the whole-card
+/// right-click layer's precedent): a version card, or a
+/// version seam band in hist_seam_resolve's own
+/// construction (the 12px strip left of each numbered
+/// card, the tail strip right of the last). The rect
+/// rides along for the drag's highlight paint: for a
+/// card it is the card itself; for a seam it is the
+/// numbered card the seam line hugs (the last card at
+/// the tail seat).
+pub(super) enum VhDrop {
+    Card {
+        version_id: String,
+        rect: egui::Rect,
+    },
+    Seam {
+        seat: usize,
+        tail: bool,
+        rect: egui::Rect,
+    },
+}
+
+pub(super) fn vh_drop_at(
+    st: &UnitState,
+    rows: &[RendRow],
+    rendition_id: &str,
+    pos: egui::Pos2,
+) -> Option<VhDrop> {
+    let (rects_rendition, rects) = st.hist_card_rects.as_ref()?;
+    if rects_rendition != rendition_id {
+        return None;
+    }
+    let row = rows.iter().find(|r| r.rendition_id == rendition_id)?;
+    // Card first: the seam bands fill the gaps between
+    // cards and never overlap one, so the order only
+    // matters for the working card, which no seam
+    // addresses.
+    if let Some((key, rect)) = rects.iter().find(|(_, r)| r.contains(pos)) {
+        let version_id = if key == "working" {
+            row.working.as_ref().map(|v| s(v, "id"))?
+        } else {
+            key.clone()
+        };
+        if version_id.is_empty() {
+            return None;
+        }
+        return Some(VhDrop::Card {
+            version_id,
+            rect: *rect,
+        });
+    }
+    let versions = display_versions(row);
+    let numbered: Vec<egui::Rect> = versions
+        .iter()
+        .filter_map(|v| {
+            rects
+                .iter()
+                .find(|(k, _)| k == &s(v, "id"))
+                .map(|(_, r)| *r)
+        })
+        .collect();
+    if numbered.len() != versions.len() || numbered.is_empty() {
+        return None;
+    }
+    for (seat, r) in numbered.iter().enumerate() {
+        let band = egui::Rect::from_min_max(
+            egui::pos2(r.left() - 12.0, r.top()),
+            egui::pos2(r.left(), r.bottom()),
+        );
+        if band.contains(pos) {
+            return Some(VhDrop::Seam {
+                seat,
+                tail: false,
+                rect: *r,
+            });
+        }
+    }
+    if let Some(r) = numbered.last() {
+        let band = egui::Rect::from_min_max(
+            egui::pos2(r.right(), r.top()),
+            egui::pos2(r.right() + 12.0, r.bottom()),
+        );
+        if band.contains(pos) {
+            return Some(VhDrop::Seam {
+                seat: versions.len(),
+                tail: true,
+                rect: *r,
+            });
+        }
+    }
+    None
 }
 
 /// The #31 page faces' effective page targets, mirroring

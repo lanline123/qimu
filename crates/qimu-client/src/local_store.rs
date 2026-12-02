@@ -696,6 +696,21 @@ impl LocalStore {
         store.snapshot_working_version(unit_id).ok().flatten()
     }
 
+    /// The receiving endpoint for a page move into this
+    /// unit, ENSURED (core's ensure_receiving_version): a
+    /// blank unit — create_unit's birth shape, no rendition
+    /// and no version — grows its lead rendition and an
+    /// empty unnumbered working draft on the spot, where
+    /// the plain snapshot above answers None and the move
+    /// landings used to die. The author is the library
+    /// owner, the same hand the other local births sign.
+    pub fn ensure_snapshot_working_version(&self, unit_id: &str) -> Option<VersionRowSnap> {
+        let store = self.store.lock().unwrap();
+        store
+            .ensure_receiving_version(unit_id, &self.owner.display_name)
+            .ok()
+    }
+
     pub fn undo_snapshot_version(&self, version_id: &str) -> Option<VersionRowSnap> {
         let store = self.store.lock().unwrap();
         store.snapshot_version_row(version_id).ok()

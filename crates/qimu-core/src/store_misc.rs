@@ -320,6 +320,67 @@ impl Store {
         Ok(Some(self.snapshot_version_row(&ver.id)?))
     }
 
+    /// The receiving endpoint for a page move INTO this
+    /// unit (the page wall's and the folder tree's move
+    /// landings birth a blank block and move pages into
+    /// it): when the unit holds any version at all, the
+    /// answer is snapshot_working_version's, verbatim —
+    /// the working draft when one exists, else the latest
+    /// version, and the move's own governance (draft /
+    /// working endpoints only) judges it from there. When
+    /// the unit holds NO version — the blank block
+    /// `create_unit` births, which inserts the unit row
+    /// alone (no rendition, no version; that empty state
+    /// is the standing product shape and create_unit does
+    /// not change) — the snapshot above is None and the
+    /// landing used to die on it ("no working version").
+    /// Birth the missing floor instead: the lead
+    /// rendition (the import funnel's default form, the
+    /// unit's lead language) when the unit has none, then
+    /// an unnumbered working draft with an EMPTY page
+    /// sequence on it, in seed_working_draft's row shape
+    /// (semver '', -1 number parts, status 'working').
+    /// The draft's fragment is the minimal zero-slide
+    /// package (empty_deck_bytes): the page machinery
+    /// reads the version through version_page_packages,
+    /// whose split of that package yields zero singles —
+    /// an empty version, readable as-is — where an empty
+    /// fragment hash would earn the not-yet-materialized
+    /// refusal the lazy wrapper lives under. The first
+    /// move into the draft rebuilds its fragment from the
+    /// landed pages, so the placeholder never travels.
+    pub fn ensure_receiving_version(
+        &self,
+        unit_id: &str,
+        author: &str,
+    ) -> SResult<VersionRowSnap> {
+        if let Some(snap) = self.snapshot_working_version(unit_id)? {
+            return Ok(snap);
+        }
+        let unit = self.get_unit(unit_id)?;
+        let rends = self.list_renditions(unit_id)?;
+        let rend = match rends.first() {
+            Some(r) => r.clone(),
+            None => self.get_or_create_rendition(unit_id, "标准", &unit.lead_lang)?,
+        };
+        let hash = self.file_put(&empty_deck_bytes()?)?;
+        let id = new_id("ver");
+        self.conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,0,'[]','','working','[]')",
+                params![
+                    id,
+                    rend.id,
+                    unit.current_revision,
+                    author,
+                    now_ms(),
+                    hash
+                ],
+            )
+            .map_err(db_err)?;
+        self.snapshot_version_row(&id)
+    }
+
     /// One version's page-id sequence, in order (redo
     /// support): the capture a draft-reorder undo takes of the
     /// CURRENT sequence before re-running the reorder with the
@@ -3028,4 +3089,68 @@ impl Store {
             }
         }
     }
+}
+
+/// The minimal zero-slide PPTX package: the fragment a
+/// version with an empty page sequence carries (see
+/// ensure_receiving_version). Four parts — content
+/// types, the package rels, an empty presentation and
+/// its empty rels — enough for the page machinery's
+/// reads: `slides` finds an empty sldIdLst and `split`
+/// yields zero single-page packages, so the version
+/// reads as empty instead of unmaterialized.
+fn empty_deck_bytes() -> SResult<Vec<u8>> {
+    let mut parts = std::collections::BTreeMap::new();
+    parts.insert(
+        "[Content_Types].xml".to_string(),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">",
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>",
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>",
+            "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>",
+            "</Types>"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    parts.insert(
+        "_rels/.rels".to_string(),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>",
+            "</Relationships>"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    parts.insert(
+        "ppt/presentation.xml".to_string(),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+            "<p:presentation xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" ",
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" ",
+            "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">",
+            "<p:sldMasterIdLst/><p:sldIdLst/>",
+            "<p:sldSz cx=\"9144000\" cy=\"6858000\" type=\"screen4x3\"/>",
+            "<p:notesSz cx=\"6858000\" cy=\"9144000\"/>",
+            "</p:presentation>"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    parts.insert(
+        "ppt/_rels/presentation.xml.rels".to_string(),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+            "</Relationships>"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    crate::pptx::Package { parts }
+        .to_bytes()
+        .map_err(|e| e.to_string())
 }
