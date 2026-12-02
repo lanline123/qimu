@@ -36,6 +36,33 @@ extern "system" {
     fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
     fn GetClipboardSequenceNumber() -> u32;
+    // Clipboard arbitration probe (2026-12-02): format
+    // enumeration and owner resolution — the same raw-FFI
+    // treatment as the CF_HDROP reads above, and for the
+    // same reason (stable ABI, no generated-binding churn).
+    fn EnumClipboardFormats(format: u32) -> u32;
+    fn GetClipboardFormatNameW(
+        format: u32,
+        buf: *mut u16,
+        cch: i32,
+    ) -> i32;
+    fn GetClipboardOwner() -> *mut std::ffi::c_void;
+    fn GetWindowThreadProcessId(
+        hwnd: *mut std::ffi::c_void,
+        pid: *mut u32,
+    ) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+    fn QueryFullProcessImageNameW(
+        handle: *mut std::ffi::c_void,
+        flags: u32,
+        buf: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -86,6 +113,113 @@ fn clipboard_files() -> Vec<std::path::PathBuf> {
         out
     }
 }
+
+/// The display name of one clipboard format: registered
+/// formats (>= 0xC000) answer to their registered name;
+/// standard formats are reported by their CF_* name, so
+/// the client's signal matching reads one vocabulary.
+fn clipboard_format_name(format: u32) -> String {
+    if format >= 0xC000 {
+        let mut buf = vec![0u16; 256];
+        let got = unsafe {
+            GetClipboardFormatNameW(format, buf.as_mut_ptr(), buf.len() as i32)
+        };
+        if got > 0 {
+            buf.truncate(got as usize);
+            return String::from_utf16_lossy(&buf);
+        }
+        return format!("CF_REGISTERED_{format}");
+    }
+    match format {
+        1 => "CF_TEXT",
+        2 => "CF_BITMAP",
+        3 => "CF_METAFILEPICT",
+        4 => "CF_SYLK",
+        5 => "CF_DIF",
+        6 => "CF_TIFF",
+        7 => "CF_OEMTEXT",
+        8 => "CF_DIB",
+        9 => "CF_PALETTE",
+        10 => "CF_PENDATA",
+        11 => "CF_RIFF",
+        12 => "CF_WAVE",
+        13 => "CF_UNICODETEXT",
+        14 => "CF_ENHMETAFILE",
+        15 => "CF_HDROP",
+        16 => "CF_LOCALE",
+        17 => "CF_DIBV5",
+        _ => return format!("CF_{format}"),
+    }
+    .to_string()
+}
+
+/// Every format name on the clipboard right now, in
+/// enumeration order. Empty when the clipboard is empty
+/// or cannot be opened (another process holds it past
+/// the one retry — the arbitration reads that as "no
+/// external evidence", the safe side).
+fn clipboard_format_names() -> Vec<String> {
+    unsafe {
+        let mut opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        if !opened {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        }
+        if !opened {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        let mut format = EnumClipboardFormats(0);
+        while format != 0 {
+            names.push(clipboard_format_name(format));
+            format = EnumClipboardFormats(format);
+        }
+        CloseClipboard();
+        names
+    }
+}
+
+/// The lower-cased executable base name of the process
+/// that set the current clipboard content, resolved
+/// user32/kernel32 only (owner window → process id →
+/// image path). None when the clipboard has no owner
+/// window or any step fails — again the safe side: an
+/// unresolved owner simply cannot corroborate a host
+/// copy, it never invents one.
+fn clipboard_owner_exe() -> Option<String> {
+    unsafe {
+        let hwnd = GetClipboardOwner();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        // PROCESS_QUERY_LIMITED_INFORMATION: enough for
+        // the image name, nothing more.
+        let handle = OpenProcess(0x1000, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            0,
+            buf.as_mut_ptr(),
+            &mut size,
+        );
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        buf.truncate(size as usize);
+        let path = String::from_utf16_lossy(&buf);
+        path.rsplit(['\\', '/']).next().map(|n| n.to_lowercase())
+    }
+}
 use windows::Win32::System::Com::{
     CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch,
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
@@ -94,7 +228,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Ole::GetActiveObject;
 
 use crate::{
-    BridgeStatus, CaptureOutcome, PowerPointBridge, PresentMode, ReplaceReport, SlideReplacement,
+    BridgeStatus, CaptureOutcome, ClipboardProbe, PowerPointBridge, PresentMode, ReplaceReport,
+    SlideReplacement,
 };
 
 pub struct WindowsBridge;
@@ -640,6 +775,19 @@ impl PowerPointBridge for WindowsBridge {
     /// it never opens the files themselves.
     fn read_clipboard_files(&self) -> Vec<std::path::PathBuf> {
         clipboard_files()
+    }
+
+    fn clipboard_probe(&self) -> ClipboardProbe {
+        // user32 reads only (clipboard arbitration
+        // 2026-12-02): no COM guard, no host contact —
+        // this probe also feeds the paste buttons'
+        // throttled light, where a COM attach was the
+        // exact stall the internalclip fix removed.
+        ClipboardProbe {
+            format_names: clipboard_format_names(),
+            has_files: unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0,
+            owner_exe: clipboard_owner_exe(),
+        }
     }
 
     /// Clipboard publish: each running host is asked, in fallback

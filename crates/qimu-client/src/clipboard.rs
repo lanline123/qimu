@@ -264,6 +264,78 @@ pub(super) enum PasteLanding {
     LocalWall { from_all: bool },
 }
 
+/// The unified arbitration's verdict for one paste
+/// gesture (user ruling 2026-12-02 14:42): Ctrl+V and the
+/// deck-bar paste buttons share this one dispatch, and
+/// the channels it routes between are the dual-channel
+/// pair as built — only the entry decision is new.
+pub(super) enum PasteRoute {
+    /// The internal channel serves the gesture: the
+    /// standing fragment (a standing PendingCut rides it
+    /// through the entries' own handling), or — with
+    /// nothing standing — the internal entries' own empty
+    /// handling (their Empty arms own the file fall-through
+    /// and the honest empty line).
+    Internal,
+    /// The latest copy is a host's slides: the external
+    /// channel serves the gesture (paste_dispatch_external
+    /// — the capture, the seqfix guard and the honest
+    /// failure arms all live there).
+    External,
+    /// The latest copy is deck file(s) copied in Explorer:
+    /// the file channel serves the gesture, through the
+    /// shared landing table (paste_files_landing) the
+    /// internal entries' Empty arms have always used.
+    Files(Vec<std::path::PathBuf>),
+}
+
+/// The host-slides verdict over a bridge ClipboardProbe
+/// (clipboard arbitration 2026-12-02). Two signal layers,
+/// either sufficient, both deliberately conservative —
+/// every miss lands on the safe side (the internal route
+/// or the honest empty line), never on a wrong external
+/// paste:
+///
+/// - STRONG (a format name): "PowerPoint 12.0 Internal
+///   Slides", the slide-container format PowerPoint
+///   registers when slides are copied. Documented
+///   clipboard-format vocabulary, not re-verifiable from
+///   inside this repo — which is why it is not the only
+///   layer: a miss here falls through to the corroborated
+///   layer, and a miss on both merely loses the gesture
+///   to the internal route (the explicit menu entry
+///   still reaches the host).
+/// - CORROBORATED (owner + payload): the clipboard's
+///   owning process is a presentation host
+///   (powerpnt.exe / wpp.exe / wps.exe) AND the payload
+///   carries an OLE embed format ("Embed Source" /
+///   "Object Descriptor") — the shape of a slide copy,
+///   as opposed to text copied out of a running host
+///   (the owner matches, the payload does not). This
+///   layer is also the WPS leg: WPS's own slide format
+///   names cannot be verified from here, so WPS copies
+///   are recognised by owner + payload shape — a
+///   hypothesis, graded as such in the line's REPORT,
+///   with the same safe side as every other miss.
+fn probe_has_host_slides(probe: &qimu_bridge::ClipboardProbe) -> bool {
+    if probe
+        .format_names
+        .iter()
+        .any(|n| n == "PowerPoint 12.0 Internal Slides")
+    {
+        return true;
+    }
+    let host_owner = matches!(
+        probe.owner_exe.as_deref(),
+        Some("powerpnt.exe") | Some("wpp.exe") | Some("wps.exe")
+    );
+    host_owner
+        && probe
+            .format_names
+            .iter()
+            .any(|n| n == "Embed Source" || n == "Object Descriptor")
+}
+
 /// The ordered per-page fingerprints of a fragment: split
 /// into single-page packages first, then fingerprint each
 /// one. The fingerprint deliberately ignores part names
@@ -588,6 +660,23 @@ impl App {
             return false;
         }
         self.ppt_clip = Some(meta);
+        // Clipboard arbitration (user ruling 2026-12-02
+        // 14:42): pair the standing fragment with the
+        // system clipboard generation of THIS moment, so a
+        // later paste gesture can tell "nothing has been
+        // copied anywhere since this store" from "a newer
+        // copy exists". A user32 counter read — no COM, no
+        // host contact — and a dispatch tripwire only:
+        // clip_take never reads this field, so an external
+        // copy can shadow the fragment for one gesture but
+        // can never void it. Every store records (the
+        // in-app copy / cut entries AND the external
+        // channel's capture re-store: once captured pages
+        // stand in the store, an unchanged generation
+        // serves them internally, exactly the
+        // capture-once-paste-many shape).
+        self.clip_arb_seq =
+            qimu_bridge::platform_bridge().clipboard_sequence_number();
         // Deferred cut (phase 2): a fresh store retires
         // any standing pending cut — the record described
         // the PREVIOUS clipboard's provenance, and this
@@ -629,11 +718,13 @@ impl App {
     /// this path: an in-app paste lands, or honestly reports
     /// the empty in-app clipboard, no matter what PowerPoint
     /// / WPS — or any other application — has done to the
-    /// system clipboard since the copy. Pages copied in a
-    /// host reach the app only through the explicit external
-    /// entries (the 文件 menu's 从 PowerPoint / WPS 粘贴 and
-    /// the toolbar's 粘贴新建), whose take is
-    /// clip_take_external below.
+    /// system clipboard since the copy. WHICH channel serves
+    /// a gesture is decided one layer up, by the unified
+    /// arbitration (paste_route below — user ruling
+    /// 2026-12-02 14:42): this take is what the internal
+    /// route runs, and it stays exactly this pure; the
+    /// sequence counter and the format probe live in the
+    /// arbitration, never in here.
     pub(super) fn clip_take(&mut self) -> ClipTake {
         paste_log(
             "clip_take",
@@ -1471,23 +1562,172 @@ impl App {
         }
     }
 
-    /// Ctrl+V landing dispatch (paste plan §2.4) — the
-    /// INTERNAL channel (dual-channel separation 2026-12-02):
-    /// this dispatch serves the in-app fragment only
-    /// (clip_take makes no bridge calls), then CF_HDROP
-    /// files into the whole-deck import channel — the file
-    /// channel opens only where the plan gives it a landing
-    /// (#6 / #7, and the open index detail since the B line,
-    /// user ruling 2026-12-02: there the files' pages become
-    /// entries of the open index instead); on #101 and on
-    /// the phase-2 showroom landings (the deck wall, the
+    /// The file channel's landing table (clipboard
+    /// arbitration 2026-12-02): whole-deck files from the
+    /// clipboard land exactly as the internal entries'
+    /// Empty arms have always landed them — this helper IS
+    /// that code, lifted so the arbitrated Files route and
+    /// the Empty arms share one body. No arm here consults
+    /// or consumes a standing PendingCut: files are never
+    /// the record's payload.
+    fn paste_files_landing(
+        &mut self,
+        landing: PasteLanding,
+        files: Vec<std::path::PathBuf>,
+    ) {
+        match landing {
+            PasteLanding::Wall => {
+                let folder = self.content.folder_filter.clone();
+                self.paste_import_files(files, folder);
+            }
+            PasteLanding::IndexOverview => {
+                self.paste_import_files(files, None);
+            }
+            PasteLanding::IndexDetail => {
+                // Whole-PPT files into the OPEN index
+                // (B line, user ruling 2026-12-02): the
+                // files' pages become entries of this
+                // index at the seam landing — the detail
+                // is a file landing in its own right,
+                // not the redirect below.
+                self.clip_insert_pptx_files_into_index(files);
+            }
+            PasteLanding::Unit
+            | PasteLanding::DeckWall
+            | PasteLanding::LocalWall { .. } => {
+                self.say("整份 PPT 请到页面或索引页粘贴");
+            }
+        }
+    }
+
+    /// The unified paste arbitration (user ruling
+    /// 2026-12-02 14:42): whose copy is LATEST decides
+    /// which channel serves the gesture. The evidence is
+    /// read at the gesture moment and costs no host
+    /// contact — the App-side generation clip_store paired
+    /// with the standing fragment, the current generation,
+    /// and the bridge's user32 format/owner probe:
+    ///
+    /// 1. A fragment stands, its store-time generation is
+    ///    on record, and the counter has not moved since:
+    ///    nothing has been copied anywhere after the
+    ///    in-app copy — the latest copy IS the in-app one
+    ///    (even if the clipboard still holds an older host
+    ///    copy's formats: they predate the in-app copy,
+    ///    which never writes the system clipboard). A
+    ///    platform with no counter keeps the legacy
+    ///    in-app-first shape.
+    /// 2. The counter moved (or no store-time record
+    ///    exists — a fragment persisted across a restart):
+    ///    the format list decides. Host slide evidence →
+    ///    External; deck files (CF_HDROP naming a .pptx)
+    ///    → Files; only unrelated formats (text and the
+    ///    like) → the in-app record, if any, is still the
+    ///    latest PAGE copy and the gesture falls back to
+    ///    Internal — copying a sentence in a browser can
+    ///    no longer hijack or void an in-app paste.
+    ///
+    /// The generation is a tripwire for THIS decision
+    /// only: it is never read by clip_take, never adopted
+    /// on a miss, and an external copy can shadow the
+    /// fragment for one gesture but can never void it —
+    /// the structural difference from the retired
+    /// sequence-validity regime (and from its 12:12
+    /// caliber, which survives inside the external
+    /// channel's own guard, where the user HAS named the
+    /// host as the source).
+    pub(super) fn paste_route(&self) -> PasteRoute {
+        let bridge = qimu_bridge::platform_bridge();
+        let now_seq = bridge.clipboard_sequence_number();
+        if self.ppt_clip.is_some() {
+            match (self.clip_arb_seq, now_seq) {
+                (Some(recorded), Some(now)) if recorded == now => {
+                    paste_log(
+                        "paste_route",
+                        "internal: generation unchanged since store",
+                    );
+                    return PasteRoute::Internal;
+                }
+                (_, None) => {
+                    paste_log(
+                        "paste_route",
+                        "internal: platform exposes no counter",
+                    );
+                    return PasteRoute::Internal;
+                }
+                _ => {}
+            }
+        }
+        let probe = bridge.clipboard_probe();
+        if probe_has_host_slides(&probe) {
+            paste_log(
+                "paste_route",
+                &format!(
+                    "external: host slide evidence formats={:?} owner={:?}",
+                    probe.format_names, probe.owner_exe
+                ),
+            );
+            return PasteRoute::External;
+        }
+        if probe.has_files {
+            let files = bridge.read_clipboard_files();
+            if files.iter().any(|f| {
+                f.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
+            }) {
+                paste_log(
+                    "paste_route",
+                    &format!("files: {} clipboard paths", files.len()),
+                );
+                return PasteRoute::Files(files);
+            }
+        }
+        paste_log("paste_route", "internal: no host/file evidence");
+        PasteRoute::Internal
+    }
+
+    /// The throttled external half of the paste buttons'
+    /// light (deck_bar.rs; clipboard arbitration
+    /// 2026-12-02): the bridge's user32 format/owner probe,
+    /// cached for one second so the render path leans on
+    /// the clipboard lock at most once per second, and
+    /// consulted only while no in-app fragment stands (the
+    /// bar checks that side itself). No COM probe feeds
+    /// this — the retired bridge_host_running stays
+    /// retired; the probe is the same evidence the
+    /// arbitration routes on, so the light and the gesture
+    /// can disagree only within the cache's second.
+    pub(super) fn clip_probe_external(&mut self) -> bool {
+        if let Some((at, hit)) = self.clip_probe_cache {
+            if at.elapsed() < std::time::Duration::from_secs(1) {
+                return hit;
+            }
+        }
+        let probe = qimu_bridge::platform_bridge().clipboard_probe();
+        let hit = probe_has_host_slides(&probe);
+        self.clip_probe_cache = Some((std::time::Instant::now(), hit));
+        hit
+    }
+
+    /// Ctrl+V landing dispatch (paste plan §2.4), behind
+    /// the unified arbitration (user ruling 2026-12-02
+    /// 14:42): paste_route reads whose copy is latest and
+    /// routes the gesture — host slides delegate to the
+    /// external dispatch, Explorer deck files run the file
+    /// landing table — and the INTERNAL body below is the
+    /// pre-arbitration dispatch verbatim: it serves the
+    /// in-app fragment only (clip_take makes no bridge
+    /// calls), then CF_HDROP files into the whole-deck
+    /// import channel — the file channel opens only where
+    /// the plan gives it a landing (#6 / #7, and the open
+    /// index detail since the B line, user ruling
+    /// 2026-12-02: there the files' pages become entries
+    /// of the open index instead); on #101 and on the
+    /// phase-2 showroom landings (the deck wall, the
     /// 我的 / 全部 walls) a file-only clipboard earns the
-    /// plan's redirect line. Pages copied in PowerPoint /
-    /// WPS are no longer this dispatch's business: they
-    /// enter through the explicit external entry
-    /// (paste_dispatch_external). Ctrl+V is always the
-    /// per-page form (the whole-form stays on the deck-bar
-    /// button, the plan's pending-item ruling).
+    /// plan's redirect line. Ctrl+V is always the per-page
+    /// form (the whole-form stays on the deck-bar button,
+    /// the plan's pending-item ruling).
     pub(super) fn paste_dispatch(&mut self) {
         let Some(landing) = self.paste_landing() else {
             return;
@@ -1513,6 +1753,26 @@ impl App {
                 self.ppt_clip.is_some()
             ),
         );
+        // Unified arbitration (user ruling 2026-12-02
+        // 14:42): whose copy is latest is decided BEFORE
+        // any channel runs. The External and Files routes
+        // both bypass the PendingCut block below — the
+        // record is an internal payload, and neither an
+        // external copy nor an Explorer file copy may
+        // consume it (the arbitration invariant); the
+        // Internal route falls through to the standing
+        // body untouched.
+        match self.paste_route() {
+            PasteRoute::External => {
+                self.paste_dispatch_external();
+                return;
+            }
+            PasteRoute::Files(files) => {
+                self.paste_files_landing(landing, files);
+                return;
+            }
+            PasteRoute::Internal => {}
+        }
         // Deferred cut (stage 3): a standing PendingCut is
         // this gesture's real payload — the clipboard
         // fragment it pairs with would only COPY the pages.
@@ -1587,37 +1847,26 @@ impl App {
                     self.say_clip_miss(&miss);
                     return;
                 }
-                match landing {
-                    PasteLanding::Wall => {
-                        let folder = self.content.folder_filter.clone();
-                        self.paste_import_files(files, folder);
-                    }
-                    PasteLanding::IndexOverview => {
-                        self.paste_import_files(files, None);
-                    }
-                    PasteLanding::IndexDetail => {
-                        // Whole-PPT files into the OPEN index
-                        // (B line, user ruling 2026-12-02): the
-                        // files' pages become entries of this
-                        // index at the seam landing — the detail
-                        // is a file landing in its own right,
-                        // not the redirect below.
-                        self.clip_insert_pptx_files_into_index(files);
-                    }
-                    PasteLanding::Unit | PasteLanding::DeckWall | PasteLanding::LocalWall { .. } => {
-                        self.say("整份 PPT 请到页面或索引页粘贴");
-                    }
-                }
+                // The shared file landing table (the
+                // arbitrated Files route runs the same
+                // body through paste_files_landing).
+                self.paste_files_landing(landing, files);
             }
         }
     }
 
     /// 从 PowerPoint / WPS 粘贴 (the 文件 menu entry): the
     /// EXPLICIT external channel (dual-channel separation
-    /// 2026-12-02). The user named the host as the source,
-    /// so this gesture — together with the toolbar's
-    /// 粘贴新建, the pre-existing external entry — is the
-    /// only one that runs the bridge capture: it resolves
+    /// 2026-12-02) — and, since the unified arbitration
+    /// (user ruling 2026-12-02 14:42), the channel an
+    /// arbitrated Ctrl+V / paste-button gesture delegates
+    /// to when the latest copy is the host's. In the menu
+    /// entry the user named the host as the source
+    /// outright; in the delegated entries the arbitration's
+    /// format evidence named it. Either way this gesture —
+    /// together with the toolbar's 粘贴新建, the
+    /// pre-existing external entry — is the one that runs
+    /// the bridge capture: it resolves
     /// the same landing Ctrl+V would, takes through
     /// clip_take_external (the capture, the seqfix guard
     /// and the honest failure arms all live there), and
@@ -1681,17 +1930,23 @@ impl App {
         let _ = std::fs::remove_file(clip_fragment_path());
         let _ = std::fs::remove_file(clip_meta_path());
         self.ppt_clip = None;
+        // The arbitration's store-time record dies with
+        // the fragment it was paired with.
+        self.clip_arb_seq = None;
         self.msg = "已清空 PPT 剪贴板".into();
     }
 
     /// 粘贴：逐页成块 (each clipboard page becomes its own block) or
     /// 整组成块 (all pages become one multi-page block).
+    /// Behind the unified arbitration (user ruling
+    /// 2026-12-02 14:42) the buttons share Ctrl+V's
+    /// dispatch decision; the branches below are the
+    /// INTERNAL route's body.
     pub(super) fn clip_paste(&mut self, split_into_blocks: bool) {
-        // Paste log P5: the buttons are an INTERNAL-channel
-        // entry (dual-channel separation 2026-12-02) — every
-        // branch below takes through clip_take /
-        // clip_source_bytes, which never capture, so no
-        // resume is armed here any more.
+        // Paste log P5: the arbitration verdict is logged
+        // by paste_route itself; every branch below takes
+        // through clip_take / clip_source_bytes, which
+        // never capture, so no resume is armed here.
         paste_log(
             "clip_paste",
             &format!(
@@ -1701,6 +1956,31 @@ impl App {
         );
         if !self.need_identity_local("粘贴") {
             return;
+        }
+        // Unified arbitration (user ruling 2026-12-02
+        // 14:42): an External verdict delegates the whole
+        // gesture to the external dispatch — host pages
+        // land in its per-page form there; the buttons'
+        // split/group distinction is a property of the
+        // in-app fragment's landings below and does not
+        // transfer. A Files verdict runs the shared file
+        // landing table where this surface has a Ctrl+V
+        // landing at all; without one, the standing body
+        // below keeps its own answer. Neither route
+        // consults or consumes a standing PendingCut. An
+        // Internal verdict falls through untouched.
+        match self.paste_route() {
+            PasteRoute::External => {
+                self.paste_dispatch_external();
+                return;
+            }
+            PasteRoute::Files(files) => {
+                if let Some(landing) = self.paste_landing() {
+                    self.paste_files_landing(landing, files);
+                    return;
+                }
+            }
+            PasteRoute::Internal => {}
         }
         // In an open index detail the paste lands as ENTRIES of
         // the current index (user ruling 2026-11-27): the

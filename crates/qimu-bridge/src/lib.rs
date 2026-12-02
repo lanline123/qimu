@@ -154,6 +154,31 @@ pub enum CaptureOutcome {
     NoSlides(String),
 }
 
+/// What the system clipboard holds right now, read with
+/// user32 calls only (clipboard arbitration 2026-12-02):
+/// the format list and the owning process — never a COM
+/// call, never a host attach. This is the evidence the
+/// client's unified paste dispatch routes on, and the
+/// (throttled) evidence the paste buttons co-light on;
+/// it must stay cheap enough for both.
+#[derive(Debug, Clone, Default)]
+pub struct ClipboardProbe {
+    /// Names of the formats present: registered formats
+    /// (>= 0xC000) by their registered name, standard
+    /// formats by their CF_* name. Empty when the
+    /// clipboard is empty or could not be opened.
+    pub format_names: Vec<String>,
+    /// CF_HDROP is present (files copied in Explorer) —
+    /// the file channel's doorbell; the paths themselves
+    /// come from `read_clipboard_files`.
+    pub has_files: bool,
+    /// Base name of the executable that owns the clipboard
+    /// content (the process that set it), lower-cased —
+    /// e.g. "powerpnt.exe". None when there is no owner
+    /// or it cannot be resolved.
+    pub owner_exe: Option<String>,
+}
+
 pub trait PowerPointBridge {
     fn status(&self) -> BridgeStatus;
 
@@ -262,6 +287,19 @@ pub trait PowerPointBridge {
     /// files.
     fn read_clipboard_files(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
+    }
+
+    /// Probe the system clipboard's format list and owner
+    /// (clipboard arbitration 2026-12-02). user32 reads
+    /// only — no COM initialization, no host contact — so
+    /// callers may run it at paste-gesture time and,
+    /// throttled, at render time. The default reports an
+    /// empty clipboard (the platform has no probe);
+    /// callers read that as "no external evidence" and
+    /// fall back to the in-app channel, never as an error.
+    /// The Windows implementation overrides this.
+    fn clipboard_probe(&self) -> ClipboardProbe {
+        ClipboardProbe::default()
     }
 }
 

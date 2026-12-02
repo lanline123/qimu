@@ -1102,21 +1102,21 @@ impl App {
         } else {
             Vec::new()
         };
-        // The two pastes light on the IN-APP clipboard only
-        // (dual-channel separation, technical review adopted
-        // 2026-12-02 — superseding the same-day either-source
-        // rule): the buttons are internal-channel entries,
-        // so they light exactly when an internal paste can
-        // land — the in-app clipboard holding pages. No host
-        // probe of any kind feeds this judgment any more
-        // (the retired rule COM-attached to the host every
-        // few seconds just to light two buttons, stalling
-        // the bar's render whenever the host was busy):
-        // pages copied in PowerPoint / WPS enter through the
-        // explicit external entries (文件 → 从 PowerPoint /
-        // WPS 粘贴, 粘贴新建) and light the buttons once
-        // they stand in the in-app clipboard.
-        let has_clip = self.ppt_clip.is_some();
+        // The two pastes light when a paste gesture could
+        // land (clipboard arbitration, user ruling
+        // 2026-12-02 14:42 — superseding the dual-channel
+        // separation's internal-only light): a standing
+        // in-app fragment, OR host slides standing on the
+        // system clipboard per the throttled user32
+        // format/owner probe (clip_probe_external — the
+        // same evidence paste_route routes on, cached for
+        // a second, and consulted only while no fragment
+        // stands). No COM probe feeds this judgment: the
+        // retired rule COM-attached to the host every few
+        // seconds just to light two buttons, stalling the
+        // bar's render whenever the host was busy, and it
+        // stays retired — the probe is user32 reads only.
+        let has_clip = self.ppt_clip.is_some() || self.clip_probe_external();
         let can_combine = wall_multi.len() >= 2;
         // 解除组合 target: exactly one effective wall target
         // (the multi set, or the anchor selection as a one-block

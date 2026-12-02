@@ -667,6 +667,28 @@ struct App {
     /// PPT clipboard sidecar meta (see `load_clip_meta`); None while
     /// the clipboard is empty. The fragment bytes stay on disk.
     ppt_clip: Option<Value>,
+    /// System clipboard generation sampled the moment the
+    /// standing fragment was stored (clip_store), read back
+    /// by the unified paste arbitration (clipboard.rs,
+    /// 2026-12-02) as a DISPATCH tripwire only: it routes a
+    /// paste gesture between the internal and external
+    /// channels by "whose copy is latest". It is NOT the
+    /// retired validity stamp — the fragment's validity
+    /// never depends on it (clip_take never reads it), an
+    /// external copy cannot void the fragment, and a
+    /// mismatch merely sends the gesture to the format
+    /// inspection. Session state only: None after a restart
+    /// (a persisted fragment then arbitrates by formats
+    /// alone) and after clip_clear.
+    clip_arb_seq: Option<u32>,
+    /// The paste buttons' external co-light cache
+    /// (deck_bar.rs): (sample instant, host-slides verdict)
+    /// of the last user32 format probe. Throttled to one
+    /// probe per second so the render path never leans on
+    /// the clipboard lock; only consulted while no in-app
+    /// fragment stands (a standing fragment lights the
+    /// buttons on its own).
+    clip_probe_cache: Option<(std::time::Instant, bool)>,
     /// Deferred cut (phase 2, clipboard.rs): the standing
     /// pending-cut registration, if any. Session state
     /// only — the fragment it describes is the clipboard's
@@ -1185,6 +1207,8 @@ impl App {
             cache_auto: load_cache_auto(),
             my_contacts: load_my_contacts(),
             ppt_clip: load_clip_meta(),
+            clip_arb_seq: None,
+            clip_probe_cache: None,
             pending_cut: None,
             pending_cut_seq: 0,
             clip_cap_rx: None,

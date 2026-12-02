@@ -633,7 +633,7 @@ impl App {
                 {
                     match self.ensure_org_materialized(&item_id) {
                         Ok(copy_id) if copy_id != item_id => {
-                            rename_id = copy_id;
+                            rename_id = copy_id.clone();
                             switch_copy = self
                                 .local_showroom
                                 .iter()
