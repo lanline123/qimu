@@ -2877,6 +2877,21 @@ impl App {
                             egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 150),
                         );
                     }
+                    if st.page_drag == Some(slot) {
+                        // Drag source wash (the #30 wall's
+                        // "picked up" feedback, the content
+                        // wall's own values verbatim): while
+                        // this page is the drag, its home cell
+                        // wears the app background at gamma
+                        // 0.55, so the slot reads as vacated
+                        // while the ghost travels — never a
+                        // border change.
+                        ui.painter().rect_filled(
+                            frame_resp.response.rect,
+                            6.0,
+                            palette_color(APP_BG).gamma_multiply(0.55),
+                        );
+                    }
                 }
             });
             if row_start == 0 {
@@ -2893,7 +2908,7 @@ impl App {
         // never arms a drag — the shared long-press gate arms
         // it (2026-11-30 convergence ruling; this wall was
         // movement-armed before), the seam paints at the target
-        // CELL, the dragged page's thumb floats with the
+        // CELL, the shared drag ghost floats with the
         // pointer, and the drop persists through the governed
         // DetailAct. Escape cancels.
         if draggable {
@@ -2913,12 +2928,15 @@ impl App {
                         if let Some(origin) =
                             ui.input(|i| i.pointer.press_origin())
                         {
-                            if let Some((idx, _)) =
+                            if let Some((idx, rect)) =
                                 thumb_rects.iter().find(|(_, r)| r.contains(origin))
                             {
                                 st.page_press = Some(PagePress {
                                     slot: *idx,
+                                    title: page_title(&shown.version, *idx),
                                     gate: LongPressGate::start(now, origin),
+                                    grab: origin - rect.min,
+                                    size: rect.size(),
                                 });
                             }
                         }
@@ -2978,61 +2996,57 @@ impl App {
                     let over_body = ui.clip_rect().contains(pos);
                     let target = deck_drag_target(&cell_rects, pos);
                     let painter = ui.painter();
-                    // Insertion seam at the target cell's left
-                    // edge (or the last cell's right).
+                    // Insertion seam at the target cell: the
+                    // shared seam painting (drag.rs's
+                    // paint_seam_line_before / _after — the
+                    // #30 wall's seam language, 2pt palette
+                    // accent, ends inset 2), not a wall-local
+                    // line. The target computation above
+                    // (deck_drag_target) is unchanged; only
+                    // the inks converged.
                     if over_body {
+                        let clip = ui.clip_rect();
                         if let Some((_, r)) = cell_rects.get(target) {
-                            let x = r.left() - 6.0;
-                            painter.line_segment(
-                                [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                                egui::Stroke::new(2.5, ACCENT),
-                            );
+                            paint_seam_line_before(&painter, *r, clip);
                         } else if let Some((_, r)) = cell_rects.last() {
-                            let x = r.right() + 6.0;
-                            painter.line_segment(
-                                [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                                egui::Stroke::new(2.5, ACCENT),
-                            );
+                            paint_seam_line_after(&painter, *r, clip);
                         }
                     }
-                    // The dragged page floats with the pointer.
-                    // The ghost paints on the Foreground layer,
-                    // not the body's painter: the body painter is
+                    // The dragged page floats with the pointer:
+                    // the shared drag ghost (drag_ghost_rect +
+                    // paint_drag_ghost — the #30 wall's own
+                    // form: the pressed card's real size and
+                    // grip, its title, no count line, this drag
+                    // always carrying the one pressed page).
+                    // Two local differences from #30 stand,
+                    // both forced by this wall's layout: the
+                    // ghost paints on the Foreground layer, not
+                    // the body's painter — the body painter is
                     // clipped to the detail area and sits under
-                    // the fixed sidebar in paint order, so a drag
-                    // carried over the sidebar lost its ghost
-                    // there (user report 2026-12-02; the #30
-                    // wall's ghost survives the same trip because
-                    // its resolve runs after the sidebar). The
-                    // seam above stays on the body painter — it
-                    // only ever shows over the body.
+                    // the fixed sidebar in paint order, so a
+                    // drag carried over the sidebar lost its
+                    // ghost there (user report 2026-12-02; the
+                    // #30 wall's ghost survives the same trip
+                    // because its resolve runs after the
+                    // sidebar) — and the clamp is the window,
+                    // not the body clip, for the same reason:
+                    // the ghost must stay whole over the
+                    // sidebar. The seam above stays on the body
+                    // painter — it only ever shows over the
+                    // body.
                     let ghost_painter = ui.ctx().layer_painter(egui::LayerId::new(
                         egui::Order::Foreground,
                         egui::Id::new("page_drag_ghost"),
                     ));
-                    let ghost = egui::Rect::from_min_size(
-                        pos - egui::vec2(inner_w / 2.0, 10.0),
-                        egui::vec2(inner_w, inner_w * 9.0 / 16.0),
-                    );
-                    if let Some(tex) = self.thumb(&version_id, from) {
-                        ghost_painter.image(
-                            tex.id(),
-                            ghost,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            ),
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                    if let Some(press) = &st.page_press {
+                        let ghost = drag_ghost_rect(
+                            pos,
+                            press.grab,
+                            press.size,
+                            ui.ctx().screen_rect(),
                         );
-                    } else {
-                        ghost_painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
+                        paint_drag_ghost_on(&ghost_painter, ghost, &press.title, 1);
                     }
-                    ghost_painter.rect_stroke(
-                        ghost,
-                        0.0,
-                        egui::Stroke::new(1.5, ACCENT),
-                        egui::StrokeKind::Middle,
-                    );
                 }
                 if primary_released {
                     if let Some(from) = st.page_drag.take() {

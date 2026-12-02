@@ -596,30 +596,30 @@ pub struct EmbeddedFullEditor {
 }
 
 impl EmbeddedFullEditor {
-    /// The editor open's start (editor async phase 2, design
-    /// ~/workspace/qimu-editorasync §3): the finisher. The
-    /// open worker already parsed the version's deck bytes
-    /// into the fork's LoadedFile on its own thread; here —
-    /// on the thread that will own the editor, the only
-    /// thread the !Send shell may be built on — the save
-    /// queue is wired, the guest constructed, and the
-    /// parsed document staged and adopted into its session.
-    /// The notes pane starts open: in 106 the editor's
+    /// The editor open's start (editor async phase 2,
+    /// takeover completed in the async-boundary fix,
+    /// 2026-12-02): the finisher. The open worker did
+    /// everything document-heavy on its own thread — claim,
+    /// load, parse, and the takeover itself: it built a
+    /// fresh engine Session there, staged its parse and ran
+    /// `file.adopt` (memoryOnly) into it, so what crosses
+    /// back is a session whose document is already open,
+    /// plus the adopt's result JSON. Here — on the thread
+    /// that will own the editor, the only thread the !Send
+    /// shell may be built on — the save queue is wired and
+    /// the guest constructed around that session. The
+    /// notes pane starts open: in 106 the editor's
     /// notes area is the one script surface (the old page
     /// editor's right-pane script box is gone).
-    ///
-    /// `name` must be the string the worker parsed under
-    /// (the unit name): file.adopt's staged-file filter
-    /// matches the staged LoadedFile's path against it.
     pub fn start_adopted(
-        name: &str,
-        loaded: deckcraft_engine::cmd::file::LoadedFile,
+        session: Session,
+        opened: Value,
         from: usize,
     ) -> Result<Self, String> {
         let saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>> =
             std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let ui_locale = deckcraft_ui_locale();
-        let (app, damage) = Self::build_adopted(name, loaded, &saves, ui_locale)?;
+        let (app, damage) = Self::build_adopted(session, opened, &saves, ui_locale)?;
         Self::finish(app, damage, saves, ui_locale, from)
     }
 
@@ -661,8 +661,9 @@ impl EmbeddedFullEditor {
     /// unless `QIMU_NO_AUDIO`, no display-count wiring) plus
     /// the save queue, embedded-full mode on, and the
     /// memory-only byte load. The open road builds its guest
-    /// through build_adopted instead — same services, an
-    /// adopted parse in place of the byte load.
+    /// through build_adopted instead — same services, a
+    /// session the worker already adopted the parse into,
+    /// in place of the byte load.
     fn build(
         name: &str,
         bytes: &[u8],
@@ -691,13 +692,13 @@ impl EmbeddedFullEditor {
         Self::build_open(name, data, bytes.len(), base64_ms, services)
     }
 
-    /// The open's build (editor async phase 2): the services
-    /// assembly is build's own; what differs is the tail —
-    /// the worker's LoadedFile is staged and adopted, not
-    /// re-parsed from bytes on this thread.
+    /// The open's build: the services assembly is build's
+    /// own; what differs is the tail — the guest is
+    /// constructed around the worker's already-adopted
+    /// session, not loaded from bytes on this thread.
     fn build_adopted(
-        name: &str,
-        loaded: deckcraft_engine::cmd::file::LoadedFile,
+        session: Session,
+        opened: Value,
         saves: &std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>>,
         ui_locale: UiLocale,
     ) -> Result<(SlideApp, DamageNote), String> {
@@ -717,54 +718,37 @@ impl EmbeddedFullEditor {
                 Ok(())
             },
         ));
-        Self::build_finish(name, loaded, services)
+        Self::build_finish(session, opened, services)
     }
 
-    /// The finisher's tail: construct the guest and adopt
-    /// the worker-parsed document into its session.
-    /// `memoryOnly: true` is the adopt parameter the fork
-    /// grew for this host (design §7): a native, undamaged
-    /// deck would otherwise be bound to `name` as its path,
-    /// and this shell's documents are managed copies that
-    /// must never be written back — file.openBytes never
-    /// bound one, and the adopt road keeps that discipline
-    /// only with the parameter. Segment timings: the
-    /// adopt's residual on this thread (embedded-font
-    /// install + the missing-fonts scan over the
-    /// worker-warmed catalog + the damage report) is the
-    /// editor.adopt perf line; the parse it replaces is
-    /// the worker's editor.parse.
+    /// The finisher's tail: construct the guest around the
+    /// session the open worker already adopted the document
+    /// into (async-boundary fix, 2026-12-02). The takeover
+    /// used to run here — Session::new + stage_loaded +
+    /// `file.adopt` on this thread, beyond the open job's
+    /// 15s abandonment line, its embedded-font install and
+    /// missing-fonts scan able to wedge the frame loop with
+    /// the «正在打开» face up and no watchdog left. It runs
+    /// inside the job now (the job's editor.adopt segment);
+    /// what remains here is SlideApp::new — a pure
+    /// struct-literal construction that never reads the
+    /// session, so it costs the same around an empty
+    /// session as around an adopted one — plus the damage
+    /// note read off the adopt's result JSON. The segment
+    /// still gets begin/ok perf marks, so even this
+    /// bounded tail is pinpointed if it ever wedges: an
+    /// `editor.app_new begin` with no matching ok.
     fn build_finish(
-        name: &str,
-        loaded: deckcraft_engine::cmd::file::LoadedFile,
+        session: Session,
+        opened: Value,
         services: Services,
     ) -> Result<(SlideApp, DamageNote), String> {
+        crate::perf_log("editor.app_new begin");
         let t_new = std::time::Instant::now();
-        let mut app = SlideApp::new(Session::new(), services);
+        let mut app = SlideApp::new(session, services);
         let app_new_ms = t_new.elapsed().as_millis();
         app.embedded_full = true;
-        let t_adopt = std::time::Instant::now();
-        let token = app.session.stage_loaded(loaded);
-        let opened = match app.session.execute(
-            "file.adopt",
-            &json!({ "path": name, "token": token, "memoryOnly": true }),
-        ) {
-            Ok(o) => o,
-            Err(e) => {
-                crate::perf_log(&format!(
-                    "editor.adopt app_new_ms={} adopt FAILED after {}ms: {}",
-                    app_new_ms,
-                    t_adopt.elapsed().as_millis(),
-                    e
-                ));
-                return Err(e.to_string());
-            }
-        };
-        crate::perf_log(&format!(
-            "editor.adopt app_new_ms={} adopt_ms={}",
-            app_new_ms,
-            t_adopt.elapsed().as_millis()
-        ));
+        crate::perf_log(&format!("editor.app_new ok ms={}", app_new_ms));
         Ok((app, DamageNote::from_open_result(&opened)))
     }
 
@@ -776,9 +760,10 @@ impl EmbeddedFullEditor {
     /// the end (and one on the parse's failure), so
     /// client-perf.log shows which segment a slow re-base
     /// spent itself in. The OPEN road no longer runs this:
-    /// it adopts the worker's parse (build_finish) — reload
-    /// keeps the byte road by design (phase 3's subject,
-    /// design §8).
+    /// its worker adopts the parse into a session before
+    /// the guest exists (build_finish only constructs the
+    /// guest around it) — reload keeps the byte road by
+    /// design (phase 3's subject, design §8).
     fn build_open(
         name: &str,
         data: String,

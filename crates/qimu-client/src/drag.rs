@@ -254,10 +254,19 @@ pub(super) struct EntryPress {
 /// becoming a drag. (Both walls were movement-armed until the
 /// 2026-11-30 convergence ruling put them under the shared
 /// gate; only the trigger changed, never the drop semantics.)
+/// `title` / `grab` / `size` ride along in the CardPress
+/// discipline (the press records the card's real grip and
+/// size at press time), so a wall's drag ghost can wear the
+/// shared paint_drag_ghost form — #101's page wall consumes
+/// them; the other walls record them by the same discipline
+/// for the day their ghosts converge too.
 #[derive(Clone)]
 pub(super) struct PagePress {
     pub(super) slot: usize,
+    pub(super) title: String,
     pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
 }
 
 /// One in-progress press on a #101 history (version) card: the
@@ -442,7 +451,20 @@ pub(super) struct FolderPress {
 }
 
 pub(super) fn paint_drag_ghost(ui: &egui::Ui, ghost: egui::Rect, title: &str, count: usize) {
-    let painter = ui.painter();
+    paint_drag_ghost_on(&ui.painter(), ghost, title, count);
+}
+
+/// paint_drag_ghost on a caller-chosen painter: the same
+/// ghost inks, for a wall whose ghost must paint on a layer
+/// above the body's own painter (the #31 page wall, whose
+/// ghost rides the Foreground layer so it survives the trip
+/// over the fixed sidebar — the 31ghost layer fix).
+pub(super) fn paint_drag_ghost_on(
+    painter: &egui::Painter,
+    ghost: egui::Rect,
+    title: &str,
+    count: usize,
+) {
     painter.rect_stroke(
         ghost,
         6.0,

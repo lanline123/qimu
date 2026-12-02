@@ -1943,12 +1943,18 @@ impl App {
                             if let Some(origin) =
                                 ui.input(|i| i.pointer.press_origin())
                             {
-                                if let Some((idx, _)) =
+                                if let Some((idx, rect)) =
                                     rects.iter().find(|(_, r)| r.contains(origin))
                                 {
                                     st.page_press = Some(PagePress {
                                         slot: *idx,
+                                        title: showroom_page_titles(item)
+                                            .get(*idx)
+                                            .cloned()
+                                            .unwrap_or_default(),
                                         gate: LongPressGate::start(now, origin),
+                                        grab: origin - rect.min,
+                                        size: rect.size(),
                                     });
                                 }
                             }
@@ -2214,13 +2220,19 @@ impl App {
                                         if let Some(origin) =
                                             ui.input(|i| i.pointer.press_origin())
                                         {
-                                            if let Some((idx, _)) = rects
+                                            if let Some((idx, rect)) = rects
                                                 .iter()
                                                 .find(|(_, r)| r.contains(origin))
                                             {
                                                 st.page_press = Some(PagePress {
                                                     slot: *idx,
+                                                    title: showroom_page_titles(&st.item)
+                                                        .get(*idx)
+                                                        .cloned()
+                                                        .unwrap_or_default(),
                                                     gate: LongPressGate::start(now, origin),
+                                                    grab: origin - rect.min,
+                                                    size: rect.size(),
                                                 });
                                             }
                                         }

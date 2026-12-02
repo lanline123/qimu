@@ -282,16 +282,26 @@ pub(super) struct EditorClaim {
 /// failure carries the lock key the job still holds so the
 /// poll can give it back.
 pub(super) enum EditorOpenOutcome {
-    /// Deck loaded AND parsed on the worker (editor async
-    /// phase 2): the parse product is the fork's LoadedFile
-    /// — Send by the fork's own design, built for exactly
-    /// this hand-off — and the UI thread's finisher only
-    /// stages and adopts it. `held` is the lock key the job
+    /// Deck loaded, parsed AND taken over on the worker
+    /// (editor async phase 2; takeover completed by the
+    /// async-boundary fix, 2026-12-02): the job built a
+    /// fresh engine Session on its own thread, staged its
+    /// parse and ran `file.adopt` (memoryOnly) into it, so
+    /// the payload is a session whose document is already
+    /// open, plus the adopt's result JSON (the damage
+    /// note's source, read by the finisher exactly as
+    /// before). The Session is plain engine data — no Rc /
+    /// RefCell anywhere in its field tree, and the fork's
+    /// own stage_loaded contract is written for off-thread
+    /// reads — so it crosses where the LoadedFile did, and
+    /// the UI thread's finisher only constructs the guest
+    /// shell around it. `held` is the lock key the job
     /// actually claimed on the way in — None when the claim
     /// answered `absent` (server-resident version) or never
     /// ran (read-only open, no local library).
     Ready {
-        loaded: deckcraft_engine::cmd::file::LoadedFile,
+        session: deckcraft_engine::Session,
+        opened: Value,
         held: Option<String>,
     },
     /// Another window holds the version's edit lock: the
@@ -310,12 +320,12 @@ pub(super) enum EditorOpenOutcome {
 
 /// An in-flight 106 open (106 freeze fix, 2026-12-02): the
 /// worker thread claims the edit lock, loads the version's
-/// deck bytes and parses them into the fork's LoadedFile;
-/// the frame loop's poll collects the outcome into
-/// `start_page_editor` (or the contention dialog). The
-/// unit / version payloads ride along because the Light
-/// overlay that supplied them is already closed by the
-/// time the parse lands.
+/// deck bytes, parses them and adopts them into a fresh
+/// engine Session; the frame loop's poll collects the
+/// outcome into `start_page_editor` (or the contention
+/// dialog). The unit / version payloads ride along because
+/// the Light overlay that supplied them is already closed
+/// by the time the open lands.
 pub(super) struct EditorOpening {
     rx: std::sync::mpsc::Receiver<EditorOpenOutcome>,
     unit: Value,
@@ -504,26 +514,32 @@ fn load_editor_deck(
 
 /// The editor-open worker's whole run (editor async,
 /// design ~/workspace/qimu-editorasync §5): claim → load →
-/// parse, one outcome sent back. The claim used to run
-/// synchronously on the UI thread inside open_page_editor,
-/// where a store contended by another window froze the
-/// frame loop before the «正在打开» face could even stand;
-/// it is the job's first step now, over work_call_thread —
-/// call_work's own thread twin, same dispatch-then-REST
-/// routing (the edit-lock arm is a local dispatch arm and
-/// never falls through to REST). A refused claim stops the
-/// job before any load: contention is fail-fast. The parse
-/// (phase 2) is the fork's `loaded_file`: the whole
-/// import + repair + clip-probe weight of open_checked,
-/// run here so the UI thread never pays it; the product
-/// crosses back as a LoadedFile and the poll's finisher
-/// only stages and adopts it. The parse is also where the
-/// process-global font catalog gets its first touch (the
-/// warm-up below): add_opened's missing-fonts scan would
-/// otherwise pay the catalog's first build inside the
-/// finisher's adopt segment, on the UI thread. Read-only
-/// opens pass claim=None and skip the claim step
-/// entirely — they never claimed, and still don't.
+/// parse → adopt, one outcome sent back. The claim used to
+/// run synchronously on the UI thread inside
+/// open_page_editor, where a store contended by another
+/// window froze the frame loop before the «正在打开» face
+/// could even stand; it is the job's first step now, over
+/// work_call_thread — call_work's own thread twin, same
+/// dispatch-then-REST routing (the edit-lock arm is a
+/// local dispatch arm and never falls through to REST). A
+/// refused claim stops the job before any load: contention
+/// is fail-fast. The parse (phase 2) is the fork's
+/// `loaded_file`: the whole import + repair + clip-probe
+/// weight of open_checked, run here so the UI thread never
+/// pays it. The adopt (async-boundary fix, 2026-12-02)
+/// completes the takeover here too: a fresh Session is
+/// built on this thread, the parse staged into it and
+/// `file.adopt` executed — the embedded-font install and
+/// missing-fonts scan inside add_opened run over the
+/// process-global font catalog, whose first build this
+/// thread therefore also pays (the phase-2 warm-up that
+/// used to stand here is subsumed: the adopt's own scan
+/// is that first touch now). What crosses back is the
+/// adopted session plus the adopt's result JSON; the
+/// poll's finisher only constructs the guest shell around
+/// it. Read-only opens pass claim=None and skip the claim
+/// step entirely — they never claimed, and still don't;
+/// every later step, the adopt included, is the same.
 fn run_editor_open_job(
     local: &Option<std::sync::Arc<local_store::LocalStore>>,
     version: &Value,
@@ -612,6 +628,7 @@ fn run_editor_open_job(
     // open's failure, worded by the poll's Failed arm
     // exactly as the UI-thread start's failure was — the
     // error source is the same engine either way.
+    crate::perf_log("editor.parse begin");
     let t_parse = std::time::Instant::now();
     let loaded = match deckcraft_engine::cmd::file::loaded_file(unit_name, &bytes) {
         Ok(l) => l,
@@ -635,20 +652,66 @@ fn run_editor_open_job(
         t_parse.elapsed().as_millis(),
         loaded.doc.slides.len()
     ));
-    // Font warm-up (design §5, phase 2): missing_fonts
-    // first-touches the process-global font catalog (a
-    // OnceLock directory scan). Run it here, on the
-    // worker, and discard the result — the finisher's
-    // add_opened recomputes the same list over the warm
-    // catalog, so the UI thread's adopt segment carries
-    // only the linear scan, never the catalog build.
-    let t_fonts = std::time::Instant::now();
-    let _ = deckcraft_engine::fonts::missing_fonts(&loaded.doc);
+    // The takeover (async-boundary fix, 2026-12-02): the
+    // adopt used to run in the finisher, on the UI thread,
+    // after the poll had already taken the opening — past
+    // the job's 15s abandonment line, with no watchdog over
+    // it, so a wedge inside it froze the frame loop on the
+    // «正在打开» face for good. It runs here now, inside
+    // the job's envelope: a fresh Session (plain engine
+    // data, no thread affinity — its constructor is a
+    // panic-hook install plus defaults), the parse staged
+    // into it, and the same `file.adopt` command the
+    // finisher used to issue, with the same parameters
+    // (`memoryOnly: true` — design §7: this shell's
+    // documents are managed copies that must never be
+    // written back). The adopt's add_opened pays the
+    // embedded-font install and the missing-fonts scan on
+    // this thread; the font catalog behind them is the
+    // process-global OnceLock with every interior behind
+    // RwLock/Mutex, and its first build lands here too —
+    // the phase-2 warm-up this replaces existed only to
+    // keep that build out of a UI-thread adopt. The
+    // command path touches no Services: engine commands
+    // take (&mut Session, params) only, and the damage
+    // report rides back as session ui_requests the UI
+    // drains on its first frames, exactly as it did when
+    // the adopt ran moments earlier on that thread. The
+    // begin mark is written before the segment starts —
+    // perf_log appends synchronously — so a wedge inside
+    // the segment is distinguishable from one before it.
+    crate::perf_log("editor.adopt begin");
+    let t_adopt = std::time::Instant::now();
+    let mut session = deckcraft_engine::Session::new();
+    let token = session.stage_loaded(loaded);
+    let opened = match session.execute(
+        "file.adopt",
+        &json!({ "path": unit_name, "token": token, "memoryOnly": true }),
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            crate::perf_log(&format!(
+                "editor.adopt FAILED after {}ms: {}",
+                t_adopt.elapsed().as_millis(),
+                e
+            ));
+            let _ = tx.send(EditorOpenOutcome::Failed {
+                msg: e.to_string(),
+                held,
+            });
+            return;
+        }
+    };
     crate::perf_log(&format!(
-        "editor.fonts warm_ms={}",
-        t_fonts.elapsed().as_millis()
+        "editor.adopt ok adopt_ms={} slides={}",
+        t_adopt.elapsed().as_millis(),
+        session.active().map_or(0, |doc| doc.doc.slides.len())
     ));
-    let _ = tx.send(EditorOpenOutcome::Ready { loaded, held });
+    let _ = tx.send(EditorOpenOutcome::Ready {
+        session,
+        opened,
+        held,
+    });
 }
 
 /// The rendition row (form / lang / working draft) for a
@@ -827,10 +890,9 @@ impl App {
         // work_call_thread shape: Arc store, payload clones,
         // server, credential). The unit name rides along
         // because the worker's parse names the LoadedFile
-        // with it — and the finisher's file.adopt must name
-        // the same string, the fork's staged-file filter
-        // matching on it (start_page_editor reads it back
-        // off the same unit payload).
+        // with it — and the worker's own file.adopt must
+        // name the same string, the fork's staged-file
+        // filter matching on it.
         let job_ctx = (
             self.local.clone(),
             v.clone(),
@@ -1034,7 +1096,7 @@ impl App {
 
     /// Collect a finished editor-open job (frame loop, beside
     /// the other channel drains): Ready hands the worker's
-    /// parsed LoadedFile to the finisher on this thread;
+    /// adopted session to the finisher on this thread;
     /// Contention pushes the edit-lock dialog the synchronous
     /// claim used to push from the click; failure reports
     /// through say() and opens nothing — the outcomes the
@@ -1043,25 +1105,38 @@ impl App {
     /// background thread (release_edit_lock_bg): with the
     /// store wedged — the state these arms exist for — a
     /// synchronous release on this thread could freeze the
-    /// frame loop all over again.
+    /// frame loop all over again. The opening is taken
+    /// before the finisher runs, as it always was — safe
+    /// now in a way it was not while the adopt still ran
+    /// there: everything document-heavy is inside the job,
+    /// under the deadline below, and the finisher's bounded
+    /// tail (guest construction + the opening slide jump)
+    /// either lands the overlay or fails through
+    /// start_page_editor's own arm, which reports and gives
+    /// the lock back — no half-open state survives it.
     pub(super) fn poll_editor_open(&mut self) {
         let Some(job) = &self.editor_opening else {
             return;
         };
         match job.rx.try_recv() {
-            Ok(EditorOpenOutcome::Ready { loaded, held }) => {
+            Ok(EditorOpenOutcome::Ready {
+                session,
+                opened,
+                held,
+            }) => {
                 let waited = job.started.elapsed();
                 let job = self.editor_opening.take().unwrap();
                 crate::perf_log(&format!(
                     "editor.open landed wait_ms={} slides={}",
                     waited.as_millis(),
-                    loaded.doc.slides.len()
+                    session.active().map_or(0, |doc| doc.doc.slides.len())
                 ));
                 self.start_page_editor(
                     &job.unit,
                     &job.version,
                     job.page,
-                    loaded,
+                    session,
+                    opened,
                     held,
                     job.readonly,
                 );
@@ -1100,7 +1175,8 @@ impl App {
                 // the click can simply be retried. The
                 // deadline is the whole job's abandonment
                 // line (editor async, design §6): claim +
-                // load + parse all count against it, and the
+                // load + parse + adopt all count against
+                // it, and the
                 // frame loop never blocked on any
                 // of them, so retiring the face is all it
                 // does. The lock release goes on a background
@@ -1145,24 +1221,29 @@ impl App {
     }
 
     /// The UI-thread finisher of the open (editor async
-    /// phase 2, design ~/workspace/qimu-editorasync §3):
-    /// adopt the worker's parsed LoadedFile into a hosted
-    /// editor and push its overlay. The finisher cannot
-    /// move to the worker — EmbeddedFullEditor carries an
-    /// Rc save queue, so the started editor is !Send and
-    /// must be constructed on the thread that will own it —
-    /// but everything heavy already happened in the job
-    /// (claim, load, parse); what remains here is the
-    /// shell's construction and the adopt's residual
-    /// (embedded fonts + the missing-fonts scan over the
-    /// worker-warmed catalog), measured by editor.start /
-    /// editor.adopt in the perf log.
+    /// phase 2, design ~/workspace/qimu-editorasync §3;
+    /// takeover completed by the async-boundary fix,
+    /// 2026-12-02): wrap the worker's adopted session in a
+    /// hosted editor and push its overlay. The finisher
+    /// cannot move to the worker — EmbeddedFullEditor
+    /// carries an Rc save queue, so the started editor is
+    /// !Send and must be constructed on the thread that
+    /// will own it — but everything heavy already happened
+    /// in the job (claim, load, parse, adopt); what remains
+    /// here is the shell's construction (SlideApp::new, a
+    /// struct literal that never reads the session) and
+    /// the opening slide jump, measured by editor.start
+    /// with the editor.app_new segment inside it. A failure
+    /// here reports and gives the edit lock back on a
+    /// background thread (below) — the opening was already
+    /// retired by the poll, so no half-open state remains.
     fn start_page_editor(
         &mut self,
         unit: &Value,
         v: &Value,
         page: usize,
-        loaded: deckcraft_engine::cmd::file::LoadedFile,
+        session: deckcraft_engine::Session,
+        opened: Value,
         lock_key: Option<String>,
         readonly: bool,
     ) {
@@ -1170,8 +1251,8 @@ impl App {
         let unit_name = s(unit, "name");
         let t_start = std::time::Instant::now();
         let core = match hosted_show::EmbeddedFullEditor::start_adopted(
-            &unit_name,
-            loaded,
+            session,
+            opened,
             page,
         ) {
             Ok(core) => core,

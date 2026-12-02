@@ -3261,20 +3261,30 @@ impl App {
                                 // gestures belong to the
                                 // edit; that row's slide
                                 // still arms, as before.
-                                let on_slide = img_rects
+                                let hit = img_rects
                                     .iter()
                                     .find(|(_, r)| r.contains(origin))
-                                    .map(|(idx, _)| *idx);
-                                let on_notes = note_rects
-                                    .iter()
-                                    .find(|(idx, r)| {
-                                        r.contains(origin) && st.editing != Some(*idx)
-                                    })
-                                    .map(|(idx, _)| *idx);
-                                if let Some(idx) = on_slide.or(on_notes) {
+                                    .map(|(idx, r)| (*idx, *r))
+                                    .or_else(|| {
+                                        note_rects
+                                            .iter()
+                                            .find(|(idx, r)| {
+                                                r.contains(origin)
+                                                    && st.editing != Some(*idx)
+                                            })
+                                            .map(|(idx, r)| (*idx, *r))
+                                    });
+                                if let Some((idx, rect)) = hit {
                                     st.page_press = Some(PagePress {
                                         slot: idx,
+                                        title: st
+                                            .titles
+                                            .get(idx)
+                                            .cloned()
+                                            .unwrap_or_default(),
                                         gate: LongPressGate::start(now, origin),
+                                        grab: origin - rect.min,
+                                        size: rect.size(),
                                     });
                                 }
                             }
