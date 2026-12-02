@@ -15,6 +15,24 @@ pub(crate) async fn list_indexes(State(st): State<St>, headers: HeaderMap) -> Ap
 pub(crate) struct EntryReq {
     unit_id: String,
     rendition_id: String,
+    /// Entry policy in the model's wire shape
+    /// (`"follow_latest"` | `{"locked": {"version_id": …}}`),
+    /// with the lock's display number and excerpt slots.
+    /// All three are optional: an entry that names no policy
+    /// keeps the historical follow-latest default. (This
+    /// endpoint used to drop them unconditionally — the
+    /// import-pin fix, user ruling 2026-12-02: an index the
+    /// import channel builds pins the version each page
+    /// resolved to at import time, and the pinned entries
+    /// the #20 overview paste sends were silently rewritten
+    /// to follow-latest here, exactly as in the client's
+    /// local dispatch twin of this endpoint.)
+    #[serde(default)]
+    policy: Option<serde_json::Value>,
+    #[serde(default)]
+    locked_semver: Option<String>,
+    #[serde(default)]
+    excerpt_slots: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -27,12 +45,17 @@ pub(crate) struct IndexReq {
 }
 
 pub(crate) fn entry_req_to_entry(e: &EntryReq) -> IndexEntry {
+    let policy = e
+        .policy
+        .clone()
+        .and_then(|p| serde_json::from_value::<EntryPolicy>(p).ok())
+        .unwrap_or(EntryPolicy::FollowLatest);
     IndexEntry {
         unit_id: Id(e.unit_id.clone()),
         rendition_id: Id(e.rendition_id.clone()),
-        policy: EntryPolicy::FollowLatest,
-        locked_semver: None,
-        excerpt_slots: None,
+        policy,
+        locked_semver: e.locked_semver.clone(),
+        excerpt_slots: e.excerpt_slots.clone(),
     }
 }
 

@@ -1292,6 +1292,78 @@ impl App {
             );
         }
         ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("自定义数据根目录")
+                .strong()
+                .size(12.5)
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "上面这个数据根目录默认按规则选定（Windows 有 D 盘时用 D:\\QimuData，否则用个人目录下的 .qimu）。在这里指定一个自定义根目录后，它的优先级最高：保存后下次启动生效；新目录为空时，下次启动会先把当前根目录的数据完整搬迁过去并核对，失败则继续使用当前目录。恢复默认后按默认规则解析，留在自定义目录里的数据不会自动搬回。",
+            )
+            .size(11.5)
+            .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
+            .color(palette_color(TEXT_WEAK)),
+        );
+        match custom_data_root() {
+            Some(c) => {
+                let live = c == qimu_home();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}：{}{}",
+                        tr("自定义数据根目录"),
+                        c.display(),
+                        if live { "（当前生效）" } else { "（下次启动生效）" }
+                    ))
+                    .size(11.5)
+                    .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
+                    .color(palette_color(ACCENT_DEEP)),
+                );
+            }
+            None => {
+                ui.label(
+                    egui::RichText::new("未设置自定义数据根目录，当前按默认规则解析。")
+                        .size(11.5)
+                        .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [420.0, 30.0],
+                egui::TextEdit::singleline(&mut self.data_root_input),
+            );
+            if ui.button("选择目录…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    self.data_root_input = p.to_string_lossy().into_owned();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("保存自定义").clicked() {
+                let target = std::path::PathBuf::from(self.data_root_input.trim());
+                if target.as_os_str().is_empty() {
+                    self.msg = "自定义数据根目录不能为空".into();
+                } else {
+                    self.apply_custom_root_change(target);
+                }
+            }
+            if ui.button("恢复默认").clicked() {
+                match set_custom_data_root(None) {
+                    Ok(()) => {
+                        self.data_root_input = String::new();
+                        self.say("已清除自定义数据根目录：下次启动按默认规则解析；留在原自定义目录里的数据不会自动搬回，如需继续使用请重新设为自定义");
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+        });
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.add_sized(
                 [420.0, 30.0],
@@ -1387,6 +1459,55 @@ impl App {
             current.display(),
             target.display()
         ));
+    }
+
+    /// Register a user-custom data root (user ruling 2026-12-02:
+    /// a custom root outranks every default). Only the pointer
+    /// is written here; the root itself is adopted — and, when
+    /// empty, filled by the verified migration — at the next
+    /// launch, so this run is unaffected.
+    pub(super) fn apply_custom_root_change(&mut self, target: std::path::PathBuf) {
+        let current = qimu_home();
+        if target != current {
+            if target.starts_with(&current) || current.starts_with(&target) {
+                self.say("新目录不能位于当前数据根目录之内，也不能包含当前数据根目录");
+                return;
+            }
+            if target.exists() && !target.is_dir() {
+                self.say("所选路径是一个文件，不能用作数据目录");
+                return;
+            }
+            // A non-empty directory carrying none of the root's
+            // marks is somebody else's folder: adopting it as
+            // the root would leave the current data behind and
+            // start over beside it. A directory that does look
+            // like a qimu root may be adopted as-is.
+            if dir_has_content(&target)
+                && !target.join("client-settings.json").exists()
+                && !target.join("bootstrap.json").exists()
+                && !target.join("library").is_dir()
+            {
+                self.say("所选目录非空且不像是启幕的数据目录，不会用作数据根目录；请换一个空目录");
+                return;
+            }
+        }
+        match set_custom_data_root(Some(&target)) {
+            Ok(()) => {
+                self.data_root_input = target.to_string_lossy().into_owned();
+                if target == current {
+                    self.say(format!(
+                        "已保存自定义数据根目录：{}（就是当前目录，下次启动继续使用）",
+                        target.display()
+                    ));
+                } else {
+                    self.say(format!(
+                        "已登记自定义数据根目录：{}；下次启动时生效，若该目录为空，会先把当前数据完整搬迁过去并核对，失败则继续使用当前目录。本次运行不受影响",
+                        target.display()
+                    ));
+                }
+            }
+            Err(e) => self.say(e),
+        }
     }
 
     fn settings_profile(&mut self, ui: &mut egui::Ui) {

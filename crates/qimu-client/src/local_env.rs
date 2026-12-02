@@ -18,7 +18,7 @@ fn legacy_qimu_home() -> std::path::PathBuf {
 
 /// Does `dir` hold anything at all? A missing or unreadable
 /// directory reads as empty.
-fn dir_has_content(dir: &std::path::Path) -> bool {
+pub(super) fn dir_has_content(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir)
         .map(|mut d| d.next().is_some())
         .unwrap_or(false)
@@ -190,6 +190,182 @@ fn migrate_data_root(old: &std::path::Path, new: &std::path::Path) -> Result<Str
     Ok(note)
 }
 
+/// The user-custom data root pointer (user ruling 2026-12-02:
+/// a user-chosen root outranks every default — the D: drive
+/// default governs only where a first install lands). The
+/// pointer cannot live inside the root it governs:
+/// client-settings.json and bootstrap.json are both root
+/// residents, read only after the root is fixed. So it sits in
+/// a small file of its own beside the legacy home —
+/// `<home>/.qimu-data-root.json`, a path that is a pure formula
+/// of HOME/USERPROFILE, readable before any resolution runs,
+/// and untouched by the root migration (which renames only
+/// `.qimu` itself, never its siblings).
+fn custom_root_pointer_path() -> std::path::PathBuf {
+    let legacy = legacy_qimu_home();
+    match legacy.parent() {
+        Some(home) => home.join(".qimu-data-root.json"),
+        None => std::path::PathBuf::from(".qimu-data-root.json"),
+    }
+}
+
+/// The registered custom data root, if any. A missing or
+/// corrupt pointer file is not an error: it reads as "no
+/// custom root" and the default resolution runs.
+pub(super) fn custom_data_root() -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(custom_root_pointer_path()).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let s = v.get("custom_root")?.as_str()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(s))
+    }
+}
+
+/// Register (`Some`) or clear (`None`) the custom data root.
+/// Takes effect at the next launch — the running process keeps
+/// the root it resolved at startup.
+pub(super) fn set_custom_data_root(dir: Option<&std::path::Path>) -> Result<(), String> {
+    let pointer = custom_root_pointer_path();
+    match dir {
+        Some(d) => {
+            let body = serde_json::to_string_pretty(&json!({
+                "custom_root": d.to_string_lossy(),
+            }))
+            .unwrap_or_default();
+            craft_atomic::atomic_write(&pointer, body.as_bytes())
+                .map_err(|e| format!("自定义数据根目录保存失败：{e}"))
+        }
+        None => match std::fs::remove_file(&pointer) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("自定义数据根目录清除失败：{e}")),
+        },
+    }
+}
+
+/// Can `dir` serve as a fresh root (create + write probe where
+/// the platform probe exists)? Consulted only for a custom
+/// root that would start empty — an established root is
+/// adopted without probing, exactly like the D: root below.
+fn custom_root_usable(dir: &std::path::Path) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        dir_writable_probe(dir)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::fs::create_dir_all(dir).is_ok()
+    }
+}
+
+/// Adopt the user-custom root, when one is registered. The
+/// default migration never moves a custom root away: an
+/// established custom root (one holding data) is used as-is;
+/// an empty one receives the data through the same verified
+/// one-time migration the D: root uses, from whichever root
+/// the default chain would have adopted (the data's current
+/// home), and a failed move keeps the data's current root for
+/// this launch and retries at the next. `None` means the
+/// custom root is unusable (a file, nested inside another
+/// root or containing it, or not creatable): the caller falls
+/// through to the default resolution with the reason in
+/// DATA_ROOT_NOTE — a bad pointer must never strand the data.
+fn adopt_custom_root(
+    legacy: &std::path::Path,
+    custom: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if custom == legacy {
+        // Pinned to the legacy home itself (the user's way to
+        // stay put): that IS the resolution.
+        return Some(legacy.to_path_buf());
+    }
+    if dir_has_content(custom) {
+        let _ = DATA_ROOT_NOTE.set(Some(format!(
+            "数据目录：{}（用户自定义）",
+            custom.display()
+        )));
+        return Some(custom.to_path_buf());
+    }
+    if custom.starts_with(legacy) || legacy.starts_with(custom) {
+        let _ = DATA_ROOT_NOTE.set(Some(format!(
+            "自定义数据目录 {} 与原目录 {} 互相嵌套，已忽略自定义设置，继续按默认规则解析",
+            custom.display(),
+            legacy.display()
+        )));
+        return None;
+    }
+    if custom.exists() && !custom.is_dir() {
+        let _ = DATA_ROOT_NOTE.set(Some(format!(
+            "自定义数据目录 {} 是一个文件，已忽略自定义设置，继续按默认规则解析",
+            custom.display()
+        )));
+        return None;
+    }
+    // The custom root is empty: the data's current home is the
+    // root the default chain would adopt — the D: root when it
+    // holds data, else the legacy home when it does.
+    let source = match preferred_data_root() {
+        Some(d) if d != custom && dir_has_content(&d) => Some(d),
+        _ if dir_has_content(legacy) => Some(legacy.to_path_buf()),
+        _ => None,
+    };
+    match source {
+        Some(src) => {
+            if custom.starts_with(&src) || src.starts_with(custom) {
+                let _ = DATA_ROOT_NOTE.set(Some(format!(
+                    "自定义数据目录 {} 与当前数据目录 {} 互相嵌套，已忽略自定义设置，继续按默认规则解析",
+                    custom.display(),
+                    src.display()
+                )));
+                return None;
+            }
+            match migrate_data_root(&src, custom) {
+                Ok(note) => {
+                    eprintln!("[qimu] {note}");
+                    let _ = DATA_ROOT_NOTE.set(Some(note));
+                    Some(custom.to_path_buf())
+                }
+                Err(e) => {
+                    if !src.exists() && dir_has_content(custom) {
+                        // A concurrent launch completed the move.
+                        return Some(custom.to_path_buf());
+                    }
+                    // Same failure contract as the D: move:
+                    // drop the partial copy, keep the data's
+                    // current root, retry at the next launch.
+                    let _ = std::fs::remove_dir_all(custom);
+                    let note = format!(
+                        "数据目录迁移到自定义目录 {} 失败（{e}），本次继续使用当前目录 {}，数据未做任何改动",
+                        custom.display(),
+                        src.display()
+                    );
+                    eprintln!("[qimu] {note}");
+                    let _ = DATA_ROOT_NOTE.set(Some(note));
+                    Some(src)
+                }
+            }
+        }
+        None => {
+            // Fresh install with a custom root: start there.
+            if custom_root_usable(custom) {
+                let _ = DATA_ROOT_NOTE.set(Some(format!(
+                    "数据目录：{}（用户自定义，新根目录）",
+                    custom.display()
+                )));
+                Some(custom.to_path_buf())
+            } else {
+                let _ = DATA_ROOT_NOTE.set(Some(format!(
+                    "自定义数据目录 {} 无法创建或写入，已忽略自定义设置，继续按默认规则解析",
+                    custom.display()
+                )));
+                None
+            }
+        }
+    }
+}
+
 /// A one-line account of how the data root was resolved, when
 /// there is something worth telling (a migration, a fallback).
 /// Written to the startup log by `qimu_home` once the root is
@@ -199,6 +375,15 @@ static DATA_ROOT_NOTE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock
 
 fn resolve_data_root() -> std::path::PathBuf {
     let legacy = legacy_qimu_home();
+    // A user-custom root outranks every default (user ruling
+    // 2026-12-02): it is consulted first, and the chain below
+    // runs only when no custom root is registered or the
+    // registered one is unusable.
+    if let Some(custom) = custom_data_root() {
+        if let Some(root) = adopt_custom_root(&legacy, &custom) {
+            return root;
+        }
+    }
     let Some(new_root) = preferred_data_root() else {
         return legacy;
     };
@@ -251,12 +436,16 @@ fn resolve_data_root() -> std::path::PathBuf {
 /// library directory, the logs and the temporary caches —
 /// unless the user moves a piece (the library via the bootstrap
 /// config, the offline cache via its own setting). The root
-/// itself is resolved once per process: on Windows it is
-/// `D:\QimuData` when a D: drive exists (user ruling 2026-12-02:
-/// data does not belong on the system disk), with a one-time
-/// verified migration of the legacy `~/.qimu` home; everywhere
-/// else — and on Windows machines without a D: drive — it
-/// stays the legacy home.
+/// itself is resolved once per process, in this order (user
+/// rulings 2026-12-02): a user-custom root registered in
+/// settings (the pointer beside the legacy home, see
+/// `custom_data_root`) wins over every default; otherwise, on
+/// Windows, `D:\QimuData` when a D: drive exists (data does
+/// not belong on the system disk — that default governs only
+/// where a first install lands), with a one-time verified
+/// migration of the legacy `~/.qimu` home; everywhere else —
+/// and on Windows machines without a D: drive — it stays the
+/// legacy home.
 pub(super) fn qimu_home() -> std::path::PathBuf {
     static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let root = ROOT.get_or_init(resolve_data_root).clone();

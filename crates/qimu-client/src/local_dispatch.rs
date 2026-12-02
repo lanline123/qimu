@@ -2069,21 +2069,7 @@ impl LocalStore {
                     let entries: Vec<qimu_core::model::IndexEntry> = body
                         .get("entries")
                         .and_then(|e| e.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|e| qimu_core::model::IndexEntry {
-                                    unit_id: qimu_core::model::Id(
-                                        str_field(e, "unit_id").unwrap_or_default(),
-                                    ),
-                                    rendition_id: qimu_core::model::Id(
-                                        str_field(e, "rendition_id").unwrap_or_default(),
-                                    ),
-                                    policy: qimu_core::model::EntryPolicy::FollowLatest,
-                                    locked_semver: None,
-                                    excerpt_slots: None,
-                                })
-                                .collect()
-                        })
+                        .map(|arr| arr.iter().map(index_entry_from_json).collect())
                         .unwrap_or_default();
                     let store = self.store.lock().unwrap();
                     let idx = store.create_index(
@@ -2892,6 +2878,40 @@ fn str_field(body: &Value, key: &str) -> Option<String> {
 /// `None`, a string as `Some`.
 fn opt_str_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(|v| v.as_str())
+}
+
+/// One entry of an index-creation body, read with the same
+/// fidelity the commits arm's serde read gives: a `policy`
+/// the caller pinned (`{"locked": {"version_id": …}}`) or
+/// set to follow-latest is honored verbatim, together with
+/// `locked_semver` and `excerpt_slots`. An entry that names
+/// no policy (the combine path's bare shape for a block with
+/// no published version yet) keeps the historical default —
+/// follow-latest — and a policy value that does not parse
+/// falls back the same way rather than failing the create:
+/// this arm has always been lenient per entry; only its
+/// blanket follow-latest override was wrong (import-pin
+/// fix, user ruling 2026-12-02: an index the import channel
+/// builds pins the version each page resolved to at import
+/// time — the #20 overview paste builds exactly those
+/// pinned entries, and this arm was silently rewriting
+/// every one of them to follow-latest).
+fn index_entry_from_json(e: &Value) -> qimu_core::model::IndexEntry {
+    let policy = e
+        .get("policy")
+        .and_then(|p| serde_json::from_value::<qimu_core::model::EntryPolicy>(p.clone()).ok())
+        .unwrap_or(qimu_core::model::EntryPolicy::FollowLatest);
+    qimu_core::model::IndexEntry {
+        unit_id: qimu_core::model::Id(str_field(e, "unit_id").unwrap_or_default()),
+        rendition_id: qimu_core::model::Id(str_field(e, "rendition_id").unwrap_or_default()),
+        policy,
+        locked_semver: str_field(e, "locked_semver"),
+        excerpt_slots: e.get("excerpt_slots").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        }),
+    }
 }
 
 /// The merge queue's `from` array, in order. Queue order is the

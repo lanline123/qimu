@@ -471,6 +471,11 @@ struct App {
     /// staged text of the data-directory field; saving runs a
     /// verified relocation and rewrites the bootstrap config.
     data_dir_input: String,
+    /// Settings 「自定义数据根目录」 input: the staged text of
+    /// the custom data-root field; saving writes the bootstrap-
+    /// layer pointer beside the legacy home, and the root is
+    /// adopted at the next launch.
+    data_root_input: String,
     pick: Option<PickState>,
     /// Cross-page deep-jump source (nav ruler 3): set when Home
     /// opens a detail on another page; that page's root then shows
@@ -1159,6 +1164,9 @@ impl App {
             disc_scanning: false,
             cache_dir_input: cache_dir().to_string_lossy().into_owned(),
             data_dir_input: local_store::library_dir().to_string_lossy().into_owned(),
+            data_root_input: custom_data_root()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             pick: None,
             deep_source: None,
             folder_edit: None,

@@ -65,10 +65,25 @@ fn require_yes(yes: bool, what: &str) -> Result<(), String> {
 
 // ---------------- 库定位 ----------------
 
-/// 客户端的每用户数据根（与客户端 qimu_home 同口径）：Windows
-/// 上 D 盘存在时为 `D:\QimuData`，否则为旧根 `~/.qimu`。与
-/// 客户端的差别：CLI 只读定位、从不执行迁移——新根尚无数据
-/// 而旧根有数据时（客户端还没在新版本上启动过），CLI 按旧根
+/// 用户自定义数据根（与客户端 `custom_data_root` 同口径）：
+/// 指针文件在旧根旁边的引导层 `<home>/.qimu-data-root.json`，
+/// 根解析之前就能读到。缺失或损坏读作「未设置自定义」。
+fn custom_data_root(legacy: &Path) -> Option<PathBuf> {
+    let pointer = legacy.parent()?.join(".qimu-data-root.json");
+    let v = read_json_file(&pointer);
+    let s = v.get("custom_root")?.as_str()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+/// 客户端的每用户数据根（与客户端 qimu_home 同口径）：用户
+/// 自定义（指针文件）优先，其次 Windows 上 D 盘存在时为
+/// `D:\QimuData`，否则为旧根 `~/.qimu`。与客户端的差别：
+/// CLI 只读定位、从不执行迁移——目标根尚无数据而数据还在
+/// 当前根时（客户端还没在新版本上启动过），CLI 按数据现址
 /// 读，客户端下次启动完成迁移后 CLI 自然跟随新根。
 pub(crate) fn qimu_home() -> PathBuf {
     let legacy = {
@@ -77,18 +92,31 @@ pub(crate) fn qimu_home() -> PathBuf {
             .unwrap_or_else(|_| ".".into());
         Path::new(&home).join(".qimu")
     };
+    let has = |p: &Path| {
+        std::fs::read_dir(p)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+    };
+    let custom = custom_data_root(&legacy);
+    if let Some(c) = &custom {
+        if has(c) {
+            return c.clone();
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         if Path::new("D:\\").is_dir() {
             let cand = PathBuf::from("D:\\QimuData");
-            let has = |p: &Path| {
-                std::fs::read_dir(p)
-                    .map(|mut d| d.next().is_some())
-                    .unwrap_or(false)
-            };
-            if has(&cand) || !has(&legacy) {
+            if has(&cand) || (!has(&legacy) && custom.is_none()) {
                 return cand;
             }
+        }
+    }
+    if !has(&legacy) {
+        // 任何根都还没有数据：已登记的自定义根就是客户端
+        // 下次启动要落的根，CLI 与它对齐。
+        if let Some(c) = &custom {
+            return c.clone();
         }
     }
     legacy

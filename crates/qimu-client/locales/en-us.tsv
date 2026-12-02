@@ -811,3 +811,4 @@
 	PNG	PNG
 	JPEG	JPEG
 	另有 {n} 处无法建立工作草稿，其引用页将跳过本次原件压缩：{reasons}	{n} further spots cannot take a working draft; their referencing pages will be skipped in this original compression: {reasons}
+自定义数据根目录	Custom data root directory
