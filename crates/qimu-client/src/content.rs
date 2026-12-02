@@ -131,9 +131,9 @@ pub(super) struct WallState {
     /// anchor buys is the paste seat (wall_paste_seat lands a
     /// pasted batch in this folder) and the placeholder's
     /// accent frame. Retired by a blank click, by any card
-    /// selection, and by the folder filling up or vanishing
-    /// (validated against each frame's empty_rects in
-    /// content_wall).
+    /// selection, by a seam pin, and by the folder filling
+    /// up or vanishing (validated against each frame's
+    /// empty_rects in content_wall).
     pub(super) empty_selected: Option<String>,
     /// Import-button rects of the current frame's placeholders:
     /// a press on a placeholder's own button belongs to the
@@ -158,14 +158,19 @@ pub(super) struct WallState {
     /// blank click and clears the selection (user ruling
     /// 2026-11-26). Any other release consumes it silently.
     pub(super) blank_press: Option<egui::Pos2>,
-    /// The pinned insertion seam (paste plan §2.2): a clean
-    /// click in a card gap pins the wall's one paste landing —
-    /// (home folder, seat-before unit id; a None id seats at
-    /// the folder group's end). The drag's seam and this pin
-    /// are one seat shape with two triggers — the same
-    /// (folder, before) `card_drag_move` consumes. One-shot: a
-    /// paste consumes it; Esc / a blank click / an arming drag
-    /// / a page switch clears it.
+    /// The pinned insertion seam: a clean click in a card
+    /// gap pins the wall's one paste landing — (home folder,
+    /// seat-before unit id; a None id seats at the folder
+    /// group's end). The drag's seam and this pin are one
+    /// seat shape with two triggers — the same (folder,
+    /// before) `card_drag_move` consumes. One-shot: a paste
+    /// consumes it; Esc / a blank click / an arming drag / a
+    /// page switch clears it. The pin and the selection are
+    /// mutually exclusive (user ruling 2026-12-02,
+    /// superseding paste plan §2.2's coexistence): pinning
+    /// clears the card selection and the placeholder anchor,
+    /// and a card click or a placeholder click retires the
+    /// pin — the wall holds one activation at a time.
     pub(super) pinned_seam: Option<(Option<String>, Option<String>)>,
     /// A primary press that landed in a seam band, remembered
     /// until the release (the blank_press pattern): a release
@@ -1878,19 +1883,22 @@ impl App {
             // folder tree, which renders before this panel and
             // cleared the press.
             self.card_drag_resolve(ui, w);
-            // Click-to-pin seam (paste plan §2.2): the drag's
-            // seam, pinned by a clean click in a card gap. The
-            // bands come from this frame's card geometry; the
-            // blank-click handling below yields them (its hit
-            // test subtracts the bands), so a seam click never
-            // clears the selection, and a blank click anywhere
-            // else retires the pin along with the selection. A
-            // press that travels is a scroll: no pin, exactly
-            // the blank click's rule. Pick mode, an open dialog
-            // and an arming drag all stand the seam down — the
-            // drag's own seam takes over the gesture, and Esc
-            // retires the pin (the app-level back key stands
-            // down for it: esc_interaction_active).
+            // Click-to-pin seam: the drag's seam, pinned by a
+            // clean click in a card gap. The bands come from
+            // this frame's card geometry; the blank-click
+            // handling below yields them (its hit test
+            // subtracts the bands). The pin and the selection
+            // are mutually exclusive (user ruling 2026-12-02):
+            // a landed pin clears the card selection and the
+            // placeholder anchor, a card click retires the
+            // pin, and a blank click anywhere else retires
+            // both together. A press that travels is a
+            // scroll: no pin, exactly the blank click's rule.
+            // Pick mode, an open dialog and an arming drag
+            // all stand the seam down — the drag's own seam
+            // takes over the gesture, and Esc retires the pin
+            // (the app-level back key stands down for it:
+            // esc_interaction_active).
             let seam_bands = Self::wall_seam_bands(w);
             let drag_armed =
                 matches!(&self.card_press, Some(p) if p.gate.armed);
@@ -1931,6 +1939,14 @@ impl App {
                                     .is_some_and(|(f2, b2)| f2 == f && b2 == b)
                         });
                         if still {
+                            // The pin takes the wall's one
+                            // activation (user ruling
+                            // 2026-12-02): the card selection
+                            // and the placeholder anchor clear
+                            // as the pin lands.
+                            w.selected = None;
+                            w.multi.clear();
+                            w.empty_selected = None;
                             w.pinned_seam = Some((f, b));
                         }
                     }
@@ -2068,8 +2084,9 @@ impl App {
             // `w.empty_press`; a release within
             // BLANK_CLICK_TRAVEL, still on the same placeholder,
             // makes it the wall's selection anchor: the card
-            // anchor and the multi set clear, exactly what a
-            // plain card click does to a stale anchor. Pick mode
+            // anchor and the multi set clear and the seam pin
+            // retires, exactly what a plain card click does
+            // to a stale anchor. Pick mode
             // and open dialogs shield it — the blank click's own
             // shield. A press that travels is a scroll; a
             // release elsewhere consumes it silently. The seam
@@ -2114,6 +2131,7 @@ impl App {
                     {
                         w.selected = None;
                         w.multi.clear();
+                        w.pinned_seam = None;
                         w.empty_selected = Some(fid);
                     }
                 }
@@ -3382,6 +3400,18 @@ impl App {
                 });
             }
         }
+        // Mutual exclusion (user ruling 2026-12-02): a card
+        // click that lands retires the pinned seam, whichever
+        // branch below takes it — plain / Ctrl / Shift clicks
+        // write the selection in this same frame, and a
+        // double-click leaves for the block. One release at
+        // this chokepoint, not one per branch. Pick-mode
+        // clicks are exempt: they feed the pick's own
+        // selection, the wall's pin is not theirs to move,
+        // and the seam machine already stands down there.
+        if self.pick.is_none() && (click.clicked() || click.double_clicked()) {
+            w.pinned_seam = None;
+        }
         if drag_armed {
             // An armed drag owns this gesture: no select, no
             // open — content_wall resolves the drop after the
@@ -3525,6 +3555,12 @@ impl App {
                     w.multi.clear();
                     w.selected = Some(uid.clone());
                     w.empty_selected = None;
+                    // Mutual exclusion (user ruling 2026-12-02,
+                    // main-chat addition on the same ruling):
+                    // a right-click that rewrites the selection
+                    // is a card-side activation too, so the seam
+                    // pin retires with it.
+                    w.pinned_seam = None;
                 }
             }
             let effective: Vec<String> = if !w.multi.is_empty() {

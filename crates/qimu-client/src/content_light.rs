@@ -133,6 +133,16 @@ pub(super) struct LightState {
     /// whole world — source cards, stage and unbind zone all
     /// render inside light_ui.
     pub bind_press: Option<BindPress>,
+    /// A single click on a language module's merged "+"
+    /// button, waiting out the double-click window before
+    /// it commits to the #31 bind pick (user ruling
+    /// 2026-12-02: one "+" carries both picks — single
+    /// click #31, double click #30). Governed by the
+    /// light_ui epilogue: it fires only if nothing else
+    /// happened in the meantime; every other gesture
+    /// retires it silently. Lives here so it dies with
+    /// the light.
+    pub plus_pending: Option<PlusPending>,
     /// The add-language panel under the sidebar's 语言 header
     /// is expanded (language module phase 1). An inline
     /// expansion, not a floating popup: it lives inside the
@@ -153,6 +163,19 @@ pub(super) struct LangModule {
     pub code: String,
     pub name: String,
     pub target: Option<UnitVersion>,
+}
+
+/// The deferred commit behind a language module's "+"
+/// button (user ruling 2026-12-02): the module it was
+/// clicked on, the frame time by which it must fire,
+/// and the page context it was clicked in — the
+/// epilogue refuses to fire it for any other page.
+pub(super) struct PlusPending {
+    pub code: String,
+    pub name: String,
+    pub deadline: f64,
+    pub page_index: usize,
+    pub version_id: String,
 }
 
 /// One rendered language-module card's hit geometry, kept for
@@ -233,6 +256,7 @@ impl App {
             cur_lang,
             main_lang: None,
             bind_press: None,
+            plus_pending: None,
             lang_menu_open: false,
             lang_input: String::new(),
         }));
@@ -341,6 +365,7 @@ impl App {
             cur_lang,
             main_lang: None,
             bind_press: None,
+            plus_pending: None,
             lang_menu_open: false,
             lang_input: String::new(),
         }));
@@ -1661,17 +1686,21 @@ impl App {
     pub(super) fn light_ui(&mut self, ui: &mut egui::Ui, mut light: LightState) -> Option<Overlay> {
         let mut request = None;
         let mut unbind = None;
-        // The module whose 绑定 button was clicked this frame
-        // (language code + display name); the epilogue below
-        // jumps to the #30 bind pick for exactly that language
-        // (user口径 2026-12-01 19:06 — the button no longer
-        // arms the #31 pick, and no longer dead-ends on a
-        // version-less module).
+        // The module whose "+" button was double-clicked
+        // this frame (language code + display name); the
+        // epilogue jumps to the #30 wall bind pick for
+        // exactly that language.
         let mut bind_jump: Option<(String, String)> = None;
-        // The module whose 绑定 button (the #31-context bind
-        // entry, user ruling 2026-12-01) was clicked this
-        // frame; the epilogue jumps to the #31 bind pick.
+        // The module whose deferred "+" single click came
+        // due this frame — set by the pending-commit
+        // governor in the epilogue, never by the render
+        // pass; the epilogue jumps to the #31 bind pick.
         let mut bind31_jump: Option<(String, String)> = None;
+        // A module's "+" was clicked this frame, in either
+        // form: the pending-commit governor stands down —
+        // the render pass has already written the pending
+        // item's new state.
+        let mut plus_touched = false;
         // The module whose 设为主语言 button was clicked
         // this frame (language code); the epilogue swaps the
         // stage to that language's version.
@@ -2016,8 +2045,20 @@ impl App {
                     let _ = self.stage_slide(&s(&prev.version, "id"), prev.slot, stage_px);
                 }
 
+                // Scrollbar hidden, scrolling kept (user
+                // ruling 2026-12-02): the language rail
+                // shares this one body ScrollArea, and its
+                // floating bar overlays the rail's right
+                // edge — the bound-page cards under it.
+                // AlwaysHidden drops the bar entirely;
+                // wheel / drag scrolling is untouched, and
+                // the width the bar floated over returns
+                // to the content.
                 egui::ScrollArea::vertical()
                     .id_salt("light_406_body")
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 14.0;
@@ -2693,9 +2734,23 @@ impl App {
                                 }
                                 for (mi, module) in modules.iter().enumerate() {
                                     if mi > 0 {
-                                        ui.add_space(6.0);
-                                        ui.separator();
-                                        ui.add_space(6.0);
+                                        // Module divider (spacing
+                                        // ruling 2026-12-02): the
+                                        // old 6 + separator + 6
+                                        // stack, on top of the
+                                        // retired action row's
+                                        // trailing 8, left a ~36px
+                                        // blank band between
+                                        // modules. The hairline
+                                        // stays; its band is
+                                        // pinned to 2px, so the
+                                        // whole gap is the
+                                        // standing item_spacing
+                                        // (5) + 2 + 5 = 12px —
+                                        // the rail's own rhythm
+                                        // (cross-source rows sit
+                                        // 11px apart).
+                                        ui.add(egui::Separator::default().spacing(2.0));
                                     }
                                     let module_top = ui.cursor().min.y;
                                     let bound_count = module.target.as_ref().map_or(0, |t| {
@@ -2727,6 +2782,30 @@ impl App {
                                         }
                                         Some(_) => tr("未绑定").to_string(),
                                     };
+                                    // Name row (layout ruling
+                                    // 2026-12-02): the language
+                                    // name on the left; on the
+                                    // same row at its right, the
+                                    // module's two tool buttons —
+                                    // the merged "+" and the
+                                    // set-main star. There is no
+                                    // separate action row any
+                                    // more: the retired 绑定 text
+                                    // button's #31 bind pick is
+                                    // the "+" single click
+                                    // (deferred past the
+                                    // double-click window), the
+                                    // old "+" button's #30 wall
+                                    // pick is the "+" double
+                                    // click, and 设为主语言 is the
+                                    // star icon button (its jump
+                                    // and its no-target disabling
+                                    // unchanged). In the
+                                    // right-to-left row the add
+                                    // order is rightmost-first,
+                                    // so the star is added first
+                                    // and the visual order reads
+                                    // + then star.
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             egui::RichText::new(&module.name)
@@ -2736,75 +2815,101 @@ impl App {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(status)
-                                                        .size(12.0)
-                                                        .color(palette_color(TEXT_FAINT)),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    // Module action row (user
-                                    // ruling 2026-12-01): the
-                                    // bind entry lives on the
-                                    // module's right side and
-                                    // enters the #31 bind pick;
-                                    // the + button keeps the
-                                    // #30 wall pick; 设为主语言
-                                    // swaps the stage to this
-                                    // language. In the
-                                    // right-to-left row the add
-                                    // order is rightmost-first,
-                                    // so the visual order reads
-                                    // 绑定 / + / 设为主语言.
-                                    ui.add_space(6.0);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            if ui
-                                                .add_enabled(
-                                                    module.target.is_some(),
-                                                    egui::Button::new(tr("设为主语言"))
-                                                        .corner_radius(6),
-                                                )
-                                                .clicked()
-                                            {
-                                                set_main = Some(module.code.clone());
-                                            }
-                                            if ChromeIcons
-                                                .tool(
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if ChromeIcons
+                                                    .tool(
+                                                        ui,
+                                                        ChromeIcon::Star,
+                                                        "设为主语言",
+                                                        module.target.is_some(),
+                                                        false,
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    set_main = Some(module.code.clone());
+                                                }
+                                                let plus = ChromeIcons.tool_with_tip(
                                                     ui,
                                                     ChromeIcon::Plus,
-                                                    tr("从页面墙选页绑定"),
+                                                    "选页绑定",
+                                                    "单击：从版本中选页绑定 · 双击：从页面墙选页",
                                                     true,
                                                     false,
                                                     true,
-                                                )
-                                                .clicked()
-                                            {
-                                                bind_jump = Some((
-                                                    module.code.clone(),
-                                                    module.name.clone(),
-                                                ));
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(tr("绑定"))
-                                                        .corner_radius(6),
-                                                )
-                                                .clicked()
-                                            {
-                                                bind31_jump = Some((
-                                                    module.code.clone(),
-                                                    module.name.clone(),
-                                                ));
-                                            }
-                                        },
+                                                );
+                                                // The second click of a
+                                                // double-click reports
+                                                // clicked() as well, so
+                                                // the double form is
+                                                // tested first (the
+                                                // toolbar tabs' standing
+                                                // pattern): it cancels
+                                                // the pending single
+                                                // click and jumps to
+                                                // the #30 wall pick at
+                                                // once.
+                                                if plus.double_clicked() {
+                                                    light.plus_pending = None;
+                                                    bind_jump = Some((
+                                                        module.code.clone(),
+                                                        module.name.clone(),
+                                                    ));
+                                                    plus_touched = true;
+                                                } else if plus.clicked() {
+                                                    // Deferred commit:
+                                                    // the #31 bind pick
+                                                    // waits out the
+                                                    // fork's double-click
+                                                    // window, read live
+                                                    // from the context
+                                                    // options so the two
+                                                    // can never drift
+                                                    // apart. The light_ui
+                                                    // epilogue governs
+                                                    // the pending item
+                                                    // from here (fire /
+                                                    // retire); this
+                                                    // repaint request
+                                                    // guarantees a frame
+                                                    // at the deadline.
+                                                    let now = ui.input(|inp| inp.time);
+                                                    let window = ui.ctx().options(|o| {
+                                                        o.input_options.max_double_click_delay
+                                                    });
+                                                    light.plus_pending = Some(PlusPending {
+                                                        code: module.code.clone(),
+                                                        name: module.name.clone(),
+                                                        deadline: now + window,
+                                                        page_index: light.index,
+                                                        version_id: s(&light.version, "id"),
+                                                    });
+                                                    plus_touched = true;
+                                                    ui.ctx().request_repaint_after(
+                                                        std::time::Duration::from_secs_f64(window),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                    // The module's status line
+                                    // rides under the name row
+                                    // (layout ruling 2026-12-02):
+                                    // no longer right-aligned on
+                                    // the name row, and never on
+                                    // the buttons' line.
+                                    ui.label(
+                                        egui::RichText::new(status)
+                                            .size(12.0)
+                                            .color(palette_color(TEXT_FAINT)),
                                     );
-                                    ui.add_space(8.0);
                                     match &module.target {
                                         Some(t) => {
+                                            // Status line to first
+                                            // card: the rail's
+                                            // standing 6px step (11px
+                                            // with item_spacing).
+                                            ui.add_space(6.0);
                                             let target = t.clone();
                                             let target_id = s(&target.version, "id");
                                             let pages =
@@ -3092,7 +3197,8 @@ impl App {
                                         None => {
                                             // No version in this language
                                             // yet: the module is its
-                                            // header and action row only.
+                                            // name row and status line
+                                            // only.
                                         }
                                     }
                                     let module_bottom = ui.cursor().min.y;
@@ -3630,6 +3736,52 @@ impl App {
                 if let Some(d) = &mut self.bind_drawer {
                     d.selected.clear();
                     d.anchor = None;
+                }
+            }
+        }
+
+        // Merged "+" pending commit (user ruling
+        // 2026-12-02): a module "+" single click registered
+        // a deferred #31 bind jump in the render pass; this
+        // governor is its only consumer. Frames where a "+"
+        // was clicked (plus_touched) stand down — the
+        // render pass already wrote the pending item's new
+        // state (a fresh item, or none after a double
+        // click). On any other frame the item fires only
+        // when its deadline has passed AND the frame's
+        // final state still matches the click's context;
+        // every other gesture retires it silently instead:
+        // Esc pressed this frame; any other click this
+        // frame (another module's "+" replaces it by
+        // re-registering — the plus_touched path above;
+        // the star, a card, the stage, empty space — any
+        // click at all retires it); the page flipped since
+        // the click (index / version no longer the
+        // click's); a drag-bind press in flight; the
+        // module left the rail (main-language swap
+        // re-derivation, language removed). A light that
+        // closes or navigates away takes the item with it
+        // (it lives on LightState), and the bind jumps
+        // below consume the light whole — no path leaves
+        // a pending item behind to fire later.
+        if !plus_touched {
+            if let Some(pending) = light.plus_pending.take() {
+                let now = ui.input(|inp| inp.time);
+                let retire = pending.page_index != light.index
+                    || pending.version_id != s(&light.version, "id")
+                    || !modules.iter().any(|m| m.code == pending.code)
+                    || light.bind_press.is_some()
+                    || ui.input(|inp| inp.key_pressed(egui::Key::Escape))
+                    || ui.input(|inp| inp.pointer.any_click());
+                if !retire {
+                    if now >= pending.deadline {
+                        bind31_jump = Some((pending.code, pending.name));
+                    } else {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                            (pending.deadline - now).max(0.0),
+                        ));
+                        light.plus_pending = Some(pending);
+                    }
                 }
             }
         }

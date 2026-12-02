@@ -524,6 +524,7 @@ impl App {
                 main_lang: None,
                 cur_lang,
                 bind_press: None,
+                plus_pending: None,
                 lang_menu_open: false,
                 lang_input: String::new(),
             }));

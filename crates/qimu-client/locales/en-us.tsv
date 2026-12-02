@@ -623,7 +623,8 @@
 	条目级三方合并	Entry-level three-way merge
 	确认合并	Confirm merge
 	设为主语言	Set as main language
-	从页面墙选页绑定	Pick pages from the page wall to bind
+	选页绑定	Pick pages to bind
+	单击：从版本中选页绑定 · 双击：从页面墙选页	Click: pick pages from a version to bind · Double-click: pick pages from the page wall
 	无法打开该内容块详情，绑定未开始	Couldn't open this block's detail; binding not started
 	尚无此语言版本，无法设为主语言	No version in this language yet; can't set it as the main language
 	为第 {page} 页绑{lang}页——在下方版本管理中点选或拖动缩略图	Bind {lang} pages for page {page} — pick or drag thumbnails in version management below
