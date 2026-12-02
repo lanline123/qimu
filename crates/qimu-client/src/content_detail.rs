@@ -1315,7 +1315,7 @@ impl App {
 /// 去框后改由 std_title 行同值承接（见 unit_header_ui 外层
 /// 的定位 Frame），不借页面 body 的通用内边距凑数：页面
 /// body 的 22px 页面边距（PAGE_PAD_L）管的是标题行以下的
-/// 正文（缩略图墙 / 内嵌块 / 版本墙），两条线数值相同、来
+/// 正文（缩略图墙 / 版本墙），两条线数值相同、来
 /// 源独立，版本墙的左缘线因此不因去框漂移。原型侧 main 的
 /// 一条 padding（20px 22px，启幕原型-内容索引页.html:1052）
 /// 同管头部与正文，几何与此一致。
@@ -2694,7 +2694,6 @@ impl App {
         // (.dsec margin-top 20, DIFFERENCES 差 25) stacked on
         // top of the framed box's own composite.
         self.unit_thumbs_ui(ui, st, &rows, &shown, &mut acts);
-        self.unit_kids_ui(ui, st);
         self.unit_history_ui(ui, st, &mut acts);
         // Bind31 settlement (user ruling 2026-12-01): the
         // strip clicks the history face collected feed the
@@ -3005,12 +3004,8 @@ impl App {
                         st.wp_drag = None;
                         // The switch kills the version and
                         // page lights with their functional
-                        // fields; a lit kid card survives it,
-                        // exactly as the kid selection was
-                        // never cleared here.
-                        if !matches!(st.visual_sel, Some(UnitVisualSel::Kid(_))) {
-                            st.visual_sel = None;
-                        }
+                        // fields.
+                        st.visual_sel = None;
                         st.pinned_seam = None;
                         st.seam_press = None;
                         st.bind_pick = None;
@@ -4039,269 +4034,6 @@ impl App {
     }
 }
 
-impl App {
-    // ------------------------------------------------------------
-    // Embedded blocks (SPEC §6, kidsHtml @2597): rendered only
-    // when the detail payload carries children. Each child is a
-    // standard card: cover, title, the 内含 badge in the badges
-    // row, a sub-page strip with ALL pages at equal flexible
-    // widths, and the accent main action. Selection semantics
-    // are the prototype's (SPEC §10.10's sibling rule): a single
-    // click on the cover or the card body only SELECTS (the
-    // frame's colour turns accent — colour only, no outer
-    // ring; user ruling 2026-11-27); the drill is the main
-    // button or a
-    // cover double-click. Rows are chunked explicitly (the
-    // Frame wrap finding).
-    // ------------------------------------------------------------
-    fn unit_kids_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
-        let Some(children) = st
-            .detail
-            .get("children")
-            .and_then(Value::as_array)
-            .filter(|arr| !arr.is_empty())
-            .cloned()
-        else {
-            return;
-        };
-        ui.add_space(20.0);
-        ui.label(egui::RichText::new("内嵌内容块").strong().size(16.0));
-        // Section gap: the standard add_space(10) under a
-        // section title (settings section_title construction).
-        ui.add_space(10.0);
-        // Width standard (user ruling 2026-11-30): the
-        // kid cards' covers follow #6 too — showroom_columns
-        // at the 280 minimum, replacing this wall's own
-        // minmax(230px, 1fr) math and its 170 floor. The -2
-        // stays: it is this card's own frame back-out.
-        let (cols, cell_w) = showroom_columns(ui, 280.0);
-        let inner_w = (cell_w - 2.0).max(120.0);
-        if (inner_w - st.kid_card_w).abs() > 0.5 {
-            st.kid_card_h.clear();
-            st.kid_card_w = inner_w;
-        }
-        let mut drill: Option<String> = None;
-        for row_start in (0..children.len()).step_by(cols) {
-            let row_slice = &children[row_start..(row_start + cols).min(children.len())];
-            let row_target = row_slice
-                .iter()
-                .filter_map(|child| {
-                    let cid = child.get("unit").map(|u| s(u, "id")).unwrap_or_default();
-                    st.kid_card_h.get(&cid)
-                })
-                .fold(0.0f32, |a, &h| a.max(h));
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                for child in row_slice {
-                    let cunit = child.get("unit").cloned().unwrap_or(Value::Null);
-                    let child_id = s(&cunit, "id");
-                    let latest = child
-                        .get("renditions")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.first())
-                        .and_then(|r| r.get("latest"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let latest_id = s(&latest, "id");
-                    let nested = child
-                        .get("children")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    let selected = matches!(
-                        &st.visual_sel,
-                        Some(UnitVisualSel::Kid(id)) if id == &child_id
-                    );
-                    let own_natural = st.kid_card_h.get(&child_id).copied().unwrap_or(0.0);
-                    let pad = (row_target - own_natural).max(0.0);
-                    let mut action_rect = egui::Rect::NOTHING;
-                    let frame_resp = egui::Frame::NONE
-                        .fill(palette_color(PANEL_BG))
-                        .stroke(egui::Stroke::new(
-                            1.5,
-                            if selected {
-                                ACCENT
-                            } else {
-                                palette_color(LINE_34)
-                            },
-                        ))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::same(0))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(inner_w);
-                                let resp = self.thumb_response_art_framed(
-                                    ui,
-                                    &latest_id,
-                                    0,
-                                    inner_w,
-                                    "",
-                                    &s(&cunit, "name"),
-                                );
-                                if resp.clicked() {
-                                    st.kid_sel = Some(child_id.clone());
-                                    st.visual_sel =
-                                        Some(UnitVisualSel::Kid(child_id.clone()));
-                                }
-                                if resp.double_clicked() {
-                                    drill = Some(child_id.clone());
-                                }
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin {
-                                        left: 12,
-                                        right: 12,
-                                        top: 10,
-                                        bottom: 11,
-                                    })
-                                    .show(ui, |ui| {
-                                        let title = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(s(&cunit, "name"))
-                                                    .size(13.0)
-                                                    .strong(),
-                                            )
-                                            .truncate()
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        if title.clicked() {
-                                            st.kid_sel = Some(child_id.clone());
-                                            st.visual_sel = Some(UnitVisualSel::Kid(
-                                                child_id.clone(),
-                                            ));
-                                        }
-                                        // .badges row: the 内含
-                                        // chip rides directly
-                                        // under the title.
-                                        if nested > 0 {
-                                            ui.horizontal_wrapped(|ui| {
-                                                // Height: the #31
-                                                // one-height rule —
-                                                // as tall as the
-                                                // version-number
-                                                // chip (VH_TAG_H,
-                                                // user ruling
-                                                // 2026-12-01).
-                                                chip_h(
-                                                    ui,
-                                                    &format!("内含 {nested} 个子块"),
-                                                    palette_color(ACCENT_DEEP),
-                                                    SEL_BG,
-                                                    VH_TAG_H,
-                                                );
-                                            });
-                                        }
-                                        // .std-sub: ALL of the child's
-                                        // pages as wrapped mini bars under
-                                        // a dashed rule with a minimum width
-                                        // floor so multi-page blocks stay readable.
-                                        let pages = latest
-                                            .get("pages")
-                                            .and_then(Value::as_array)
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        if !pages.is_empty() {
-                                            ui.add_space(8.0);
-                                            dashed_rule(ui);
-                                            ui.add_space(8.0);
-                                            let strip_w = (inner_w - 24.0).max(60.0);
-                                            let per_row = (((strip_w + 5.0) / (72.0 + 5.0))
-                                                .floor()
-                                                as usize)
-                                                .max(1)
-                                                .min(pages.len());
-                                            for sub_start in (0..pages.len()).step_by(per_row) {
-                                                if sub_start > 0 {
-                                                    ui.add_space(5.0);
-                                                }
-                                                let sub_end = (sub_start + per_row).min(pages.len());
-                                                let sub_len = (sub_end - sub_start) as f32;
-                                                let bar_w =
-                                                    (strip_w - 5.0 * (sub_len - 1.0)) / sub_len;
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                                    for (idx, page) in
-                                                        pages[sub_start..sub_end].iter().enumerate()
-                                                    {
-                                                        let page_no = sub_start + idx + 1;
-                                                        egui::Frame::NONE
-                                                            .fill(palette_color(HOVER_BG))
-                                                            .stroke(egui::Stroke::new(
-                                                                1.0,
-                                                                palette_color(LINE_34),
-                                                            ))
-                                                            .corner_radius(8)
-                                                            .inner_margin(egui::Margin {
-                                                                left: 7,
-                                                                right: 7,
-                                                                top: 5,
-                                                                bottom: 5,
-                                                            })
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(
-                                                                    (bar_w - 14.0).max(0.0),
-                                                                );
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(
-                                                                            format!(
-                                                                                "{}. {}",
-                                                                                page_no,
-                                                                                s(page, "title")
-                                                                            ),
-                                                                        )
-                                                                        .size(11.0)
-                                                                        .strong(),
-                                                                    )
-                                                                    .truncate(),
-                                                                );
-                                                            });
-                                                    }
-                                                });
-                                            }
-                                        }
-                                        ui.add_space(8.0 + pad);
-                                        let btn_resp = ui.add_sized(
-                                            egui::vec2(inner_w - 24.0, 30.0),
-                                            egui::Button::new(
-                                                egui::RichText::new("打开维护 · 点开下钻 →")
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(ACCENT)
-                                            .corner_radius(6),
-                                        );
-                                        action_rect = btn_resp.rect;
-                                        if btn_resp.clicked() {
-                                            drill = Some(child_id.clone());
-                                        }
-                                    });
-                            });
-                        });
-                    st.kid_card_h
-                        .insert(child_id.clone(), frame_resp.response.rect.height() - pad);
-                    if ui.input(|i| i.pointer.primary_clicked()) {
-                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                            if frame_resp.response.rect.contains(pos) && !action_rect.contains(pos)
-                            {
-                                st.kid_sel = Some(child_id.clone());
-                                st.visual_sel =
-                                    Some(UnitVisualSel::Kid(child_id.clone()));
-                            }
-                        }
-                    }
-                }
-            });
-            ui.add_space(12.0);
-        }
-        if let Some(child_id) = drill {
-            if !child_id.is_empty() {
-                self.push_unit_detail(&child_id);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4375,13 +4107,13 @@ pub(super) enum UnitDeckView {
 /// The one card of the 31 detail page that wears the
 /// selection frame (visual selection single source, user
 /// ruling 2026-12-01, direction 2): whichever card — page
-/// tile, embedded kid card, working card or numbered
-/// version card — was clicked last. The functional
-/// selection fields (selected_version /
-/// selected_working_card / selected_page / kid_sel) keep
-/// their own semantics and are never cleared by clicks in
-/// another zone; only this field decides who is lit, so
-/// at most one card is framed at any time.
+/// tile, working card or numbered version card — was
+/// clicked last. The functional selection fields
+/// (selected_version / selected_working_card /
+/// selected_page) keep their own semantics and are never
+/// cleared by clicks in another zone; only this field
+/// decides who is lit, so at most one card is framed at
+/// any time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum UnitVisualSel {
     /// The unnumbered working card in the version wall.
@@ -4391,8 +4123,6 @@ pub(super) enum UnitVisualSel {
     /// A page tile of the shown (working head) version,
     /// by slot.
     Page(usize),
-    /// An embedded child block card, by child unit id.
-    Kid(String),
 }
 
 /// A page drag's drop target on the version face,
@@ -4661,10 +4391,6 @@ pub(super) struct UnitState {
     /// title or the intro is being edited in place.
     pub(super) meta_edit: Option<(MetaField, String)>,
     pub(super) meta_edit_focus: bool,
-    /// Kids zone selection (prototype: a child card's single
-    /// click only selects it; the drill is the main button or
-    /// a cover double-click).
-    pub(super) kid_sel: Option<String>,
     /// History renumber inline edit (super admin): (version
     /// id, text) while a card's bigver is being edited.
     pub(super) renum_edit: Option<(String, String)>,
@@ -4741,9 +4467,6 @@ pub(super) struct UnitState {
     /// Wall thumbnail cell height equalization per row.
     pub(super) thumb_cell_h: std::collections::HashMap<usize, f32>,
     pub(super) thumb_cell_w: f32,
-    /// Embedded child card height equalization per row.
-    pub(super) kid_card_h: std::collections::HashMap<String, f32>,
-    pub(super) kid_card_w: f32,
     /// Which of the block's deck views the detail body
     /// shows: the detail face itself, or the native 缩略
     /// (#211) / 备注 (#212) view of the bar version. 普通视图
@@ -4828,7 +4551,6 @@ impl UnitState {
             bind_panel: None,
             meta_edit: None,
             meta_edit_focus: false,
-            kid_sel: None,
             renum_edit: None,
             renum_focus: false,
             vh_press: None,
@@ -4844,8 +4566,6 @@ impl UnitState {
             hist_add_drag: None,
             thumb_cell_h: std::collections::HashMap::new(),
             thumb_cell_w: 0.0,
-            kid_card_h: std::collections::HashMap::new(),
-            kid_card_w: 0.0,
             deck_view: UnitDeckView::Detail,
             scripts_for: None,
             scripts_edit: Vec::new(),

@@ -214,6 +214,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "versions", _, "reject"])
             | ("POST", ["v1", "versions", _, "restore"])
             | ("POST", ["v1", "versions", "move-pages"])
+            | ("POST", ["v1", "versions", "move-pages-split"])
             | ("POST", ["v1", "renditions", _, "seed-working"])
             | ("POST", ["v1", "renditions", _, "insert-version-at"])
             | ("POST", ["v1", "units", _, "use-sel"])
@@ -779,7 +780,6 @@ impl LocalStore {
                     };
                     let mut payload = unit_json(&store, &unit);
                     unit_detail_extras(&store, &mut payload, &unit);
-                    attach_children(&store, &mut payload, &unit);
                     Ok(payload)
                 }
                 ("PATCH", ["v1", "units", id]) => {
@@ -1411,6 +1411,49 @@ impl LocalStore {
                         &page_ids,
                         dst_pos,
                     )?;
+                    Ok(json!({
+                        "ok": true,
+                        "moved": report.moved,
+                        "src_version": report.src_version,
+                        "dst_version": report.dst_version,
+                    }))
+                }
+                ("POST", ["v1", "versions", "move-pages-split"]) => {
+                    // Deferred cut, wall landing's per-page
+                    // form (core `move_version_pages_split`):
+                    // one page each out of the source into
+                    // several freshly-ensured EMPTY receiving
+                    // drafts, the source split and rewritten
+                    // once for the whole batch. Like the
+                    // sibling arm, a source version this
+                    // library does not hold falls through to
+                    // REST.
+                    let store = self.store.lock().unwrap();
+                    let src_version_id = body
+                        .get("src_version_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if store.get_version(src_version_id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let legs: Vec<(String, String)> = body
+                        .get("legs")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|leg| {
+                                    let dst = leg.get("dst_version_id")?.as_str()?;
+                                    let page = leg.get("page_id")?.as_str()?;
+                                    Some((dst.to_string(), page.to_string()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    edit_lock_gate(&store, src_version_id, "移动页面")?;
+                    for (dst_id, _) in &legs {
+                        edit_lock_gate(&store, dst_id, "移动页面")?;
+                    }
+                    let report = store.move_version_pages_split(src_version_id, &legs)?;
                     Ok(json!({
                         "ok": true,
                         "moved": report.moved,
@@ -3324,45 +3367,6 @@ fn unit_detail_extras(store: &Store, payload: &mut Value, unit: &qimu_core::stor
             "lang_mounts".into(),
             serde_json::to_value(mounts).unwrap_or(Value::Null),
         );
-    }
-}
-
-/// Cap on the #101 「内嵌内容块」 child list — the server's
-/// EMBEDDED_CHILDREN_LIMIT, mirrored (the two detail faces must
-/// agree on the payload).
-const EMBEDDED_CHILDREN_LIMIT: usize = 100;
-
-/// Attach the `children` array to a unit detail payload (D4) —
-/// the server's `attach_children`, over an already-locked store:
-/// the units embedded in this one, shaped like list rows so the
-/// kids zone renders them as standard cards; each child carries
-/// its own embedded units as minimal `{unit}` rows (the zone
-/// only counts them). The local library is the owner's own —
-/// no visibility filter. No embedding → empty array (no zone).
-fn attach_children(store: &Store, payload: &mut Value, unit: &qimu_core::store::UnitRec) {
-    let kids = store
-        .embedded_children(&unit.id, None, EMBEDDED_CHILDREN_LIMIT)
-        .unwrap_or_default();
-    let rows: Vec<Value> = kids
-        .iter()
-        .map(|kid| {
-            let mut row = unit_json(store, &kid.unit);
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert(
-                    "children".into(),
-                    Value::Array(
-                        kid.grandchildren
-                            .iter()
-                            .map(|g| json!({ "unit": g }))
-                            .collect(),
-                    ),
-                );
-            }
-            row
-        })
-        .collect();
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("children".into(), Value::Array(rows));
     }
 }
 

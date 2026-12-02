@@ -246,10 +246,17 @@ pub(super) enum UndoAction {
     /// the source its own) and re-inserts them into the
     /// source at their recorded slots through the governed
     /// insert channel — the RemoveVersionPages discipline,
-    /// fanned out over legs. An in-place leg (destination
-    /// == source, the whole list moved) inverts by
-    /// reordering back to `src_before_ids` instead, since
-    /// the removal step may never empty a version.
+    /// fanned out over legs. A created-unit leg inverts by
+    /// retiring the whole block into the recycle bin
+    /// instead of removing its pages: its destination
+    /// holds exactly the leg's pages, and the removal
+    /// channel may never empty a version (and refuses a
+    /// formal version outright, which is what a created
+    /// block's receiving draft becomes at birth). An
+    /// in-place leg (destination == source, the whole
+    /// list moved) inverts by reordering back to
+    /// `src_before_ids` instead, since the removal step
+    /// may never empty a version.
     MovedVersionPages {
         src_version_id: String,
         src_unit_id: String,
@@ -442,10 +449,12 @@ pub(super) enum RedoAction {
     /// RemoveVersionPages): the redo runs only while the
     /// source still holds its pre-move list and every
     /// destination its own pre-move list, checked wherever
-    /// the local library can read them. (The wall landing's
-    /// created blocks stand emptied after the undo — the
-    /// undo deliberately leaves the shells — so their
-    /// versions are still there to receive the pages.)
+    /// the local library can read them. (A created-unit
+    /// leg's block stands in the recycle bin after the
+    /// undo, its version still holding the moved pages:
+    /// the redo restores the block from the bin — guarded
+    /// on that post-move list — and takes the pages back
+    /// out of the source, instead of moving them again.)
     MovedVersionPages {
         src_version_id: String,
         src_unit_id: String,
@@ -1572,16 +1581,28 @@ impl App {
                     // them into the source at their recorded
                     // slots, ascending — once every page below
                     // a slot is back, the slot is again the
-                    // page's own position. Stop at the first
-                    // failure: a scrambled partial restore
-                    // would be worse than a short one, and the
-                    // page entities persist in the store
-                    // either way. Registrations never mix an
-                    // in-place leg with cross-version legs.
+                    // page's own position. A created-unit leg
+                    // is the one exception to the removal
+                    // step: its destination holds exactly the
+                    // leg's pages, which the removal channel
+                    // may never take (it may not empty a
+                    // version, and it refuses the formal
+                    // 1.0.0 the block was born as), so the
+                    // leg inverts by retiring the whole block
+                    // into the recycle bin once the pages are
+                    // home — the CreatedUnits discipline for
+                    // a block a gesture brought into being.
+                    // Stop at the first failure: a scrambled
+                    // partial restore would be worse than a
+                    // short one, and the page entities
+                    // persist in the store either way.
+                    // Registrations never mix an in-place leg
+                    // with cross-version legs.
                     let full_in_place = legs.len() == 1
                         && legs[0].dst_version_id == src_version_id
                         && legs[0].page_ids.len() == legs[0].dst_after_ids.len();
                     let mut failure: Option<String> = None;
+                    let mut created_units: Vec<String> = Vec::new();
                     if full_in_place {
                         if let Err(e) = self.call_work(
                             "POST",
@@ -1592,6 +1613,10 @@ impl App {
                         }
                     } else {
                         for leg in &legs {
+                            if leg.dst_created_unit {
+                                created_units.push(leg.dst_unit_id.clone());
+                                continue;
+                            }
                             if let Err(e) = self.call_work(
                                 "POST",
                                 &format!("/v1/versions/{}/remove-pages", leg.dst_version_id),
@@ -1616,6 +1641,13 @@ impl App {
                                 }
                             }
                         }
+                        if failure.is_none() && !created_units.is_empty() {
+                            if let Err(e) =
+                                self.undo_trash_created("unit", &created_units)
+                            {
+                                failure = Some(e);
+                            }
+                        }
                     }
                     match failure {
                         None => {
@@ -1626,7 +1658,11 @@ impl App {
                                 }
                             }
                             Ok((
-                                vec![Change::Units],
+                                if created_units.is_empty() {
+                                    vec![Change::Units]
+                                } else {
+                                    vec![Change::Units, Change::Trash]
+                                },
                                 Some(RedoEntry {
                                     label: label.clone(),
                                     action: RedoAction::MovedVersionPages {
@@ -2260,11 +2296,22 @@ impl App {
             } => {
                 // Guard images, the undo arm's mirror: the
                 // source still holds its pre-move list and
-                // every destination its own pre-move list.
+                // every destination its own pre-move list —
+                // except a created-unit leg whose block the
+                // undo retired into the recycle bin: while
+                // the bin still holds it, the guard reads
+                // its post-move list (the pages never left
+                // its version), and the redo restores the
+                // block instead of moving pages into it.
                 let cur = |vid: &str| {
                     self.local
                         .as_ref()
                         .and_then(|local| local.redo_snapshot_version_page_ids(vid))
+                };
+                let in_trash = |unit_id: &str| {
+                    self.local
+                        .as_ref()
+                        .and_then(|local| local.undo_trash_find("unit", unit_id))
                 };
                 let src_now = cur(&src_version_id);
                 let guards_ok = src_now
@@ -2272,29 +2319,92 @@ impl App {
                     .map(|c| c == &src_before_ids)
                     .unwrap_or(true)
                     && legs.iter().all(|l| {
-                        cur(&l.dst_version_id)
-                            .map(|c| c == l.dst_before_ids)
-                            .unwrap_or(true)
+                        if l.dst_created_unit && in_trash(&l.dst_unit_id).is_some() {
+                            cur(&l.dst_version_id)
+                                .map(|c| c == l.dst_after_ids)
+                                .unwrap_or(true)
+                        } else {
+                            cur(&l.dst_version_id)
+                                .map(|c| c == l.dst_before_ids)
+                                .unwrap_or(true)
+                        }
                     });
                 if !guards_ok {
                     Err("相关版本的页面已变化，无法重做移动".into())
                 } else {
+                    let mut failure: Option<String> = None;
+                    // Restore the retired created blocks
+                    // first (the CreatedUnits redo's own
+                    // channel): their versions still hold
+                    // the moved pages, so no move runs for
+                    // their legs — their pages only leave
+                    // the source again, below.
+                    let mut restored_units: Vec<String> = Vec::new();
+                    {
+                        let rows: Vec<TrashRec> = legs
+                            .iter()
+                            .filter(|l| l.dst_created_unit)
+                            .filter_map(|l| in_trash(&l.dst_unit_id))
+                            .collect();
+                        if !rows.is_empty() {
+                            match &self.local {
+                                Some(local) => {
+                                    if let Err(e) = local.undo_trash_restore(&rows) {
+                                        failure = Some(e);
+                                    } else {
+                                        self.trash.loaded = false;
+                                        restored_units = rows
+                                            .iter()
+                                            .map(|r| r.object_id.clone())
+                                            .collect();
+                                    }
+                                }
+                                None => failure = Some("本地库不可用".into()),
+                            }
+                        }
+                    }
                     // Re-apply through the same atomic
                     // primitive, leg by leg (an in-place leg
                     // re-runs the primitive's same-version
                     // form with its recorded position, which
                     // addresses the post-removal sequence —
                     // the state the guard just verified).
-                    let mut failure: Option<String> = None;
-                    for leg in &legs {
-                        if let Err(e) = self.call_move_pages(
-                            &src_version_id,
-                            &leg.dst_version_id,
-                            &leg.page_ids,
-                            Some(leg.dst_pos),
+                    // Restored created legs are skipped:
+                    // their pages are already home.
+                    if failure.is_none() {
+                        for leg in &legs {
+                            if restored_units.contains(&leg.dst_unit_id) {
+                                continue;
+                            }
+                            if let Err(e) = self.call_move_pages(
+                                &src_version_id,
+                                &leg.dst_version_id,
+                                &leg.page_ids,
+                                Some(leg.dst_pos),
+                            ) {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    // The restored legs' pages leave the
+                    // source through the governed removal
+                    // channel, one call for all of them: the
+                    // source keeps at least one page (the
+                    // gesture's own precondition, and the
+                    // guard verified its pre-move list).
+                    if failure.is_none() && !restored_units.is_empty() {
+                        let page_ids: Vec<String> = legs
+                            .iter()
+                            .filter(|l| restored_units.contains(&l.dst_unit_id))
+                            .flat_map(|l| l.page_ids.iter().cloned())
+                            .collect();
+                        if let Err(e) = self.call_work(
+                            "POST",
+                            &format!("/v1/versions/{src_version_id}/remove-pages"),
+                            Some(json!({ "page_ids": page_ids })),
                         ) {
                             failure = Some(e);
-                            break;
                         }
                     }
                     match failure {
@@ -2306,7 +2416,11 @@ impl App {
                                 }
                             }
                             Ok((
-                                vec![Change::Units],
+                                if restored_units.is_empty() {
+                                    vec![Change::Units]
+                                } else {
+                                    vec![Change::Units, Change::Trash]
+                                },
                                 Some(UndoAction::MovedVersionPages {
                                     src_version_id: src_version_id.clone(),
                                     src_unit_id: src_unit_id.clone(),

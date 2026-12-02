@@ -619,49 +619,6 @@ pub(crate) async fn list_units(State(st): State<St>, headers: HeaderMap) -> Api<
     Ok(Json(json!({ "units": out })))
 }
 
-/// Cap on the #101 「内嵌内容块」 child list (D4): a block whose
-/// latest version embeds more blocks than this is pathological;
-/// the zone is a card grid, not a listing surface.
-pub(crate) const EMBEDDED_CHILDREN_LIMIT: usize = 100;
-
-/// Attach the `children` array to a unit detail payload (D4): the
-/// units embedded in this one, shaped exactly like list rows
-/// (`unit_json` without versions) so the client's kids zone can
-/// render them as standard cards; each child in turn carries its
-/// own embedded units as minimal `{unit}` rows — the zone only
-/// counts those for its 「内含 N 个子块」 badge. No embedding →
-/// empty array (the client renders no zone), never an error: a
-/// failure to compute containment must not take the detail down.
-pub(crate) fn attach_children(st: &St, payload: &mut Value, unit: &UnitRec, visible: Option<&std::collections::HashSet<String>>) {
-    let kids = {
-        let store = st.store.lock().unwrap();
-        store
-            .embedded_children(&unit.id, visible, EMBEDDED_CHILDREN_LIMIT)
-            .unwrap_or_default()
-    };
-    let rows: Vec<Value> = kids
-        .iter()
-        .map(|kid| {
-            let mut row = unit_json(st, &kid.unit, false);
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert(
-                    "children".into(),
-                    Value::Array(
-                        kid.grandchildren
-                            .iter()
-                            .map(|g| json!({ "unit": g }))
-                            .collect(),
-                    ),
-                );
-            }
-            row
-        })
-        .collect();
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("children".into(), Value::Array(rows));
-    }
-}
-
 pub(crate) async fn get_unit(State(st): State<St>, headers: HeaderMap, Path(id): Path<String>) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let unit = {
@@ -674,9 +631,7 @@ pub(crate) async fn get_unit(State(st): State<St>, headers: HeaderMap, Path(id):
     } {
         return Err(not_found());
     }
-    let visible = visible_set(&st, &user)?;
     let mut payload = unit_json(&st, &unit, true);
-    attach_children(&st, &mut payload, &unit, visible.as_ref());
     Ok(Json(payload))
 }
 

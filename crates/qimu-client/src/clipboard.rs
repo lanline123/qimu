@@ -2365,6 +2365,67 @@ impl App {
         )
     }
 
+    /// The batched form of the move primitive for the wall
+    /// landing's per-page shape (core
+    /// `move_version_pages_split`): one page each out of
+    /// the source into several freshly-ensured EMPTY
+    /// receiving drafts, the source split and rewritten
+    /// once for the whole gesture instead of once per
+    /// page. `legs` pairs each destination version with
+    /// the one page it receives.
+    pub(super) fn call_move_pages_split(
+        &mut self,
+        src_version_id: &str,
+        legs: &[(String, String)],
+    ) -> Result<Value, String> {
+        let legs_json: Vec<Value> = legs
+            .iter()
+            .map(|(dst, page)| json!({ "dst_version_id": dst, "page_id": page }))
+            .collect();
+        self.call_work(
+            "POST",
+            "/v1/versions/move-pages-split",
+            Some(json!({
+                "src_version_id": src_version_id,
+                "legs": legs_json,
+            })),
+        )
+    }
+
+    /// Birth conversion for a block a page move just
+    /// created (user ruling 2026-12-02, option A): once
+    /// the pages have landed, the receiving working draft
+    /// takes the block's first formal number IN PLACE —
+    /// the publish-working machinery converts the very
+    /// row the move landed in, so the undo payload's
+    /// dst_version_id keeps naming it. The number mirrors
+    /// the standing birth paths verbatim: a first version
+    /// is 1.0.0 (the unit publish route's
+    /// `None => SemVer::new(1, 0, 0)`, import's "version
+    /// 1.0.0"); publish-working bases a versionless
+    /// rendition on 0.0.0, so the Major bump is what
+    /// lands on 1.0.0 (Minor would mint 0.1.0). A block
+    /// born any other way — imported, paste-published —
+    /// is a normal 1.0.0 with a cover the wall can read;
+    /// a move-born block must not stay a draft-only
+    /// second-class citizen (the wall's cover and
+    /// follow-latest resolution both read `latest`, which
+    /// never names a working draft). Err leaves the pages
+    /// exactly where they landed — the caller keeps the
+    /// block in its draft state and says so.
+    pub(super) fn publish_born_receiving_version(
+        &mut self,
+        version_id: &str,
+        note: &str,
+    ) -> Result<(), String> {
+        self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/publish-working"),
+            Some(json!({ "note": note, "bump": "major" })),
+        )
+        .map(|_| ())
+    }
+
     /// The undo snapshot of a move's source side, taken
     /// against the EFFECTIVE source version (after
     /// endpoint resolution): its full page-id sequence
@@ -2489,8 +2550,13 @@ impl App {
     /// landing's shape below (blank block first, then the
     /// core's atomic move into its working version), so the
     /// page leaves the source inside the move's own
-    /// transaction or not at all. The source endpoint goes
-    /// through move_editable_endpoint: when the wall shows a
+    /// transaction or not at all. Once landed, the
+    /// receiving draft is converted in place into the
+    /// block's first formal version (1.0.0, the standing
+    /// birth number) — see
+    /// publish_born_receiving_version. The source
+    /// endpoint goes through move_editable_endpoint: when
+    /// the wall shows a
     /// sealed (in-use published) version, the move is taken
     /// out of its seeded working draft — the published row
     /// is never rewritten in place. One undo entry
@@ -2566,6 +2632,16 @@ impl App {
             fail(self, e);
             return;
         }
+        // Birth conversion (user ruling 2026-12-02,
+        // option A): the new block's receiving draft takes
+        // its first formal number in place, so the block
+        // is born a normal 1.0.0 like an imported or
+        // paste-published one. A conversion failure loses
+        // nothing — the page has landed; the block simply
+        // stays a draft and the summary says so.
+        let born_formal = self
+            .publish_born_receiving_version(&dst_version, "拖拽移动新建")
+            .is_ok();
         let dst_after_ids = {
             let mut ids = dst_before_ids.clone();
             ids.insert(0, drag.page_id.clone());
@@ -2620,10 +2696,17 @@ impl App {
         }
         self.reload_unit_detail(&drag.unit_id);
         self.changed(Change::Units);
-        self.say(craft_i18n::fmt(
-            tr("已把这一页移入文件夹「{folder}」，在其中新建为一个内容块"),
-            &[("folder", folder_name.as_str())],
-        ));
+        if born_formal {
+            self.say(craft_i18n::fmt(
+                tr("已把这一页移入文件夹「{folder}」，在其中新建为一个内容块"),
+                &[("folder", folder_name.as_str())],
+            ));
+        } else {
+            self.say(craft_i18n::fmt(
+                tr("已把这一页移入文件夹「{folder}」，在其中新建为一个内容块（暂为草稿，未能生成正式版本）"),
+                &[("folder", folder_name.as_str())],
+            ));
+        }
     }
 
     /// #30 wall landing of a deferred cut (stage 3): the
@@ -2635,13 +2718,21 @@ impl App {
     /// the move's own transaction or not at all (never a
     /// copy-then-delete by hand, and the batch-15
     /// duplicate guard is never engaged: no fragment is
-    /// published here). The whole gesture records ONE
-    /// undo entry (MovedVersionPages, one leg per created
-    /// block) and consumes the record only when every leg
-    /// has landed; a leg that fails stops the gesture —
-    /// legs already landed stay landed and are recorded,
-    /// the record stands for the pages still in the
-    /// source, and the summary says exactly that.
+    /// published here). Every receiving block is then
+    /// born formal in place (its draft takes 1.0.0, the
+    /// standing birth number — publish_born_receiving_
+    /// version). The per-page form lands through ONE
+    /// batched core call (move_version_pages_split): the
+    /// source is split and rewritten once for the whole
+    /// gesture, however many pages it carries; the group
+    /// form keeps the single-leg move it always had. The
+    /// whole gesture records ONE undo entry
+    /// (MovedVersionPages, one leg per created block) and
+    /// consumes the record only when every leg has
+    /// landed; a preparation failure stops the gesture
+    /// before any page moves — legs already prepared
+    /// still land, the record stands for the pages still
+    /// in the source, and the summary says exactly that.
     pub(super) fn move_cut_into_wall(&mut self, cut: PendingCut, split_into_blocks: bool) {
         // Effective source + its snapshot first: an early
         // refusal must leave even the wall's seam pin
@@ -2675,9 +2766,14 @@ impl App {
         } else {
             vec![cut.page_ids.clone()]
         };
-        let mut legs: Vec<MovedPageLeg> = Vec::new();
-        let mut created: Vec<String> = Vec::new();
-        let mut landed_pages = 0usize;
+        // Phase 1 — prepare every receiving block (blank
+        // block + ensured receiving draft) BEFORE any page
+        // moves. A preparation failure stops the
+        // preparation; the blocks already prepared still
+        // land in phase 2, the rest of the pages stay in
+        // the source — the standing partial-landing
+        // discipline, with the move itself now atomic.
+        let mut prepared: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut fail_note: Option<String> = None;
         for leg in &leg_pages {
             let Some(unit_id) = self.create_blank_unit_quiet(&folder, &src_name) else {
@@ -2691,40 +2787,108 @@ impl App {
                 .map(|snap| snap.id);
             let Some(dst_version) = dst_version else {
                 // No receiving version: the shell must not
-                // stay behind as an orphan block.
-                self.trash_add("unit", &unit_id);
+                // stay behind as an orphan block. Quiet
+                // trash (undo_trash_created's direct POST):
+                // the user never saw this shell, so it gets
+                // no delete toast, no trash undo entry and
+                // no refresh of its own — trash_add would
+                // give it all three.
+                let _ = self.undo_trash_created("unit", std::slice::from_ref(&unit_id));
                 fail_note = Some("新内容块没有可用的工作版本".into());
                 break;
             };
+            prepared.push((unit_id, dst_version, leg.clone()));
+        }
+        // Phase 2 — land the pages, then convert each
+        // receiving draft into its block's first formal
+        // version in place. A conversion failure never
+        // loses a page: the block stays a draft and the
+        // summary counts it (`unformal`).
+        let mut legs: Vec<MovedPageLeg> = Vec::new();
+        let mut created: Vec<String> = Vec::new();
+        let mut landed_pages = 0usize;
+        let mut unformal = 0usize;
+        if split_into_blocks {
+            if !prepared.is_empty() {
+                let batch: Vec<(String, String)> = prepared
+                    .iter()
+                    .map(|(_, dst, pages)| (dst.clone(), pages[0].clone()))
+                    .collect();
+                match self.call_move_pages_split(&eff_src, &batch) {
+                    Ok(_) => {
+                        for (unit_id, dst_version, pages) in &prepared {
+                            landed_pages += pages.len();
+                            created.push(unit_id.clone());
+                            if self
+                                .publish_born_receiving_version(
+                                    dst_version,
+                                    "剪切移动新建",
+                                )
+                                .is_err()
+                            {
+                                unformal += 1;
+                            }
+                            legs.push(MovedPageLeg {
+                                dst_version_id: dst_version.clone(),
+                                dst_unit_id: unit_id.clone(),
+                                dst_after_ids: pages.clone(),
+                                dst_before_ids: Vec::new(),
+                                dst_pos: 0,
+                                page_ids: pages.clone(),
+                                dst_created_unit: true,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        // The batch is atomic: nothing
+                        // landed, so no prepared shell may
+                        // stay behind — all of them go to the
+                        // recycle bin quietly, in one call
+                        // (see phase 1's note).
+                        let shells: Vec<String> = prepared
+                            .iter()
+                            .map(|(unit_id, _, _)| unit_id.clone())
+                            .collect();
+                        let _ = self.undo_trash_created("unit", &shells);
+                        fail_note = Some(e);
+                    }
+                }
+            }
+        } else if let Some((unit_id, dst_version, pages)) = prepared.into_iter().next() {
             let dst_before_ids = self
                 .local
                 .as_ref()
                 .and_then(|l| l.redo_snapshot_version_page_ids(&dst_version))
                 .unwrap_or_default();
-            match self.call_move_pages(&eff_src, &dst_version, leg, Some(0)) {
+            match self.call_move_pages(&eff_src, &dst_version, &pages, Some(0)) {
                 Ok(_) => {
-                    landed_pages += leg.len();
+                    landed_pages += pages.len();
                     created.push(unit_id.clone());
+                    if self
+                        .publish_born_receiving_version(&dst_version, "剪切移动新建")
+                        .is_err()
+                    {
+                        unformal += 1;
+                    }
                     legs.push(MovedPageLeg {
-                        dst_version_id: dst_version,
-                        dst_unit_id: unit_id,
+                        dst_version_id: dst_version.clone(),
+                        dst_unit_id: unit_id.clone(),
                         dst_after_ids: {
                             let mut ids = dst_before_ids.clone();
-                            for (i, pid) in leg.iter().enumerate() {
+                            for (i, pid) in pages.iter().enumerate() {
                                 ids.insert(i, pid.clone());
                             }
                             ids
                         },
                         dst_before_ids,
                         dst_pos: 0,
-                        page_ids: leg.clone(),
+                        page_ids: pages.clone(),
                         dst_created_unit: true,
                     });
                 }
                 Err(e) => {
-                    self.trash_add("unit", &unit_id);
+                    let _ = self.undo_trash_created("unit", std::slice::from_ref(&unit_id));
                     fail_note = Some(e);
-                    break;
                 }
             }
         }
@@ -2762,19 +2926,30 @@ impl App {
         self.focus_pasted_units(&created);
         self.changed(Change::Units);
         let blocks = created.len();
+        // Birth-conversion degrade, stated plainly: a
+        // block counted here holds its pages as an
+        // unnumbered draft because its conversion to a
+        // first formal version failed.
+        let formal_note = if unformal > 0 {
+            format!("（其中 {unformal} 个内容块暂为草稿，未能生成正式版本）")
+        } else {
+            String::new()
+        };
         if landed_pages == cut.page_ids.len() {
             self.clear_pending_cut();
             if seat_failed {
                 self.say(format!(
-                    "已移动 {landed_pages} 页：新建 {blocks} 个内容块（落座失败，已留在文件夹末尾）"
+                    "已移动 {landed_pages} 页：新建 {blocks} 个内容块（落座失败，已留在文件夹末尾）{formal_note}"
                 ));
             } else {
-                self.say(format!("已移动 {landed_pages} 页：新建 {blocks} 个内容块"));
+                self.say(format!(
+                    "已移动 {landed_pages} 页：新建 {blocks} 个内容块{formal_note}"
+                ));
             }
         } else {
             let note = fail_note.unwrap_or_else(|| "未知错误".into());
             self.say(format!(
-                "移动未全部完成（{note}）：已移动 {landed_pages}/{} 页，其余仍在源版本，待剪切保留",
+                "移动未全部完成（{note}）：已移动 {landed_pages}/{} 页，其余仍在源版本，待剪切保留{formal_note}",
                 cut.page_ids.len()
             ));
         }

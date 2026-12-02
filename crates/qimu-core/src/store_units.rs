@@ -136,134 +136,6 @@ impl Store {
         })
     }
 
-    /// The units embedded in `unit_id` — the #101 「内嵌内容块」
-    /// zone's data (D4). The data model keeps no block→block
-    /// relation table: embedding exists only as page-entity
-    /// containment. A version's page sequence is a list of
-    /// content-addressed page entities shared by every block, so
-    /// unit V is embedded in unit U exactly when V's lead
-    /// rendition's latest version's page sequence occurs as a
-    /// contiguous run inside U's lead rendition's latest version's
-    /// page sequence — which is precisely what 组合为内容块 and
-    /// paste-as-block produce (the combined block's pages ARE the
-    /// source blocks' pages, in order). The containment must be
-    /// strict (a verbatim copy is not an embedding) and the child
-    /// must hold at least one page. Children are ordered by where
-    /// their first page lands in the parent's sequence, then by
-    /// name. `visible` filters candidates exactly like
-    /// `list_units` (trashed units never appear). Each child's own
-    /// embedded units ride along as `grandchildren` (one level —
-    /// the zone only counts them). Cost is bounded: one
-    /// `list_units` plus ONE join query fetching every unit's lead
-    /// latest page sequence — no per-unit query fan-out, however
-    /// many units the library holds. `limit` caps the child list.
-    pub fn embedded_children(
-        &self,
-        unit_id: &str,
-        visible: Option<&HashSet<String>>,
-        limit: usize,
-    ) -> SResult<Vec<EmbeddedChild>> {
-        let units = self.list_units(visible)?;
-        if !units.iter().any(|u| u.id == unit_id) {
-            return Ok(Vec::new());
-        }
-        // Every unit's lead rendition's latest version's page
-        // sequence, in one query. Lead rendition = first by
-        // (form, lang) — renditions are UNIQUE(unit_id, form,
-        // lang), so this is the same row `list_renditions` puts
-        // first; latest version = first by the `list_versions`
-        // ordering among non-recalled rows, as `latest_version`.
-        let seqs: std::collections::HashMap<String, Vec<String>> = {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT u.id, v.pages_json FROM units u \
-                     JOIN renditions r ON r.unit_id = u.id AND r.id = (\
-                       SELECT r2.id FROM renditions r2 WHERE r2.unit_id = u.id \
-                       ORDER BY r2.form, r2.lang LIMIT 1) \
-                     JOIN versions v ON v.rendition_id = r.id AND v.id = (\
-                       SELECT v2.id FROM versions v2 WHERE v2.rendition_id = r.id \
-                       AND v2.status != 'recalled' \
-                       ORDER BY v2.major DESC, v2.minor DESC, v2.patch DESC, \
-                       v2.created_ms DESC, v2.rowid DESC LIMIT 1)",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(db_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            rows.into_iter()
-                .map(|(uid, pages_json)| {
-                    let pages: Vec<PageInfo> =
-                        serde_json::from_str(&pages_json).unwrap_or_default();
-                    let seq = pages
-                        .iter()
-                        .map(|p| {
-                            if p.id.is_empty() {
-                                page_id_for_fp(&p.fp)
-                            } else {
-                                p.id.clone()
-                            }
-                        })
-                        .collect();
-                    (uid, seq)
-                })
-                .collect()
-        };
-        let parent_seq = match seqs.get(unit_id) {
-            Some(s) if s.len() >= 2 => s.clone(),
-            _ => return Ok(Vec::new()),
-        };
-        // (position in parent, unit) for every strict containment.
-        let mut found: Vec<(usize, &UnitRec)> = Vec::new();
-        for u in &units {
-            if u.id == unit_id {
-                continue;
-            }
-            let Some(seq) = seqs.get(&u.id) else {
-                continue;
-            };
-            if seq.is_empty() || seq.len() >= parent_seq.len() {
-                continue;
-            }
-            if let Some(pos) = subseq_pos(&parent_seq, seq) {
-                found.push((pos, u));
-            }
-        }
-        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        found.truncate(limit);
-        let mut out = Vec::new();
-        for (_, child) in found {
-            let child_seq = seqs.get(&child.id).cloned().unwrap_or_default();
-            let mut grands: Vec<(usize, &UnitRec)> = Vec::new();
-            if child_seq.len() >= 2 {
-                for u in &units {
-                    if u.id == child.id || u.id == unit_id {
-                        continue;
-                    }
-                    let Some(seq) = seqs.get(&u.id) else {
-                        continue;
-                    };
-                    if seq.is_empty() || seq.len() >= child_seq.len() {
-                        continue;
-                    }
-                    if let Some(pos) = subseq_pos(&child_seq, seq) {
-                        grands.push((pos, u));
-                    }
-                }
-                grands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
-            }
-            out.push(EmbeddedChild {
-                unit: child.clone(),
-                grandchildren: grands.into_iter().map(|(_, u)| u.clone()).collect(),
-            });
-        }
-        Ok(out)
-    }
-
     pub fn update_unit(
         &self,
         id: &str,
@@ -1472,6 +1344,277 @@ impl Store {
             moved: picked.len(),
             src_version: src_version_id.to_string(),
             dst_version: dst_version_id.to_string(),
+        })
+    }
+
+    /// Batched split move (deferred cut, the wall landing's
+    /// per-page form): move ONE page each out of a source
+    /// version into several EMPTY draft / working versions —
+    /// the freshly-ensured receiving drafts of blocks the
+    /// gesture just created — in ONE transaction. This is
+    /// `move_version_pages` specialized to the shape that
+    /// landing produces (every destination empty, every leg
+    /// a single page landing at slot 0), so the source is
+    /// disassembled and rewritten exactly once however many
+    /// legs the gesture carries; the per-leg loop it
+    /// replaces re-split and re-wrote the source for every
+    /// page. Each destination's fragment is its page's own
+    /// single package reassembled alone — the exact package
+    /// list a per-leg move into an empty version builds —
+    /// and the binding remap is the sequential composition
+    /// of the per-leg remaps stated in one pass: a
+    /// survivor's final slot is its rank among survivors, a
+    /// moved page's home is (its leg's version, 0), and a
+    /// destination's own pre-existing slots cannot exist
+    /// (it was empty), so no destination-side map is
+    /// needed. All-or-nothing: any validation or write
+    /// failure rolls the whole batch back, source and
+    /// destinations byte-identical. The report's
+    /// `dst_version` is empty — the move has many
+    /// destinations; `moved` counts the pages.
+    pub fn move_version_pages_split(
+        &self,
+        src_version_id: &str,
+        legs: &[(String, String)],
+    ) -> SResult<MoveReport> {
+        if legs.is_empty() {
+            return Err("未选择页面".into());
+        }
+        let src = self.get_version(src_version_id)?;
+        if src.status != "draft" && src.status != "working" {
+            return Err("只有草稿版本可以移出页面（已发布版本不可改写）".into());
+        }
+        if src.pages.iter().any(|p| p.id.is_empty()) {
+            return Err("版本页面尚未实体化，无法迁移页面".into());
+        }
+        let src_rend = self.get_rendition(&src.rendition_id)?;
+        // Every destination must exist, be an editable
+        // surface of the source's language line, be EMPTY
+        // (a fresh receiving draft), and be distinct from
+        // the source and from one another.
+        let mut dsts: Vec<VersionRec> = Vec::with_capacity(legs.len());
+        for (dst_id, _) in legs {
+            if dst_id == src_version_id {
+                return Err("目标版本不能是源版本".into());
+            }
+            if dsts.iter().any(|d| &d.id == dst_id) {
+                return Err("目标版本重复".into());
+            }
+            let dst = self.get_version(dst_id)?;
+            if dst.status != "draft" && dst.status != "working" {
+                return Err("只有草稿版本可以移入页面（已发布版本不可改写）".into());
+            }
+            if !dst.pages.is_empty() {
+                return Err("目标版本不是空版本，不能批量移入".into());
+            }
+            let dst_rend = self.get_rendition(&dst.rendition_id)?;
+            if src_rend.lang != dst_rend.lang {
+                return Err(format!(
+                    "源版本与目标版本语言不一致（{} → {}），不能迁移页面",
+                    crate::store::badge_lang_name(&src_rend.lang),
+                    crate::store::badge_lang_name(&dst_rend.lang)
+                ));
+            }
+            dsts.push(dst);
+        }
+        // Occurrence-stable resolution of the moved set
+        // against the source, in caller order (the move
+        // primitive's discipline): each leg names one page.
+        let cur: Vec<String> = src.pages.iter().map(|p| p.id.clone()).collect();
+        let mut used = vec![false; cur.len()];
+        let mut picked: Vec<usize> = Vec::with_capacity(legs.len());
+        for (_, page_id) in legs {
+            match cur.iter().enumerate().find(|(i, c)| !used[*i] && c == page_id) {
+                Some((i, _)) => {
+                    used[i] = true;
+                    picked.push(i);
+                }
+                None => return Err("待迁移页面不全在源版本中，请刷新后重试".into()),
+            }
+        }
+        if picked.len() >= cur.len() {
+            return Err("不能移出全部页面（源版本至少保留一页）".into());
+        }
+        let keep: Vec<usize> = (0..cur.len()).filter(|i| !used[*i]).collect();
+        // ---- build phase: the source is split ONCE ----
+        let src_singles = self.version_page_packages(&src)?;
+        if src_singles.len() != cur.len() {
+            return Err("源版本页面组包数量不一致，无法迁移".into());
+        }
+        // The move primitive's rebuild discipline, verbatim:
+        // fragment reassembled from the package sequence,
+        // search text rebuilt only when every page re-reads
+        // cleanly.
+        let rebuild = |pkgs: &[Package]| -> SResult<(String, Option<String>)> {
+            let frag = crate::pptx::reassemble(pkgs)?;
+            let hash = self.file_put(&frag.to_bytes()?)?;
+            let text_all = pkgs
+                .iter()
+                .map(|pkg| -> Option<String> {
+                    let slide = crate::pptx::slides(pkg).ok()?.into_iter().next()?;
+                    let xml = pkg.get_text(&slide.part).ok()?;
+                    Some(crate::text::slide_full_text(&xml))
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|texts| texts.join("\n"));
+            Ok((hash, text_all))
+        };
+        let src_pkgs: Vec<Package> = keep.iter().map(|&o| src_singles[o].clone()).collect();
+        let (src_hash, src_text) = rebuild(&src_pkgs)?;
+        let src_pages: Vec<PageInfo> = keep.iter().map(|&o| src.pages[o].clone()).collect();
+        let src_scripts: Vec<String> = keep
+            .iter()
+            .map(|&o| src.scripts.get(o).cloned().unwrap_or_default())
+            .collect();
+        let mut dst_built: Vec<(String, Option<String>)> = Vec::with_capacity(legs.len());
+        for &o in &picked {
+            dst_built.push(rebuild(&src_singles[o..o + 1])?);
+        }
+        // ---- binding remap plan (composed) ----
+        // Per old slot of the source: its (version, new
+        // slot) home after the whole batch. Only bindings
+        // addressing the source can be affected — the
+        // destinations did not exist when any binding was
+        // written, and an empty destination's slot map is
+        // the identity, exactly as in the per-leg remap.
+        let mut src_slot_map: Vec<(String, i64)> = vec![(String::new(), -1); cur.len()];
+        for (r, &o) in keep.iter().enumerate() {
+            src_slot_map[o] = (src_version_id.to_string(), r as i64);
+        }
+        for (k, &o) in picked.iter().enumerate() {
+            src_slot_map[o] = (legs[k].0.clone(), 0);
+        }
+        let affected: Vec<PageBindingRec> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![src_version_id], |r| {
+                    Ok(PageBindingRec {
+                        id: r.get(0)?,
+                        unit_id: r.get(1)?,
+                        from_version_id: r.get(2)?,
+                        from_slot: r.get(3)?,
+                        to_version_id: r.get(4)?,
+                        to_slot: r.get(5)?,
+                        kind: r.get(6)?,
+                        author: r.get(7)?,
+                        created_ms: r.get(8)?,
+                        from_page_id: r.get(9)?,
+                        to_page_id: r.get(10)?,
+                    })
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        };
+        struct BindingMove {
+            id: String,
+            from_version_id: String,
+            from_slot: i64,
+            to_version_id: String,
+            to_slot: i64,
+        }
+        let mut binding_moves: Vec<BindingMove> = Vec::new();
+        for b in &affected {
+            let remap_side = |ver: &str, slot: i64| -> (String, i64) {
+                if slot < 0 {
+                    return (ver.to_string(), slot);
+                }
+                if ver == src_version_id {
+                    match src_slot_map.get(slot as usize) {
+                        Some(m) => m.clone(),
+                        None => (ver.to_string(), slot),
+                    }
+                } else {
+                    (ver.to_string(), slot)
+                }
+            };
+            let (fv, fs) = remap_side(&b.from_version_id, b.from_slot);
+            let (tv, ts) = remap_side(&b.to_version_id, b.to_slot);
+            if fv != b.from_version_id
+                || fs != b.from_slot
+                || tv != b.to_version_id
+                || ts != b.to_slot
+            {
+                binding_moves.push(BindingMove {
+                    id: b.id.clone(),
+                    from_version_id: fv,
+                    from_slot: fs,
+                    to_version_id: tv,
+                    to_slot: ts,
+                });
+            }
+        }
+        // ---- write phase: ONE transaction, row counts checked ----
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        {
+            let write_version = |version_id: &str,
+                                 pages: &[PageInfo],
+                                 scripts: &[String],
+                                 hash: &str,
+                                 text_all: &Option<String>|
+             -> SResult<()> {
+                let pages_json = serde_json::to_string(pages).unwrap_or_default();
+                let scripts_json = serde_json::to_string(scripts).unwrap_or_default();
+                let n = match text_all {
+                    Some(text) => tx
+                        .execute(
+                            "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4, text_all=?5, page_count=?6 WHERE id=?1",
+                            params![version_id, pages_json, scripts_json, hash, text, pages.len() as i64],
+                        )
+                        .map_err(db_err)?,
+                    None => tx
+                        .execute(
+                            "UPDATE versions SET pages_json=?2, scripts_json=?3, fragment_hash=?4, page_count=?5 WHERE id=?1",
+                            params![version_id, pages_json, scripts_json, hash, pages.len() as i64],
+                        )
+                        .map_err(db_err)?,
+                };
+                if n != 1 {
+                    return Err("版本写入未生效，迁移已回滚".into());
+                }
+                Ok(())
+            };
+            write_version(src_version_id, &src_pages, &src_scripts, &src_hash, &src_text)?;
+            for (k, dst) in dsts.iter().enumerate() {
+                let o = picked[k];
+                let pages = vec![src.pages[o].clone()];
+                let scripts = vec![src
+                    .scripts
+                    .get(o)
+                    .cloned()
+                    .unwrap_or_default()];
+                let (hash, text) = &dst_built[k];
+                write_version(&dst.id, &pages, &scripts, hash, text)?;
+            }
+        }
+        for u in &binding_moves {
+            let n = tx
+                .execute(
+                    "UPDATE page_bindings SET from_version_id=?2, from_slot=?3, to_version_id=?4, to_slot=?5 WHERE id=?1",
+                    params![
+                        u.id,
+                        u.from_version_id,
+                        u.from_slot,
+                        u.to_version_id,
+                        u.to_slot
+                    ],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err("绑定写入未生效，迁移已回滚".into());
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(MoveReport {
+            moved: picked.len(),
+            src_version: src_version_id.to_string(),
+            dst_version: String::new(),
         })
     }
 

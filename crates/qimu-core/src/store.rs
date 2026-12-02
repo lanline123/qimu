@@ -739,26 +739,6 @@ pub(crate) fn badge_lang_name(code: &str) -> String {
     }
 }
 
-/// One unit embedded in another (see `Store::embedded_children`):
-/// the child unit plus the units embedded in the child itself
-/// (attached one level deep — the #101 kids zone only counts them
-/// for its 「内含 N 个子块」 badge).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmbeddedChild {
-    pub unit: UnitRec,
-    pub grandchildren: Vec<UnitRec>,
-}
-
-/// First index at which `needle` occurs in `hay` as a contiguous
-/// run, or None. Page-entity sequences are short (a block's page
-/// count), so the naive window scan is the right tool.
-pub(crate) fn subseq_pos(hay: &[String], needle: &[String]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexRec {
     pub id: String,
