@@ -169,12 +169,17 @@ fn find_version_row(detail: &Value, version_id: &str) -> Option<Value> {
     None
 }
 
-/// The contention text for a refused open (design §5.5):
+/// The contention detail for a refused open (design §5.5):
 /// only what the lock row proves. The holder is another
 /// Qimu window on this machine — no person or machine
 /// names (the library's owner is the same person, the
-/// host is this host; either would say nothing).
-fn edit_lock_contention_say(
+/// host is this host; either would say nothing). This is
+/// the dialog BODY under the title "这一页正被另一个启幕
+/// 窗口编辑", so it carries the version face, the holder's
+/// start time and span, and the same-page tail — but not
+/// the title's own clause again. Every fragment goes
+/// through tr() (lockfix 2026-12-02).
+fn edit_lock_contention_detail(
     holder: &Value,
     my_page_id: &str,
     my_slot: i64,
@@ -188,20 +193,26 @@ fn edit_lock_contention_say(
     if started <= 0 {
         // No provable holder row (it vanished between the
         // claim and the read): say only that it is taken.
-        return "这一页正被另一个启幕窗口编辑，暂时无法打开编辑器。".to_string();
+        return tr("暂时无法打开编辑器。").to_string();
     }
     let mins = ((qimu_core::auth::now_ms() - started) / 60_000).max(0);
     let span = if mins < 1 {
-        "不足 1 分钟".to_string()
+        tr("不足 1 分钟").to_string()
     } else {
-        format!("约 {mins} 分钟")
+        craft_i18n::fmt(
+            tr("约 {mins} 分钟"),
+            &[("mins", &mins.to_string())],
+        )
     };
     let face = if status == "working" || (status == "draft" && semver.is_empty()) {
-        "未定号草稿".to_string()
+        tr("未定号草稿").to_string()
     } else if status == "normal" || status.is_empty() {
-        format!("已发布版本 v{semver}（写入时落工作草稿）")
+        craft_i18n::fmt(
+            tr("已发布版本 v{semver}（写入时落工作草稿）"),
+            &[("semver", semver)],
+        )
     } else {
-        format!("版本 v{semver}")
+        craft_i18n::fmt(tr("版本 v{semver}"), &[("semver", semver)])
     };
     let holder_page = holder
         .get("entry_page_id")
@@ -214,13 +225,18 @@ fn edit_lock_contention_say(
     let same_page = (!my_page_id.is_empty() && holder_page == my_page_id)
         || (holder_slot >= 0 && holder_slot == my_slot);
     let tail = if same_page {
-        "对方编辑的正是这一页。"
+        tr("对方编辑的正是这一页。")
     } else {
-        "对方编辑的是同一版本的其他页；编辑器保存时会整版写入，因此不能同时编辑。"
+        tr("对方编辑的是同一版本的其他页；编辑器保存时会整版写入，因此不能同时编辑。")
     };
-    format!(
-        "这一页正被另一个启幕窗口编辑：{face}，对方于 {} 开始编辑，已持续 {span}。{tail}",
-        fmt_time(started)
+    craft_i18n::fmt(
+        tr("{face}，对方于 {started} 开始编辑，已持续 {span}。{tail}"),
+        &[
+            ("face", &face),
+            ("started", &fmt_time(started)),
+            ("span", &span),
+            ("tail", tail),
+        ],
     )
 }
 
@@ -580,17 +596,43 @@ impl App {
                     if resp.get("absent").and_then(|x| x.as_bool()) == Some(true) => {}
                 Ok(resp) => {
                     let holder = resp.get("holder").cloned().unwrap_or(Value::Null);
-                    self.say(edit_lock_contention_say(
-                        &holder,
-                        &entry_page_id,
-                        page as i64,
-                        &s(v, "semver"),
-                        &status,
+                    // Contention (design §5.5, lockfix
+                    // 2026-12-02): not a toast — the established
+                    // Overlay::Confirm two-button form, so the
+                    // user can retry the claim in place. The
+                    // say/toast channel carries no buttons (its
+                    // toast is a 3.4s text label); the dialog's
+                    // dismiss is its weak 取消 button
+                    // (= 知道了), the affirmative re-runs this
+                    // same open and re-claims, and a still-held
+                    // lock brings the dialog back.
+                    crate::perf_log(&format!(
+                        "editor lock contention: version={version_id}"
                     ));
+                    self.overlays.push(Overlay::Confirm(ConfirmState {
+                        title: tr("这一页正被另一个启幕窗口编辑").to_string(),
+                        body: edit_lock_contention_detail(
+                            &holder,
+                            &entry_page_id,
+                            page as i64,
+                            &s(v, "semver"),
+                            &status,
+                        ),
+                        confirm_label: tr("再试一次").to_string(),
+                        danger: false,
+                        action: ConfirmAction::RetryEditOpen {
+                            unit: unit.clone(),
+                            version: v.clone(),
+                            page,
+                        },
+                    }));
                     return;
                 }
                 Err(e) => {
-                    self.say(format!("打开编辑器失败：{e}"));
+                    self.say(craft_i18n::fmt(
+                        tr("打开编辑器失败：{e}"),
+                        &[("e", &e.to_string())],
+                    ));
                     return;
                 }
             }
@@ -878,7 +920,10 @@ impl App {
                         .show(ui.ctx(), |ui| {
                             egui::Frame::NONE
                                 .fill(palette_color(PANEL_BG))
-                                .corner_radius(8)
+                                // Radius 6 (lockfix 2026-12-02):
+                                // the 8 here sat outside the
+                                // site-wide 0/2/4/6 scale.
+                                .corner_radius(6)
                                 .stroke(egui::Stroke::new(
                                     1.5,
                                     palette_color(CARD_BORDER),
@@ -886,7 +931,7 @@ impl App {
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
                                     ui.set_width(banner_w - 20.0);
-                                    ui.label("编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本。");
+                                    ui.label(tr("编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本。"));
                                 });
                         });
                 }
@@ -934,9 +979,8 @@ impl App {
                 Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
                 Ok(_) => {
                     pe.lock_lost = true;
-                    self.msg =
-                        "编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本"
-                            .into();
+                    self.msg = tr("编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本")
+                        .into();
                 }
                 Err(e) => {
                     crate::perf_log(&format!("editor lock heartbeat failed: {e}"));
@@ -1011,7 +1055,7 @@ impl App {
         // otherwise the re-claim IS the check (a self-claim
         // restamps, a takeover surfaces as another holder).
         if pe.lock_lost {
-            self.msg = "编辑占用已失效，覆盖保存已拒绝；请另存为新版本".into();
+            self.msg = tr("编辑占用已失效，覆盖保存已拒绝；请另存为新版本").into();
             return None;
         }
         if let Some(key) = pe.lock_key.clone() {
@@ -1026,13 +1070,15 @@ impl App {
                 Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
                 Ok(_) => {
                     pe.lock_lost = true;
-                    self.msg =
-                        "这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本"
-                            .into();
+                    self.msg = tr("这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本")
+                        .into();
                     return None;
                 }
                 Err(e) => {
-                    self.msg = format!("覆盖保存失败：无法确认编辑占用（{e}）");
+                    self.msg = craft_i18n::fmt(
+                        tr("覆盖保存失败：无法确认编辑占用（{e}）"),
+                        &[("e", &e.to_string())],
+                    );
                     return None;
                 }
             }
@@ -1044,7 +1090,10 @@ impl App {
             {
                 Ok(d) => d,
                 Err(e) => {
-                    self.msg = format!("覆盖保存失败：{e}");
+                    self.msg = craft_i18n::fmt(
+                        tr("覆盖保存失败：{e}"),
+                        &[("e", &e.to_string())],
+                    );
                     return None;
                 }
             };
@@ -1072,7 +1121,10 @@ impl App {
                     id
                 }
                 Err(e) => {
-                    self.msg = format!("覆盖保存失败：{e}");
+                    self.msg = craft_i18n::fmt(
+                        tr("覆盖保存失败：{e}"),
+                        &[("e", &e.to_string())],
+                    );
                     return None;
                 }
             }
@@ -1099,7 +1151,10 @@ impl App {
             {
                 Ok(d) => d,
                 Err(e) => {
-                    self.msg = format!("覆盖保存失败：{e}");
+                    self.msg = craft_i18n::fmt(
+                        tr("覆盖保存失败：{e}"),
+                        &[("e", &e.to_string())],
+                    );
                     return None;
                 }
             };
@@ -1110,9 +1165,8 @@ impl App {
                     && st.page_ids == pe.base_stamp.page_ids
             });
             if !stamp_ok {
-                self.msg =
-                    "这一版本在你编辑期间已被其他窗口修改，覆盖保存已拒绝；请另存为新版本"
-                        .into();
+                self.msg = tr("这一版本在你编辑期间已被其他窗口修改，覆盖保存已拒绝；请另存为新版本")
+                    .into();
                 return None;
             }
         }
@@ -1145,14 +1199,18 @@ impl App {
                 }
                 if !still_holding {
                     self.msg = format!(
-                        "{}（编辑占用迁移失败，本会话已降级为仅戳记保护）",
-                        self.msg
+                        "{}{}",
+                        self.msg,
+                        tr("（编辑占用迁移失败，本会话已降级为仅戳记保护）")
                     );
                 }
                 Some(target)
             }
             Err(e) => {
-                self.msg = format!("覆盖保存失败：{e}");
+                self.msg = craft_i18n::fmt(
+                        tr("覆盖保存失败：{e}"),
+                        &[("e", &e.to_string())],
+                    );
                 None
             }
         }
@@ -1227,8 +1285,9 @@ impl App {
                 }
                 if !still_holding {
                     self.msg = format!(
-                        "{}（编辑占用迁移失败，本会话已降级为仅戳记保护）",
-                        self.msg
+                        "{}{}",
+                        self.msg,
+                        tr("（编辑占用迁移失败，本会话已降级为仅戳记保护）")
                     );
                 }
                 Some(id)

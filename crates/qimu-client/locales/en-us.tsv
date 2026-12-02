@@ -659,3 +659,22 @@
 	系统剪贴板在读取期间发生变化，请重试粘贴	The system clipboard changed while it was being read. Please try pasting again.
 	已在缝位新建版本 {semver}（粘贴 {pages} 页）	Created version {semver} at the seam ({pages} pasted pages)
 	已在缝位新建版本 {semver}（粘贴 {pages} 页）· 级联顺移：{shifts}	Created version {semver} at the seam ({pages} pasted pages) · renumbered: {shifts}
+	这一页正被另一个启幕窗口编辑	This page is being edited in another Qimu window
+	{face}，对方于 {started} 开始编辑，已持续 {span}。{tail}	{face}. The other window started editing at {started} and has been editing for {span}. {tail}
+	暂时无法打开编辑器。	The editor cannot be opened for now.
+	不足 1 分钟	less than 1 minute
+	约 {mins} 分钟	about {mins} minutes
+	已发布版本 v{semver}（写入时落工作草稿）	Published version v{semver} (edits land in the working draft)
+	版本 v{semver}	Version v{semver}
+	对方编辑的正是这一页。	The other window is editing this very page.
+	对方编辑的是同一版本的其他页；编辑器保存时会整版写入，因此不能同时编辑。	The other window is editing a different page in the same version; the editor saves the whole version at once, so two windows cannot edit it at the same time.
+	编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本。	The edit occupation has lapsed (it may have been taken over by another window): overwrite saving is disabled; save as a new version instead.
+	编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本	The edit occupation has lapsed (it may have been taken over by another window): overwrite saving is disabled; save as a new version instead
+	编辑占用已失效，覆盖保存已拒绝；请另存为新版本	The edit occupation has lapsed, so overwrite saving was refused; please save as a new version.
+	这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本	This version's edit occupation has been taken over by another window, so overwrite saving was refused; please save as a new version.
+	覆盖保存失败：无法确认编辑占用（{e}）	Overwrite save failed: the edit occupation could not be confirmed ({e})
+	这一版本在你编辑期间已被其他窗口修改，覆盖保存已拒绝；请另存为新版本	This version was modified by another window while you were editing, so overwrite saving was refused; please save as a new version.
+	覆盖保存失败：{e}	Overwrite save failed: {e}
+	打开编辑器失败：{e}	Failed to open the editor: {e}
+	（编辑占用迁移失败，本会话已降级为仅戳记保护）	 (Edit-occupation migration failed; this session has dropped back to stamp-only protection)
+	再试一次	Try again

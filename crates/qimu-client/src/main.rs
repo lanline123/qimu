@@ -415,6 +415,17 @@ enum ConfirmAction {
     /// the message (its body carries the cache file's
     /// path), and confirming it changes nothing.
     Acknowledge,
+    /// Page edit lock (phase 1, design §5.5): the
+    /// contention dialog's affirmative answer — try the
+    /// claim again for the same unit/version/page; still
+    /// held → the dialog comes back, free → the editor
+    /// opens. Carries the open's own arguments, so the
+    /// retry re-runs open_page_editor verbatim.
+    RetryEditOpen {
+        unit: Value,
+        version: Value,
+        page: usize,
+    },
 }
 
 /// Events from the AI-translation worker thread: progress ticks
@@ -2709,6 +2720,13 @@ impl App {
         if confirmed {
             match c.action {
                 ConfirmAction::Acknowledge => {}
+                ConfirmAction::RetryEditOpen {
+                    unit,
+                    version,
+                    page,
+                } => {
+                    self.open_page_editor(&unit, &version, page);
+                }
                 ConfirmAction::PurgeTrash(id) => self.trash_purge(&id),
                 ConfirmAction::PurgeTrashMany(ids) => {
                     let mut ok = 0usize;
