@@ -19,6 +19,7 @@ mod content_light;
 mod deck_bar;
 mod direct_show;
 mod drag;
+mod drop_import;
 mod ext_open;
 mod folders;
 mod fonts;
@@ -895,6 +896,19 @@ struct App {
     /// drained one at a time by `paste_import_drain` whenever
     /// the pipeline is idle.
     paste_import_queue: Vec<(std::path::PathBuf, Option<String>)>,
+    /// Drag-and-drop import (user ruling 2026-12-02): decks
+    /// queued behind the running import, each with both
+    /// scopes' landings resolved at drop time; drained one at
+    /// a time by `drop_import_drain`. `os_drop_claimed` is the
+    /// per-frame mark the sidebar's folder tree sets when it
+    /// takes an OS drop on a folder row, so the wall catch
+    /// after the workspace draws does not file the same drop
+    /// twice; `os_drop_hint` is the tree's hover label for the
+    /// pointer hint (the row's folder name), reset every frame
+    /// before the workspace draws.
+    drop_import_queue: Vec<drop_import::DropImportJob>,
+    os_drop_claimed: bool,
+    os_drop_hint: Option<String>,
     /// Lazy import (2026-11-25): decks still splitting, by
     /// pending id; wrapper unit id -> (pending id, page index)
     /// for every page not yet split (the map IS the "unusable"
@@ -1344,6 +1358,9 @@ impl App {
             export_batch: None,
             edit_lock_cache: None,
             paste_import_queue: Vec::new(),
+            drop_import_queue: Vec::new(),
+            os_drop_claimed: false,
+            os_drop_hint: None,
             lazy_pendings: std::collections::HashMap::new(),
             lazy_unit_page: std::collections::HashMap::new(),
             lazy_cmd_tx: None,
@@ -2360,6 +2377,9 @@ impl eframe::App for App {
         // next queued CF_HDROP file whenever the import
         // pipeline is idle.
         self.paste_import_drain();
+        // Drag-and-drop import queue: same one-at-a-time
+        // discipline, drained beside the paste queue.
+        self.drop_import_drain();
         // 106 async open (2026-12-02): collect the editor-open
         // worker beside the other channel drains, before
         // drawing, so a landed job starts the editor in this
@@ -2538,8 +2558,15 @@ impl eframe::App for App {
         // draws.
         self.deckbar_back_key(ui.ctx());
 
+        // OS drag-and-drop import (drop_import.rs): the claim
+        // mark and the hover hint are per-frame — the sidebar's
+        // folder tree sets them while the workspace draws, and
+        // the wall catch below reads them.
+        self.os_drop_claimed = false;
+        self.os_drop_hint = None;
         let screen = ui.max_rect();
         self.workspace_ui(ui);
+        self.os_drop_wall_catch(ui);
         self.toast(ui, screen);
         self.login_window(ui);
         self.about_window(ui);

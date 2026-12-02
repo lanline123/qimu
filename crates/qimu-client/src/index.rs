@@ -3918,6 +3918,65 @@ impl App {
         open
     }
 
+    /// The folder set the #20 sidebar selection displays
+    /// (user ruling 2026-12-02): selecting a folder shows
+    /// its whole subtree — the folder itself plus every
+    /// descendant folder of the index scope — with each
+    /// folder still sectioned separately downstream (the
+    /// partition buckets by folder_id as before, and the
+    /// batch38 section order keeps the subtree's relative
+    /// DFS order). None (the tree's 全部 row) yields None
+    /// here and passes every index; the Some("") 未分类
+    /// sentinel yields just the empty id, so folder-less
+    /// indexes alone pass, exactly as the strict equality
+    /// test read before this ruling. The set is a pure
+    /// function of the selection and the folder table, so
+    /// the partition cache's key (the selection plus
+    /// folders_gen) already covers its invalidation — no
+    /// key change. A selection whose folder has left the
+    /// table degrades to the singleton set: the strict
+    /// behavior for that folder alone.
+    fn index_selection_folder_set(
+        &self,
+        filter: &Option<String>,
+    ) -> Option<std::collections::HashSet<String>> {
+        let root = filter.as_ref()?;
+        let mut set = std::collections::HashSet::new();
+        set.insert(root.clone());
+        if root.is_empty() {
+            // 未分类: the sentinel names the folder-less
+            // bucket only — top-level folders carry
+            // parent_id "" too and are NOT its children.
+            return Some(set);
+        }
+        let mut frontier = vec![root.clone()];
+        while let Some(parent) = frontier.pop() {
+            for f in self
+                .folders
+                .iter()
+                .filter(|f| s(f, "scope") == "index" && s(f, "parent_id") == parent)
+            {
+                let id = s(f, "id");
+                if set.insert(id.clone()) {
+                    frontier.push(id);
+                }
+            }
+        }
+        Some(set)
+    }
+
+    /// Membership test against index_selection_folder_set
+    /// (None = the 全部 selection, everything passes).
+    fn index_selection_folder_ok(
+        set: &Option<std::collections::HashSet<String>>,
+        folder_id: &str,
+    ) -> bool {
+        match set {
+            None => true,
+            Some(set) => set.contains(folder_id),
+        }
+    }
+
     /// The overview partition's input key over the current
     /// tables and view state (see OverviewPartitionKey).
     fn overview_partition_key(
@@ -3955,10 +4014,11 @@ impl App {
         {
             return;
         }
+        let folder_set = self.index_selection_folder_set(filter);
         let scoped_items: Vec<Value> = self
             .indexes
             .iter()
-            .filter(|x| self.folder_filter_ok(filter, &s(x, "folder_id")))
+            .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
             .filter(|x| self.index.overview_controls.matches_scope(x))
             .cloned()
             .collect();
@@ -3994,11 +4054,18 @@ impl App {
     /// ruling 2026-12-02).
     pub(super) fn index_overview_display_order(&self) -> Vec<String> {
         let filter = self.index.overview_folder.clone();
+        // One selection semantics for both faces of the
+        // index pages (subtree, see
+        // index_selection_folder_set): the relationships
+        // list below and the overview partition further
+        // down read the same sidebar selection, so they
+        // must not disagree about what it covers.
+        let folder_set = self.index_selection_folder_set(&filter);
         if self.index.overview_controls.relationships {
             return self
                 .indexes
                 .iter()
-                .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
+                .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
                 .filter(|x| self.index.overview_controls.matches(x))
                 .map(|x| s(x, "id"))
                 .collect();
@@ -4029,7 +4096,7 @@ impl App {
         let scoped_items: Vec<Value> = self
             .indexes
             .iter()
-            .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
+            .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
             .filter(|x| self.index.overview_controls.matches_scope(x))
             .cloned()
             .collect();
@@ -4253,6 +4320,7 @@ impl App {
         ov.drag_rects.clear();
         ov.block_rects.clear();
         let filter = self.index.overview_folder.clone();
+        let folder_set = self.index_selection_folder_set(&filter);
         // No leading spacers (top-height unification, user
         // ruling 2026-11-28): the overview's first section head
         // follows the frame top directly — the two add_spaces
@@ -4271,7 +4339,7 @@ impl App {
             let items: Vec<Value> = self
                 .indexes
                 .iter()
-                .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
+                .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
                 .filter(|x| self.index.overview_controls.matches(x))
                 .cloned()
                 .collect();
