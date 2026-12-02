@@ -490,9 +490,9 @@ impl App {
 
     /// Take the fragment source. The running host's current system
     /// clipboard (PowerPoint / WPS) is authoritative; the persisted
-    /// in-app fragment is only a fallback when no host is running or
-    /// the host has no slide payload. This prevents an old in-app
-    /// copy from masking a newer page copied directly in PowerPoint.
+    /// in-app fragment is only a fallback when no host is running.
+    /// A running host with no slide payload is reported as a miss,
+    /// never replaced by a potentially stale in-app fragment.
     pub(super) fn clip_take(&mut self) -> ClipTake {
         // Consume only the resume armed by this paste gesture.
         let armed = self.clip_cap_armed.take();
