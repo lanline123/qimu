@@ -368,6 +368,180 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     Ok(out)
 }
 
+/// Whether a part is a slide master (its own file, not its .rels):
+/// masters are the one part kind whose relationship table lists
+/// parts — the whole layout family — that a given deck may not
+/// use at all.
+fn is_master_part(part: &str) -> bool {
+    part.starts_with("ppt/slideMasters/") && part.ends_with(".xml")
+}
+
+/// Export-exit layout pruning (user ruling 2026-12-02): shrink an
+/// ASSEMBLED deck to the slide layouts its slides actually use.
+/// Assembly carries, per fragment, the whole master -> all-layouts
+/// relationship closure, so a one-page export can drag megabytes
+/// of media that only unused layouts reference (the 1234.pptx
+/// case: 89.6% of the file was one image referenced solely by an
+/// unused layout). This pass drops every part that is unreachable
+/// from the deck's slides once master -> slideLayout edges to
+/// unused layouts are cut, rewrites the masters' relationship
+/// tables and layout-id lists to match, and prunes the dropped
+/// parts' [Content_Types] overrides. Returns the number of parts
+/// dropped.
+///
+/// Export copies only: the library's stored fragments keep the
+/// full family on purpose — page fingerprints hash every layout
+/// part of the master family (see `pptx::page_fingerprint`), so
+/// pruning stored material would change page identity. Nothing
+/// here touches the library, and the caller's structural gate
+/// (`check_exportable`) still runs on the result.
+pub fn prune_unused_layouts(pkg: &mut Package) -> usize {
+    let Ok(deck_slides) = slides(pkg) else {
+        return 0;
+    };
+    if deck_slides.is_empty() {
+        return 0;
+    }
+    // The layouts this deck's slides actually use.
+    let mut used_layouts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for s in &deck_slides {
+        let rels_name = craft_opc::rels_path(&s.part);
+        if let Some(bytes) = pkg.parts.get(&rels_name) {
+            let text = String::from_utf8_lossy(bytes);
+            for r in parse_rels(&text) {
+                if !r.external && r.ty.ends_with("/slideLayout") {
+                    used_layouts.insert(resolve_target(&s.part, &r.target));
+                }
+            }
+        }
+    }
+    // Reachability from the presentation, the slides and the
+    // notes masters — the same walk split performs, except that a
+    // master's edges to layouts outside the used set are not
+    // followed: that single cut is the whole pruning.
+    let mut keep: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stack: Vec<String> = vec![PRESENTATION.to_string()];
+    for s in &deck_slides {
+        stack.push(s.part.clone());
+    }
+    for name in pkg.parts.keys() {
+        if name.starts_with("ppt/notesMasters/") && name.ends_with(".xml") {
+            stack.push(name.clone());
+        }
+    }
+    while let Some(p) = stack.pop() {
+        if !keep.insert(p.clone()) {
+            continue;
+        }
+        let rels_name = craft_opc::rels_path(&p);
+        if let Some(bytes) = pkg.parts.get(&rels_name) {
+            keep.insert(rels_name.clone());
+            let text = String::from_utf8_lossy(bytes);
+            for r in parse_rels(&text) {
+                if r.external {
+                    continue;
+                }
+                let t = resolve_target(&p, &r.target);
+                if !pkg.parts.contains_key(&t) {
+                    continue;
+                }
+                if is_master_part(&p)
+                    && r.ty.ends_with("/slideLayout")
+                    && !used_layouts.contains(&t)
+                {
+                    continue;
+                }
+                stack.push(t);
+            }
+        }
+    }
+    // Package scaffolding is kept wholesale, exactly as split
+    // keeps it: bookkeeping, properties, notes masters, fonts.
+    for name in pkg.parts.keys() {
+        if name == CONTENT_TYPES
+            || name == "_rels/.rels"
+            || name.starts_with("docProps/")
+            || name == PRESENTATION
+            || name == PRESENTATION_RELS
+            || name == "ppt/presProps.xml"
+            || name == "ppt/viewProps.xml"
+            || name == "ppt/tableStyles.xml"
+            || name.starts_with("ppt/notesMasters/")
+            || name.starts_with("ppt/fonts/")
+        {
+            keep.insert(name.clone());
+        }
+    }
+    let dropped: std::collections::BTreeSet<String> = pkg
+        .parts
+        .keys()
+        .filter(|k| !keep.contains(*k))
+        .cloned()
+        .collect();
+    if dropped.is_empty() {
+        return 0;
+    }
+    for name in &dropped {
+        pkg.parts.remove(name);
+    }
+    // Masters are the only kept parts whose relationship tables
+    // named dropped parts (the walk followed every other kept
+    // part's edges). Rewrite those tables without the dropped
+    // entries and sweep the masters' layout-id lists with the
+    // surviving relationship ids, the same sweep split and
+    // assemble apply to the presentation tree. A master whose
+    // table lost nothing keeps its original bytes.
+    let masters: Vec<String> = pkg
+        .parts
+        .keys()
+        .filter(|k| is_master_part(k))
+        .cloned()
+        .collect();
+    for master in masters {
+        let rels_name = craft_opc::rels_path(&master);
+        let Some(bytes) = pkg.parts.get(&rels_name).cloned() else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let rels = parse_rels(&text);
+        let kept: Vec<(String, String, String, bool)> = rels
+            .iter()
+            .filter(|r| {
+                r.external || !dropped.contains(&resolve_target(&master, &r.target))
+            })
+            .map(|r| (r.id.clone(), r.ty.clone(), r.target.clone(), r.external))
+            .collect();
+        if kept.len() == rels.len() {
+            continue;
+        }
+        pkg.parts.insert(rels_name, rels_xml(&kept).into_bytes());
+        if let Ok(xml) = pkg.get_text(&master) {
+            if let Ok(mut root) = parse_xml(&xml, &master) {
+                let defined: std::collections::BTreeSet<String> =
+                    kept.iter().map(|r| r.0.clone()).collect();
+                prune_unresolved_refs(&mut root, &defined);
+                pkg.parts.insert(master.clone(), serialize_xml(&root));
+            }
+        }
+    }
+    // [Content_Types].xml: drop the overrides of dropped parts
+    // (the same retain split applies to its fragments).
+    if let Ok(ct_xml) = pkg.get_text(CONTENT_TYPES) {
+        if let Ok(mut ct_root) = parse_xml(&ct_xml, CONTENT_TYPES) {
+            ct_root.children.retain(|node| match node {
+                Node::El(el) if el.is(Local("Override")) => match el.attr("PartName") {
+                    Some(p) => !dropped.contains(p.trim_start_matches('/')),
+                    None => true,
+                },
+                _ => true,
+            });
+            pkg.parts
+                .insert(CONTENT_TYPES.to_string(), serialize_xml(&ct_root));
+        }
+    }
+    dropped.len()
+}
+
 /// Rewrite the base presentation's section list (`p14:sectionLst`,
 /// inside the root `extLst`) through the slide-id renumbering:
 /// members are remapped to their new ids, members naming slides
@@ -484,6 +658,51 @@ mod tests {
         // and the merged deck itself splits/reassembles cleanly
         let report = crate::pptx::split_reassemble_verify(&merged).unwrap();
         assert!(report.ok);
+    }
+
+    #[test]
+    fn prune_unused_layouts_keeps_used_and_stays_valid() {
+        let Some(bytes) = crate::test_fixtures::redwood_deck() else {
+            eprintln!("{}", crate::test_fixtures::skip_msg("Redwood deck"));
+            return;
+        };
+        let pkg = Package::load(&bytes).unwrap();
+        let frags = split(&pkg).unwrap();
+        // Two pages of the deck: the layouts they use must survive
+        // pruning, everything the cut removes must be unreachable
+        // weight, and the result must stay structurally sound.
+        let picked = vec![frags[0].clone(), frags[1].clone()];
+        let mut merged = assemble(&picked).unwrap();
+        let before = slides(&merged).unwrap();
+        prune_unused_layouts(&mut merged);
+        let errs = structural_errors(&merged);
+        assert!(errs.is_empty(), "structural errors after prune: {errs:?}");
+        let after = slides(&merged).unwrap();
+        assert_eq!(before.len(), after.len());
+        // assembly preserved the picked order, so merged slide i
+        // is source slide i, byte for byte
+        let orig = slides(&pkg).unwrap();
+        for (pos, a) in after.iter().enumerate() {
+            assert_eq!(
+                xml_hash(&merged, &a.part),
+                xml_hash(&pkg, &orig[pos].part),
+                "slide bytes changed by pruning"
+            );
+            // the slide's layout part is still in the package
+            let rels_name = craft_opc::rels_path(&a.part);
+            let text = merged.get_text(&rels_name).unwrap();
+            for r in parse_rels(&text) {
+                if !r.external && r.ty.ends_with("/slideLayout") {
+                    let layout = resolve_target(&a.part, &r.target);
+                    assert!(
+                        merged.parts.contains_key(&layout),
+                        "used layout {layout} was pruned"
+                    );
+                }
+            }
+        }
+        // pruning an already-pruned deck drops nothing more
+        assert_eq!(prune_unused_layouts(&mut merged), 0);
     }
 }
 

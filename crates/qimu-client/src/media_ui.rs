@@ -907,9 +907,20 @@ impl App {
         let jpeg = rows.iter().filter(|r| r.format == "jpeg").count();
         let skipped = rows.iter().filter(|r| !r.compressible()).count();
         let total_bytes: i64 = rows.iter().map(|r| r.bytes).sum();
+        // 可省导出体积：与导出侧 apply_media_derivatives 的
+        // 挑选规则逐字一致——每张图只用一份衍生，即最近登
+        // 记的那档（created_ms 最大，同刻取档位数字大者，
+        // 对应核心 SQL 的 ORDER BY created_ms DESC,
+        // CAST(tier AS INTEGER) DESC LIMIT 1）。多档并存时
+        // 只计这一份的节省，不再逐档相加。
         let saved: i64 = rows
             .iter()
-            .flat_map(|r| r.derivatives.iter().map(move |d| (r.bytes - d.derived_bytes).max(0)))
+            .filter_map(|r| {
+                r.derivatives
+                    .iter()
+                    .max_by_key(|d| (d.created_ms, d.tier.parse::<i64>().unwrap_or(0)))
+                    .map(|d| (r.bytes - d.derived_bytes).max(0))
+            })
             .sum();
 
         ui.label(

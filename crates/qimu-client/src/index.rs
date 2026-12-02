@@ -3430,25 +3430,24 @@ impl App {
         }
         let mut outcome: Option<Option<String>> = None;
         let mut action = None;
-        // The overview face narrows the shared frame's right
-        // margin to 12 — the content wall's mount form (user
-        // ruling 2026-11-30), extended to this page on the
-        // user's 2026-12-02 ruling that the scroll bar ride
-        // the content box's right edge: the other 10 of the
-        // page's 22px right line is the overview scroll
-        // areas' right reserve (see their content_margin),
-        // which parks the floating scroll bar in the gap at
-        // the box's right instead of over the last column.
-        // The detail face keeps the full 22: its content
-        // rides that line and has no reserve of its own.
+        // Both faces narrow the shared frame's right margin
+        // to 12 — the content wall's mount form (user ruling
+        // 2026-11-30), extended to the overview on the user's
+        // 2026-12-02 ruling that the scroll bar ride the
+        // content box's right edge, and to the detail face
+        // later the same day: the other 10 of the page's
+        // 22px right line is each scroll area's right reserve
+        // (see their content_margin), which parks the
+        // floating scroll bar in the gap at the box's right
+        // instead of over the last column. Non-scroll detail
+        // content that rides the right line hands the reserve
+        // back (the backbar's compensation frame in
+        // index_detail, the snapshot faces' header frames),
+        // so every painted right edge stays on the 22px line.
         body_frame()
             .inner_margin(egui::Margin {
                 left: PAGE_PAD_L as i8,
-                right: if matches!(frame, IndexFrame::Overview(_)) {
-                    12
-                } else {
-                    22
-                },
+                right: 12,
                 top: 12,
                 bottom: 0,
             })
@@ -4957,131 +4956,147 @@ impl App {
         // 对应原型 HTML line 1729–1733，backbar 里不放分支/发布控件，这些在全局工具栏
         let mut edit_commit = false;
         let mut edit_cancel = false;
-        page_title_bar(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // 索引名称（双击就地编辑，用户口径
-                    // 2026-11-27，与页面文件夹流的 flow_edit 同
-                    // 一套：双击进入、Enter/失焦提交、Esc 取消、
-                    // 文字垂直居中）。标题栏不再带备注（用户
-                    // 2026-12-01 裁定：备注从标题栏删掉——只动
-                    // 本栏呈现，备注数据与端点一概不动）。
-                    if matches!(st.idx_edit, Some((IdxEditKind::Name, _))) {
-                        let (c, x) = self.idx_edit_field(ui, st);
-                        edit_commit = c;
-                        edit_cancel = x;
-                    } else {
-                        // Hand-painted name: the galley is
-                        // laid out through the Label's own job
-                        // path — the strong face survives
-                        // verbatim — allocated the full 28px row
-                        // height, and painted at the slot's
-                        // exact vertical centre (chip()'s
-                        // construction; user ruling 2026-12-01:
-                        // the title sits vertically centred in
-                        // the bar at the area's standard title
-                        // size 13.5 — the 2026-11-30
-                        // TITLE_NAME_INK_DY eyeball shift, an
-                        // estimate made at 17px for the old
-                        // 14.5 face, is dropped).
-                        // Declared difference from the Label: the
-                        // text no longer wraps (chip()'s
-                        // no-wrap measure); an over-long name
-                        // overflows instead of growing the bar.
-                        let name = s(&index, "name");
-                        let mut job = std::sync::Arc::unwrap_or_clone(
-                            egui::WidgetText::from(
-                                egui::RichText::new(&name)
-                                    .strong()
-                                    .size(13.5)
-                                    .color(palette_color(TEXT_MAIN)),
-                            )
-                            .into_layout_job(
-                                ui.style(),
-                                egui::FontSelection::Default,
-                                ui.text_valign(),
-                            ),
-                        );
-                        job.wrap.max_width = f32::INFINITY;
-                        let galley = ui.fonts_mut(|f| f.layout_job(job));
-                        let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(galley.size().x, 28.0),
-                            egui::Sense::click(),
-                        );
-                        ui.painter().galley(
-                            egui::pos2(
-                                rect.min.x,
-                                rect.center().y - galley.size().y / 2.0,
-                            ),
-                            galley,
-                            palette_color(TEXT_MAIN),
-                        );
-                        if resp.double_clicked() {
-                            st.idx_edit = Some((IdxEditKind::Name, name));
-                            st.idx_edit_focus = true;
-                        }
-                    }
-                    ui.add_space(8.0);
-                    // flex:1 — 把右边的标签推到最右
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // 「重选页面」（原型 #idxRePickBtn，渲染于
-                        // 标签行之后 = 本簇最右）：仅在恰好选中
-                        // 一个条目时启用（原型 updateBarAvail：
-                        // idxSelEntry >= 0），点击经
-                        // PickState::Insert 的 replace 通道为该
-                        // 条目重选页面（confirm_insert_pick 替换
-                        // 语义，取消则原样不变）。禁用态保留
-                        // 按钮与名称（悬停口径由固定栏统一处理）。
-                        let repick = match st.entry_targets().as_slice() {
-                            [pos] => Some(*pos),
-                            _ => None,
-                        };
-                        if ui
-                            .add_enabled(
-                                repick.is_some(),
-                                egui::Button::new(
-                                    egui::RichText::new("重选页面").size(12.5),
-                                )
-                                .corner_radius(5)
-                                .min_size(egui::vec2(0.0, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            if let Some(pos) = repick {
-                                *action = Some(IndexDetailAction::RePick(pos));
-                                return;
+        // The backbar rides the page's right line (its tab
+        // cluster and the repick button are laid out
+        // right-to-left against the full width): hand the
+        // detail mount's 10pt scroll reserve back — the
+        // content wall pick bar's compensation form (user
+        // ruling 2026-11-30) — so the bar's right edge stays
+        // on the 22px line under the narrowed mount.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                page_title_bar(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // 索引名称（双击就地编辑，用户口径
+                            // 2026-11-27，与页面文件夹流的 flow_edit 同
+                            // 一套：双击进入、Enter/失焦提交、Esc 取消、
+                            // 文字垂直居中）。标题栏不再带备注（用户
+                            // 2026-12-01 裁定：备注从标题栏删掉——只动
+                            // 本栏呈现，备注数据与端点一概不动）。
+                            if matches!(st.idx_edit, Some((IdxEditKind::Name, _))) {
+                                let (c, x) = self.idx_edit_field(ui, st);
+                                edit_commit = c;
+                                edit_cancel = x;
+                            } else {
+                                // Hand-painted name: the galley is
+                                // laid out through the Label's own job
+                                // path — the strong face survives
+                                // verbatim — allocated the full 28px row
+                                // height, and painted at the slot's
+                                // exact vertical centre (chip()'s
+                                // construction; user ruling 2026-12-01:
+                                // the title sits vertically centred in
+                                // the bar at the area's standard title
+                                // size 13.5 — the 2026-11-30
+                                // TITLE_NAME_INK_DY eyeball shift, an
+                                // estimate made at 17px for the old
+                                // 14.5 face, is dropped).
+                                // Declared difference from the Label: the
+                                // text no longer wraps (chip()'s
+                                // no-wrap measure); an over-long name
+                                // overflows instead of growing the bar.
+                                let name = s(&index, "name");
+                                let mut job = std::sync::Arc::unwrap_or_clone(
+                                    egui::WidgetText::from(
+                                        egui::RichText::new(&name)
+                                            .strong()
+                                            .size(13.5)
+                                            .color(palette_color(TEXT_MAIN)),
+                                    )
+                                    .into_layout_job(
+                                        ui.style(),
+                                        egui::FontSelection::Default,
+                                        ui.text_valign(),
+                                    ),
+                                );
+                                job.wrap.max_width = f32::INFINITY;
+                                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(galley.size().x, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        rect.min.x,
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    palette_color(TEXT_MAIN),
+                                );
+                                if resp.double_clicked() {
+                                    st.idx_edit = Some((IdxEditKind::Name, name));
+                                    st.idx_edit_focus = true;
+                                }
                             }
-                        }
-                        // 5 标签切换（inline，不另起一行）
-                        // 注意：这里只渲染标签按钮行，不调用 index_detail_tabs
-                        // 以便与 backbar 在同一行内水平排列
-                        let tabs = [
-                            (IndexDetailView::Wall,     "条目图墙"),
-                            (IndexDetailView::Commits,  "提交图"),
-                            (IndexDetailView::Versions, "历史版本"),
-                            (IndexDetailView::Exports,  "导出记录"),
-                            (IndexDetailView::Lineage,  "派生关系"),
-                        ];
-                        // 右→左渲染，所以逆序
-                        for (view, label) in tabs.iter().rev() {
-                            let active = st.view == *view;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(*label)
-                                    .size(12.5)
-                                    .color(if active {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        palette_color(TEXT_WEAK)
-                                    }),
-                            )
-                            .fill(if active { ACCENT } else { egui::Color32::TRANSPARENT })
-                            .corner_radius(5)
-                            .min_size(egui::vec2(0.0, 26.0));
-                            if ui.add(btn).clicked() {
-                                st.view = *view;
-                            }
-                        }
+                            ui.add_space(8.0);
+                            // flex:1 — 把右边的标签推到最右
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // 「重选页面」（原型 #idxRePickBtn，渲染于
+                                // 标签行之后 = 本簇最右）：仅在恰好选中
+                                // 一个条目时启用（原型 updateBarAvail：
+                                // idxSelEntry >= 0），点击经
+                                // PickState::Insert 的 replace 通道为该
+                                // 条目重选页面（confirm_insert_pick 替换
+                                // 语义，取消则原样不变）。禁用态保留
+                                // 按钮与名称（悬停口径由固定栏统一处理）。
+                                let repick = match st.entry_targets().as_slice() {
+                                    [pos] => Some(*pos),
+                                    _ => None,
+                                };
+                                if ui
+                                    .add_enabled(
+                                        repick.is_some(),
+                                        egui::Button::new(
+                                            egui::RichText::new("重选页面").size(12.5),
+                                        )
+                                        .corner_radius(5)
+                                        .min_size(egui::vec2(0.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(pos) = repick {
+                                        *action = Some(IndexDetailAction::RePick(pos));
+                                        return;
+                                    }
+                                }
+                                // 5 标签切换（inline，不另起一行）
+                                // 注意：这里只渲染标签按钮行，不调用 index_detail_tabs
+                                // 以便与 backbar 在同一行内水平排列
+                                let tabs = [
+                                    (IndexDetailView::Wall,     "条目图墙"),
+                                    (IndexDetailView::Commits,  "提交图"),
+                                    (IndexDetailView::Versions, "历史版本"),
+                                    (IndexDetailView::Exports,  "导出记录"),
+                                    (IndexDetailView::Lineage,  "派生关系"),
+                                ];
+                                // 右→左渲染，所以逆序
+                                for (view, label) in tabs.iter().rev() {
+                                    let active = st.view == *view;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(*label)
+                                            .size(12.5)
+                                            .color(if active {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                palette_color(TEXT_WEAK)
+                                            }),
+                                    )
+                                    .fill(if active { ACCENT } else { egui::Color32::TRANSPARENT })
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(0.0, 26.0));
+                                    if ui.add(btn).clicked() {
+                                        st.view = *view;
+                                    }
+                                }
+                            });
+                        });
                     });
-                });
             });
         if edit_cancel {
             st.idx_edit = None;
@@ -5218,8 +5233,32 @@ impl App {
         // paints around the content rect), so the PAINTED
         // card, not just its content, lands exactly on the
         // content box's right edge.
-        let body_w = ui.available_width();
-        egui::ScrollArea::vertical().id_salt(&st.index_id).show(ui, |ui| {
+        // body_w is read against the reserve-compensated
+        // width: the mount hands 10 of the right line to the
+        // scroll area's reserve below and the backbar's
+        // compensation frame hands it back, so the width the
+        // title bar and these cards are laid out against is
+        // the available width minus the reserve — every card
+        // number below is unchanged, and the painted card
+        // still lands exactly on the content box's right
+        // edge (now the interior edge, 12 mount + 10
+        // reserve in from the column's right).
+        let body_w = ui.available_width() - 10.0;
+        egui::ScrollArea::vertical()
+            .id_salt(&st.index_id)
+            // Right reserve (the content wall's form, user
+            // ruling 2026-11-30, extended to this wall
+            // 2026-12-02 with the detail face): parks the
+            // floating scroll bar in the gap the detail
+            // mount's narrowed frame margin leaves (12 + 10
+            // = the page's 22px right line).
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
             let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
             let column_gap = 16.0;
             let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);

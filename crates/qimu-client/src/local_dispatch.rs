@@ -3197,6 +3197,11 @@ pub(crate) fn build_deck_local_asof(
     // copy — the library itself is never touched, and the
     // export gate below still runs on the result.
     store.apply_media_derivatives(&mut assembled)?;
+    // Layout pruning (user ruling 2026-12-02): the assembled copy
+    // keeps only the slide layouts its slides actually use — the
+    // master family's unused layouts and their media stay in the
+    // library but leave the exported file.
+    qimu_core::assemble::prune_unused_layouts(&mut assembled);
     if include_notes {
         let mut cursor = 0usize;
         for scripts in &binding_scripts {

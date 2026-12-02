@@ -1363,6 +1363,10 @@ fn build_deck(
     }
     let page_count = pkgs.len() as i64;
     let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
+    // Layout pruning (user ruling 2026-12-02): the same pruning
+    // as the client's export exits — only the slide layouts the
+    // exported slides actually use stay in the file.
+    qimu_core::assemble::prune_unused_layouts(&mut assembled);
     if include_notes {
         let mut cursor = 0usize;
         for scripts in &binding_scripts {

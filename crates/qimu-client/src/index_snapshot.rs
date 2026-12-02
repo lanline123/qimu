@@ -360,84 +360,100 @@ impl App {
             }
             Err(_) => (0, 0),
         };
+        // The banner is non-scroll content riding the
+        // page's right line (its buttons are laid out
+        // right-to-left): hand the detail mount's 10pt
+        // scroll reserve back — the content wall pick
+        // bar's compensation form (user ruling
+        // 2026-11-30) — so its right edge stays on the
+        // 22px line under the narrowed mount.
         egui::Frame::NONE
-            .fill(palette_color(CHIP_ORANGE_BG))
-            .stroke(egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)))
-            .corner_radius(6)
             .inner_margin(egui::Margin {
-                left: 14,
-                right: 14,
-                top: 11,
-                bottom: 11,
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
             })
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("历史版本 {label} · 只读"))
-                            .strong()
-                            .size(13.5)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "按 {label} 的条目快照呈现 · 共 {total_entries} 条目 / {total_pages} 页"
-                        ))
-                        .size(12.5)
-                        .color(palette_color(TEXT_WEAK)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("返回当前版").size(12.5))
-                                    .fill(palette_color(BTN_BG))
-                                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                                    .corner_radius(6)
-                                    .min_size(egui::vec2(0.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            *action = Some(IndexDetailAction::CloseSnapshot);
-                        }
-                        let head_id = s(&st.detail["head"], "id");
-                        if !head_id.is_empty() && head_id != commit_id {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("与当前版对比").size(12.5),
+                egui::Frame::NONE
+                    .fill(palette_color(CHIP_ORANGE_BG))
+                    .stroke(egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 11,
+                        bottom: 11,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("历史版本 {label} · 只读"))
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "按 {label} 的条目快照呈现 · 共 {total_entries} 条目 / {total_pages} 页"
+                                ))
+                                .size(12.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("返回当前版").size(12.5))
+                                            .fill(palette_color(BTN_BG))
+                                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                            .corner_radius(6)
+                                            .min_size(egui::vec2(0.0, 28.0)),
                                     )
-                                    .fill(palette_color(BTN_BG))
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        palette_color(FIELD_BORDER),
-                                    ))
-                                    .corner_radius(6)
-                                    .min_size(egui::vec2(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                *action = Some(IndexDetailAction::OpenCompare {
-                                    a: commit_id.clone(),
-                                    b: head_id,
-                                });
-                            }
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("导出当时整稿")
-                                        .size(12.5)
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .fill(ACCENT)
-                                .corner_radius(6)
-                                .min_size(egui::vec2(0.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            *action = Some(IndexDetailAction::ExportSnapshot);
-                        }
+                                    .clicked()
+                                {
+                                    *action = Some(IndexDetailAction::CloseSnapshot);
+                                }
+                                let head_id = s(&st.detail["head"], "id");
+                                if !head_id.is_empty() && head_id != commit_id {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("与当前版对比").size(12.5),
+                                            )
+                                            .fill(palette_color(BTN_BG))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                palette_color(FIELD_BORDER),
+                                            ))
+                                            .corner_radius(6)
+                                            .min_size(egui::vec2(0.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        *action = Some(IndexDetailAction::OpenCompare {
+                                            a: commit_id.clone(),
+                                            b: head_id,
+                                        });
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("导出当时整稿")
+                                                .size(12.5)
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6)
+                                        .min_size(egui::vec2(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    *action = Some(IndexDetailAction::ExportSnapshot);
+                                }
+                            });
+                        });
                     });
-                });
             });
         ui.add_space(14.0);
         let data = match &snap.data {
@@ -455,9 +471,25 @@ impl App {
             .and_then(|r| r.as_array())
             .cloned()
             .unwrap_or_default();
-        let body_w = ui.available_width();
+        // body_w is read against the reserve-compensated
+        // width (the banner above hands the mount's 10pt
+        // reserve back), so the card numbers are unchanged
+        // and the painted card still lands on the 22px
+        // right line — now this area's interior edge.
+        let body_w = ui.available_width() - 10.0;
         egui::ScrollArea::vertical()
             .id_salt(("snapshot", st.index_id.as_str(), commit_id.as_str()))
+            // Right reserve (the content wall's form, user
+            // ruling 2026-11-30, extended to the detail
+            // faces 2026-12-02): parks the floating scroll
+            // bar in the detail mount's gap (12 + 10 = the
+            // page's 22px right line).
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
                 let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
                 let column_gap = 16.0;
@@ -720,78 +752,93 @@ impl App {
         let commits = st.commits.clone().unwrap_or(Value::Null);
         let a_label = commit_label(&st.detail, &commits, &a_id);
         let b_label = commit_label(&st.detail, &commits, &b_id);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("版本对比")
-                    .strong()
-                    .size(14.5)
-                    .color(palette_color(TEXT_MAIN)),
-            );
-            ui.label(
-                egui::RichText::new(format!("{a_label} ↔ {b_label}"))
-                    .size(12.5)
-                    .color(palette_color(TEXT_WEAK)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("关闭").size(12.5))
-                            .fill(palette_color(BTN_BG))
-                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    *action = Some(IndexDetailAction::CloseCompare);
-                }
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("交换").size(12.5))
-                            .fill(palette_color(BTN_BG))
-                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    *action = Some(IndexDetailAction::OpenCompare {
-                        a: b_id.clone(),
-                        b: a_id.clone(),
+        // Non-scroll header riding the page's right line
+        // (its buttons are laid out right-to-left): hand
+        // the detail mount's 10pt scroll reserve back —
+        // the content wall pick bar's compensation form
+        // (user ruling 2026-11-30) — so its right edge
+        // stays on the 22px line under the narrowed mount.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("版本对比")
+                            .strong()
+                            .size(14.5)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{a_label} ↔ {b_label}"))
+                            .size(12.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("关闭").size(12.5))
+                                    .fill(palette_color(BTN_BG))
+                                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                    .corner_radius(6)
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(IndexDetailAction::CloseCompare);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("交换").size(12.5))
+                                    .fill(palette_color(BTN_BG))
+                                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                    .corner_radius(6)
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(IndexDetailAction::OpenCompare {
+                                a: b_id.clone(),
+                                b: a_id.clone(),
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("看 B 快照").size(12.5))
+                                    .fill(palette_color(BTN_BG))
+                                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                    .corner_radius(6)
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(IndexDetailAction::OpenSnapshot {
+                                commit_id: b_id.clone(),
+                                label: b_label.clone(),
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("看 A 快照").size(12.5))
+                                    .fill(palette_color(BTN_BG))
+                                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                                    .corner_radius(6)
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(IndexDetailAction::OpenSnapshot {
+                                commit_id: a_id.clone(),
+                                label: a_label.clone(),
+                            });
+                        }
                     });
-                }
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("看 B 快照").size(12.5))
-                            .fill(palette_color(BTN_BG))
-                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    *action = Some(IndexDetailAction::OpenSnapshot {
-                        commit_id: b_id.clone(),
-                        label: b_label.clone(),
-                    });
-                }
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("看 A 快照").size(12.5))
-                            .fill(palette_color(BTN_BG))
-                            .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(0.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    *action = Some(IndexDetailAction::OpenSnapshot {
-                        commit_id: a_id.clone(),
-                        label: a_label.clone(),
-                    });
-                }
+                });
             });
-        });
         ui.add_space(10.0);
         let (a_data, b_data) = match (&cmp.a_data, &cmp.b_data) {
             (Ok(a), Ok(b)) => (a.clone(), b.clone()),
@@ -819,39 +866,64 @@ impl App {
             .iter()
             .filter(|r| matches!(r, DiffRow::Changed { .. }))
             .count();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            chip(
-                ui,
-                &format!("新增 {added}"),
-                palette_color(CHIP_GREEN_FG),
-                CHIP_GREEN_BG,
-            );
-            chip(ui, &format!("删除 {removed}"), palette_color(ROSE), ROSE_SOFT_BG);
-            chip(
-                ui,
-                &format!("变更 {changed}"),
-                palette_color(CHIP_ORANGE_FG),
-                CHIP_ORANGE_BG,
-            );
-            chip(
-                ui,
-                &format!("未变 {unchanged}"),
-                palette_color(CHIP_GRAY_FG),
-                CHIP_GRAY_BG,
-            );
-            if moved > 0 {
-                chip(
-                    ui,
-                    &format!("位置调整 {moved}"),
-                    palette_color(CHIP_GRAY_FG),
-                    CHIP_GRAY_BG,
-                );
-            }
-        });
+        // The count chips are non-scroll content too:
+        // same compensation, so the row wraps at exactly
+        // its pre-change width.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    chip(
+                        ui,
+                        &format!("新增 {added}"),
+                        palette_color(CHIP_GREEN_FG),
+                        CHIP_GREEN_BG,
+                    );
+                    chip(ui, &format!("删除 {removed}"), palette_color(ROSE), ROSE_SOFT_BG);
+                    chip(
+                        ui,
+                        &format!("变更 {changed}"),
+                        palette_color(CHIP_ORANGE_FG),
+                        CHIP_ORANGE_BG,
+                    );
+                    chip(
+                        ui,
+                        &format!("未变 {unchanged}"),
+                        palette_color(CHIP_GRAY_FG),
+                        CHIP_GRAY_BG,
+                    );
+                    if moved > 0 {
+                        chip(
+                            ui,
+                            &format!("位置调整 {moved}"),
+                            palette_color(CHIP_GRAY_FG),
+                            CHIP_GRAY_BG,
+                        );
+                    }
+                });
+            });
         ui.add_space(10.0);
         egui::ScrollArea::vertical()
             .id_salt(("compare", st.index_id.as_str(), a_id.as_str(), b_id.as_str()))
+            // Right reserve (the content wall's form, user
+            // ruling 2026-11-30, extended to the detail
+            // faces 2026-12-02): parks the floating scroll
+            // bar in the detail mount's gap (12 + 10 = the
+            // page's 22px right line); the rows lay out
+            // against this area's interior, whose width the
+            // reserve holds at its pre-change value.
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
                 if rows.is_empty() {
                     ui.label(

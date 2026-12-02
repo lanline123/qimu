@@ -28,6 +28,22 @@ impl App {
     ) {
         egui::ScrollArea::vertical()
             .id_salt((&st.index_id, st.view as usize))
+            // Right reserve (the content wall's form, user
+            // ruling 2026-11-30, extended to the detail
+            // faces 2026-12-02): the detail mount's narrowed
+            // frame margin leaves a 12pt gap and this 10pt
+            // reserve parks the floating scroll bar in it
+            // (12 + 10 = the page's 22px right line). Every
+            // face below lays out against this area's
+            // interior width, which the reserve holds at
+            // exactly its pre-change value, so their right
+            // edges keep the line unchanged.
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| match st.view {
                 IndexDetailView::Commits => self.index_commit_graph(ui, st),
                 IndexDetailView::Versions => self.index_published_versions(ui, st, action),

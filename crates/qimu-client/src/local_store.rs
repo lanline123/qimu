@@ -995,6 +995,11 @@ impl LocalStore {
             // derivatives replace their originals in the
             // assembled copy only; the library is untouched.
             store.apply_media_derivatives(&mut assembled)?;
+            // Layout pruning (user ruling 2026-12-02): only the
+            // slide layouts the exported slides actually use stay
+            // in the file; the rest of the master family stays in
+            // the library.
+            qimu_core::assemble::prune_unused_layouts(&mut assembled);
             if include_notes {
                 let mut cursor = 0usize;
                 for scripts in &binding_scripts {

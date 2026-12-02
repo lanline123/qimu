@@ -797,6 +797,10 @@ pub(crate) fn build_export_asof(
     // copy only; the library is untouched, and the export
     // gate below still runs on the result.
     store.apply_media_derivatives(&mut assembled).map_err(bad)?;
+    // Layout pruning (user ruling 2026-12-02): only the slide
+    // layouts the exported slides actually use stay in the file;
+    // the rest of the master family stays in the library.
+    qimu_core::assemble::prune_unused_layouts(&mut assembled);
     // Speaker scripts (§3.16): optionally write each version's per-page
     // 讲稿 back into the deck's notes pages.
     if include_notes {
