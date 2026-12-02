@@ -563,6 +563,18 @@ pub struct PendingImportRec {
     pub stem: String,
     pub deck_hash: String,
     pub folder_id: Option<String>,
+    /// The INDEX folder the completed import's auto-built
+    /// index lands in (drag-and-drop import, user ruling
+    /// 2026-12-02): recorded at lazy_open from the drop's
+    /// index-side landing, so the split's completion files
+    /// the index there instead of 未分类. The content side
+    /// keeps using `folder_id` above — the two scopes never
+    /// share a folder. Backed by its own pending_imports
+    /// column (the row mapping in store_pages.rs); NULL on
+    /// every record written before the column existed, and
+    /// on every non-drop import.
+    #[serde(default)]
+    pub index_folder_id: Option<String>,
     pub group_id: String,
     pub author: String,
     pub slide_count: usize,
@@ -1789,7 +1801,7 @@ CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT, lease_pid INTEGER NOT NULL DEFAULT 0, lease_boot TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT, lease_pid INTEGER NOT NULL DEFAULT 0, lease_boot TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0, index_folder_id TEXT);
 CREATE TABLE IF NOT EXISTS edit_locks(lock_key TEXT PRIMARY KEY, version_id TEXT NOT NULL, unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, entry_slot INTEGER NOT NULL DEFAULT -1, entry_page_id TEXT NOT NULL DEFAULT '', holder_pid INTEGER NOT NULL, holder_boot TEXT NOT NULL, started_ms INTEGER NOT NULL, beat_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
@@ -1927,6 +1939,7 @@ impl Store {
             ("pending_imports", "lease_pid", "INTEGER NOT NULL DEFAULT 0"),
             ("pending_imports", "lease_boot", "TEXT NOT NULL DEFAULT ''"),
             ("pending_imports", "lease_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("pending_imports", "index_folder_id", "TEXT"),
         ] {
             let has: bool = conn
                 .prepare(&format!("PRAGMA table_info({table})"))

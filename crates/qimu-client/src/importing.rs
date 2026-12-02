@@ -218,6 +218,7 @@ pub(super) fn staged_import_thread(
     group_id: &str,
     blocks: Option<Value>,
     lang: Option<String>,
+    index_folder_id: &Option<String>,
     wake: Option<&egui::Context>,
 ) -> Result<Value, String> {
     let data = b64e(bytes);
@@ -227,6 +228,7 @@ pub(super) fn staged_import_thread(
             "data_base64": data,
             "folder_id": folder_id,
             "group_id": group_id,
+            "index_folder_id": index_folder_id,
         });
         if let Some(b) = blocks {
             body["blocks"] = b;
@@ -241,6 +243,7 @@ pub(super) fn staged_import_thread(
         "data_base64": data,
         "folder_id": folder_id,
         "group_id": group_id,
+        "index_folder_id": index_folder_id,
     });
     if let Some(b) = &blocks {
         open_body["blocks"] = b.clone();
@@ -312,6 +315,7 @@ pub(super) fn staged_import_thread(
         "opened": opened,
         "folder_id": folder_id,
         "group_id": group_id,
+        "index_folder_id": index_folder_id,
     });
     if let Some(b) = blocks {
         group_body["blocks"] = b;
@@ -731,6 +735,7 @@ impl App {
                             &group_id,
                             Some(blocks),
                             None,
+                            &None,
                             wake.as_ref(),
                         )
                         .map_err(|e| format!("导入失败：{e}"))?;
@@ -1323,6 +1328,26 @@ impl App {
         folder_id: Option<String>,
         lang: Option<String>,
     ) {
+        self.import_ppt_path_scoped(path, folder_id, None, lang);
+    }
+
+    /// import_ppt_path with an index-side landing (drag-and-
+    /// drop import, user ruling 2026-12-02): `index_folder_id`
+    /// names the index-tree folder the deck's auto-built index
+    /// files into — the drop-on-#20 case, where the content
+    /// blocks land folder-less （未分类） and the index follows
+    /// the dropped folder structure. None keeps the standing
+    /// landing （未分类） every existing caller runs on. The
+    /// value rides both pipelines unchanged: the lazy open
+    /// records it on the pending import, the staged thread
+    /// carries it in its bodies to the group stage.
+    pub(super) fn import_ppt_path_scoped(
+        &mut self,
+        path: std::path::PathBuf,
+        folder_id: Option<String>,
+        index_folder_id: Option<String>,
+        lang: Option<String>,
+    ) {
         if let Ok(bytes) = std::fs::read(&path) {
             let name = path
                 .file_name()
@@ -1353,6 +1378,7 @@ impl App {
                         "data_base64": b64e(&bytes),
                         "folder_id": folder_id,
                         "group_id": group_id,
+                        "index_folder_id": index_folder_id,
                     });
                     if let Some(l) = &lang {
                         body["lang"] = json!(l);
@@ -1405,6 +1431,7 @@ impl App {
                     &group_id,
                     None,
                     lang.clone(),
+                    &index_folder_id,
                     wake.as_ref(),
                 );
                 let done = match r {

@@ -985,6 +985,64 @@ impl App {
                 }
             }
         }
+        // OS file drag-and-drop (drag-and-drop import, user
+        // ruling 2026-12-02): files / folders dragged in from
+        // the OS file manager over the INDEX or CONTENT tree —
+        // hovering a folder row marks it as the drop's parent
+        // (the card drag's dashed onto frame), and releasing
+        // there imports under that folder (drop_import.rs).
+        // The paths ride egui's raw input (hovered_files /
+        // dropped_files, fed by egui-winit from the OS), a
+        // channel no in-app drag uses, so this segment can never
+        // steal an in-app drop. A drop that lands anywhere else
+        // (the wall, the tree's blank area) is NOT claimed here:
+        // os_drop_wall_catch files it at the current directory's
+        // top level after the workspace draws. The 全部 / 未分类
+        // rows are not in row_rects and are not drop targets,
+        // exactly as for the in-app drags.
+        if scope == "index" || scope == "content" {
+            let os_hover = ui.input(|i| !i.raw.hovered_files.is_empty());
+            let os_dropped: Vec<std::path::PathBuf> = ui.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            });
+            if os_hover || !os_dropped.is_empty() {
+                let pos = ui
+                    .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+                if let Some(pos) = pos {
+                    if let Some((tid, _, rect)) =
+                        row_rects.iter().find(|(_, _, r)| r.contains(pos))
+                    {
+                        let (tid, rect) = (tid.clone(), *rect);
+                        let r = rect.shrink(0.5);
+                        let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+                        let corners = [
+                            r.left_top(),
+                            r.right_top(),
+                            r.right_bottom(),
+                            r.left_bottom(),
+                            r.left_top(),
+                        ];
+                        for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                            ui.painter().add(shape);
+                        }
+                        if os_hover {
+                            self.os_drop_hint = Some(format!(
+                                "松手导入到「{}」",
+                                self.folder_name(&tid)
+                            ));
+                        }
+                        if !os_dropped.is_empty() {
+                            self.os_drop_claimed = true;
+                            self.handle_os_drop(os_dropped, scope, Some(tid));
+                        }
+                    }
+                }
+            }
+        }
         // The lifted row: painted after the drop resolution so
         // it floats above the tree. Its x and width are locked to
         // the row's own slot; its y is the slot's y plus the

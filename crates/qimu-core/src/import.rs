@@ -647,7 +647,12 @@ impl Store {
     /// (deviation-2 unification, user ruling 2026-12-02);
     /// named after the file stem; landing in
     /// the index tree's 未分类 (no folder — the import's
-    /// content folder does not map onto the index tree).
+    /// content folder does not map onto the index tree),
+    /// unless the caller names an index folder: a drag-and-
+    /// drop import dropped on the index side files its index
+    /// under the drop's folder structure (user ruling
+    /// 2026-12-02), which is an index-tree position and maps
+    /// onto nothing on the content side.
     /// A name held by a DIFFERENT index defers to
     /// 「（2）」「（3）」…; a same-named index whose main head
     /// already carries exactly these entries is adopted —
@@ -661,6 +666,7 @@ impl Store {
         group_id: &str,
         author: &str,
         units: &[ImportedUnit],
+        index_folder_id: Option<&str>,
     ) -> Result<Option<String>, String> {
         if units.is_empty() {
             return Ok(None);
@@ -700,7 +706,7 @@ impl Store {
                 None => {
                     let idx = self.create_index_with_message(
                         &name,
-                        None,
+                        index_folder_id,
                         group_id,
                         author,
                         "company",
@@ -743,6 +749,7 @@ impl Store {
         author: &str,
         blocks: Option<Vec<ImportBlockSpec>>,
         deck_lang: Option<&str>,
+        index_folder_id: Option<&str>,
     ) -> Result<ImportOutcome, String> {
         let mut specs: Vec<ImportBlockSpec> = match blocks {
             Some(blocks) => blocks,
@@ -785,6 +792,7 @@ impl Store {
                             group_id,
                             author,
                             &units,
+                            index_folder_id,
                         )
                         .ok()
                         .flatten();
@@ -1031,7 +1039,14 @@ impl Store {
         // import; create_import_index adopts on repeat calls,
         // so a retry never mints a twin either.
         let index_id = self
-            .create_import_index(&opened.stem, &opened.stem, group_id, author, &created)
+            .create_import_index(
+                &opened.stem,
+                &opened.stem,
+                group_id,
+                author,
+                &created,
+                index_folder_id,
+            )
             .ok()
             .flatten();
         Ok(ImportOutcome {
@@ -1253,6 +1268,7 @@ impl Store {
         author: &str,
         blocks: Option<Vec<ImportBlockSpec>>,
         deck_lang: Option<&str>,
+        index_folder_id: Option<&str>,
     ) -> Result<ImportOutcome, String> {
         let opened = self.import_open(
             filename,
@@ -1263,7 +1279,15 @@ impl Store {
             blocks.as_deref(),
             deck_lang,
         )?;
-        self.import_group(&opened, folder_id, group_id, author, blocks, deck_lang)
+        self.import_group(
+            &opened,
+            folder_id,
+            group_id,
+            author,
+            blocks,
+            deck_lang,
+            index_folder_id,
+        )
     }
 
     /// Lazy import, the open (user ruling 2026-11-25, "先打开、
@@ -1309,6 +1333,7 @@ impl Store {
         author: &str,
         blocks: Option<&[ImportBlockSpec]>,
         deck_lang: Option<&str>,
+        index_folder_id: Option<&str>,
     ) -> Result<LazyOpened, String> {
         let pkg = Package::load(bytes)?;
         let slide_refs = pptx::slides(&pkg)?;
@@ -1520,6 +1545,7 @@ impl Store {
             stem: stem.clone(),
             deck_hash,
             folder_id: folder_id.map(|f| f.to_string()),
+            index_folder_id: index_folder_id.map(|f| f.to_string()),
             group_id: group_id.to_string(),
             author: author.to_string(),
             slide_count: slide_refs.len(),
@@ -1747,6 +1773,7 @@ impl Store {
                     &rec.group_id,
                     &rec.author,
                     &units,
+                    rec.index_folder_id.as_deref(),
                 ) {
                     rec.index_id = Some(index_id.clone());
                     let _ = self.set_pending_import_index_id(&rec.id, &index_id);

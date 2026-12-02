@@ -3430,10 +3430,25 @@ impl App {
         }
         let mut outcome: Option<Option<String>> = None;
         let mut action = None;
+        // The overview face narrows the shared frame's right
+        // margin to 12 — the content wall's mount form (user
+        // ruling 2026-11-30), extended to this page on the
+        // user's 2026-12-02 ruling that the scroll bar ride
+        // the content box's right edge: the other 10 of the
+        // page's 22px right line is the overview scroll
+        // areas' right reserve (see their content_margin),
+        // which parks the floating scroll bar in the gap at
+        // the box's right instead of over the last column.
+        // The detail face keeps the full 22: its content
+        // rides that line and has no reserve of its own.
         body_frame()
             .inner_margin(egui::Margin {
                 left: PAGE_PAD_L as i8,
-                right: 22,
+                right: if matches!(frame, IndexFrame::Overview(_)) {
+                    12
+                } else {
+                    22
+                },
                 top: 12,
                 bottom: 0,
             })
@@ -4323,7 +4338,26 @@ impl App {
             + unpub.len();
         let virt = total_cards >= FLOW_VIRTUALIZE_MIN;
         let mut open = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            // Right reserve (the content wall's form, user
+            // ruling 2026-11-30, extended to this wall
+            // 2026-12-02): the floating scroll bar allocates
+            // no layout width and paints over the content's
+            // right edge, so this 10pt right content margin
+            // parks the bar in the gap the overview mount's
+            // narrowed frame margin leaves (12 + 10 = the
+            // page's 22px right line). The grid's right edge
+            // stays on that line, bar or no bar, and the
+            // content width — hence the card math and the
+            // virtualization calibration — is exactly what
+            // it was at the full 22 margin.
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
             // The wall's horizontal extent, for the folder

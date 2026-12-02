@@ -65,6 +65,19 @@ impl App {
         };
         egui::ScrollArea::vertical()
             .id_salt("index-overview-relationships")
+            // Right reserve, the overview wall's form (user
+            // rulings 2026-11-30 / 2026-12-02): the overview
+            // mount narrows the frame's right margin to 12,
+            // so this 10pt right content margin keeps the
+            // cards' right edge on the page's 22px line and
+            // parks the floating scroll bar in the gap at
+            // the content box's right edge.
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
                 for item in items {
                     let id = s(item, "id");

@@ -1183,15 +1183,16 @@ impl Store {
             lease_pid: r.get(17)?,
             lease_boot: r.get(18)?,
             lease_ms: r.get(19)?,
+            index_folder_id: r.get(20)?,
         })
     }
 
-    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms";
+    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms, index_folder_id";
 
     pub fn insert_pending_import(&self, rec: &PendingImportRec) -> SResult<()> {
         self.conn
             .execute(
-                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms, index_folder_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![
                     rec.id,
                     rec.filename,
@@ -1216,6 +1217,7 @@ impl Store {
                     rec.lease_pid,
                     rec.lease_boot,
                     rec.lease_ms,
+                    rec.index_folder_id,
                 ],
             )
             .map_err(db_err)?;

@@ -763,6 +763,10 @@ pub(crate) struct ImportReq {
     /// the import button's right-click「导入为{语言}」); absent
     /// on every default (single-click) import.
     lang: Option<String>,
+    /// The index folder the import's auto-built index lands
+    /// in (drag-and-drop import, user ruling 2026-12-02);
+    /// absent = the standing 未分类 landing.
+    index_folder_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -839,6 +843,7 @@ pub(crate) async fn import_deck(
             &user.display_name,
             blocks,
             req.lang.as_deref(),
+            req.index_folder_id.as_deref(),
         )
         .map_err(bad)?;
     Ok(Json(json!({

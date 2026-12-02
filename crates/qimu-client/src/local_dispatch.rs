@@ -456,6 +456,7 @@ impl LocalStore {
                         &self.owner.display_name,
                         blocks,
                         opt_str_field(&body, "lang"),
+                        opt_str_field(&body, "index_folder_id"),
                     )?;
                     Ok(json!({
                         "ok": true,
@@ -482,6 +483,7 @@ impl LocalStore {
                         &self.owner.display_name,
                         blocks.as_deref(),
                         opt_str_field(&body, "lang"),
+                        opt_str_field(&body, "index_folder_id"),
                     )?;
                     // The opening instance holds the split
                     // lease from birth (multi-open line 2/3):
@@ -713,6 +715,7 @@ impl LocalStore {
                         &self.owner.display_name,
                         blocks,
                         opt_str_field(&body, "lang"),
+                        opt_str_field(&body, "index_folder_id"),
                     )?;
                     Ok(json!({
                         "ok": true,

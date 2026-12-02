@@ -1,0 +1,396 @@
+//! 拖放导入域：从资源管理器把 PPT 文件 / 文件夹拖进客户端窗口导入
+//! （用户 2026-12-02 17:07 提出、17:08 确认口径后开工）。
+//!
+//! 口径（确认稿）：
+//! - 拖 PPT 文件（一个 / 多个）松手 = 走现有导入通道导入，与点
+//!   「导入 PPT」/ 粘贴文件同一条管线（import_ppt_path_scoped），
+//!   拆分 / 判重 / 索引钉版语义一字不变。
+//! - 拖文件夹 = 该文件夹的目录结构在目标 scope 里照样新建复制，
+//!   递归扫描其中 PPT（扩展名以导入通道为准：.pptx），PPT 在磁盘
+//!   上的相对文件夹位置 = 导入后的归属文件夹。
+//! - 落点由松手位置定：侧栏文件夹行上松手 = 该文件夹为父；墙面
+//!   （含侧栏空白处）松手 = 当前目录顶层（当前选中的文件夹为父，
+//!   全部 / 未分类时即根级）。
+//! - 双 scope 分工：拖入 #20 索引侧 → 索引按结构归位，拆出的内容
+//!   块无指定位置 → 页面 scope「未分类」；拖入 #30 页面侧 → 内容
+//!   块按结构归位，生成的索引 → 索引 scope「未分类」。
+//! - 边角（已定）：同名同级文件夹合并进既有那个（不建重名兄弟）；
+//!   非 PPT 文件忽略（汇总里点名）；空子文件夹照样建。
+//!
+//! 拖放通路：forked egui 的 RawInput 自带 hovered_files /
+//! dropped_files（egui-winit 把 winit 的 HoveredFile /
+//! DroppedFile 事件映射进来，原生平台为绝对路径）——本模块之前
+//! 全仓无人消费。侧栏行命中复用 folder_tree 当帧的 row_rects 与
+//! 既有卡片拖拽同一套虚线吸附框；窗口其余位置的松手由
+//! os_drop_wall_catch 在 workspace 绘制后兜底（文件夹行已认领的
+//! 以 os_drop_claimed 为记）。
+
+use super::*;
+
+/// One queued drag-and-drop import: the deck file plus BOTH
+/// scopes' landings, resolved at drop time (the folder chains
+/// are built before the first import starts, so a queued job's
+/// folders exist by the time it runs). Exactly one of the two
+/// folders carries the drop's structure; the other is None —
+/// the 未分类 landing — per the dual-scope caliber above.
+#[derive(Clone)]
+pub(super) struct DropImportJob {
+    pub(super) path: std::path::PathBuf,
+    pub(super) content_folder: Option<String>,
+    pub(super) index_folder: Option<String>,
+}
+
+/// The scan of one drop: every PPT found with its relative
+/// folder chain (component names from the dropped root down to
+/// the folder holding the file; empty for a loose file), every
+/// directory chain the tree copy must create (each a prefix
+/// chain, shallowest first), and the names of the non-PPT files
+/// that were ignored.
+struct DropScan {
+    files: Vec<(std::path::PathBuf, Vec<String>)>,
+    dirs: Vec<Vec<String>>,
+    skipped: Vec<String>,
+}
+
+fn is_pptx(p: &std::path::Path) -> bool {
+    p.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
+}
+
+fn path_name(p: &std::path::Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Recursive walk of one dropped directory: `chain` is the
+/// component path of `dir` itself (its last component is dir's
+/// own name). Every directory visited — empty ones included —
+/// is recorded for the tree copy; every .pptx inside is filed
+/// under the chain of the folder holding it. Entries are
+/// visited in name order so the import queue order is stable
+/// across drops of the same tree. Depth is capped: a pathological
+/// tree (symlink loops) stops descending instead of hanging the
+/// UI thread — the scan is the only synchronous part of a drop.
+fn scan_dir(dir: &std::path::Path, chain: &[String], depth: usize, out: &mut DropScan) {
+    out.dirs.push(chain.to_vec());
+    if depth >= 32 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<std::path::PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort_by_key(|p| path_name(p));
+    for p in entries {
+        if p.is_dir() {
+            let mut sub = chain.to_vec();
+            sub.push(path_name(&p));
+            scan_dir(&p, &sub, depth + 1, out);
+        } else if is_pptx(&p) {
+            out.files.push((p, chain.to_vec()));
+        } else {
+            out.skipped.push(path_name(&p));
+        }
+    }
+}
+
+fn scan_drop(paths: &[std::path::PathBuf]) -> DropScan {
+    let mut out = DropScan {
+        files: Vec::new(),
+        dirs: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for p in paths {
+        if p.is_dir() {
+            scan_dir(p, &[path_name(p)], 0, &mut out);
+        } else if is_pptx(p) && p.is_file() {
+            out.files.push((p.clone(), Vec::new()));
+        } else {
+            out.skipped.push(path_name(p));
+        }
+    }
+    // Shallowest first, so a chain's parent always exists (in
+    // the library or in the ensure cache) before its children.
+    out.dirs.sort_by_key(|c| c.len());
+    out.dirs.dedup();
+    out
+}
+
+impl App {
+    /// Resolve (or create) the folder at the end of `chain`
+    /// under `parent` in `scope`, walking component by component.
+    /// Same-name caliber: a sibling with the same name in the
+    /// same scope IS the folder — the chain merges into it
+    /// instead of minting a namesake. `cache` memoizes chains
+    /// resolved during this drop (self.folders is only reloaded
+    /// once, after the whole tree is built). Returns the folder
+    /// id, or None for an empty chain (= `parent` itself).
+    fn drop_ensure_chain(
+        &mut self,
+        scope: &str,
+        parent: &Option<String>,
+        chain: &[String],
+        cache: &mut std::collections::HashMap<Vec<String>, Option<String>>,
+        created: &mut usize,
+    ) -> Result<Option<String>, String> {
+        let mut cur = parent.clone();
+        let mut prefix: Vec<String> = Vec::new();
+        for name in chain {
+            prefix.push(name.clone());
+            if let Some(hit) = cache.get(&prefix) {
+                cur = hit.clone();
+                continue;
+            }
+            let existing = self
+                .folders
+                .iter()
+                .find(|f| {
+                    s(f, "scope") == scope
+                        && s(f, "name") == *name
+                        && s(f, "parent_id") == cur.as_deref().unwrap_or("")
+                })
+                .map(|f| s(f, "id"));
+            let id = match existing {
+                Some(id) if !id.is_empty() => Some(id),
+                _ => {
+                    let v = self.call_work(
+                        "POST",
+                        "/v1/folders",
+                        Some(json!({
+                            "name": name,
+                            "parent_id": cur,
+                            "scope": scope,
+                        })),
+                    )?;
+                    *created += 1;
+                    let id = s(&v, "id");
+                    if id.is_empty() {
+                        None
+                    } else {
+                        Some(id)
+                    }
+                }
+            };
+            cache.insert(prefix.clone(), id.clone());
+            cur = id;
+        }
+        Ok(cur)
+    }
+
+    /// Handle one OS drop on the index (#20) or content (#30)
+    /// surface: `scope` is that surface's folder-tree scope and
+    /// `parent` the resolved landing folder (a sidebar row's id,
+    /// or the current directory for a wall drop; None = root).
+    /// The folder tree copy and the scan run synchronously (they
+    /// are directory reads + folder creates only); the decks
+    /// themselves enter the standing import pipeline one at a
+    /// time through the drop queue, exactly like pasted files.
+    pub(super) fn handle_os_drop(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        scope: &str,
+        parent: Option<String>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if !self.need_identity_local("拖放导入") {
+            return;
+        }
+        let scan = scan_drop(&paths);
+        if scan.files.is_empty() && scan.dirs.is_empty() {
+            if !scan.skipped.is_empty() {
+                self.say(format!(
+                    "{} 不是可导入的 PPT 文件，已跳过",
+                    scan.skipped.join("、")
+                ));
+            }
+            return;
+        }
+        // Build the folder tree copy first: every directory in
+        // the dropped trees, then each file's chain (cache hits
+        // by then). A chain that fails to build drops its files
+        // with it — named in the summary, never silently
+        // rehomed somewhere the user did not drop them.
+        let mut cache: std::collections::HashMap<Vec<String>, Option<String>> =
+            std::collections::HashMap::new();
+        let mut created = 0usize;
+        let mut failed_chains: Vec<String> = Vec::new();
+        for chain in &scan.dirs {
+            if self
+                .drop_ensure_chain(scope, &parent, chain, &mut cache, &mut created)
+                .is_err()
+            {
+                failed_chains.push(chain.join("/"));
+            }
+        }
+        if created > 0 {
+            self.reload_folders();
+        }
+        let mut jobs: Vec<DropImportJob> = Vec::new();
+        let mut failed_files: Vec<String> = Vec::new();
+        for (path, chain) in &scan.files {
+            let folder = if chain.is_empty() {
+                Ok(parent.clone())
+            } else {
+                self.drop_ensure_chain(scope, &parent, chain, &mut cache, &mut created)
+            };
+            match folder {
+                Ok(folder) => {
+                    let (content_folder, index_folder) = if scope == "index" {
+                        (None, folder)
+                    } else {
+                        (folder, None)
+                    };
+                    jobs.push(DropImportJob {
+                        path: path.clone(),
+                        content_folder,
+                        index_folder,
+                    });
+                }
+                Err(_) => failed_files.push(path_name(path)),
+            }
+        }
+        // Start the first deck now when the pipeline is idle;
+        // the rest drain one at a time (the pipeline's latch is
+        // `importing` itself, shared with every other channel).
+        let total = jobs.len();
+        let mut it = jobs.into_iter();
+        if self.importing.is_none() && self.drop_import_queue.is_empty() {
+            if let Some(first) = it.next() {
+                self.start_drop_job(first);
+            }
+        }
+        self.drop_import_queue.extend(it);
+        // One honest summary on the standing toast: what will
+        // import, what the tree copy built, what was skipped,
+        // what failed. Per-deck success / failure keeps arriving
+        // through the import pipeline's own events afterwards.
+        let mut parts: Vec<String> = Vec::new();
+        if total > 0 {
+            parts.push(format!("开始拖放导入：{total} 份 PPT"));
+        }
+        if created > 0 {
+            parts.push(format!("新建 {created} 个文件夹"));
+        }
+        if !scan.skipped.is_empty() {
+            parts.push(format!(
+                "跳过 {} 个非 PPT 文件（{}）",
+                scan.skipped.len(),
+                scan.skipped.join("、")
+            ));
+        }
+        if !failed_chains.is_empty() {
+            parts.push(format!(
+                "文件夹「{}」建立失败",
+                failed_chains.join("、")
+            ));
+        }
+        if !failed_files.is_empty() {
+            parts.push(format!(
+                "{} 因所在文件夹建立失败未导入",
+                failed_files.join("、")
+            ));
+        }
+        if !parts.is_empty() {
+            self.say(parts.join("；"));
+        }
+    }
+
+    fn start_drop_job(&mut self, job: DropImportJob) {
+        self.import_ppt_path_scoped(job.path, job.content_folder, job.index_folder, None);
+    }
+
+    /// Drain one queued drop import when the pipeline is idle
+    /// (called every frame from the app update, next to
+    /// paste_import_drain).
+    pub(super) fn drop_import_drain(&mut self) {
+        if self.importing.is_some() || self.drop_import_queue.is_empty() {
+            return;
+        }
+        let job = self.drop_import_queue.remove(0);
+        self.start_drop_job(job);
+    }
+
+    /// The wall-side catch for OS drops, run after the workspace
+    /// has drawn (so the sidebar's folder tree has already had
+    /// its chance to claim a drop that landed on a folder row —
+    /// see the folder_tree segment and `os_drop_claimed`). An
+    /// unclaimed drop on the #20 / #30 surfaces lands at the
+    /// current directory's top level: the sidebar selection is
+    /// the parent, with the 未分类 caliber (全部 and the 未分类
+    /// sentinel both normalize to no folder = root). Drops on
+    /// every other page are not handled and not faked — the
+    /// files simply do nothing there. While files hover, a hint
+    /// label at the pointer names the landing (the folder row's
+    /// own hint when the tree set one, else the wall's).
+    pub(super) fn os_drop_wall_catch(&mut self, ui: &mut egui::Ui) {
+        let hovered = ui.input(|i| !i.raw.hovered_files.is_empty());
+        if hovered && matches!(self.page, Page::Index | Page::Content) {
+            let text = self.os_drop_hint.clone().unwrap_or_else(|| {
+                let (scope_word, folder) = match self.page {
+                    Page::Index => (
+                        "索引",
+                        self.index
+                            .overview_folder
+                            .clone()
+                            .filter(|f| !f.is_empty()),
+                    ),
+                    _ => (
+                        "页面",
+                        self.content
+                            .folder_filter
+                            .clone()
+                            .filter(|f| !f.is_empty()),
+                    ),
+                };
+                let name = folder
+                    .as_deref()
+                    .map(|id| self.folder_name(id))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "未分类".to_string());
+                format!("松手导入到{scope_word}目录「{name}」")
+            });
+            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                egui::Area::new(egui::Id::new("os_drop_hint"))
+                    .fixed_pos(pos + egui::vec2(14.0, 18.0))
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(text);
+                        });
+                    });
+            }
+        }
+        let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if dropped.is_empty() || self.os_drop_claimed {
+            return;
+        }
+        match self.page {
+            Page::Index => {
+                let parent = self
+                    .index
+                    .overview_folder
+                    .clone()
+                    .filter(|f| !f.is_empty());
+                self.handle_os_drop(dropped, "index", parent);
+            }
+            Page::Content => {
+                let parent = self
+                    .content
+                    .folder_filter
+                    .clone()
+                    .filter(|f| !f.is_empty());
+                self.handle_os_drop(dropped, "content", parent);
+            }
+            _ => {}
+        }
+    }
+}
