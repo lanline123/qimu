@@ -170,6 +170,7 @@ pub(super) struct LangModule {
 /// clicked on, the frame time by which it must fire,
 /// and the page context it was clicked in — the
 /// epilogue refuses to fire it for any other page.
+#[derive(Clone)]
 pub(super) struct PlusPending {
     pub code: String,
     pub name: String,
