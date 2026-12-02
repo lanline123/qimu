@@ -1776,6 +1776,26 @@ impl App {
             } else {
                 None
             };
+        // On the index overview the export set is NOT
+        // computed per frame (drag-lag fix): the full
+        // wall_export_indexes walk — targets resolved
+        // against the display order — runs only inside
+        // the click branches below, when an export was
+        // actually asked for. Availability reads the
+        // overview's targets directly: non-empty targets
+        // light the buttons. (Corner: targets whose ids
+        // have all gone stale light the buttons and the
+        // click then exports nothing, where the per-frame
+        // computation used to keep them dark — the click
+        // guards on the computed set being non-empty.)
+        let index_wall = detail_index.is_none()
+            && self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Overview(_));
+        let index_wall_has_targets = index_wall
+            && match self.index.stack.top() {
+                IndexFrame::Overview(ov) => !ov.targets().is_empty(),
+                _ => false,
+            };
         let wall_items: Vec<WallExportItem> = if detail_index.is_some() {
             Vec::new()
         } else if self.page == Page::Showroom
@@ -1785,21 +1805,14 @@ impl App {
                 .into_iter()
                 .map(WallExportItem::Deck)
                 .collect()
-        } else if self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
-        {
-            self.wall_export_indexes()
-                .into_iter()
-                .map(|index| WallExportItem::Index {
-                    id: s(&index, "id"),
-                    name: s(&index, "name"),
-                })
-                .collect()
         } else {
             Vec::new()
         };
         let export_enabled = self.export_batch.is_none()
-            && (deck_open || !wall_items.is_empty() || detail_index.is_some());
+            && (deck_open
+                || !wall_items.is_empty()
+                || detail_index.is_some()
+                || index_wall_has_targets);
         let pdf_label = if matches!(&self.export_batch, Some(b) if b.kind == "pdf") {
             "导出中…"
         } else {
@@ -1817,6 +1830,18 @@ impl App {
             if let Some((_, id, branch, include_notes, name)) = &detail_index {
                 let (id, branch, name) = (id.clone(), branch.clone(), name.clone());
                 self.export_index_bar_pdf(&id, &branch, *include_notes, &name);
+            } else if index_wall {
+                let items: Vec<WallExportItem> = self
+                    .wall_export_indexes()
+                    .into_iter()
+                    .map(|index| WallExportItem::Index {
+                        id: s(&index, "id"),
+                        name: s(&index, "name"),
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    self.wall_export(items, "pdf");
+                }
             } else if !wall_items.is_empty() {
                 self.wall_export(wall_items.clone(), "pdf");
             } else {
@@ -1831,6 +1856,18 @@ impl App {
             if let Some((index, _, _, _, _)) = &detail_index {
                 let index = index.clone();
                 self.export_index_file(&index, "personal");
+            } else if index_wall {
+                let items: Vec<WallExportItem> = self
+                    .wall_export_indexes()
+                    .into_iter()
+                    .map(|index| WallExportItem::Index {
+                        id: s(&index, "id"),
+                        name: s(&index, "name"),
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    self.wall_export(items, "pptx");
+                }
             } else if !wall_items.is_empty() {
                 self.wall_export(wall_items, "pptx");
             } else {

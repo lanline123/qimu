@@ -79,7 +79,7 @@ impl IndexScope {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct IndexOverviewControls {
     status: IndexStatus,
     scope: Option<IndexScope>,
@@ -987,12 +987,37 @@ fn resolve_publish_tag_plan(
     (latest, base.bumped(inc).to_string())
 }
 
+#[derive(Clone)]
 pub(super) struct IndexFolderSection {
     pub(super) key: String,
     pub(super) label: String,
     pub(super) active_count: usize,
     pub(super) history_count: usize,
     pub(super) cards: Vec<Value>,
+}
+
+/// The (folder id, main index id) pairs of a folders table,
+/// built once per partition instead of rescanned per element:
+/// an index is its home folder's main index exactly when its
+/// (folder_id, id) pair is in this set — the verbatim form of
+/// the per-element `folders.iter().any(...)` test the overview
+/// sort and the card tag row used to run (the pair keys on the
+/// HOME folder, so a folder pointing at an index homed
+/// elsewhere confers nothing, exactly as the scan read).
+pub(super) fn main_index_pairs(
+    folders: &[Value],
+) -> std::collections::HashSet<(String, String)> {
+    folders
+        .iter()
+        .filter_map(|f| {
+            let mid = s(f, "main_index_id");
+            if mid.is_empty() {
+                None
+            } else {
+                Some((s(f, "id"), mid))
+            }
+        })
+        .collect()
 }
 
 /// Resolve the slash-separated display path of a folder from `folders`.
@@ -1041,6 +1066,14 @@ pub(super) fn partition_overview_indexes(
         .cloned()
         .collect();
     let mut buckets: Vec<(String, String, Vec<Value>)> = Vec::new();
+    // Bucket lookup by key (the linear find rescanned every
+    // bucket per item) and the section label — the folder's
+    // resolved path — computed only when a bucket is created,
+    // once per distinct folder, not once per item (the path
+    // resolution walks the parent chain; per item it was the
+    // partition's quiet quadratic).
+    let mut bucket_at: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for item in scoped_items.iter().filter(|x| !is_my_private(x)) {
         let folder_id = s(item, "folder_id");
         let key = if folder_id.is_empty() {
@@ -1048,19 +1081,20 @@ pub(super) fn partition_overview_indexes(
         } else {
             folder_id.clone()
         };
-        let label = if folder_id.is_empty() {
-            "根目录".to_string()
+        if let Some(&at) = bucket_at.get(&key) {
+            buckets[at].2.push(item.clone());
         } else {
-            let p = resolve_folder_path(folders, &folder_id);
-            if p.is_empty() {
-                "未分类".to_string()
+            let label = if folder_id.is_empty() {
+                "根目录".to_string()
             } else {
-                p
-            }
-        };
-        if let Some((_, _, list)) = buckets.iter_mut().find(|(k, _, _)| k == &key) {
-            list.push(item.clone());
-        } else {
+                let p = resolve_folder_path(folders, &folder_id);
+                if p.is_empty() {
+                    "未分类".to_string()
+                } else {
+                    p
+                }
+            };
+            bucket_at.insert(key.clone(), buckets.len());
             buckets.push((key, label, vec![item.clone()]));
         }
     }
@@ -1072,18 +1106,18 @@ pub(super) fn partition_overview_indexes(
     // list order. The sort is stable, so equal keys keep the
     // incoming list order and an all-unseated library
     // displays exactly as before seats existed.
+    // The main-index test reads the prebuilt pair set: the
+    // key tuple is unchanged ((not-main, seat==0, seat)), so
+    // the stable sort lands exactly where the scanning key
+    // landed — only the per-comparison folder scan and its
+    // String allocations are gone.
+    let main_pairs = main_index_pairs(folders);
     let sort_main_first = |list: &mut Vec<Value>| {
         list.sort_by_key(|item| {
             let id = s(item, "id");
             let fid = s(item, "folder_id");
             let seat = i(item, "seat");
-            (
-                !folders
-                    .iter()
-                    .any(|f| s(f, "id") == fid && s(f, "main_index_id") == id),
-                seat == 0,
-                seat,
-            )
+            (!main_pairs.contains(&(fid, id)), seat == 0, seat)
         });
     };
     sort_main_first(&mut unpub);
@@ -1134,6 +1168,56 @@ pub(super) fn partition_overview_indexes(
             });
         }
     }
+    // Section order (folder-order fix, user report
+    // 2026-12-02): the sections follow the folder tree —
+    // the same derivation the sidebar tree and the #30
+    // content wall run (filter to this scope, a stable
+    // sort by `sort`, then a depth-first walk down the
+    // parent chain) — not the first-appearance order of
+    // the index list, which is creation / sync order and
+    // reshuffled whenever an index moved folders. The
+    // folder-less root group closes the list (the #30
+    // wall's folder-less tail group); a bucket whose
+    // folder is gone from the table (a dangling
+    // folder_id) sits after every known folder and
+    // before the root group, dangling buckets keeping
+    // their first-appearance order among themselves (the
+    // sort is stable). Group-internal order is untouched
+    // (sort_main_first above).
+    let rank = {
+        let mut scoped: Vec<&Value> = folders
+            .iter()
+            .filter(|f| s(f, "scope") == "index")
+            .collect();
+        scoped.sort_by_key(|f| i(f, "sort"));
+        fn walk(folders: &[&Value], parent: &str, out: &mut Vec<String>) {
+            for f in folders {
+                if s(f, "parent_id") == parent {
+                    out.push(s(f, "id"));
+                    let id = s(f, "id");
+                    walk(folders, &id, out);
+                }
+            }
+        }
+        let mut order: Vec<String> = Vec::new();
+        walk(&scoped, "", &mut order);
+        for f in &scoped {
+            let id = s(f, "id");
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        order
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (id.clone(), at))
+            .collect::<std::collections::HashMap<String, usize>>()
+    };
+    sections.sort_by_key(|sec| match rank.get(&sec.key) {
+        Some(&at) => (0usize, at),
+        None if sec.key == "__root__" => (2, 0),
+        None => (1, 0),
+    });
     (sections, unpub)
 }
 

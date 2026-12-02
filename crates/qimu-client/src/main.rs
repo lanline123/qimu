@@ -608,6 +608,15 @@ struct App {
     groups: Vec<Value>,
     units: Vec<Value>,
     indexes: Vec<Value>,
+    /// Replacement generations of the two tables above:
+    /// bumped by every landing that assigns `folders` /
+    /// `indexes` (the refresh.rs funnels, the folder sync,
+    /// the trash restore, the in-place title write-back).
+    /// The index overview's partition cache keys on these:
+    /// a generation move is the one signal that the display
+    /// order's inputs may have changed (see OverviewState).
+    folders_gen: u64,
+    indexes_gen: u64,
     org: Value,
     grants: Vec<Value>,
     showroom_live: Vec<Value>,
@@ -1224,6 +1233,8 @@ impl App {
             groups: vec![],
             units: vec![],
             indexes: vec![],
+            folders_gen: 0,
+            indexes_gen: 0,
             org: json!({}),
             grants: vec![],
             showroom_live: vec![],

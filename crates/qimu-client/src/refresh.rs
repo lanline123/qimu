@@ -185,12 +185,14 @@ impl App {
         match local.try_snapshot() {
             Some((folders, groups, units, indexes)) => {
                 self.folders = folders;
+                self.folders_gen += 1;
                 self.groups = groups;
                 self.units = units;
                 if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
                     overview.graphs = None;
                 }
                 self.indexes = indexes;
+                self.indexes_gen += 1;
                 self.open_refresh_pending = false;
                 true
             }
@@ -238,6 +240,7 @@ impl App {
         if let Some(local) = self.local.clone() {
             if folders {
                 self.folders = local.list_folders();
+                self.folders_gen += 1;
             }
             if units {
                 self.units = local.list_units();
@@ -247,6 +250,7 @@ impl App {
                     overview.graphs = None;
                 }
                 self.indexes = local.list_indexes();
+                self.indexes_gen += 1;
                 for x in self.indexes.clone() {
                     let xid = s(&x, "id");
                     if xid.is_empty() || self.index_search_tags.contains_key(&xid) {
@@ -282,6 +286,7 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.folders_gen += 1;
                 }
             }
             if units {
@@ -303,6 +308,7 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.indexes_gen += 1;
                 }
                 for x in self.indexes.clone() {
                     let xid = s(&x, "id");
@@ -371,12 +377,14 @@ impl App {
             return;
         };
         self.folders = local.list_folders();
+        self.folders_gen += 1;
         self.groups = local.list_groups();
         self.units = local.list_units();
         if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
             overview.graphs = None;
         }
         self.indexes = local.list_indexes();
+        self.indexes_gen += 1;
         self.local_showroom = local.list_local_showroom();
         // Message center: the local mirror list + real unread
         // badge ride the local refresh, so they are current
@@ -821,6 +829,7 @@ impl App {
                 .and_then(|f| f.as_array())
                 .cloned()
                 .unwrap_or_default();
+            self.folders_gen += 1;
         }
         if let Ok(v) = self.call("GET", "/v1/groups", None) {
             self.groups = v
@@ -845,6 +854,7 @@ impl App {
                 .and_then(|f| f.as_array())
                 .cloned()
                 .unwrap_or_default();
+            self.indexes_gen += 1;
         }
     }
 
@@ -1287,6 +1297,7 @@ impl App {
     pub(super) fn reread_folders(&mut self) {
         if let Some(local) = self.local.clone() {
             self.folders = local.list_folders();
+            self.folders_gen += 1;
         }
     }
 
@@ -1308,6 +1319,7 @@ impl App {
                 overview.graphs = None;
             }
             self.indexes = local.list_indexes();
+            self.indexes_gen += 1;
         }
     }
 

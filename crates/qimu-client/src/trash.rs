@@ -2588,6 +2588,7 @@ impl App {
                     overview.graphs = None;
                 }
                 self.indexes = local.list_indexes();
+                self.indexes_gen += 1;
             } else if let Ok(v) = self.call("GET", "/v1/indexes", None) {
                 if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
                     overview.graphs = None;
@@ -2597,6 +2598,7 @@ impl App {
                     .and_then(|f| f.as_array())
                     .cloned()
                     .unwrap_or_default();
+                self.indexes_gen += 1;
             }
         }
         if kinds.iter().any(|k| *k == "showroom") {

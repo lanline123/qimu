@@ -1351,6 +1351,7 @@ impl App {
                 .and_then(|f| f.as_array())
                 .cloned()
                 .unwrap_or_default();
+            self.folders_gen += 1;
         }
     }
 
@@ -1500,6 +1501,7 @@ impl App {
         }
         let n = local.sync_server_folders(&recs);
         self.folders = local.list_folders();
+        self.folders_gen += 1;
         let msg = if n > 0 {
             format!("已同步 {n} 个服务器目录到本地")
         } else {

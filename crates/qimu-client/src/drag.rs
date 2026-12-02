@@ -129,21 +129,6 @@ pub(super) struct CardPress {
     pub(super) size: egui::Vec2,
 }
 
-/// Drag-and-drop payload for the index overview's card drag:
-/// the index ids being dragged, in display order (see
-/// `App::index_overview`). A separate payload type from
-/// CardDrag, so the two walls' drags can never read each
-/// other. The folder tree's index filing rides its own
-/// payload (the folder-drag line's IndexFolderDrag), never
-/// this one; this payload's reader is the overview's own
-/// abort discipline — Escape clears it at pass start, which
-/// is how the overview's gate housekeeping learns the drag
-/// was aborted, exactly as on the content wall.
-#[derive(Clone)]
-pub(super) struct IndexCardDrag {
-    pub(super) ids: Vec<String>,
-}
-
 /// One in-progress press on an index overview card, tracked
 /// by `App::index_overview` — the CardPress pattern on the
 /// shared LongPressGate: the press must rest for

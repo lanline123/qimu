@@ -89,6 +89,44 @@ pub(super) enum IndexDetailAction {
     CloseCompare,
 }
 
+/// The input key of the overview partition cache: the two
+/// table generations (every landing that replaces the
+/// folders / indexes tables bumps its generation — see
+/// App::folders_gen), the overview controls, the history
+/// toggles, the sidebar folder filter and the reader's own
+/// name (the private sink is maintainer-shaped). While a
+/// cached partition's key equals the freshly built one, the
+/// partition is reused verbatim: the display order's inputs
+/// are exactly these, so a key hit is a proof nothing the
+/// partition reads has moved.
+#[derive(Clone, PartialEq)]
+pub(super) struct OverviewPartitionKey {
+    indexes_gen: u64,
+    folders_gen: u64,
+    controls: IndexOverviewControls,
+    hist_open: std::collections::HashSet<String>,
+    filter: Option<String>,
+    my_name: String,
+}
+
+/// The overview's display partition, computed once per key:
+/// the folder sections and the unpublished sink (the
+/// partition's own output), the display order the Shift
+/// ranges and the deck bar read, and the folders table's
+/// main-index pairs for the card tag row. Before this cache
+/// existed, index_overview recomputed all of it on every
+/// frame — a full clone of the index table, a repartition,
+/// a per-item folder-path resolution and a per-group sort —
+/// and a drag in progress paid that on every dragged frame
+/// even though its inputs cannot change mid-gesture.
+pub(super) struct OverviewPartitionCache {
+    key: OverviewPartitionKey,
+    sections: Vec<index_controls::IndexFolderSection>,
+    unpub: Vec<Value>,
+    order: Vec<String>,
+    main_pairs: std::collections::HashSet<(String, String)>,
+}
+
 /// 概览帧状态：卡片墙的选择（与页面墙同一套共用选择模型，
 /// 用户 2026-11-30 裁定全站卡片墙统一）与每组展开的历史开关。
 #[derive(Default)]
@@ -134,6 +172,26 @@ pub(super) struct OverviewState {
     pub(super) press: Option<IndexPress>,
     pub(super) graphs: Option<Result<IndexGraphs, String>>,
     pub(super) hist_open: std::collections::HashSet<String>,
+    /// The display partition under its input key (see
+    /// OverviewPartitionCache): filled by index_overview,
+    /// read opportunistically by index_overview_display_order
+    /// (the overview's fill is the single writer).
+    pub(super) partition_cache: Option<OverviewPartitionCache>,
+    /// Measured card-row heights for the overview's row
+    /// virtualization, keyed by the card height's bit
+    /// pattern (the outer and the sink grids calibrate
+    /// separately through their own heights): a row of
+    /// unmeasured height builds for real — the content
+    /// wall's measured-first discipline — and a measured
+    /// row outside the visible band is replaced by an
+    /// equal-height spacer, so positions, the total height
+    /// and the scrollbar are unchanged.
+    pub(super) row_h_cal: std::collections::HashMap<u32, f32>,
+    /// The pixels-per-point `row_h_cal` was measured at; a
+    /// zoom change rescales every font metric and invalidates
+    /// the measurements (the content wall's flow_metrics_ppp
+    /// discipline, verbatim).
+    pub(super) row_h_ppp: f32,
 }
 
 impl OverviewState {
@@ -3645,6 +3703,7 @@ impl App {
     }
 
     /// Render a single index overview card and handle selection / double-click open.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_index_overview_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -3654,6 +3713,7 @@ impl App {
         card_h: f32,
         order: &[String],
         my_name: &str,
+        main_pairs: &std::collections::HashSet<(String, String)>,
     ) -> Option<String> {
         let mut open = None;
         let xid = s(x, "id");
@@ -3697,11 +3757,14 @@ impl App {
                             CHIP_BLUE_BG,
                         );
                     }
+                    // The main-index test reads the
+                    // partition's prebuilt pair set (the
+                    // per-card folders rescan was O(F) with
+                    // two String allocations per folder, per
+                    // card, per frame).
                     let home = s(x, "folder_id");
                     let is_main = !home.is_empty()
-                        && app.folders.iter().any(|f| {
-                            s(f, "id") == home && s(f, "main_index_id") == xid
-                        });
+                        && main_pairs.contains(&(home, xid.clone()));
                     if is_main {
                         chip(
                             ui,
@@ -3779,20 +3842,28 @@ impl App {
                 palette_color(APP_BG).gamma_multiply(0.55),
             );
         }
-        let click = ui
-            .interact(
-                rect,
-                ui.scope_id().with(("idx_card", &xid)),
-                egui::Sense::click(),
-            )
-            .on_hover_text(craft_i18n::fmt(
+        let click = ui.interact(
+            rect,
+            ui.scope_id().with(("idx_card", &xid)),
+            egui::Sense::click(),
+        );
+        // The hover text formats lazily — only a card the
+        // pointer actually rests on pays the three-parameter
+        // format and the time format; every other card used
+        // to pay it on every frame for a tooltip that never
+        // shows.
+        let click = if click.hovered() {
+            click.on_hover_text(craft_i18n::fmt(
                 tr("双击打开编辑 · {maintainer} · {scope} · {time}"),
                 &[
                     ("maintainer", s(x, "maintainer").as_str()),
                     ("scope", scope.label()),
                     ("time", fmt_time(i(x, "created_ms")).as_str()),
                 ],
-            ));
+            ))
+        } else {
+            click
+        };
         let stroke = if !selected && (click.hovered() || click.has_focus()) {
             Some(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
         } else {
@@ -3817,8 +3888,6 @@ impl App {
         // (the showroom card's discipline).
         let idx_armed = drag_armed
             || egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx())
-                .is_some_and(|p| p.ids.iter().any(|t| t == &xid))
-            || egui::DragAndDrop::payload::<IndexCardDrag>(ui.ctx())
                 .is_some_and(|p| p.ids.iter().any(|t| t == &xid));
         if idx_armed {
         } else if click.double_clicked() {
@@ -3832,6 +3901,72 @@ impl App {
             ov.select_click(order, &xid, mods);
         }
         open
+    }
+
+    /// The overview partition's input key over the current
+    /// tables and view state (see OverviewPartitionKey).
+    fn overview_partition_key(
+        &self,
+        hist_open: &std::collections::HashSet<String>,
+        filter: &Option<String>,
+        my_name: &str,
+    ) -> OverviewPartitionKey {
+        OverviewPartitionKey {
+            indexes_gen: self.indexes_gen,
+            folders_gen: self.folders_gen,
+            controls: self.index.overview_controls.clone(),
+            hist_open: hist_open.clone(),
+            filter: filter.clone(),
+            my_name: my_name.to_string(),
+        }
+    }
+
+    /// (Re)build the overview state's partition cache when
+    /// its key has moved; a key hit leaves the cached
+    /// partition untouched, so an unchanged frame — every
+    /// frame of a drag in progress — pays no clone, no
+    /// partition and no sort for the display order.
+    fn fill_overview_partition(
+        &self,
+        ov: &mut OverviewState,
+        filter: &Option<String>,
+        my_name: &str,
+    ) {
+        let key = self.overview_partition_key(&ov.hist_open, filter, my_name);
+        if ov
+            .partition_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let scoped_items: Vec<Value> = self
+            .indexes
+            .iter()
+            .filter(|x| self.folder_filter_ok(filter, &s(x, "folder_id")))
+            .filter(|x| self.index.overview_controls.matches_scope(x))
+            .cloned()
+            .collect();
+        let (sections, unpub) = index_controls::partition_overview_indexes(
+            &scoped_items,
+            &self.folders,
+            &self.index.overview_controls,
+            &ov.hist_open,
+            my_name,
+        );
+        let order: Vec<String> = sections
+            .iter()
+            .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
+            .chain(unpub.iter().map(|x| s(x, "id")))
+            .collect();
+        let main_pairs = index_controls::main_index_pairs(&self.folders);
+        ov.partition_cache = Some(OverviewPartitionCache {
+            key,
+            sections,
+            unpub,
+            order,
+            main_pairs,
+        });
     }
 
     /// The #20 overview grid's display order (index ids):
@@ -3857,6 +3992,25 @@ impl App {
             IndexFrame::Overview(ov) => &ov.hist_open,
             _ => return Vec::new(),
         };
+        // The overview's partition cache is this order's
+        // single source when its key still holds (the fill
+        // in index_overview is the only writer; a stale key
+        // falls through to the direct computation below,
+        // which is also the cold path before the overview's
+        // first frame).
+        if let IndexFrame::Overview(ov) = self.index.stack.top() {
+            let my_name = self
+                .user
+                .as_ref()
+                .map(|u| s(u, "display_name"))
+                .unwrap_or_default();
+            let key = self.overview_partition_key(hist_open, &filter, &my_name);
+            if let Some(cache) = &ov.partition_cache {
+                if cache.key == key {
+                    return cache.order.clone();
+                }
+            }
+        }
         let scoped_items: Vec<Value> = self
             .indexes
             .iter()
@@ -4007,9 +4161,16 @@ impl App {
         // in-wall reseat and the move-to-folder filing (user
         // ruling 2026-12-02: one press, the drop resolved by
         // target). The gate runs here; once armed it sets /
-        // keeps warm BOTH payloads — IndexCardDrag for the
-        // wall's own post-render resolve, IndexFolderDrag
-        // for the sidebar's index tree. The press itself is
+        // keeps warm the ONE payload, IndexFolderDrag: the
+        // sidebar's index tree consumes it for the filing,
+        // and the wall's own machinery reads it for the
+        // abort discipline (Escape clears the payload at
+        // pass start) and the cards' click suppression — the
+        // reseat resolve itself works off the press state,
+        // never the payload, so a second payload type for
+        // the wall's internal reads was pure duplication
+        // (it was set twice per frame and read back by the
+        // same wall that set it). The press itself is
         // created after the scroll render, when this frame's
         // card rects exist; each consumer retires the press
         // it consumes (the folder tree during its render,
@@ -4035,12 +4196,6 @@ impl App {
                 if let Some(press) = &ov.press {
                     egui::DragAndDrop::set_payload(
                         ui.ctx(),
-                        IndexCardDrag {
-                            ids: press.ids.clone(),
-                        },
-                    );
-                    egui::DragAndDrop::set_payload(
-                        ui.ctx(),
                         IndexFolderDrag {
                             ids: press.ids.clone(),
                         },
@@ -4051,40 +4206,27 @@ impl App {
         }
         if let Some(press) = &ov.press {
             if press.gate.armed {
-                // Keep both payloads warm every frame, the
+                // Keep the payload warm every frame, the
                 // way dnd_drag_source does for its own drags.
-                egui::DragAndDrop::set_payload(
-                    ui.ctx(),
-                    IndexCardDrag {
-                        ids: press.ids.clone(),
-                    },
-                );
                 egui::DragAndDrop::set_payload(
                     ui.ctx(),
                     IndexFolderDrag {
                         ids: press.ids.clone(),
                     },
                 );
-                // The ghost: the shared drag ghost at the
-                // pointer, wearing the pressed card's grip.
-                // (The wall resolve paints it again after the
-                // render, over the cards — same rect, same
-                // inks.)
-                if let Some(pos) = ui.input(|i| {
-                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
-                }) {
-                    let ghost =
-                        egui::Rect::from_min_size(pos - press.grab, press.size);
-                    paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
-                }
+                // No ghost here: the wall resolve paints the
+                // drag ghost after the render, over the cards
+                // (same grip, same inks, clamped to the wall);
+                // a second painting from the housekeeping was
+                // covered by the cards or clipped everywhere
+                // else — pure duplication.
             }
         }
         // Escape aborts a drag at the plugin level (the
-        // payloads are cleared at pass start): mirror that
+        // payload is cleared at pass start): mirror that
         // in the press state so the ghost disappears too.
         if matches!(&ov.press, Some(p) if p.gate.armed)
             && egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).is_none()
-            && egui::DragAndDrop::payload::<IndexCardDrag>(ui.ctx()).is_none()
             && ui.input(|i| i.pointer.primary_down())
         {
             ov.press = None;
@@ -4127,26 +4269,28 @@ impl App {
             self.index_overview_relationships(ui, ov, &items, action);
             return None;
         }
-        let scoped_items: Vec<Value> = self
-            .indexes
-            .iter()
-            .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
-            .filter(|x| self.index.overview_controls.matches_scope(x))
-            .cloned()
-            .collect();
         let my_name = self
             .user
             .as_ref()
             .map(|u| s(u, "display_name"))
             .unwrap_or_default();
-        let (sections, unpub) = index_controls::partition_overview_indexes(
-            &scoped_items,
-            &self.folders,
-            &self.index.overview_controls,
-            &ov.hist_open,
-            &my_name,
-        );
-        if sections.is_empty() && unpub.is_empty() {
+        // The display partition comes from the overview's
+        // cache (see OverviewPartitionCache): while its key
+        // holds, this frame reuses the partition verbatim —
+        // no clone of the index table, no repartition, no
+        // sort. The cache is taken out for the render (the
+        // render borrows the state mutably throughout) and
+        // restored at the end; a history toggle flipped
+        // mid-render changes the key, so the restored entry
+        // simply misses on the next frame, exactly when the
+        // pre-cache code would have recomputed too.
+        self.fill_overview_partition(ov, &filter, &my_name);
+        let cache = ov
+            .partition_cache
+            .take()
+            .expect("partition cache filled above");
+        if cache.sections.is_empty() && cache.unpub.is_empty() {
+            ov.partition_cache = Some(cache);
             ov.selected = None;
             ov.multi.clear();
             ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
@@ -4155,12 +4299,29 @@ impl App {
         let active_only = self.index.overview_controls.is_active_only();
         // Display order for Shift+click ranges: the
         // sections' cards in render order, then the
-        // unpublished sink's.
-        let order: Vec<String> = sections
+        // unpublished sink's — the partition's own order.
+        let order: &[String] = &cache.order;
+        let sections = &cache.sections;
+        let unpub = &cache.unpub;
+        let main_pairs = &cache.main_pairs;
+        // Row virtualization (the content wall's FLOW
+        // discipline, on this wall's constant row height):
+        // at FLOW_VIRTUALIZE_MIN cards or more, a card row
+        // whose rect misses the visible band — the scroll
+        // viewport widened by one screenful above and below
+        // — is one equal-height spacer instead of built
+        // cards. A spacer row registers no card geometry:
+        // its cards cannot be pressed and no seam target
+        // reads them, exactly as on the content wall.
+        // Anything not yet measured builds for real, so the
+        // first frames render exactly like the plain wall;
+        // below the threshold the wall takes the plain path.
+        let total_cards: usize = sections
             .iter()
-            .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
-            .chain(unpub.iter().map(|x| s(x, "id")))
-            .collect();
+            .map(|sec| sec.cards.len())
+            .sum::<usize>()
+            + unpub.len();
+        let virt = total_cards >= FLOW_VIRTUALIZE_MIN;
         let mut open = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
@@ -4170,6 +4331,22 @@ impl App {
             // block fallback spans the wall, as the content
             // wall's folder blocks span its flow).
             let wall_clip = ui.clip_rect();
+            // The virtualization band: the visible band of
+            // the scroll viewport, widened by one screenful
+            // above and below (the content wall's band).
+            let band = egui::Rect::from_min_max(
+                egui::pos2(wall_clip.min.x, wall_clip.min.y - wall_clip.height()),
+                egui::pos2(wall_clip.max.x, wall_clip.max.y + wall_clip.height()),
+            );
+            if (ov.row_h_ppp - ui.ctx().pixels_per_point()).abs() > 0.001 {
+                ov.row_h_cal.clear();
+                ov.row_h_ppp = ui.ctx().pixels_per_point();
+            }
+            // The vertical layout's trailing spacing after
+            // each row widget: a built row's cursor advance
+            // is its height plus this, which is how the row
+            // height is measured for the spacers.
+            let row_gap = ui.spacing().item_spacing.y;
             // Column count follows the #211 standard (user
             // ruling 2026-11-30: the #6 and #7 card widths take
             // #211 as the standard): the divisor is
@@ -4189,7 +4366,7 @@ impl App {
             let card_w = ((avail + 12.0) / per_row - 15.0).floor().max(3.0);
             let cover_h = card_w * 9.0 / 16.0;
             let card_h = cover_h + CARD_BODY_H;
-            for (idx_sec, sec) in sections.into_iter().enumerate() {
+            for (idx_sec, sec) in sections.iter().enumerate() {
                 if idx_sec > 0 {
                     ui.add_space(6.0);
                 }
@@ -4242,22 +4419,54 @@ impl App {
                 });
                 ov.card_rects.push(sec_hdr.response.rect);
                 let drag_mark = ov.drag_rects.len();
+                // The section's grid bottom over built AND
+                // spacer rows alike (a spacer row's bottom is
+                // its top plus the calibrated height), so the
+                // block region below spans the whole grid
+                // even where virtualization skipped the cards.
+                let mut grid_bottom = sec_hdr.response.rect.bottom();
                 for row in sec.cards.chunks(per_row_n) {
-                    ui.horizontal_top(|ui| {
-                        for x in row {
-                            if let Some(hit) = self.render_index_overview_card(
-                                ui,
-                                ov,
-                                x,
-                                card_w,
-                                card_h,
-                                &order,
-                                &my_name,
-                            ) {
-                                open = Some(hit);
-                            }
-                        }
+                    let top = ui.cursor().min.y;
+                    let known_h = ov.row_h_cal.get(&card_h.to_bits()).copied();
+                    let spacer = virt && known_h.is_some_and(|h| {
+                        !band.intersects(egui::Rect::from_min_size(
+                            egui::pos2(band.min.x, top),
+                            egui::vec2(band.width(), h),
+                        ))
                     });
+                    if spacer {
+                        let h = known_h.expect("spacer implies a measured height");
+                        ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), h),
+                            egui::Sense::hover(),
+                        );
+                        grid_bottom = grid_bottom.max(top + h);
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            for x in row {
+                                if let Some(hit) = self.render_index_overview_card(
+                                    ui,
+                                    ov,
+                                    x,
+                                    card_w,
+                                    card_h,
+                                    order,
+                                    &my_name,
+                                    main_pairs,
+                                ) {
+                                    open = Some(hit);
+                                }
+                            }
+                        });
+                        // Calibrate this card height from the
+                        // built row's advance (its height plus
+                        // the layout's trailing spacing).
+                        let measured = ui.cursor().min.y - top - row_gap;
+                        if measured > 0.0 {
+                            ov.row_h_cal.insert(card_h.to_bits(), measured);
+                            grid_bottom = grid_bottom.max(top + measured);
+                        }
+                    }
                 }
                 // The section's block region for the drag
                 // machine: from the header's top to the
@@ -4269,7 +4478,7 @@ impl App {
                 } else {
                     Some(sec.key.clone())
                 };
-                let mut block_bottom = sec_hdr.response.rect.bottom();
+                let mut block_bottom = grid_bottom;
                 for (_, _, r) in &ov.drag_rects[drag_mark..] {
                     block_bottom = block_bottom.max(r.bottom());
                 }
@@ -4324,21 +4533,50 @@ impl App {
                                 .max(3.0);
                         let inner_card_h = inner_card_w * 9.0 / 16.0 + CARD_BODY_H;
                         for row in unpub.chunks(per_row_n) {
-                            ui.horizontal_top(|ui| {
-                                for x in row {
-                                    if let Some(hit) = self.render_index_overview_card(
-                                        ui,
-                                        ov,
-                                        x,
-                                        inner_card_w,
-                                        inner_card_h,
-                                        &order,
-                                        &my_name,
-                                    ) {
-                                        open = Some(hit);
-                                    }
-                                }
+                            // The sink's rows virtualize on
+                            // the same band and discipline as
+                            // the sections', calibrated on the
+                            // sink's own card height.
+                            let top = ui.cursor().min.y;
+                            let known_h =
+                                ov.row_h_cal.get(&inner_card_h.to_bits()).copied();
+                            let spacer = virt && known_h.is_some_and(|h| {
+                                !band.intersects(egui::Rect::from_min_size(
+                                    egui::pos2(band.min.x, top),
+                                    egui::vec2(band.width(), h),
+                                ))
                             });
+                            if spacer {
+                                let h = known_h
+                                    .expect("spacer implies a measured height");
+                                ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), h),
+                                    egui::Sense::hover(),
+                                );
+                            } else {
+                                ui.horizontal_top(|ui| {
+                                    for x in row {
+                                        if let Some(hit) = self.render_index_overview_card(
+                                            ui,
+                                            ov,
+                                            x,
+                                            inner_card_w,
+                                            inner_card_h,
+                                            order,
+                                            &my_name,
+                                            main_pairs,
+                                        ) {
+                                            open = Some(hit);
+                                        }
+                                    }
+                                });
+                                let measured =
+                                    ui.cursor().min.y - top - row_gap;
+                                if measured > 0.0 {
+                                    ov.row_h_cal
+                                        .insert(inner_card_h.to_bits(), measured);
+                                }
+                            }
                         }
                     });
             }
@@ -4413,11 +4651,15 @@ impl App {
                 }
             }
         }
-        self.index_overview_drag_resolve(ui, ov, &order);
+        self.index_overview_drag_resolve(ui, ov, order);
         // The press watch ends with the gesture.
         if !ui.input(|i| i.pointer.primary_down()) {
             ov.press = None;
         }
+        // The partition cache goes back for the next frame
+        // (and for the deck bar's display-order read below
+        // this render in the same frame).
+        ov.partition_cache = Some(cache);
         open
     }
 

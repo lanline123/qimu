@@ -767,6 +767,10 @@ impl App {
                 it["name"] = json!(name);
             }
         }
+        // The overview's partition cache holds cloned records:
+        // an in-place write-back moves the indexes generation
+        // like any other landing, so the cache re-reads.
+        self.indexes_gen += 1;
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
             if d.index_id == index_id {
                 d.detail["index"]["name"] = json!(name);
