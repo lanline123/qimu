@@ -584,6 +584,70 @@ impl App {
         }
     }
 
+    /// Scripts save with a live-base merge (page edit lock
+    /// phase 2, design ~/workspace/qimu-pagelock/DESIGN.md
+    /// §5.7): the commit sites used to PUT the full array
+    /// they were seeded with, so two windows editing
+    /// DIFFERENT pages' scripts of one version silently
+    /// reverted each other — the later PUT restored the
+    /// earlier window's slot from its stale base. This save
+    /// re-reads the version's current array (the dispatch
+    /// GET scripts arm), lays only the slots that differ
+    /// from `base` — the slots this site actually edited —
+    /// over it, and PUTs the merged array; the merged array
+    /// comes back so the caller adopts it as its new base.
+    /// When the re-read cannot be had (a server-resident
+    /// version, outside the local lock's scope) the merge
+    /// degenerates to the caller's own array — the
+    /// pre-phase-2 behavior. A slot BOTH sides edited still
+    /// goes to the later writer: no merge can reconcile one
+    /// slot, and the dispatch gate already refuses outright
+    /// while another window holds the version's edit lock.
+    pub(super) fn put_scripts_merged(
+        &mut self,
+        version_id: &str,
+        base: &[String],
+        edited: &[String],
+    ) -> Result<Vec<String>, String> {
+        let n = base.len().max(edited.len());
+        let changed: Vec<usize> = (0..n)
+            .filter(|&i| {
+                base.get(i).map(String::as_str).unwrap_or("")
+                    != edited.get(i).map(String::as_str).unwrap_or("")
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(edited.to_vec());
+        }
+        let current: Option<Vec<String>> = self
+            .call_work(
+                "GET",
+                &format!("/v1/versions/{version_id}/scripts"),
+                None,
+            )
+            .ok()
+            .and_then(|r| {
+                r.get("scripts").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .map(|x| x.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+            });
+        let mut merged = current.unwrap_or_else(|| base.to_vec());
+        if merged.len() < edited.len() {
+            merged.resize(edited.len(), String::new());
+        }
+        for i in changed {
+            merged[i] = edited.get(i).cloned().unwrap_or_default();
+        }
+        self.call_work(
+            "PUT",
+            &format!("/v1/versions/{version_id}/scripts"),
+            Some(json!({ "scripts": merged })),
+        )?;
+        Ok(merged)
+    }
+
     /// Commit the #406 note editor (user ruling 2026-11-30):
     /// fold the buffer into the version's FULL scripts array
     /// and PUT it — the exact path save_present_script uses;
@@ -599,27 +663,36 @@ impl App {
             return;
         };
         let vid = s(&light.version, "id");
-        let mut scripts: Vec<Value> = light
+        // Phase 2: the Light's array is the merge BASE, not
+        // the payload — put_scripts_merged lays this one
+        // edited slot over the library's live array, so a
+        // slot another window saved meanwhile survives.
+        let base: Vec<String> = light
             .version
             .get("scripts")
             .and_then(Value::as_array)
-            .cloned()
+            .map(|arr| {
+                arr.iter()
+                    .map(|x| x.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
             .unwrap_or_default();
-        if scripts.len() <= light.slot {
-            scripts.resize(light.slot + 1, Value::String(String::new()));
+        let mut edited = base.clone();
+        if edited.len() <= light.slot {
+            edited.resize(light.slot + 1, String::new());
         }
-        if scripts[light.slot].as_str() == Some(new_text.as_str()) {
+        if edited[light.slot] == new_text {
             light.note_edit = None;
             return;
         }
-        scripts[light.slot] = Value::String(new_text);
-        match self.call_work(
-            "PUT",
-            &format!("/v1/versions/{vid}/scripts"),
-            Some(json!({ "scripts": scripts.clone() })),
-        ) {
-            Ok(_) => {
-                light.version["scripts"] = Value::Array(scripts.clone());
+        edited[light.slot] = new_text;
+        match self.put_scripts_merged(&vid, &base, &edited) {
+            Ok(merged) => {
+                let merged_v: Vec<Value> = merged
+                    .iter()
+                    .map(|x| Value::String(x.clone()))
+                    .collect();
+                light.version["scripts"] = Value::Array(merged_v.clone());
                 // Propagate into the sequence: the same
                 // version can appear at several positions of
                 // a deck's page order, and those pages hold
@@ -627,12 +700,11 @@ impl App {
                 // keep showing (and re-saving) the old array.
                 for page in &mut light.pages {
                     if s(&page.version, "id") == vid {
-                        page.version["scripts"] = Value::Array(scripts.clone());
-                        page.note = scripts
+                        page.version["scripts"] = Value::Array(merged_v.clone());
+                        page.note = merged
                             .get(page.slot)
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
+                            .cloned()
+                            .unwrap_or_default();
                     }
                 }
                 light.note_edit = None;
@@ -723,17 +795,28 @@ impl App {
             }
             _ => None,
         };
-        let Some((vid, scripts)) = pending else {
+        let Some((vid, base, scripts)) = pending else {
             return;
         };
-        match self.call_work(
-            "PUT",
-            &format!("/v1/versions/{vid}/scripts"),
-            Some(json!({ "scripts": scripts.clone() })),
-        ) {
-            Ok(_) => {
+        // Phase 2 merged save: only the slots this view
+        // edited land, over the library's live array; the
+        // detail adopts the merged array as its new base.
+        let base_s: Vec<String> = base
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
+        let edited_s: Vec<String> = scripts
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
+        match self.put_scripts_merged(&vid, &base_s, &edited_s) {
+            Ok(merged) => {
+                let merged_v: Vec<Value> = merged
+                    .iter()
+                    .map(|x| Value::String(x.clone()))
+                    .collect();
                 if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                    set_version_scripts(&mut st.detail, &vid, &scripts);
+                    set_version_scripts(&mut st.detail, &vid, &merged_v);
                     st.scripts_for = None;
                     st.scripts_edit = Vec::new();
                 }
@@ -756,16 +839,26 @@ impl App {
         if let Some(slot) = st.notes_editing {
             settle_unit_mine_edit(st, slot);
         }
-        let Some((vid, scripts)) = unit_notes_payload(st) else {
+        let Some((vid, base, scripts)) = unit_notes_payload(st) else {
             return true;
         };
-        match self.call_work(
-            "PUT",
-            &format!("/v1/versions/{vid}/scripts"),
-            Some(json!({ "scripts": scripts.clone() })),
-        ) {
-            Ok(_) => {
-                set_version_scripts(&mut st.detail, &vid, &scripts);
+        // Phase 2 merged save, same shape as
+        // commit_top_unit_notes.
+        let base_s: Vec<String> = base
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
+        let edited_s: Vec<String> = scripts
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
+        match self.put_scripts_merged(&vid, &base_s, &edited_s) {
+            Ok(merged) => {
+                let merged_v: Vec<Value> = merged
+                    .iter()
+                    .map(|x| Value::String(x.clone()))
+                    .collect();
+                set_version_scripts(&mut st.detail, &vid, &merged_v);
                 st.scripts_for = None;
                 st.scripts_edit = Vec::new();
                 true

@@ -453,8 +453,15 @@ pub(super) fn seed_unit_notes(st: &mut UnitState) {
 /// standing in-place save shape — a partial array would
 /// blank scripts this view never loaded). None when the
 /// buffers match the stored array (nothing to save) or the
-/// view is not seeded.
-pub(super) fn unit_notes_payload(st: &UnitState) -> Option<(String, Vec<Value>)> {
+/// view is not seeded. The middle element is the unfolded
+/// base (the detail's stored array, page-count padded):
+/// the phase-2 merged save (content_light's
+/// put_scripts_merged) diffs folded-vs-base to learn which
+/// slots this view actually edited, so it can lay only
+/// those over the library's live array.
+pub(super) fn unit_notes_payload(
+    st: &UnitState,
+) -> Option<(String, Vec<Value>, Vec<Value>)> {
     let vid = st.scripts_for.clone()?;
     let version = find_version(&st.detail, &vid)?;
     let mut scripts: Vec<Value> = version
@@ -466,6 +473,7 @@ pub(super) fn unit_notes_payload(st: &UnitState) -> Option<(String, Vec<Value>)>
     if scripts.len() < page_count {
         scripts.resize(page_count, Value::String(String::new()));
     }
+    let base = scripts.clone();
     let mut changed = false;
     for (slot, text) in st.scripts_edit.iter().enumerate() {
         if slot >= scripts.len() {
@@ -476,7 +484,7 @@ pub(super) fn unit_notes_payload(st: &UnitState) -> Option<(String, Vec<Value>)>
             changed = true;
         }
     }
-    changed.then_some((vid, scripts))
+    changed.then_some((vid, base, scripts))
 }
 
 /// The text one notes-view row's note box displays (the

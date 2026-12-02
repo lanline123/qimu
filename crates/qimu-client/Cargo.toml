@@ -22,7 +22,7 @@ qimu-render = { path = "../qimu-render" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37"
 # Match the workspace's egui revision so the native font provider uses the same epaint types.
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui_system_font_provider = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
 fontique = { version = "0.11.1", default-features = false, features = ["system"] }
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 # winit is already in the tree — eframe builds against the

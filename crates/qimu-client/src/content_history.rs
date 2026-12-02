@@ -91,6 +91,16 @@ struct HistCtx {
     mounts: Vec<Value>,
     is_super: bool,
     my_name: String,
+    /// Version ids a live edit lock names as its opened
+    /// version (phase 2, the 「编辑中」 badge): both lock key
+    /// shapes record the opened version on the row, so one
+    /// list serves every numbered card.
+    editing_versions: Vec<String>,
+    /// Rendition ids whose one working-draft slot a live
+    /// `work:` lock writes through: their working card
+    /// wears the badge too — the draft is where the other
+    /// window's saves will land.
+    editing_work: Vec<String>,
 }
 
 /// One history language's resolved state for one version:
@@ -137,6 +147,33 @@ fn hist_lang_state(ctx: &HistCtx, detail: &Value, version: &Value, lang: &str) -
 }
 
 impl App {
+    /// The live page-edit lock rows behind the version
+    /// cards' 「编辑中」 badge (phase 2), through the App
+    /// cache: read at most once per few seconds, so the
+    /// history face's per-frame render never calls per
+    /// frame, and another window's lock shows up (and
+    /// clears) within the cadence. The dispatch list arm
+    /// already filters to rows that still stand; a failed
+    /// read (no local library — the locks are a
+    /// local-library face) reads as no locks.
+    fn edit_locks_cached(&mut self) -> Vec<Value> {
+        let stale = self.edit_lock_cache.as_ref().map_or(true, |(at, _)| {
+            at.elapsed() >= std::time::Duration::from_secs(3)
+        });
+        if stale {
+            let locks = self
+                .call_work("GET", "/v1/edit-locks", None)
+                .ok()
+                .and_then(|r| r.get("locks").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            self.edit_lock_cache = Some((std::time::Instant::now(), locks));
+        }
+        self.edit_lock_cache
+            .as_ref()
+            .map(|(_, locks)| locks.clone())
+            .unwrap_or_default()
+    }
+
     // ------------------------------------------------------------
     // History (SPEC §7, histHtmlForBlk @2555): ONE line for the
     // shown rendition — the unnumbered working-draft card
@@ -194,6 +231,21 @@ impl App {
                 langs.push(r.lang.clone());
             }
         }
+        // Page edit lock badges (phase 2): which versions
+        // a live lock names, and which renditions' working
+        // slots one writes through.
+        let locks = self.edit_locks_cached();
+        let editing_versions: Vec<String> = locks
+            .iter()
+            .map(|l| s(l, "version_id"))
+            .filter(|v| !v.is_empty())
+            .collect();
+        let editing_work: Vec<String> = locks
+            .iter()
+            .filter(|l| s(l, "lock_key").starts_with("work:"))
+            .map(|l| s(l, "rendition_id"))
+            .filter(|v| !v.is_empty())
+            .collect();
         let ctx = HistCtx {
             using_id,
             head_normal,
@@ -212,6 +264,8 @@ impl App {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            editing_versions,
+            editing_work,
             row,
         };
         // Bind31 (user ruling 2026-12-01): while the #31
@@ -555,6 +609,18 @@ impl App {
                         ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
                         self.bigver_chip(ui, tr("未定号"), false);
                         vh_badge(ui, tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                        if ctx.editing_versions.iter().any(|id| id == &s(&src, "id"))
+                            || ctx
+                                .editing_work
+                                .iter()
+                                .any(|r| r == &ctx.row.rendition_id)
+                        {
+                            // 「编辑中」 (phase 2): this draft
+                            // is open in an editor, or it is
+                            // the working slot a published
+                            // version's editor writes through.
+                            vh_badge(ui, tr("编辑中"), palette_color(ACCENT), CHIP_BLUE_BG);
+                        }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -802,6 +868,17 @@ impl App {
                         }
                         if is_recalled {
                             v.push((tr("已撤回"), palette_color(ROSE), ROSE_SOFT_BG));
+                        }
+                        if ctx.editing_versions.iter().any(|id| id == &vid) {
+                            // 「编辑中」 (phase 2): a live edit
+                            // lock names this version — it is
+                            // open in an editor (this window's
+                            // own session counts: the badge
+                            // states a fact, not a warning).
+                            // The blue chip pair, distinct
+                            // from amber draft and rose
+                            // rejected / recalled.
+                            v.push((tr("编辑中"), palette_color(ACCENT), CHIP_BLUE_BG));
                         }
                         if let Some(label) = &multi_label {
                             v.push((label.as_str(), egui::Color32::WHITE, ACCENT));

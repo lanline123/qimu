@@ -653,7 +653,10 @@ struct App {
     // sets immediately before its take chain (clip_take takes
     // it at entry, so a stale arm never outlives one gesture).
     clip_cap_rx: Option<
-        std::sync::mpsc::Receiver<Result<qimu_bridge::CaptureOutcome, String>>,
+        std::sync::mpsc::Receiver<(
+            Result<qimu_bridge::CaptureOutcome, String>,
+            Option<u32>,
+        )>,
     >,
     clip_cap_started: Option<std::time::Instant>,
     clip_cap_resume: Option<crate::clipboard::ClipResume>,
@@ -661,6 +664,14 @@ struct App {
     clip_cap_armed: Option<crate::clipboard::ClipResume>,
     /// Clipboard generation observed when the current COM capture started.
     clip_cap_sequence: Option<u32>,
+    /// Clipboard generation sampled by the capture worker the moment
+    /// the bridge returned (seqfix 2026-12-02), stashed next to the
+    /// landed outcome it belongs to. clip_take's mid-capture guard
+    /// compares against THIS generation, not the start one: the
+    /// capture itself makes the host re-publish the clipboard, so
+    /// the counter always advances during a healthy capture and the
+    /// start comparison discarded every capture on a real machine.
+    clip_cap_end_sequence: Option<u32>,
     cache_policy: Value,
     // 企业订阅信号缓存：GET /v1/enterprise/status 的生效布尔，默认全关。
     enterprise_status: Value,
@@ -743,6 +754,11 @@ struct App {
     /// thread; the «正在打开» face in overlay_stack_ui stands
     /// while this is Some, and poll_editor_open collects it.
     editor_opening: Option<EditorOpening>,
+    /// Page edit lock rows cache (phase 2): the #31
+    /// version cards' 「编辑中」 badge reads the live rows
+    /// through here; content_history refreshes it on a
+    /// short cadence, never per frame.
+    edit_lock_cache: Option<(std::time::Instant, Vec<Value>)>,
     /// Whole-file paste queue (paste plan §4.1): CF_HDROP
     /// files beyond the one the import pipeline is currently
     /// running, each with the folder context of its paste,
@@ -1146,6 +1162,7 @@ impl App {
             clip_cap_outcome: None,
             clip_cap_armed: None,
             clip_cap_sequence: None,
+            clip_cap_end_sequence: None,
             cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
@@ -1191,6 +1208,7 @@ impl App {
             import_rx,
             importing: None,
             editor_opening: None,
+            edit_lock_cache: None,
             paste_import_queue: Vec::new(),
             lazy_pendings: std::collections::HashMap::new(),
             lazy_unit_page: std::collections::HashMap::new(),
@@ -2658,6 +2676,7 @@ impl App {
         let mut open = true;
         let mut confirmed = false;
         let mut cancelled = false;
+        let mut readonly = false;
         egui::Window::new(&c.title)
             .open(&mut open)
             .title_bar(false)
@@ -2711,10 +2730,32 @@ impl App {
                         if btn_weak(ui, tr("取消")).clicked() {
                             cancelled = true;
                         }
+                        // Page edit lock (phase 2): the
+                        // contention dialog offers a third
+                        // answer — look without claiming.
+                        // Only the retry dialog carries it;
+                        // every other confirm keeps the
+                        // established two-button form.
+                        if matches!(c.action, ConfirmAction::RetryEditOpen { .. })
+                            && btn_weak(ui, tr("只读打开")).clicked()
+                        {
+                            readonly = true;
+                        }
                     });
                 });
             });
         if !open || cancelled {
+            return None;
+        }
+        if readonly {
+            if let ConfirmAction::RetryEditOpen {
+                unit,
+                version,
+                page,
+            } = c.action
+            {
+                self.open_page_editor_readonly(&unit, &version, page);
+            }
             return None;
         }
         if confirmed {
@@ -3172,6 +3213,13 @@ fn main() {
     }
     let options = eframe::NativeOptions {
         system_font_fallback: false, // The client installs and seeds its own provider.
+        // The app's own Ctrl+X/C/V chord handlers (deck_bar.rs)
+        // scan Event::Key; with clipboard translation alone the
+        // press never reaches the queue as a key event and the
+        // chords are dead on Windows. Dual delivery keeps
+        // TextEdit's clipboard events working (the handlers stand
+        // down while a widget holds focus).
+        clipboard_shortcuts_emit_key_events: true,
         viewport,
         ..Default::default()
     };

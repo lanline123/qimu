@@ -495,6 +495,10 @@ pub(super) struct InsertPick {
     pub(super) unit_id: String,
     pub(super) rendition_id: String,
     pub(super) version_id: String,
+    /// The resolved version's semver (the rendition's
+    /// latest at derivation time) — the `locked_semver`
+    /// a pinned entry built from this pick carries.
+    pub(super) semver: String,
 }
 
 /// One block's version choice from the version-dive shared
@@ -1462,12 +1466,15 @@ impl App {
                     .find(|r| r.get("latest").map(|l| l.is_object()).unwrap_or(false))
             })?;
         let rendition_id = s(&rendition.get("rendition").cloned().unwrap_or(json!({})), "id");
-        let version_id = s(&rendition.get("latest").cloned().unwrap_or(json!({})), "id");
+        let latest = rendition.get("latest").cloned().unwrap_or(json!({}));
+        let version_id = s(&latest, "id");
+        let semver = s(&latest, "semver");
         (!unit_id.is_empty() && !rendition_id.is_empty() && !version_id.is_empty())
             .then_some(InsertPick {
                 unit_id,
                 rendition_id,
                 version_id,
+                semver,
             })
     }
 
@@ -1843,6 +1850,7 @@ impl App {
                         unit_id: id.clone(),
                         rendition_id: v.rendition_id.clone(),
                         version_id: v.version_id.clone(),
+                        semver: v.semver.clone(),
                     });
                 } else if let Some(p) = self.insert_pick_for_item(item) {
                     picks.push(p);
@@ -2399,23 +2407,30 @@ impl App {
 
     /// The entry-insertion body the index detail's FRAGMENT
     /// routes land through (clipboard paste, strip paste):
-    /// the duplicate guard, the per-page (or whole-form)
-    /// publish, the entry derivation and the commit at `at`.
+    /// the duplicate guard, the entry derivation and the
+    /// commit at `at`.
     ///
-    /// ALIGNMENT POINT (A line shared backend, user ruling
-    /// 2026-12-02): whole-PPT FILE insertion already goes
-    /// through the backend (clip_insert_pptx_bytes_into_index
-    /// -> import_deck_pinned_entries: import channel, dedup,
-    /// pinned entries). This body is still today's paste
-    /// machinery — pages publish as NEW blocks through
-    /// publish_bytes_as_unit and the entries follow-latest —
-    /// because the fragment routes carry ruled semantics of
-    /// their own (the 2026-11-27 entry copy channel, the
-    /// whole-form shape, the same-order duplicate guard
-    /// above). Rerouting them through the backend is a
-    /// separate decision; this function is the swap point,
-    /// and its callers and the seam landing resolution stay
-    /// as they are either way.
+    /// ALIGNMENT CLOSED (user layered-paste caliber
+    /// 2026-12-02, deviation 1): the per-page form runs
+    /// through the SAME shared backend as whole-PPT file
+    /// insertion — import_deck_pinned_entries with the
+    /// fragment bytes as the 「剪贴板.pptx」 deck. Pages land
+    /// in the page library through the import channel
+    /// (deduped; a page the library already holds resolves
+    /// to the version that holds it, history included) and
+    /// every entry PINS that resolved version. The fragment
+    /// route no longer publishes fresh blocks per page, so
+    /// the same gesture — file or fragment — lands the same
+    /// way. The backend's failure caliber is atomic and is
+    /// said as 粘贴失败：… here, this body's standing voice.
+    /// The whole form keeps its ruled shape (the fragment
+    /// publishes as ONE multi-page block — the 整组 caliber
+    /// the #30 wall's whole-form button also runs), but its
+    /// entry now pins the version the publish created
+    /// instead of following latest: every entry this body
+    /// writes is a pinned reference. The seam / selection
+    /// landing (the callers' `at`) and the same-order
+    /// duplicate guard below stay at this layer.
     fn clip_paste_bytes_into_index(
         &mut self,
         bytes: &[u8],
@@ -2440,103 +2455,95 @@ impl App {
                 }
             }
         }
-        let source = self
-            .ppt_clip
-            .as_ref()
-            .map(|m| s(m, "source"))
-            .unwrap_or_default();
-        let mut created: Vec<String> = Vec::new();
+        let mut es = self.current_entries();
+        let mut seat = at.map(|a| a.min(es.len())).unwrap_or(es.len());
         if split_into_blocks {
-            let pkg = match qimu_core::pptx::Package::load(bytes) {
-                Ok(p) => p,
+            // Per-page form — the shared backend (see the
+            // doc above). Its entries are consumed verbatim,
+            // in deck order, spliced at the seat; the
+            // backend's whole-deck `duplicate` report is the
+            // overview creation's concern, not this
+            // landing's (the file route ignores it too).
+            let deck = match self.import_deck_pinned_entries("剪贴板.pptx", bytes) {
+                Ok(d) => d,
                 Err(e) => {
                     self.msg = format!("粘贴失败：{e}");
                     return;
                 }
             };
-            let singles = match qimu_core::pptx::split(&pkg) {
+            if deck.entries.is_empty() {
+                self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+                return;
+            }
+            for e in deck.entries {
+                es.insert(seat, e);
+                seat += 1;
+            }
+        } else {
+            // Whole form — one multi-page block, one entry
+            // pinned to the version the publish created.
+            let source = self
+                .ppt_clip
+                .as_ref()
+                .map(|m| s(m, "source"))
+                .unwrap_or_default();
+            let name = if source.is_empty() {
+                "剪贴板内容块".to_string()
+            } else {
+                source
+            };
+            let Some(nid) = self.publish_bytes_as_unit(bytes, &name, "剪贴板整组成块") else {
+                return;
+            };
+            // Resolve the new block's list item into its
+            // entry (the same derivation the insert pick
+            // uses), pinned to the version the publish
+            // created: the pick's version id, with the
+            // semver read off the same rendition latest.
+            let list = match self.call_work("GET", "/v1/units", None) {
                 Ok(v) => v,
                 Err(e) => {
                     self.msg = format!("粘贴失败：{e}");
                     return;
                 }
             };
-            let total = singles.len();
-            let mut failed = 0usize;
-            for (idx, one) in singles.iter().enumerate() {
-                let name = clip_page_name(one, idx);
-                let Ok(b) = one.to_bytes() else {
-                    failed += 1;
-                    continue;
-                };
-                match self.publish_bytes_as_unit(&b, &name, "剪贴板逐页成块") {
-                    Some(nid) => created.push(nid),
-                    None => failed += 1,
-                }
-            }
-            if created.is_empty() {
-                self.say(format!("粘贴失败：{total} 页均未能成块"));
-                return;
-            }
-            if failed > 0 {
-                self.say(format!(
-                    "粘贴未全部完成：{failed} 页成块失败，其余页继续入索引"
-                ));
-            }
-        } else {
-            let name = if source.is_empty() {
-                "剪贴板内容块".to_string()
-            } else {
-                source.clone()
-            };
-            match self.publish_bytes_as_unit(bytes, &name, "剪贴板整组成块") {
-                Some(nid) => created.push(nid),
-                None => return,
-            }
-        }
-        // Resolve the new blocks' list items into entries (the
-        // same derivation the insert pick uses).
-        let list = match self.call_work("GET", "/v1/units", None) {
-            Ok(v) => v,
-            Err(e) => {
-                self.msg = format!("粘贴失败：{e}");
-                return;
-            }
-        };
-        let items = list
-            .get("units")
-            .and_then(|u| u.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut es = self.current_entries();
-        let mut seat = at.map(|a| a.min(es.len())).unwrap_or(es.len());
-        let mut inserted = 0usize;
-        for uid in &created {
-            let Some(item) = items.iter().find(|it| {
+            let items = list
+                .get("units")
+                .and_then(|u| u.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let item = items.iter().find(|it| {
                 it.get("unit")
-                    .map(|u| s(u, "id") == *uid)
+                    .map(|u| s(u, "id") == nid)
                     .unwrap_or(false)
-            }) else {
-                continue;
+            });
+            let entry = item.and_then(|it| {
+                let pick = self.insert_pick_for_item(it)?;
+                let latest = it
+                    .get("renditions")
+                    .and_then(|r| r.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|r| {
+                                r.get("latest").map(|l| l.is_object()).unwrap_or(false)
+                            })
+                            .and_then(|r| r.get("latest"))
+                            .cloned()
+                    })
+                    .unwrap_or(json!({}));
+                Some(json!({
+                    "unit_id": pick.unit_id,
+                    "rendition_id": pick.rendition_id,
+                    "policy": { "locked": { "version_id": pick.version_id } },
+                    "locked_semver": s(&latest, "semver"),
+                    "excerpt_slots": Value::Null,
+                }))
+            });
+            let Some(entry) = entry else {
+                self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+                return;
             };
-            if let Some(pick) = self.insert_pick_for_item(item) {
-                es.insert(
-                    seat,
-                    json!({
-                        "unit_id": pick.unit_id,
-                        "rendition_id": pick.rendition_id,
-                        "policy": "follow_latest",
-                        "locked_semver": Value::Null,
-                        "excerpt_slots": Value::Null,
-                    }),
-                );
-                seat += 1;
-                inserted += 1;
-            }
-        }
-        if inserted == 0 {
-            self.msg = "粘贴失败：新建内容块暂无可用版本".into();
-            return;
+            es.insert(seat, entry);
         }
         self.commit_entries(es, "粘贴条目");
     }
@@ -2759,8 +2766,8 @@ impl App {
                     json!({
                         "unit_id": pick.unit_id,
                         "rendition_id": pick.rendition_id,
-                        "policy": "follow_latest",
-                        "locked_semver": Value::Null,
+                        "policy": { "locked": { "version_id": pick.version_id } },
+                        "locked_semver": pick.semver,
                         "excerpt_slots": Value::Null,
                     })
                 });

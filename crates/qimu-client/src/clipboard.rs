@@ -654,20 +654,34 @@ impl App {
         };
 
         // A clipboard may change while the COM worker is running. Never
-        // accept a capture from a generation different from the one that
-        // triggered it; leave the baseline untouched so the next paste can
+        // accept a capture whose generation has moved on by the time it
+        // is consumed; leave the baseline untouched so the next paste can
         // retry against the new generation.
+        //
+        // The reference generation is the one the worker sampled the
+        // moment the bridge returned (seqfix 2026-12-02), NOT the one
+        // that triggered the capture: driving the host through the COM
+        // Paste makes the host re-publish / re-render its clipboard
+        // formats, so the counter advances during EVERY healthy capture
+        // (real-machine paste-debug.log: exactly +29 per capture,
+        // twenty-plus captures in a row, every one discarded) and
+        // comparing against the start generation threw away every
+        // capture and fell back to the stale in-app fragment. When the
+        // worker's probe found no counter, fall back to the start
+        // generation (the pre-seqfix behavior).
         let capture_sequence = self.clip_cap_sequence.take();
+        let end_sequence = self.clip_cap_end_sequence.take();
         let after_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
-        if capture_sequence.is_some() && after_sequence.is_some()
-            && capture_sequence != after_sequence
+        let reference_sequence = end_sequence.or(capture_sequence);
+        if reference_sequence.is_some() && after_sequence.is_some()
+            && reference_sequence != after_sequence
         {
             if let Ok(qimu_bridge::CaptureOutcome::Captured(path, _)) = &outcome {
                 let _ = std::fs::remove_file(path);
             }
             paste_log(
                 "clip_take",
-                &format!("clipboard changed during capture: started={capture_sequence:?} now={after_sequence:?}; discard capture"),
+                &format!("clipboard changed during capture: started={capture_sequence:?} end={end_sequence:?} now={after_sequence:?}; discard capture"),
             );
             // The clipboard moved on mid-capture, so the user
             // demonstrably has newer content than the in-app
@@ -679,6 +693,11 @@ impl App {
             self.say(tr("系统剪贴板在读取期间发生变化，请重试粘贴"));
             return ClipTake::Failed;
         }
+
+        paste_log(
+            "clip_take",
+            &format!("capture generation check ok: started={capture_sequence:?} end={end_sequence:?} now={after_sequence:?}"),
+        );
 
         match outcome {
             Ok(qimu_bridge::CaptureOutcome::Captured(path, host)) => {
@@ -846,14 +865,25 @@ impl App {
         std::thread::spawn(move || {
             let outcome =
                 qimu_bridge::platform_bridge().capture_copied_slides_detailed();
+            // Sample the clipboard generation the moment the
+            // bridge returns, before the outcome is stored
+            // (seqfix 2026-12-02): the capture itself makes the
+            // host re-publish its clipboard formats, so the
+            // generation that legitimately pairs with this
+            // outcome is the one AFTER the capture, never the
+            // one that triggered it. clip_take's mid-capture
+            // guard compares against this sample.
+            let end_sequence =
+                qimu_bridge::platform_bridge().clipboard_sequence_number();
             // A timed-out capture's receiver is gone by the
             // time a wedged worker returns; the send simply
             // fails and the thread ends.
-            let _ = tx.send(outcome);
+            let _ = tx.send((outcome, end_sequence));
         });
         self.clip_cap_rx = Some(rx);
         self.clip_cap_started = Some(std::time::Instant::now());
         self.clip_cap_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
+        self.clip_cap_end_sequence = None;
         self.clip_cap_resume = resume;
         paste_log("capture_gate", "capture worker started");
         CaptureGate::Pending
@@ -876,9 +906,10 @@ impl App {
         // mutate the state fields — the disc_rx pattern.
         let recv = self.clip_cap_rx.as_ref().map(|rx| rx.try_recv());
         match recv {
-            Some(Ok(outcome)) => {
+            Some(Ok((outcome, end_sequence))) => {
                 self.clip_cap_rx = None;
                 self.clip_cap_started = None;
+                self.clip_cap_end_sequence = end_sequence;
                 let resume = self.clip_cap_resume.take();
                 paste_log("poll", "capture landed; replaying gesture");
                 self.clip_cap_outcome = Some(outcome);
@@ -894,6 +925,7 @@ impl App {
                     self.clip_cap_started = None;
                     self.clip_cap_resume = None;
                     self.clip_cap_sequence = None;
+                    self.clip_cap_end_sequence = None;
                     paste_log("poll", "capture TIMEOUT after 8s; worker abandoned");
                     self.say(craft_i18n::fmt(
                         tr("从 {host} 取页超时，粘贴已取消（请确认 {host} 没有弹窗待处理后重试）"),
@@ -2312,12 +2344,19 @@ impl App {
     }
 
     /// All pages of the given blocks, in the given order, as one
-    /// fragment (each block contributes its latest version).
+    /// fragment. Each block contributes the version the refs
+    /// path resolves — working draft first, then the latest
+    /// published version, then the last listed version
+    /// (resolve_published_version's order, deviation-4
+    /// caliber, user ruling 2026-12-02): a block edited in
+    /// #31 copies its draft pages, not the previous numbered
+    /// version's. (The wall list's latest-only resolution
+    /// this replaces silently dropped unpublished edits.)
     pub(super) fn clip_bytes_from_units(&mut self, unit_ids: &[String]) -> Result<Vec<u8>, String> {
         let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
         for uid in unit_ids {
             let vid = self
-                .unit_latest_version_id(uid)
+                .resolve_published_version(uid)
                 .ok_or_else(|| format!("「{}」没有可用的版本", self.unit_name(uid)))?;
             let frag = self.version_fragment_bytes(&vid)?;
             let pkg = qimu_core::pptx::Package::load(&frag)?;
@@ -2848,7 +2887,14 @@ impl App {
     }
 
     /// 组合为新索引：one index whose entries are the selected
-    /// blocks' lead renditions, in selection order.
+    /// blocks' lead renditions, in selection order. Each entry
+    /// pins the lead rendition's latest published version —
+    /// the version the wall card displays (deviation-2
+    /// caliber, user ruling 2026-12-02: every entry-building
+    /// path pins its source version). A lead rendition with
+    /// no published version yet keeps the bare entry shape
+    /// this path has always written; it resolves when the
+    /// block first publishes.
     pub(super) fn clip_combine_index(&mut self, unit_ids: &[String]) -> bool {
         if !self.need_identity_local("组合为新索引") {
             return false;
@@ -2860,7 +2906,16 @@ impl App {
         let mut entries = Vec::new();
         for uid in unit_ids {
             match self.unit_lead_rendition(uid) {
-                Some(rid) => entries.push(json!({ "unit_id": uid, "rendition_id": rid })),
+                Some(rid) => match self.unit_latest_version(uid) {
+                    Some(latest) => entries.push(json!({
+                        "unit_id": uid,
+                        "rendition_id": rid,
+                        "policy": { "locked": { "version_id": s(&latest, "id") } },
+                        "locked_semver": s(&latest, "semver"),
+                        "excerpt_slots": Value::Null,
+                    })),
+                    None => entries.push(json!({ "unit_id": uid, "rendition_id": rid })),
+                },
                 None => {
                     self.say(format!("「{}」没有可用的版本形态", self.unit_name(uid)));
                     return false;

@@ -1328,21 +1328,25 @@ impl App {
             return;
         }
         let (vid, slot) = (page.version_id.clone(), page.slot);
-        let Some(scripts) = st.scripts.get_mut(&vid) else {
+        // Phase 2 merged save (content_light's
+        // put_scripts_merged): the view's array is the merge
+        // base — only this call's slot is laid over the
+        // library's live array, and the merged array becomes
+        // the view's new base. On failure the buffer restore
+        // below keeps its discipline (and the edited array
+        // stays in the view, as the pre-merge code left it).
+        let Some(base) = st.scripts.get(&vid).cloned() else {
             st.note_edit = Some(text);
             return;
         };
-        if scripts.len() <= slot {
-            scripts.resize(slot + 1, String::new());
+        let mut edited = base.clone();
+        if edited.len() <= slot {
+            edited.resize(slot + 1, String::new());
         }
-        scripts[slot] = text.clone();
-        let payload = scripts.clone();
-        match self.call_work(
-            "PUT",
-            &format!("/v1/versions/{vid}/scripts"),
-            Some(json!({ "scripts": payload })),
-        ) {
-            Ok(_) => {
+        edited[slot] = text.clone();
+        match self.put_scripts_merged(&vid, &base, &edited) {
+            Ok(merged) => {
+                st.scripts.insert(vid, merged);
                 st.pages[idx].note = text;
                 if !st.saved_once {
                     st.saved_once = true;
@@ -1350,6 +1354,7 @@ impl App {
                 }
             }
             Err(e) => {
+                st.scripts.insert(vid, edited);
                 st.note_edit = Some(text);
                 self.msg = format!("讲稿保存失败：{e}");
             }

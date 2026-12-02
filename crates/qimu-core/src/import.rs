@@ -640,8 +640,12 @@ impl Store {
 
     /// Build (or adopt) the index a finished import leaves
     /// for its deck (fingerprint dedup phase 1, design §3.2):
-    /// one entry per final block, in block order, all
-    /// FollowLatest; named after the file stem; landing in
+    /// one entry per final block, in block order, each
+    /// pinned (Locked) to the version the import built or
+    /// resolved for its block — the layered paste model's
+    /// caliber that an index only ever holds pinned entries
+    /// (deviation-2 unification, user ruling 2026-12-02);
+    /// named after the file stem; landing in
     /// the index tree's 未分类 (no folder — the import's
     /// content folder does not map onto the index tree).
     /// A name held by a DIFFERENT index defers to
@@ -666,8 +670,10 @@ impl Store {
             .map(|u| IndexEntry {
                 unit_id: Id(u.unit_id.clone()),
                 rendition_id: Id(u.rendition_id.clone()),
-                policy: EntryPolicy::FollowLatest,
-                locked_semver: None,
+                policy: EntryPolicy::Locked {
+                    version_id: Id(u.version_id.clone()),
+                },
+                locked_semver: Some(u.semver.clone()),
                 excerpt_slots: None,
             })
             .collect();

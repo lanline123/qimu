@@ -236,9 +236,55 @@ impl LongPressGate {
             self.armed = true;
             LongPressStep::Arm
         } else {
+            paint_press_charge(ctx, self.origin, ((now - self.since) / LONG_PRESS_SECS) as f32);
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
             LongPressStep::Keep
         }
+    }
+}
+
+/// Charge feedback for a pending long-press (discoverability,
+/// user ruling 2026-12-02: the trigger stays the silent 0.25s
+/// rest, but the rest now shows itself). While a gate is still
+/// charging, a small ring floats just below-right of the press
+/// point: a faint full circle as the track, and an accent arc
+/// that sweeps it over LONG_PRESS_SECS. It is painted from the
+/// gate's own update, so every long-press site (folder rows,
+/// wall cards, entries, page tiles, version cards, bind cards)
+/// gets it with no per-site wiring; the frame the gate arms,
+/// the ring is gone and the drag ghost takes over, and a
+/// cancelled press (release / drift) simply stops painting it.
+/// The ring carries no text, so there is nothing to localize.
+fn paint_press_charge(ctx: &egui::Context, origin: egui::Pos2, frac: f32) {
+    let frac = frac.clamp(0.0, 1.0);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("qimu_press_charge"),
+    ));
+    let center = origin + egui::vec2(15.0, 15.0);
+    let radius = 9.0;
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
+    );
+    if frac <= 0.0 {
+        return;
+    }
+    let start = -std::f32::consts::FRAC_PI_2;
+    let total = std::f32::consts::TAU * frac;
+    let steps = (frac * 28.0).ceil() as usize;
+    let stroke = egui::Stroke::new(2.0, palette_color(ACCENT));
+    for i in 0..steps {
+        let a0 = start + total * (i as f32 / steps as f32);
+        let a1 = start + total * ((i + 1) as f32 / steps as f32);
+        painter.line_segment(
+            [
+                center + egui::vec2(radius * a0.cos(), radius * a0.sin()),
+                center + egui::vec2(radius * a1.cos(), radius * a1.sin()),
+            ],
+            stroke,
+        );
     }
 }
 

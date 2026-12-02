@@ -8,7 +8,7 @@ use crate::content_detail::lang_code_of;
 use crate::local_store::{values_of, LocalStore};
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
-use qimu_core::store::{FolderDeleteMode, Store, TrashRec, UserRec};
+use qimu_core::store::{EditLockRec, FolderDeleteMode, Store, TrashRec, UserRec};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -97,6 +97,61 @@ pub(super) fn lazy_lease_id() -> (i64, String) {
         (pid, format!("{pid}:{}", qimu_core::auth::now_ms()))
     })
     .clone()
+}
+
+/// Whether one edit lock row still stands (page edit lock,
+/// phase 2 — design ~/workspace/qimu-pagelock/DESIGN.md
+/// §5.7): its beat is inside the TTL and its holder process
+/// is not provably dead on this machine. `pid_alive` is
+/// conservative (an unprovable read counts as alive), so a
+/// live holder is never waved through; a crashed holder's
+/// row stops standing at once instead of lingering for the
+/// TTL — the same rule the claim arm's dead-holder fast
+/// path applies, shared by the write gates below and the
+/// lock list the version cards read.
+fn edit_lock_row_live(h: &EditLockRec, now_ms: i64) -> bool {
+    h.beat_ms > now_ms - EDIT_LOCK_TTL_MS
+        && u32::try_from(h.holder_pid)
+            .is_ok_and(|p| crate::local_store::pid_alive(p))
+}
+
+/// The phase-2 write gate (design §5.7): refuse a version
+/// write while ANOTHER instance holds the version's edit
+/// lock. The keys checked are the ones an editor opening
+/// this version would claim (§5.1): the version's own
+/// `ver:` key when the row is a draft / working draft, and
+/// always its rendition's `work:` key (a published version
+/// being edited in another window writes through that one
+/// working-draft slot). A lock this very process holds
+/// never gates its own writes — the #106 session's own
+/// landings pass through several of these arms. A version
+/// this library does not hold gates nothing; the caller's
+/// own presence check answers for it. The refusal names
+/// only what is provable — the version is being edited in
+/// another Qimu window, and which action is blocked.
+fn edit_lock_gate(store: &Store, version_id: &str, what: &str) -> Result<(), String> {
+    let Ok(ver) = store.get_version(version_id) else {
+        return Ok(());
+    };
+    let (pid, boot) = lazy_lease_id();
+    let now = qimu_core::auth::now_ms();
+    let mut keys = vec![format!("work:{}", ver.rendition_id)];
+    if ver.status == "draft" || ver.status == "working" {
+        keys.push(format!("ver:{version_id}"));
+    }
+    for key in &keys {
+        if let Ok(Some(h)) = store.edit_lock_holder(key) {
+            if h.holder_pid == pid && h.holder_boot == boot {
+                continue;
+            }
+            if edit_lock_row_live(&h, now) {
+                return Err(format!(
+                    "该版本正被另一个启幕窗口编辑，暂时不能{what}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether (method, path) is a WRITE route this dispatcher
@@ -1236,6 +1291,7 @@ impl LocalStore {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    edit_lock_gate(&store, id, "调整页面顺序")?;
                     let ver = store.reorder_version_pages(
                         id,
                         &page_ids,
@@ -1262,6 +1318,7 @@ impl LocalStore {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0) as usize;
                     let bytes = b64_field(&body, "data_base64")?;
+                    edit_lock_gate(&store, id, "插入页面")?;
                     let ver = store.insert_version_pages(
                         id,
                         at,
@@ -1293,6 +1350,7 @@ impl LocalStore {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    edit_lock_gate(&store, id, "删除页面")?;
                     let ver = store.remove_draft_pages(id, &page_ids)?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
@@ -1332,6 +1390,8 @@ impl LocalStore {
                         .get("dst_pos")
                         .and_then(|v| v.as_u64())
                         .map(|n| n as usize);
+                    edit_lock_gate(&store, src_version_id, "移动页面")?;
+                    edit_lock_gate(&store, dst_version_id, "移动页面")?;
                     let report = store.move_version_pages(
                         src_version_id,
                         dst_version_id,
@@ -1353,6 +1413,22 @@ impl LocalStore {
                     store.get_version(id).map_err(|_| NOT_FOUND.to_string())?;
                     store.delete_version(id)?;
                     Ok(json!({ "ok": true }))
+                }
+                ("GET", ["v1", "versions", id, "scripts"]) => {
+                    // Page edit lock phase 2 (design §5.7):
+                    // the CURRENT scripts array of one local
+                    // version — the scripts commit sites
+                    // re-read it so their save merges the
+                    // slots they edited over the live array
+                    // instead of overwriting it from a stale
+                    // base. A version this library does not
+                    // hold falls through to REST.
+                    let store = self.store.lock().unwrap();
+                    let ver = match store.get_version(id) {
+                        Ok(v) => v,
+                        Err(_) => return Err(UNHANDLED.to_string()),
+                    };
+                    Ok(json!({ "scripts": ver.scripts }))
                 }
                 ("GET", ["v1", "versions", id, "page-text"]) => {
                     // P4: the page editor's read side (server
@@ -1398,6 +1474,7 @@ impl LocalStore {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    edit_lock_gate(&store, id, "修改讲稿")?;
                     store.set_version_scripts(id, &scripts)?;
                     Ok(json!({ "ok": true }))
                 }
@@ -1532,6 +1609,7 @@ impl LocalStore {
                     if store.get_version(id).is_err() {
                         return Err(UNHANDLED.to_string());
                     }
+                    edit_lock_gate(&store, id, "覆盖保存")?;
                     let frag = b64_field(&body, "data_base64")?;
                     // sanity: it must be a valid PPTX fragment
                     qimu_core::pptx::Package::load(&frag)?;
@@ -1539,6 +1617,24 @@ impl LocalStore {
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null)
                     }))
+                }
+                ("GET", ["v1", "edit-locks"]) => {
+                    // Page edit lock visibility (phase 2):
+                    // the lock rows that still stand — the
+                    // #31 version cards' 「编辑中」 badge reads
+                    // them. The gate's liveness rule filters,
+                    // so a crashed holder's badge clears with
+                    // its lock instead of lingering.
+                    let store = self.store.lock().unwrap();
+                    let now = qimu_core::auth::now_ms();
+                    let locks: Vec<Value> = store
+                        .list_edit_locks()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|h| edit_lock_row_live(h, now))
+                        .map(|h| serde_json::to_value(h).unwrap_or(Value::Null))
+                        .collect();
+                    Ok(json!({ "locks": locks }))
                 }
                 ("POST", ["v1", "versions", id, "edit-lock"]) => {
                     // Page edit lock claim / heartbeat (phase

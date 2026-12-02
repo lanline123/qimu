@@ -1323,7 +1323,11 @@ impl App {
                 .clicked()
             {
                 if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
-                    pe.save_as_open = !pe.save_as_open;
+                    if pe.readonly {
+                        self.msg = tr("只读打开：修改不会保存").into();
+                    } else {
+                        pe.save_as_open = !pe.save_as_open;
+                    }
                 }
             }
         }
@@ -1905,6 +1909,14 @@ impl App {
             self.overlays.insert(pos, overlay);
             return;
         };
+        if pe.readonly {
+            // Read-only session (phase 2): the save cluster
+            // is dark (dirty() is always false there) — a
+            // click answers with why, not silence.
+            self.msg = tr("只读打开：修改不会保存").into();
+            self.overlays.insert(pos, overlay);
+            return;
+        }
         if pe.dirty() {
             match pe.core.export_bytes() {
                 Ok(bytes) => {
@@ -1949,6 +1961,13 @@ impl App {
             self.overlays.insert(pos, overlay);
             return;
         };
+        if pe.readonly {
+            // Read-only session (phase 2): same answer as
+            // the overwrite button — nothing here can land.
+            self.msg = tr("只读打开：修改不会保存").into();
+            self.overlays.insert(pos, overlay);
+            return;
+        }
         if !pe.dirty() {
             self.overlays.insert(pos, overlay);
             return;
@@ -2670,7 +2689,12 @@ impl App {
     ///   are ignored: holding the chord down must not burn
     ///   through the whole stack in one press), no Shift (that
     ///   chord is redo's spelling — `redo_key` below claims it,
-    ///   and this handler must never fire for it), no Alt/Cmd;
+    ///   and this handler must never fire for it), no Alt;
+    ///   `command` is deliberately NOT excluded, here and in
+    ///   every chord handler below: on Windows egui sets
+    ///   `command` whenever Ctrl is held (it is the primary
+    ///   modifier), so excluding it made these chords
+    ///   unsatisfiable on Windows and the handlers dead;
     /// - no widget holds focus — a focused TextEdit keeps
     ///   Ctrl+Z for its own text buffer, and the page editor's
     ///   own undo keeps working the same way (its overlay also
@@ -2696,7 +2720,6 @@ impl App {
                         && modifiers.ctrl
                         && !modifiers.shift
                         && !modifiers.alt
-                        && !modifiers.command
                 }
                 _ => false,
             })
@@ -2745,7 +2768,7 @@ impl App {
                 else {
                     continue;
                 };
-                if !*pressed || *repeat || modifiers.alt || modifiers.command {
+                if !*pressed || *repeat || modifiers.alt {
                     continue;
                 }
                 if *key == egui::Key::Y && modifiers.ctrl && !modifiers.shift {
@@ -2786,7 +2809,8 @@ impl App {
     /// §2.4). Gates are `undo_key`'s three verbatim, plus the
     /// paste-specific ones the plan names:
     /// - a plain Ctrl+V press, first press only (repeats
-    ///   ignored), no Shift/Alt/Cmd;
+    ///   ignored), no Shift/Alt (and no `command` exclusion —
+    ///   see `undo_key`);
     /// - no widget holds focus — a focused TextEdit keeps
     ///   Ctrl+V for system text, and the page editor's / notes
     ///   editor's own text paste is never hijacked;
@@ -2821,7 +2845,6 @@ impl App {
                         && modifiers.ctrl
                         && !modifiers.shift
                         && !modifiers.alt
-                        && !modifiers.command
                 }
                 _ => false,
             })
@@ -2887,7 +2910,6 @@ impl App {
                         && modifiers.ctrl
                         && !modifiers.shift
                         && !modifiers.alt
-                        && !modifiers.command
                 }
                 _ => false,
             })
@@ -2962,7 +2984,6 @@ impl App {
                         && modifiers.ctrl
                         && !modifiers.shift
                         && !modifiers.alt
-                        && !modifiers.command
                 }
                 _ => false,
             })

@@ -33,6 +33,12 @@ license = "MIT OR Apache-2.0"
 # Step 6: the egui family is patched to the storytold fork at the
 # ecosystem's locked rev (same pins as craft-libs/deckcraft), incl. the
 # storytold winit fork eframe builds against.
+# Qimu-local deviation: the egui family is taken from our mirror
+# lanline123/egui, branch qimu/clipboard-key-events (base = the locked
+# storytold rev), which carries exactly one patch on top: egui-winit
+# can also deliver clipboard chords as Event::Key (with the eframe
+# NativeOptions plumbing), so the client's own Ctrl+X/C/V handlers
+# can fire on Windows. The winit pin below stays on storytold.
 [patch.crates-io]
 hayro = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
 hayro-interpret = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
@@ -54,16 +60,16 @@ vello_cpu = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25
 # vendored copy via git. Without this line the unified graph
 # resolves krilla v0.8.2 from crates.io and craft-pdf fails.
 krilla = { path = "vendor/craft-libs/vendor/krilla" }
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+ecolor = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+emath = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+epaint = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+epaint_default_fonts = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+egui = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+egui-winit = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+egui-wgpu = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+egui_glow = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+egui_extras = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
+eframe = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
 # ---------------------------------------------------------------------------

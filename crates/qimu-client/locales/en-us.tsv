@@ -678,3 +678,7 @@
 	打开编辑器失败：{e}	Failed to open the editor: {e}
 	（编辑占用迁移失败，本会话已降级为仅戳记保护）	 (Edit-occupation migration failed; this session has dropped back to stamp-only protection)
 	再试一次	Try again
+	只读打开	Open read-only
+	编辑中	Editing
+	只读打开：修改不会保存	Read-only: changes will not be saved
+	只读打开：这一页正被另一个启幕窗口编辑，本次只能查看，修改不会保存。	Read-only: this page is being edited in another Qimu window; this open is view-only and changes will not be saved.

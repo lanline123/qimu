@@ -1726,6 +1726,39 @@ impl Store {
         Ok(rec)
     }
 
+    /// Every edit lock row in the library (page edit lock,
+    /// phase 2): the #31 version cards' 「编辑中」 badge reads
+    /// the live subset through the dispatcher's list arm,
+    /// which applies the same liveness rule the write gates
+    /// use — this method returns the raw rows.
+    pub fn list_edit_locks(&self) -> SResult<Vec<EditLockRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT lock_key, version_id, unit_id, rendition_id, entry_slot, entry_page_id, holder_pid, holder_boot, started_ms, beat_ms FROM edit_locks ORDER BY started_ms",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(EditLockRec {
+                    lock_key: r.get(0)?,
+                    version_id: r.get(1)?,
+                    unit_id: r.get(2)?,
+                    rendition_id: r.get(3)?,
+                    entry_slot: r.get(4)?,
+                    entry_page_id: r.get(5)?,
+                    holder_pid: r.get(6)?,
+                    holder_boot: r.get(7)?,
+                    started_ms: r.get(8)?,
+                    beat_ms: r.get(9)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
     /// Versions of a rendition, newest (highest semver) first.
     /// One version number per rendition (audit L1): inserting or
     /// renumbering onto an existing (major, minor, patch) is

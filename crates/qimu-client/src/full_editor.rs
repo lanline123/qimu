@@ -95,6 +95,14 @@ pub(super) struct PageEditState {
     /// found another holder): overwrite refuses from here
     /// on; save-as stays open.
     pub(super) lock_lost: bool,
+    /// Read-only open (phase 2, design §5.5): the session
+    /// holds NO edit lock and can never land a save — the
+    /// guest's save queue is drained and answered but the
+    /// bytes are discarded, the deck bar's save cluster
+    /// stays dark (dirty() is always false), and closing
+    /// asks nothing. Set by the contention dialog's
+    /// 只读打开； a normal open always constructs false.
+    pub(super) readonly: bool,
 }
 
 /// The base a 106 session opened on, remembered for the
@@ -242,7 +250,10 @@ fn edit_lock_contention_detail(
 
 impl PageEditState {
     pub(super) fn dirty(&self) -> bool {
-        self.save_failed || self.core.is_dirty()
+        // A read-only session (phase 2) has nothing the
+        // close guard or the deck bar's dirty light may act
+        // on: its edits can never be saved, by construction.
+        !self.readonly && (self.save_failed || self.core.is_dirty())
     }
 }
 
@@ -266,6 +277,10 @@ pub(super) struct EditorOpening {
     /// failure, timeout, disconnect, start failure — and
     /// handed to the PageEditState when it does.
     lock_key: Option<String>,
+    /// Read-only open (phase 2): the landed session is
+    /// marked readonly and holds no lock (lock_key stays
+    /// None), so every failure arm's release is a no-op.
+    readonly: bool,
 }
 
 /// How often the open editor restamps its edit lock. The
@@ -553,7 +568,7 @@ impl App {
         // stacked into a second session on the same base.
         let version_id = s(v, "id");
         if let Some(pos) = self.overlays.iter().rposition(|o| {
-            matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id)
+            matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id && !pe.readonly)
         }) {
             let ov = self.overlays.remove(pos);
             self.overlays.push(ov);
@@ -665,6 +680,59 @@ impl App {
             page,
             started: std::time::Instant::now(),
             lock_key: held_lock,
+            readonly: false,
+        });
+    }
+
+    /// Read-only open (page edit lock, phase 2, design
+    /// §5.5): the contention dialog's third answer — look
+    /// at the version another window is editing without
+    /// claiming anything. The load is the editor open's own
+    /// worker and the landed session is marked readonly,
+    /// which disarms every save landing (see PageEditState).
+    /// A version this process already edits — read-write or
+    /// read-only — is brought forward instead: the live
+    /// session is the better view either way. No claim is
+    /// made and none is ever released for this open: the
+    /// session's lock_key stays None throughout.
+    pub(super) fn open_page_editor_readonly(&mut self, unit: &Value, v: &Value, page: usize) {
+        if self.editor_opening.is_some() {
+            self.say("编辑器正在打开，请稍候");
+            return;
+        }
+        let version_id = s(v, "id");
+        if let Some(pos) = self.overlays.iter().rposition(|o| {
+            matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id)
+        }) {
+            let ov = self.overlays.remove(pos);
+            self.overlays.push(ov);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job_ctx = (
+            self.local.clone(),
+            v.clone(),
+            self.server.clone(),
+            self.token.clone(),
+        );
+        std::thread::spawn(move || {
+            let (local, version, server, cred) = job_ctx;
+            let out = load_editor_deck(&local, &version, &server, cred.as_deref());
+            let _ = tx.send(out);
+        });
+        crate::perf_log(&format!(
+            "editor.open readonly begin version={} page={}",
+            s(v, "id"),
+            page
+        ));
+        self.editor_opening = Some(EditorOpening {
+            rx,
+            unit: unit.clone(),
+            version: v.clone(),
+            page,
+            started: std::time::Instant::now(),
+            lock_key: None,
+            readonly: true,
         });
     }
 
@@ -687,7 +755,14 @@ impl App {
                     bytes.len()
                 ));
                 let lock_key = job.lock_key.clone();
-                self.start_page_editor(&job.unit, &job.version, job.page, bytes, lock_key);
+                self.start_page_editor(
+                    &job.unit,
+                    &job.version,
+                    job.page,
+                    bytes,
+                    lock_key,
+                    job.readonly,
+                );
             }
             Ok(Err(e)) => {
                 let waited = job.started.elapsed();
@@ -765,6 +840,7 @@ impl App {
         page: usize,
         bytes: Vec<u8>,
         lock_key: Option<String>,
+        readonly: bool,
     ) {
         let unit_id = s(unit, "id");
         let unit_name = s(unit, "name");
@@ -821,6 +897,7 @@ impl App {
             base_stamp: stamp_of_version(v),
             last_beat: std::time::Instant::now(),
             lock_lost: false,
+            readonly,
         }));
         if damage.lost_slides > 0 || damage.import_warnings > 0 {
             self.msg = format!(
@@ -852,7 +929,7 @@ impl App {
                         ui.set_min_size(screen.size());
                         pe.core.ui(ui);
                     });
-                if pe.save_as_open {
+                if pe.save_as_open && !pe.readonly {
                     // The §8 bump + note strip (the normal
                     // view's save-as panel shape), floated above
                     // the deck bar at the screen's bottom edge.
@@ -902,6 +979,36 @@ impl App {
                                             save_as_cancel = true;
                                         }
                                     });
+                                });
+                        });
+                }
+                if pe.readonly {
+                    // The read-only banner (page edit lock,
+                    // phase 2): this session can be read and
+                    // copied from, never saved — the banner
+                    // stands for the whole session, so the
+                    // mode is never discovered at save time
+                    // (there is no save to discover it at).
+                    let banner_w = 560.0_f32.min(screen.width() - 24.0);
+                    let pos = egui::pos2(
+                        screen.center().x - banner_w / 2.0,
+                        screen.min.y + 52.0,
+                    );
+                    egui::Area::new(egui::Id::new("page_edit_readonly"))
+                        .fixed_pos(pos)
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::NONE
+                                .fill(palette_color(PANEL_BG))
+                                .corner_radius(6)
+                                .stroke(egui::Stroke::new(
+                                    1.5,
+                                    palette_color(CARD_BORDER),
+                                ))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(banner_w - 20.0);
+                                    ui.label(tr("只读打开：这一页正被另一个启幕窗口编辑，本次只能查看，修改不会保存。"));
                                 });
                         });
                 }
@@ -994,6 +1101,17 @@ impl App {
         // landing keeps the editor dirty via save_failed (the
         // guest already marked its copy saved).
         for req in pe.core.take_saves() {
+            if pe.readonly {
+                // Read-only session (phase 2): the drain IS
+                // the answer — the host_save callback already
+                // returned Ok when the request queued, so the
+                // guest believes its copy saved — but the
+                // bytes land nowhere, and the status line
+                // says so plainly instead of letting the
+                // belief stand.
+                self.msg = tr("只读打开：修改不会保存").into();
+                continue;
+            }
             let landed = if req.save_as {
                 self.land_save_as(&mut pe, req.bytes)
             } else {
