@@ -1109,8 +1109,8 @@ impl App {
         body["sort"] = json!(i(binding, "sort"));
         let _ = self.call_work(
             "POST",
-                     Some(body),
-rebind-src/crates/qimu-client/src/content_bind.rs
+            &format!("/v1/units/{unit_id}/page-bindings"),
+            Some(body),
         );
     }
 

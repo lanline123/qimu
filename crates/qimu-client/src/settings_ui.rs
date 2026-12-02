@@ -3117,7 +3117,7 @@ impl App {
         if let Some(idx) = remove_idx {
             if idx < names.len() {
                 let removed = names.remove(idx);
-                self.lang_mgmt_save(names);
+                self.lang_mgmt_save(names.clone());
                 self.say(format!("已从清单移除「{removed}」"));
             }
         }
@@ -3125,7 +3125,7 @@ impl App {
             if idx > 0 && idx < names.len() {
                 let n = names.remove(idx);
                 names.insert(0, n);
-                self.lang_mgmt_save(names);
+                self.lang_mgmt_save(names.clone());
                 self.say("已设为主要语言");
             }
         }

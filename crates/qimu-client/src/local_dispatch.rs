@@ -3368,9 +3368,9 @@ pub(crate) fn unit_pages_specs_of(body: &Value) -> Vec<UnitPagesSpec> {
         .map(|arr| {
             arr.iter()
                 .map(|t| UnitPagesSpec {
-                    unit_id: s(t, "unit_id"),
-                    rendition_id: s(t, "rendition_id"),
-                    version_id: s(t, "version_id"),
+                    unit_id: str_field(t, "unit_id").unwrap_or_default(),
+                    rendition_id: str_field(t, "rendition_id").unwrap_or_default(),
+                    version_id: str_field(t, "version_id").unwrap_or_default(),
                     slots: t.get("slots").and_then(|v| v.as_array()).map(|a| {
                         a.iter()
                             .filter_map(|x| x.as_u64().map(|n| n as usize))
