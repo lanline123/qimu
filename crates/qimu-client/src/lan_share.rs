@@ -718,6 +718,7 @@ impl App {
                                 Some(blocks),
                                 None,
                                 &None,
+                                false,
                                 wake.as_ref(),
                             )
                             .map_err(|e| format!("导入失败：{e}"))?;

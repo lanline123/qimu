@@ -2852,6 +2852,7 @@ fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
                 blocks,
                 None,
                 None,
+                false,
             )?;
             let v = val(&outcome);
             let human = format!(
@@ -2885,6 +2886,7 @@ fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
                 ctx.author(),
                 blocks.as_deref(),
                 None,
+                false,
             )?;
             let v = val(&opened);
             out.data(
@@ -2911,7 +2913,7 @@ fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
             let gid = ctx.group_or_default(&group).to_string();
             let blocks = parse_blocks(&blocks)?;
             let outcome =
-                store.import_group(&opened_rec, folder.as_deref(), &gid, ctx.author(), blocks, None, None)?;
+                store.import_group(&opened_rec, folder.as_deref(), &gid, ctx.author(), blocks, None, None, false)?;
             let v = val(&outcome);
             out.data(&v, format!("分组完成：{} 个内容块", outcome.units.len()));
             Ok(0)
@@ -2942,6 +2944,7 @@ fn import_lazy(
         blocks.as_deref(),
         None,
         None,
+        false,
     )?;
     let pid = opened.pending_id.clone();
     if opened.duplicate.is_some() {
@@ -3047,7 +3050,7 @@ pub fn import_package(
     let gid = ctx.default_group_id.clone();
     let outcome =
         ctx.store
-            .import_blocks(filename, bytes, folder.as_deref(), &gid, ctx.author(), None, None, None)?;
+            .import_blocks(filename, bytes, folder.as_deref(), &gid, ctx.author(), None, None, None, false)?;
     let v = val(&outcome);
     out.data(
         &v,

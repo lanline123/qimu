@@ -1577,11 +1577,15 @@ impl App {
     ) {
         match landing {
             PasteLanding::Wall => {
+                // The page wall's file paste runs the
+                // per-page plan (user ruling 2026-12-02):
+                // pasted decks land page by page, never
+                // folded or adopted into earlier blocks.
                 let folder = self.content.folder_filter.clone();
-                self.paste_import_files(files, folder);
+                self.paste_import_files(files, folder, true);
             }
             PasteLanding::IndexOverview => {
-                self.paste_import_files(files, None);
+                self.paste_import_files(files, None, false);
             }
             PasteLanding::IndexDetail => {
                 // Whole-PPT files into the OPEN index
@@ -2031,7 +2035,7 @@ impl App {
                     if files.is_empty() {
                         self.say_clip_miss(&miss);
                     } else {
-                        self.paste_import_files(files, None);
+                        self.paste_import_files(files, None, false);
                     }
                 }
             }

@@ -219,6 +219,7 @@ pub(super) fn staged_import_thread(
     blocks: Option<Value>,
     lang: Option<String>,
     index_folder_id: &Option<String>,
+    per_page: bool,
     wake: Option<&egui::Context>,
 ) -> Result<Value, String> {
     let data = b64e(bytes);
@@ -229,6 +230,7 @@ pub(super) fn staged_import_thread(
             "folder_id": folder_id,
             "group_id": group_id,
             "index_folder_id": index_folder_id,
+            "per_page": per_page,
         });
         if let Some(b) = blocks {
             body["blocks"] = b;
@@ -244,6 +246,7 @@ pub(super) fn staged_import_thread(
         "folder_id": folder_id,
         "group_id": group_id,
         "index_folder_id": index_folder_id,
+        "per_page": per_page,
     });
     if let Some(b) = &blocks {
         open_body["blocks"] = b.clone();
@@ -316,6 +319,7 @@ pub(super) fn staged_import_thread(
         "folder_id": folder_id,
         "group_id": group_id,
         "index_folder_id": index_folder_id,
+        "per_page": per_page,
     });
     if let Some(b) = blocks {
         group_body["blocks"] = b;
@@ -736,6 +740,7 @@ impl App {
                             Some(blocks),
                             None,
                             &None,
+                            false,
                             wake.as_ref(),
                         )
                         .map_err(|e| format!("导入失败：{e}"))?;
@@ -1126,10 +1131,21 @@ impl App {
     /// running, the rest queue on `paste_import_queue` and
     /// drain one at a time (the pipeline's one-at-a-time
     /// latch is `importing` itself).
+    ///
+    /// `per_page` is the caller's plan, decided by ENTRY
+    /// POINT alone (paste plan, user ruling 2026-12-02): the
+    /// page wall's file paste passes true — every page lands
+    /// as its own one-page block, no section folding, no
+    /// same-folder wrapper adoption, matching the byte
+    /// channel's per-page form — while the index overview's
+    /// file fall-through passes false and keeps the standing
+    /// import behavior. The queue carries the flag per file
+    /// so a drained deck runs the plan its own gesture chose.
     pub(super) fn paste_import_files(
         &mut self,
         files: Vec<std::path::PathBuf>,
         folder_id: Option<String>,
+        per_page: bool,
     ) {
         if !self.need_identity_local("粘贴导入") {
             return;
@@ -1161,11 +1177,11 @@ impl App {
         let mut it = good.into_iter();
         if self.importing.is_none() {
             if let Some(first) = it.next() {
-                self.import_ppt_path(first, folder_id.clone(), None);
+                self.import_ppt_path_scoped(first, folder_id.clone(), None, None, per_page);
             }
         }
         for rest in it {
-            self.paste_import_queue.push((rest, folder_id.clone()));
+            self.paste_import_queue.push((rest, folder_id.clone(), per_page));
         }
         if !bad.is_empty() {
             self.say(format!(
@@ -1182,8 +1198,8 @@ impl App {
         if self.importing.is_some() || self.paste_import_queue.is_empty() {
             return;
         }
-        let (path, folder_id) = self.paste_import_queue.remove(0);
-        self.import_ppt_path(path, folder_id, None);
+        let (path, folder_id, per_page) = self.paste_import_queue.remove(0);
+        self.import_ppt_path_scoped(path, folder_id, None, None, per_page);
     }
 
     /// Shared backend of the two index PPT-insertion flows
@@ -1328,7 +1344,7 @@ impl App {
         folder_id: Option<String>,
         lang: Option<String>,
     ) {
-        self.import_ppt_path_scoped(path, folder_id, None, lang);
+        self.import_ppt_path_scoped(path, folder_id, None, lang, false);
     }
 
     /// import_ppt_path with an index-side landing (drag-and-
@@ -1341,12 +1357,23 @@ impl App {
     /// value rides both pipelines unchanged: the lazy open
     /// records it on the pending import, the staged thread
     /// carries it in its bodies to the group stage.
+    ///
+    /// `per_page` is the same drop line's plan flag, decided
+    /// by the drop's ENTRY surface: a drop on the page wall
+    /// (#30) passes true (every page its own block, no
+    /// section folding, no wrapper adoption — the paste
+    /// plan, user ruling 2026-12-02), a drop on the index
+    /// wall (#20) passes false. It rides the same two
+    /// pipelines the same way: a field on the lazy-open body
+    /// (recorded on the pending import) and on the staged
+    /// thread's bodies.
     pub(super) fn import_ppt_path_scoped(
         &mut self,
         path: std::path::PathBuf,
         folder_id: Option<String>,
         index_folder_id: Option<String>,
         lang: Option<String>,
+        per_page: bool,
     ) {
         if let Ok(bytes) = std::fs::read(&path) {
             let name = path
@@ -1380,6 +1407,9 @@ impl App {
                         "group_id": group_id,
                         "index_folder_id": index_folder_id,
                     });
+                    if per_page {
+                        body["per_page"] = json!(true);
+                    }
                     if let Some(l) = &lang {
                         body["lang"] = json!(l);
                     }
@@ -1432,6 +1462,7 @@ impl App {
                     None,
                     lang.clone(),
                     &index_folder_id,
+                    per_page,
                     wake.as_ref(),
                 );
                 let done = match r {

@@ -767,6 +767,12 @@ pub(crate) struct ImportReq {
     /// in (drag-and-drop import, user ruling 2026-12-02);
     /// absent = the standing 未分类 landing.
     index_folder_id: Option<String>,
+    /// The per-page plan (paste / drop gesture on the page
+    /// wall, user ruling 2026-12-02): every page becomes its
+    /// own one-page block — no section folding, no same-home
+    /// wrapper adoption. Absent = the standing import
+    /// behavior the import button runs on.
+    per_page: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -844,6 +850,7 @@ pub(crate) async fn import_deck(
             blocks,
             req.lang.as_deref(),
             req.index_folder_id.as_deref(),
+            req.per_page.unwrap_or(false),
         )
         .map_err(bad)?;
     Ok(Json(json!({

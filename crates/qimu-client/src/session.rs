@@ -1253,7 +1253,22 @@ impl App {
     /// User-initiated calls never pass through here: they
     /// knock immediately, and their outcome re-feeds the
     /// backoff through the call layer.
+    ///
+    /// The patrol's master gate is the login state (user
+    /// ruling 2026-12-02: while not logged in, the client
+    /// needs no server access at all). The gate keys on the
+    /// named session, NOT on whether connection records exist:
+    /// a saved connection whose session is logged out,
+    /// anonymous, or failed leaves the patrol fully held —
+    /// no sweep REST, and no probe is ever spawned from here —
+    /// however many records sit in the list. The backoff
+    /// ladder below only ever operates inside a named
+    /// session; the moment one is active, this returns to
+    /// exactly the pre-gate behavior.
     pub(super) fn org_patrol_blocked(&mut self) -> bool {
+        if !self.named_session_active() {
+            return true;
+        }
         if self.org_probe_rx.is_some() {
             return true;
         }
@@ -1302,7 +1317,20 @@ impl App {
     /// the context that asked for it is gone (a context
     /// switch also drops the channel itself, in
     /// sync_from_active).
+    ///
+    /// Login gate (the same ruling as org_patrol_blocked's):
+    /// logged out, this service does nothing at all — it
+    /// fires no probe, and a verdict still in flight from
+    /// before the logout is dropped together with its
+    /// channel, so it can never land, clear the backoff and
+    /// re-mark OrgAll into a logged-out client. (Logout does
+    /// not pass through sync_from_active, so without this
+    /// the channel would otherwise survive it.)
     pub(super) fn poll_org_probe(&mut self) {
+        if !self.named_session_active() {
+            self.org_probe_rx = None;
+            return;
+        }
         if self.org_probe_rx.is_none() {
             if self.active.is_some() {
                 if let Some(until) = self.org_cooldown_until.get() {

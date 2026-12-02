@@ -436,6 +436,7 @@ impl LocalStore {
                         &self.owner.display_name,
                         blocks.as_deref(),
                         opt_str_field(&body, "lang"),
+                        bool_field(&body, "per_page"),
                     )?;
                     Ok(serde_json::to_value(&opened).unwrap_or_default())
                 }
@@ -457,6 +458,7 @@ impl LocalStore {
                         blocks,
                         opt_str_field(&body, "lang"),
                         opt_str_field(&body, "index_folder_id"),
+                        bool_field(&body, "per_page"),
                     )?;
                     Ok(json!({
                         "ok": true,
@@ -484,6 +486,7 @@ impl LocalStore {
                         blocks.as_deref(),
                         opt_str_field(&body, "lang"),
                         opt_str_field(&body, "index_folder_id"),
+                        bool_field(&body, "per_page"),
                     )?;
                     // The opening instance holds the split
                     // lease from birth (multi-open line 2/3):
@@ -716,6 +719,7 @@ impl LocalStore {
                         blocks,
                         opt_str_field(&body, "lang"),
                         opt_str_field(&body, "index_folder_id"),
+                        bool_field(&body, "per_page"),
                     )?;
                     Ok(json!({
                         "ok": true,
@@ -2881,6 +2885,14 @@ fn str_field(body: &Value, key: &str) -> Option<String> {
 /// `None`, a string as `Some`.
 fn opt_str_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(|v| v.as_str())
+}
+
+/// A boolean field of a request body (`false` when absent or
+/// not a boolean) — the import arms' `per_page` plan flag
+/// reads through this, so a body that never names it keeps
+/// the standing import behavior.
+fn bool_field(body: &Value, key: &str) -> bool {
+    body.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 /// One entry of an index-creation body, read with the same

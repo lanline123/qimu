@@ -38,6 +38,11 @@ pub(super) struct DropImportJob {
     pub(super) path: std::path::PathBuf,
     pub(super) content_folder: Option<String>,
     pub(super) index_folder: Option<String>,
+    /// The per-page plan (paste plan, user ruling
+    /// 2026-12-02): set from the drop's surface at job
+    /// assembly — a content (#30) drop runs per-page, an
+    /// index (#20) drop keeps the standing import behavior.
+    pub(super) per_page: bool,
 }
 
 /// The scan of one drop: every PPT found with its relative
@@ -247,6 +252,7 @@ impl App {
                         path: path.clone(),
                         content_folder,
                         index_folder,
+                        per_page: scope == "content",
                     });
                 }
                 Err(_) => failed_files.push(path_name(path)),
@@ -299,7 +305,13 @@ impl App {
     }
 
     fn start_drop_job(&mut self, job: DropImportJob) {
-        self.import_ppt_path_scoped(job.path, job.content_folder, job.index_folder, None);
+        self.import_ppt_path_scoped(
+            job.path,
+            job.content_folder,
+            job.index_folder,
+            None,
+            job.per_page,
+        );
     }
 
     /// Drain one queued drop import when the pipeline is idle

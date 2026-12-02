@@ -418,6 +418,7 @@ impl Store {
         author: &str,
         blocks: Option<&[ImportBlockSpec]>,
         deck_lang: Option<&str>,
+        per_page: bool,
     ) -> Result<ImportOpened, String> {
         let pkg = Package::load(bytes)?;
         let slide_refs = pptx::slides(&pkg)?;
@@ -551,11 +552,20 @@ impl Store {
             let lang = lang.as_deref().or(deck_lang).unwrap_or("zh");
             let form = form.as_deref().unwrap_or("标准");
             // Adopt a wrapper an earlier open of this deck
-            // already landed for this page (audit N4).
+            // already landed for this page (audit N4). The
+            // per-page plan (paste / drop gesture, user ruling
+            // 2026-12-02) skips the adoption: every pasted
+            // page mints its own wrapper even when an identical
+            // page already sits in a same-home block — the
+            // page ENTITY is still shared (register_page below
+            // is content-addressed), only the block is new.
             let page_id = crate::store::page_id_for_fp(&s.fingerprint);
-            if let Some((uid, rid, vid, semver)) =
+            let adopted = if per_page {
+                None
+            } else {
                 self.find_page_wrapper(folder_id, group_id, &name, form, lang, &page_id)
-            {
+            };
+            if let Some((uid, rid, vid, semver)) = adopted {
                 pages.push(OpenedPage {
                     index: i,
                     page_id,
@@ -750,11 +760,17 @@ impl Store {
         blocks: Option<Vec<ImportBlockSpec>>,
         deck_lang: Option<&str>,
         index_folder_id: Option<&str>,
+        per_page: bool,
     ) -> Result<ImportOutcome, String> {
+        // The per-page plan (paste / drop gesture, user ruling
+        // 2026-12-02) folds nothing: neither a supplied plan
+        // nor the deck's sections produce specs, so the match
+        // below lands on the sectionless no-op arm and the
+        // wrappers ARE the final blocks.
         let mut specs: Vec<ImportBlockSpec> = match blocks {
-            Some(blocks) => blocks,
-            None => match &opened.sections {
-                Some(spans) => spans
+            Some(blocks) if !per_page => blocks,
+            _ => match &opened.sections {
+                Some(spans) if !per_page => spans
                     .iter()
                     .map(|sp| ImportBlockSpec {
                         name: if sp.name.trim().is_empty() {
@@ -767,7 +783,7 @@ impl Store {
                         lang: None,
                     })
                     .collect(),
-                None => {
+                _ => {
                     let units: Vec<ImportedUnit> = opened
                         .pages
                         .iter()
@@ -1269,6 +1285,7 @@ impl Store {
         blocks: Option<Vec<ImportBlockSpec>>,
         deck_lang: Option<&str>,
         index_folder_id: Option<&str>,
+        per_page: bool,
     ) -> Result<ImportOutcome, String> {
         let opened = self.import_open(
             filename,
@@ -1278,6 +1295,7 @@ impl Store {
             author,
             blocks.as_deref(),
             deck_lang,
+            per_page,
         )?;
         self.import_group(
             &opened,
@@ -1287,6 +1305,7 @@ impl Store {
             blocks,
             deck_lang,
             index_folder_id,
+            per_page,
         )
     }
 
@@ -1334,6 +1353,7 @@ impl Store {
         blocks: Option<&[ImportBlockSpec]>,
         deck_lang: Option<&str>,
         index_folder_id: Option<&str>,
+        per_page: bool,
     ) -> Result<LazyOpened, String> {
         let pkg = Package::load(bytes)?;
         let slide_refs = pptx::slides(&pkg)?;
@@ -1417,15 +1437,19 @@ impl Store {
                 // fragment) counts as split; a still-pending one
                 // (empty fragment, from an interrupted lazy open)
                 // is re-tracked by THIS record, and its split
-                // fills the SAME version in when it lands.
-                if let Some((uid, rid, vid, semver)) = self.find_page_wrapper(
-                    folder_id,
-                    group_id,
-                    &name,
-                    form,
-                    lang,
-                    &page_id,
-                ) {
+                // fills the SAME version in when it lands. The
+                // per-page plan (paste / drop gesture, user
+                // ruling 2026-12-02) skips the adoption — every
+                // pasted page mints its own wrapper, exactly
+                // like the staged open — while the versionless
+                // residue adoption below still runs: that shell
+                // carries no page, so reusing it merges nothing.
+                let adopted = if per_page {
+                    None
+                } else {
+                    self.find_page_wrapper(folder_id, group_id, &name, form, lang, &page_id)
+                };
+                if let Some((uid, rid, vid, semver)) = adopted {
                     let ver = self.get_version(&vid)?;
                     pages.push(PendingPage {
                         index: i,
@@ -1546,6 +1570,7 @@ impl Store {
             deck_hash,
             folder_id: folder_id.map(|f| f.to_string()),
             index_folder_id: index_folder_id.map(|f| f.to_string()),
+            per_page,
             group_id: group_id.to_string(),
             author: author.to_string(),
             slide_count: slide_refs.len(),
@@ -1600,8 +1625,15 @@ impl Store {
     /// plan when one was supplied, else the deck's sections
     /// (named after the section, or the file stem when a section
     /// carries no name — the staged import's rule), else none (a
-    /// sectionless deck's wrappers ARE its final blocks).
+    /// sectionless deck's wrappers ARE its final blocks). A
+    /// per-page record (paste / drop gesture, user ruling
+    /// 2026-12-02) folds by nothing at all: its sections and
+    /// any supplied plan are inert, so the wrappers stay the
+    /// final one-page blocks.
     fn lazy_specs(rec: &PendingImportRec) -> Option<Vec<ImportBlockSpec>> {
+        if rec.per_page {
+            return None;
+        }
         if let Some(blocks) = &rec.blocks {
             let mut blocks = blocks.clone();
             if let Some(dl) = &rec.lang {

@@ -895,7 +895,7 @@ struct App {
     /// running, each with the folder context of its paste,
     /// drained one at a time by `paste_import_drain` whenever
     /// the pipeline is idle.
-    paste_import_queue: Vec<(std::path::PathBuf, Option<String>)>,
+    paste_import_queue: Vec<(std::path::PathBuf, Option<String>, bool)>,
     /// Drag-and-drop import (user ruling 2026-12-02): decks
     /// queued behind the running import, each with both
     /// scopes' landings resolved at drop time; drained one at
