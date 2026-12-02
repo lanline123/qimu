@@ -554,12 +554,14 @@ impl App {
                     .unwrap_or(ClipTake::Empty(ClipMiss::NoHost))
             }
             Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
+                // A running host with no slide payload is NOT a
+                // safe reason to use the persisted fragment: it
+                // may be stale relative to the user's latest copy.
                 paste_log(
                     "clip_take",
-                    &format!("capture outcome NoSlides host={host}; trying in-app fallback"),
+                    &format!("capture outcome NoSlides host={host}; refusing stale in-app fallback"),
                 );
-                self.clip_take_in_app()
-                    .unwrap_or(ClipTake::Empty(ClipMiss::NoSlides(host)))
+                ClipTake::Empty(ClipMiss::NoSlides(host))
             }
             Err(e) => {
                 paste_log("clip_take", &format!("capture outcome Err: {e}"));
