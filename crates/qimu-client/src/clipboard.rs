@@ -277,6 +277,100 @@ pub(super) fn fragment_page_ids(bytes: &[u8]) -> Option<Vec<String>> {
     })
 }
 
+/// One page of a fragment whose entity already lives in
+/// the library (the paste duplicate guard's hit record):
+/// where the preferred existing copy sits, in the terms
+/// the duplicate message and the spoken summary speak.
+/// `using` = the preferred container's version is its
+/// line's using version (jump class A); `working` = it is
+/// an unpublished working draft; otherwise the version is
+/// a published but unselected one and `semver` names it.
+#[derive(Clone)]
+pub(super) struct DupHit {
+    pub page_id: String,
+    pub title: String,
+    pub unit_name: String,
+    pub using: bool,
+    pub working: bool,
+    pub semver: String,
+}
+
+/// The fingerprint of a single-page package (the inner
+/// step of fragment_page_fps, shared with the per-page
+/// paste loops that already hold the split singles).
+pub(super) fn single_page_fp(pkg: &qimu_core::pptx::Package) -> Option<String> {
+    let slides = qimu_core::pptx::slides(pkg).ok()?;
+    let first = slides.first()?;
+    Some(qimu_core::pptx::page_fingerprint(pkg, &first.part))
+}
+
+/// The spoken summary of a per-page paste under the
+/// duplicate guard (DESIGN §6), or None when nothing was
+/// a duplicate and the caller's legacy summary stands.
+/// `made` counts created blocks (one per page in this
+/// form), `hits` the skipped duplicate pages, `failed`
+/// the pages that failed to publish.
+pub(super) fn paste_page_dup_say(
+    made: usize,
+    hits: usize,
+    failed: usize,
+    total: usize,
+) -> Option<String> {
+    if hits == 0 {
+        return None;
+    }
+    Some(if made > 0 && failed == 0 {
+        format!("已逐页成块：新建 {made} 个内容块，{hits} 页已存在未重复新建")
+    } else if made > 0 {
+        format!(
+            "逐页成块未全部完成：新建 {made} 个内容块，{hits} 页已存在未重复新建，{failed} 页失败"
+        )
+    } else if failed > 0 {
+        format!("未新建：{hits} 页已存在，{failed} 页失败")
+    } else if total <= 1 {
+        "这一页已存在，未重复新建".to_string()
+    } else {
+        format!("这 {total} 页都已存在，未新建")
+    })
+}
+
+/// The spoken summary of a whole-form (group) paste under
+/// the duplicate guard (user ruling 2026-12-02 10:39: the
+/// group lands and its duplicate pages are removed — the
+/// pre-publish filter in group_paste_plan reaches that
+/// same end state without an intermediate version). A
+/// group whose every page is a duplicate reads as not
+/// pasted at all.
+pub(super) fn paste_group_dup_say(total: usize, dup: usize) -> String {
+    if dup >= total {
+        format!("整组未粘入：共 {total} 页均已存在，未重复新建")
+    } else {
+        format!("整组已粘入（共 {total} 页），其中 {dup} 页已存在、已自动移除")
+    }
+}
+
+/// What a whole-form paste should publish under the
+/// duplicate guard (DESIGN §6, ruling 2026-12-02 10:39).
+pub(super) enum GroupPastePlan {
+    /// No page is a known duplicate — or the fragment gave
+    /// no opinion: publish the fragment exactly as before.
+    AsIs,
+    /// Some pages are duplicates: publish `bytes`, the
+    /// fragment re-assembled from the surviving pages only
+    /// (the same end state as pasting whole and then
+    /// removing the duplicate pages' references from the
+    /// new version, with no intermediate version row and
+    /// the library's existing pages untouched).
+    Filtered {
+        bytes: Vec<u8>,
+        hits: Vec<DupHit>,
+        total: usize,
+    },
+    /// Every page already lives in the library: publish
+    /// nothing (no empty block, no empty version).
+    AllDuplicate { hits: Vec<DupHit>, total: usize },
+}
+
 /// Whether `frag` already occurs in `target` as one
 /// contiguous run, in order (paste phase 2's duplicate
 /// guard): a whole pasted segment that is already there
@@ -693,20 +787,147 @@ impl App {
         }
     }
 
+    /// The duplicate guard's fact for one page entity:
+    /// the preferred existing container (core's
+    /// page_containers ordering — DESIGN §4), or None when
+    /// the page is not in this library (a page whose only
+    /// containers sit in the recycle bin does not count:
+    /// core filters them out). No local library = no
+    /// opinion. Every read of the core PageContainer shape
+    /// is confined to this one seat, so the line-1 contract
+    /// has exactly one alignment point in the client.
+    pub(super) fn dup_hit_for_page(
+        &self,
+        page_id: &str,
+        title: &str,
+    ) -> Option<DupHit> {
+        let local = self.local.clone()?;
+        let first = local.page_containers(page_id).into_iter().next()?;
+        Some(DupHit {
+            page_id: page_id.to_string(),
+            title: title.to_string(),
+            unit_name: first.unit_name,
+            using: first.is_use_version,
+            working: first.is_working,
+            semver: first.version_semver,
+        })
+    }
+
+    /// dup_hit_for_page for a split single-page package.
+    pub(super) fn dup_hit_for_single(
+        &self,
+        one: &qimu_core::pptx::Package,
+        title: &str,
+    ) -> Option<DupHit> {
+        let fp = single_page_fp(one)?;
+        let page_id = qimu_core::store::page_id_for_fp(&fp);
+        self.dup_hit_for_page(&page_id, title)
+    }
+
+    /// Persist one jumpable duplicate notice per hit page
+    /// (DESIGN §6: records are per page — each carries its
+    /// own page ref and so its own jump target), at most
+    /// one per page per gesture; persist_duplicate_message
+    /// keeps one live record per page across gestures.
+    pub(super) fn persist_dup_hits(&mut self, hits: &[DupHit]) {
+        let mut seen: Vec<&str> = Vec::new();
+        for hit in hits {
+            if seen.contains(&hit.page_id.as_str()) {
+                continue;
+            }
+            seen.push(hit.page_id.as_str());
+            let tail = if hit.using {
+                "当前在用版本".to_string()
+            } else if hit.working {
+                "未发布草稿".to_string()
+            } else {
+                format!("版本 {}（未在用）", hit.semver)
+            };
+            let body = format!("已存在于《{}》 · {tail}", hit.unit_name);
+            self.persist_duplicate_message(&hit.page_id, &hit.title, &body);
+        }
+    }
+
+    /// Decide what a whole-form paste publishes under the
+    /// duplicate guard: judge every page against the
+    /// library as it stands BEFORE this gesture, persist
+    /// the hit pages' notices, and — for a partial hit —
+    /// reassemble the fragment from the surviving pages
+    /// (the copy channels' own assemble), which lands the
+    /// group with the duplicate pages' references never
+    /// written: the 2026-12-02 10:39 caliber (group lands,
+    /// duplicates auto-removed) at its final state, with
+    /// no intermediate version row. A fragment that cannot
+    /// be read gives no opinion and lands whole, as before;
+    /// a reassembly failure also falls back to the whole
+    /// fragment (paste_log names it), never to a silent
+    /// partial loss.
+    pub(super) fn group_paste_plan(&mut self, bytes: &[u8]) -> GroupPastePlan {
+        let Ok(pkg) = qimu_core::pptx::Package::load(bytes) else {
+            return GroupPastePlan::AsIs;
+        };
+        let Ok(singles) = qimu_core::pptx::split(&pkg) else {
+            return GroupPastePlan::AsIs;
+        };
+        let total = singles.len();
+        if total == 0 {
+            return GroupPastePlan::AsIs;
+        }
+        let mut hits: Vec<DupHit> = Vec::new();
+        let mut kept: Vec<qimu_core::pptx::Package> = Vec::new();
+        for (idx, one) in singles.iter().enumerate() {
+            let name = clip_page_name(one, idx);
+            match self.dup_hit_for_single(one, &name) {
+                Some(hit) => hits.push(hit),
+                None => kept.push(one.clone()),
+            }
+        }
+        if hits.is_empty() {
+            return GroupPastePlan::AsIs;
+        }
+        self.persist_dup_hits(&hits);
+        if kept.is_empty() {
+            return GroupPastePlan::AllDuplicate { hits, total };
+        }
+        match qimu_core::assemble::assemble(&kept).and_then(|pkg| pkg.to_bytes()) {
+            Ok(filtered) => GroupPastePlan::Filtered {
+                bytes: filtered,
+                hits,
+                total,
+            },
+            Err(e) => {
+                paste_log(
+                    "group_paste_plan",
+                    &format!("reassemble failed, landing whole: {e}"),
+                );
+                GroupPastePlan::AsIs
+            }
+        }
+    }
+
     /// Split a fragment and publish every page as its own
     /// single-page block homed in `folder` (None = the library
     /// root), in page order — the shared engine of the #6 and
     /// #7 paste landings. Returns (created unit ids in page
-    /// order, pages in the fragment, pages that failed): a
-    /// failed page is counted for the caller's summary, never
-    /// silently skipped (clip_paste's accounting discipline);
-    /// the publish call itself leaves the failure detail in
-    /// self.msg.
+    /// order, pages in the fragment, pages that failed, the
+    /// duplicate guard's hits): a failed page is counted for
+    /// the caller's summary, never silently skipped
+    /// (clip_paste's accounting discipline); the publish call
+    /// itself leaves the failure detail in self.msg.
+    ///
+    /// Duplicate guard (paste dedup, DESIGN §6): every page
+    /// is judged against the library as it stands BEFORE
+    /// this gesture — a page repeated inside the fragment
+    /// itself is judged by the same pre-gesture state at
+    /// both occurrences. A hit page is skipped (never
+    /// published) and its jumpable notice persisted; the
+    /// hits ride back so the landing composes the spoken
+    /// summary.
     pub(super) fn paste_pages_as_blocks(
         &mut self,
         bytes: &[u8],
         folder: Option<String>,
-    ) -> (Vec<String>, usize, usize) {
+    ) -> (Vec<String>, usize, usize, Vec<DupHit>) {
         let pkg = match qimu_core::pptx::Package::load(bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -717,7 +938,7 @@ impl App {
                 // paste failure.
                 paste_log("paste_pages_as_blocks", &format!("load failed: {e}"));
                 self.say(format!("粘贴失败：{e}"));
-                return (Vec::new(), 0, 1);
+                return (Vec::new(), 0, 1, Vec::new());
             }
         };
         let singles = match qimu_core::pptx::split(&pkg) {
@@ -725,13 +946,22 @@ impl App {
             Err(e) => {
                 paste_log("paste_pages_as_blocks", &format!("split failed: {e}"));
                 self.say(format!("粘贴失败：{e}"));
-                return (Vec::new(), 0, 1);
+                return (Vec::new(), 0, 1, Vec::new());
             }
         };
         let total = singles.len();
+        let pre_hits: Vec<Option<DupHit>> = singles
+            .iter()
+            .enumerate()
+            .map(|(idx, one)| self.dup_hit_for_single(one, &clip_page_name(one, idx)))
+            .collect();
+        let hits: Vec<DupHit> = pre_hits.iter().flatten().cloned().collect();
         let mut created = Vec::new();
         let mut failed = 0usize;
         for (idx, one) in singles.iter().enumerate() {
+            if pre_hits[idx].is_some() {
+                continue;
+            }
             let name = clip_page_name(one, idx);
             let Ok(b) = one.to_bytes() else {
                 failed += 1;
@@ -747,17 +977,21 @@ impl App {
                 None => failed += 1,
             }
         }
+        if !hits.is_empty() {
+            self.persist_dup_hits(&hits);
+        }
         // Paste log (pastefix2b): the shared engine's exit
-        // triple, so a landing's silence can be told from
+        // accounting, so a landing's silence can be told from
         // the engine's own accounting.
         paste_log(
             "paste_pages_as_blocks",
             &format!(
-                "exit created={} total={total} failed={failed}",
-                created.len()
+                "exit created={} total={total} failed={failed} duplicates={}",
+                created.len(),
+                hits.len()
             ),
         );
-        (created, total, failed)
+        (created, total, failed, hits)
     }
 
     /// Split a fragment and publish every page as its own
@@ -1208,11 +1442,27 @@ impl App {
             // Report the same {made}/{total} accounting as
             // clip_ungroup_unit (audit M4): a page that fails to
             // serialize or publish is counted and named in the
-            // summary, never silently skipped.
+            // summary, never silently skipped. The duplicate
+            // guard (paste dedup, DESIGN §6) judges every page
+            // against the pre-gesture library first: a hit page
+            // is skipped, its notice persisted, and the summary
+            // names the split.
             let total = singles.len();
+            let pre_hits: Vec<Option<DupHit>> = singles
+                .iter()
+                .enumerate()
+                .map(|(idx, one)| {
+                    self.dup_hit_for_single(one, &clip_page_name(one, idx))
+                })
+                .collect();
+            let hits: Vec<DupHit> =
+                pre_hits.iter().flatten().cloned().collect();
             let mut made = 0usize;
             let mut failed = 0usize;
             for (idx, one) in singles.iter().enumerate() {
+                if pre_hits[idx].is_some() {
+                    continue;
+                }
                 let name = clip_page_name(one, idx);
                 let Ok(b) = one.to_bytes() else {
                     failed += 1;
@@ -1227,7 +1477,14 @@ impl App {
                     failed += 1;
                 }
             }
-            if failed == 0 {
+            if !hits.is_empty() {
+                self.persist_dup_hits(&hits);
+            }
+            if let Some(line) =
+                paste_page_dup_say(made, hits.len(), failed, total)
+            {
+                self.say(line);
+            } else if failed == 0 {
                 self.say(format!("已逐页成块：新建 {made} 个内容块"));
             } else {
                 self.say(format!(
@@ -1240,15 +1497,43 @@ impl App {
             } else {
                 source.clone()
             };
-            if let Some(nid) =
-                self.publish_bytes_as_unit(&bytes, &name, "剪贴板整组成块")
-            {
-                created.push(nid);
-                // Through say() (pastefix2b): this success
-                // line was the button route's last bare msg
-                // write — a second identical group paste
-                // would have shown nothing at all.
-                self.say("已整组成块：新建 1 个内容块");
+            // The duplicate guard (paste dedup, DESIGN §6 +
+            // ruling 2026-12-02 10:39): the group lands
+            // filtered of its duplicate pages — the plan has
+            // already persisted the hit pages' notices — and
+            // an all-duplicate group creates nothing.
+            match self.group_paste_plan(&bytes) {
+                GroupPastePlan::AsIs => {
+                    if let Some(nid) = self.publish_bytes_as_unit(
+                        &bytes,
+                        &name,
+                        "剪贴板整组成块",
+                    ) {
+                        created.push(nid);
+                        // Through say() (pastefix2b): this success
+                        // line was the button route's last bare msg
+                        // write — a second identical group paste
+                        // would have shown nothing at all.
+                        self.say("已整组成块：新建 1 个内容块");
+                    }
+                }
+                GroupPastePlan::Filtered {
+                    bytes: kept,
+                    hits,
+                    total,
+                } => {
+                    if let Some(nid) = self.publish_bytes_as_unit(
+                        &kept,
+                        &name,
+                        "剪贴板整组成块",
+                    ) {
+                        created.push(nid);
+                        self.say(paste_group_dup_say(total, hits.len()));
+                    }
+                }
+                GroupPastePlan::AllDuplicate { hits, total } => {
+                    self.say(paste_group_dup_say(total, hits.len()));
+                }
             }
         }
         // Paste log (pastefix2b): the button route's exit —

@@ -2138,13 +2138,20 @@ impl LocalStore {
                     Ok(json!({ "count": count }))
                 }
                 // One of this machine's own operation-feedback
-                // messages (kind `system`), recorded by the
-                // toast path.
+                // messages, recorded by the toast path. The
+                // optional `kind` / `ref_kind` / `ref_id` fields
+                // carry the paste-dedup duplicate notices (kind
+                // `duplicate`, ref to the page entity); absent
+                // fields land exactly the historical row — kind
+                // `system`, no reference.
                 ("POST", ["v1", "local-messages", "system"]) => {
                     let store = self.store.lock().unwrap();
-                    let rec = store.insert_local_system_message(
+                    let rec = store.insert_local_message(
+                        &str_field(&body, "kind").unwrap_or_else(|| "system".to_string()),
                         &str_field(&body, "title").unwrap_or_default(),
                         &str_field(&body, "body").unwrap_or_default(),
+                        &str_field(&body, "ref_kind").unwrap_or_default(),
+                        &str_field(&body, "ref_id").unwrap_or_default(),
                         &str_field(&body, "user_id").unwrap_or_default(),
                     )?;
                     Ok(serde_json::to_value(&rec).unwrap_or_default())

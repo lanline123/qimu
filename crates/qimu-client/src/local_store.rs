@@ -203,6 +203,22 @@ fn register_instance(root: &std::path::Path) -> PathBuf {
     own
 }
 
+/// The preferred live home of a page entity, projected
+/// from core's `PageContainer` classification for the
+/// duplicate-message jump (see `LocalStore::page_home`).
+pub enum PageHome {
+    Wall {
+        unit_id: String,
+        folder_id: Option<String>,
+    },
+    UnitVersion {
+        unit_id: String,
+        rendition_id: String,
+        version_id: String,
+        working: bool,
+    },
+}
+
 impl LocalStore {
     /// Open the local library (P4: unconditional — the local face
     /// is the client's own capability, not a gray rollout). The
@@ -380,6 +396,55 @@ impl LocalStore {
             .ok()?
             .into_iter()
             .next()
+    }
+
+    /// Page-level duplicate lookup for the paste channels
+    /// (paste dedup, DESIGN §7 line 1): every live container
+    /// of one page entity — core filters out units sitting
+    /// in the recycle bin and non-active units (a page that
+    /// only exists there does not count as a duplicate),
+    /// and orders the rows by the §4 jump priority
+    /// (single-page wrapper in its using version, then any
+    /// using version, then the newest version), so the
+    /// FIRST row is the preferred target and an empty vec
+    /// means the page is not in this library at all.
+    pub fn page_containers(
+        &self,
+        page_id: &str,
+    ) -> Vec<qimu_core::store::PageContainer> {
+        let store = self.store.lock().unwrap();
+        store.page_containers(page_id).unwrap_or_default()
+    }
+
+    /// Duplicate classification for the message center
+    /// (paste dedup, user rulings 2026-12-02): the preferred
+    /// live home of one page entity — `Wall` when a block's
+    /// in-use version holds it (the #30 wall activates that
+    /// block), `UnitVersion` when only a not-in-use version
+    /// or the working draft does (the #31 dive activates
+    /// that version card). A page whose only containers are
+    /// trashed classifies as no home at all: from the user's
+    /// side it does not exist. MERGE ADAPTATION (batch15,
+    /// main chat): line 3 pre-wrote this wrapper against a
+    /// core `Store::page_home` that line 1 did not ship;
+    /// the projection below derives the same answer from
+    /// line 1's one shared classifier (`page_containers`,
+    /// first row = preferred target), so the classification
+    /// still exists exactly once, in core.
+    pub fn page_home(&self, page_id: &str) -> Option<PageHome> {
+        let first = self.page_containers(page_id).into_iter().next()?;
+        match first.class {
+            qimu_core::store::PageDupClass::A => Some(PageHome::Wall {
+                unit_id: first.unit_id,
+                folder_id: first.unit_folder_id,
+            }),
+            qimu_core::store::PageDupClass::B => Some(PageHome::UnitVersion {
+                unit_id: first.unit_id,
+                rendition_id: first.rendition_id,
+                version_id: first.version_id,
+                working: first.is_working,
+            }),
+        }
     }
 
     /// N4 personal reorder copy (user ruling 2026-11-25):

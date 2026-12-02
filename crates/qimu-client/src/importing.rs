@@ -1035,6 +1035,15 @@ impl App {
     /// itself runs on a worker thread (see act_import_split); the
     /// completion event lands in the drain in `ui`, which shows
     /// the message and refreshes.
+    ///
+    /// The target folder is the sidebar selection read with the
+    /// 未分类 caliber (user ruling 2026-12-02): a real folder is
+    /// the explicit target; 全部 (None) and the sidebar's 未分类
+    /// row (the Some("") sentinel) both specify no folder, and
+    /// an import with no folder specified lands in 未分类
+    /// (folder_id None). The sentinel is normalized at the
+    /// funnel (act_import_ppt_into_lang), so it never reaches
+    /// the pipeline as a pseudo folder id.
     pub(super) fn act_import_ppt(&mut self) {
         let folder_id = self.content.folder_filter.clone();
         self.act_import_ppt_into(folder_id);
@@ -1073,6 +1082,20 @@ impl App {
         folder_id: Option<String>,
         lang: Option<String>,
     ) {
+        // 未分类 caliber (user ruling 2026-12-02): the sidebar's
+        // 未分类 row is a sentinel (Some("")), never a folder
+        // id — it and 全部 (None) both mean "no folder
+        // specified", and an import with no folder specified
+        // lands in 未分类 (folder_id None). Normalize here, at
+        // the funnel every picker import rides (toolbar button,
+        // its 导入为{语言} form, the home card, the empty-folder
+        // placeholder), so the sentinel can never reach the
+        // pipeline as a pseudo folder id — the same rule the
+        // index side keeps at its capture sites
+        // (act_new_index, paste_into_index_overview:
+        // `.filter(|f| !f.is_empty())`). Explicit real folder
+        // ids pass through unchanged.
+        let folder_id = folder_id.filter(|f| !f.is_empty());
         if !self.need_identity_local("导入 PPT") {
             return;
         }

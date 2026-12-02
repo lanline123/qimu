@@ -633,7 +633,11 @@ impl App {
             Some(json!({
                 "name": "未命名内容块",
                 "group_id": self.content.import_group,
-                "folder_id": self.content.folder_filter,
+                // The uncategorized sidebar row carries the
+                // Some("") sentinel; normalize it to None here
+                // (same rule as the import funnel) so no
+                // empty-string folder id ever goes down.
+                "folder_id": self.content.folder_filter.clone().filter(|f| !f.is_empty()),
             })),
         );
         match r {
@@ -720,6 +724,27 @@ impl App {
             self.msg = "读取粘贴片段失败".into();
             return;
         };
+        // Duplicate guard (paste dedup, DESIGN §6 + ruling
+        // 2026-12-02 10:39): this entry is a whole-form
+        // landing — the fragment publishes filtered of its
+        // duplicate pages, and an all-duplicate fragment
+        // creates nothing at all.
+        let mut dup_note: Option<String> = None;
+        let bytes = match self.group_paste_plan(&bytes) {
+            GroupPastePlan::AsIs => bytes,
+            GroupPastePlan::Filtered {
+                bytes: kept,
+                hits,
+                total,
+            } => {
+                dup_note = Some(paste_group_dup_say(total, hits.len()));
+                kept
+            }
+            GroupPastePlan::AllDuplicate { hits, total } => {
+                self.say(paste_group_dup_say(total, hits.len()));
+                return;
+            }
+        };
         if let Some(uid) = self.publish_bytes_as_unit(&bytes, "未命名内容块", "剪贴板粘贴新建")
         {
             // Undo (Ctrl+Z): the pasted block files into the
@@ -728,7 +753,7 @@ impl App {
                 "粘贴新建内容块".to_string(),
                 UndoAction::CreatedUnits { ids: vec![uid.clone()] },
             );
-            self.msg = "已粘贴新建内容块".into();
+            self.msg = dup_note.unwrap_or_else(|| "已粘贴新建内容块".to_string());
             // Phase-1 (design §3.1 point 8): same read-after-
             // write shape as point 7.
             self.changed_now(Change::Units);
@@ -741,7 +766,11 @@ impl App {
     /// paste path. Returns the new unit id; failures land in
     /// `self.msg`.
     pub(super) fn publish_bytes_as_unit(&mut self, bytes: &[u8], name: &str, note: &str) -> Option<String> {
-        let folder = self.content.folder_filter.clone();
+        let folder = self
+            .content
+            .folder_filter
+            .clone()
+            .filter(|f| !f.is_empty());
         self.publish_bytes_as_unit_to(bytes, name, note, folder)
     }
 
@@ -913,7 +942,15 @@ impl App {
         // removal): the button moved here from the tree's 全部 row.
         self.sr_folder_header(ui, "content");
         let mut selected = self.content.folder_filter.clone();
-        self.folder_tree(ui, &mut selected, false, "content");
+        // 未分类 entry (user ruling 2026-12-02): the content
+        // tree carries the sentinel row like the index tree —
+        // it is the explicit "no folder" target for imports
+        // (selected == Some(""), read as folder_id None by the
+        // import entries; see act_import_ppt). The wall never
+        // display-filters on folder_filter (folder flow ruling
+        // 2026-11-24), so the row changes create / import
+        // targets only, never what renders.
+        self.folder_tree(ui, &mut selected, true, "content");
         let changed = self.content.folder_filter != selected;
         if changed && self.content.stack.depth() == 1 {
             // The wall itself is the visible frame and the user
@@ -2406,7 +2443,7 @@ impl App {
     /// it last inside its home folder's group.
     pub(super) fn wall_paste_seat(&mut self) -> (Option<String>, Option<String>) {
         let ContentFrame::Wall(w) = self.content.stack.top_mut() else {
-            return (self.content.folder_filter.clone(), None);
+            return (self.content.folder_filter.clone().filter(|f| !f.is_empty()), None);
         };
         if let Some(seat) = w.pinned_seam.take() {
             return seat;
@@ -2428,7 +2465,7 @@ impl App {
         if let Some(fid) = &w.empty_selected {
             return (Some(fid.clone()), None);
         }
-        (self.content.folder_filter.clone(), None)
+        (self.content.folder_filter.clone().filter(|f| !f.is_empty()), None)
     }
 
     /// Ctrl+V landing on the content wall (paste plan §3 #6):
@@ -2444,19 +2481,27 @@ impl App {
     /// caller ignores them.
     pub(super) fn paste_into_content_wall(&mut self, bytes: &[u8]) -> Vec<String> {
         let (folder, before) = self.wall_paste_seat();
-        let (created, total, failed) =
+        let (created, total, failed, hits) =
             self.paste_pages_as_blocks(bytes, folder.clone());
         // Paste log P7: the landing's exit triple, whichever
         // way the summary below goes.
         paste_log(
             "paste_into_content_wall",
             &format!(
-                "exit created={} total={total} failed={failed}",
-                created.len()
+                "exit created={} total={total} failed={failed} duplicates={}",
+                created.len(),
+                hits.len()
             ),
         );
         if created.is_empty() {
-            if total > 0 {
+            if let Some(line) =
+                paste_page_dup_say(0, hits.len(), failed, total)
+            {
+                // Nothing was created because pages were
+                // duplicates (or duplicates plus failures) —
+                // the guard's summary, not a failure line.
+                self.say(line);
+            } else if total > 0 {
                 self.say(format!("粘贴失败：{total} 页均未能成块"));
             } else {
                 // Paste hardening (2026-12-02): total == 0 is
@@ -2478,16 +2523,24 @@ impl App {
         };
         self.push_undo(label, UndoAction::CreatedUnits { ids: created.clone() });
         self.changed(Change::Units);
-        if move_failed {
-            self.say(format!(
-                "已逐页成块：新建 {made} 个内容块（落座失败，已留在文件夹末尾）"
-            ));
-        } else if failed == 0 {
-            self.say(format!("已逐页成块：新建 {made} 个内容块"));
-        } else {
-            self.say(format!(
-                "逐页成块未全部完成：新建 {made}/{total} 个内容块，{failed} 页失败"
-            ));
+        match paste_page_dup_say(made, hits.len(), failed, total) {
+            Some(line) if move_failed => {
+                self.say(format!("{line}（落座失败，已留在文件夹末尾）"));
+            }
+            Some(line) => self.say(line),
+            None if move_failed => {
+                self.say(format!(
+                    "已逐页成块：新建 {made} 个内容块（落座失败，已留在文件夹末尾）"
+                ));
+            }
+            None if failed == 0 => {
+                self.say(format!("已逐页成块：新建 {made} 个内容块"));
+            }
+            None => {
+                self.say(format!(
+                    "逐页成块未全部完成：新建 {made}/{total} 个内容块，{failed} 页失败"
+                ));
+            }
         }
         created
     }
@@ -2540,8 +2593,33 @@ impl App {
         name: &str,
     ) -> Option<String> {
         let (folder, before) = self.wall_paste_seat();
+        // Duplicate guard (paste dedup, DESIGN §6 + ruling
+        // 2026-12-02 10:39): the group lands filtered of its
+        // duplicate pages — the plan has already persisted
+        // the hit pages' notices — and an all-duplicate
+        // group creates nothing (no empty block, no empty
+        // version).
+        let (bytes, dup_note) = match self.group_paste_plan(bytes) {
+            GroupPastePlan::AsIs => (bytes.to_vec(), None),
+            GroupPastePlan::Filtered {
+                bytes: kept,
+                hits,
+                total,
+            } => (kept, Some((total, hits.len()))),
+            GroupPastePlan::AllDuplicate { hits, total } => {
+                paste_log(
+                    "paste_group_into_content_wall",
+                    &format!(
+                        "exit created=0 duplicates={} total={total}",
+                        hits.len()
+                    ),
+                );
+                self.say(paste_group_dup_say(total, hits.len()));
+                return None;
+            }
+        };
         let uid = self.publish_bytes_as_unit_to(
-            bytes,
+            &bytes,
             name,
             "剪贴板整组成块",
             folder.clone(),
@@ -2559,7 +2637,14 @@ impl App {
             UndoAction::CreatedUnits { ids: created },
         );
         self.changed(Change::Units);
-        if move_failed {
+        if let Some((total, dup)) = dup_note {
+            let line = paste_group_dup_say(total, dup);
+            if move_failed {
+                self.say(format!("{line}（落座失败，已留在文件夹末尾）"));
+            } else {
+                self.say(line);
+            }
+        } else if move_failed {
             self.say("已整组成块：新建 1 个内容块（落座失败，已留在文件夹末尾）");
         } else {
             self.say("已整组成块：新建 1 个内容块");

@@ -15,13 +15,17 @@ use super::*;
 /// locally (`system` — this machine's operation feedback); they
 /// are never guessed from message text (the prototype's
 /// keyword-based msgKind was a prototype shortcut).
-pub const MSG_KINDS: [(&str, &str); 6] = [
+pub const MSG_KINDS: [(&str, &str); 7] = [
     ("pending_review", "待审批"),
     ("approved", "已通过"),
     ("rejected", "被驳回"),
     ("expired", "已过期"),
     ("offline", "已下线"),
     ("system", "系统"),
+    // Locally produced by the paste guard (paste dedup,
+    // user rulings 2026-12-02): the pasted page already
+    // exists; the card is a jump target, not feedback.
+    ("duplicate", "重复页"),
 ];
 
 /// Display label for a kind; unknown kinds (a newer server's
@@ -41,13 +45,16 @@ pub(super) fn msg_kind_label(kind: &str) -> &str {
 /// (the prototype's --rose), approved = the chip green,
 /// pending_review = the chip amber, offline = ACCENT,
 /// expired = the folder palette's gray family (TEXT_FAINT),
-/// system = neutral (TEXT_WEAK).
+/// system = neutral (TEXT_WEAK), duplicate = ACCENT (the
+/// card is a jump target — the accent is the go-there
+/// color everywhere else in the shell).
 pub(super) fn msg_kind_color(kind: &str) -> egui::Color32 {
     match kind {
         "rejected" => ROSE,
         "approved" => CHIP_GREEN_FG,
         "pending_review" => CHIP_ORANGE_FG,
         "offline" => ACCENT,
+        "duplicate" => ACCENT,
         "expired" => TEXT_FAINT,
         _ => TEXT_WEAK,
     }
@@ -62,6 +69,7 @@ pub(super) fn msg_kind_soft(kind: &str) -> egui::Color32 {
         "approved" => CHIP_GREEN_BG,
         "pending_review" => CHIP_ORANGE_BG,
         "offline" => ACCENT_SOFT,
+        "duplicate" => ACCENT_SOFT,
         _ => CHIP_GRAY_BG,
     }
 }
@@ -147,6 +155,55 @@ impl App {
         self.refresh_messages();
     }
 
+    /// Record one duplicate-page notice in the local
+    /// mirror: kind `duplicate`, ref pointing at the page
+    /// entity — the jumpable companion of the paste guard's
+    /// spoken summary (DESIGN §3's two-record rule: say()
+    /// keeps the immediate feedback and persists its own
+    /// system row; this row is the one #93 will jump from).
+    /// The kind/ref fields ride the local-messages route's
+    /// optional fields (DESIGN §3 step 2 — the line-1
+    /// contract).
+    ///
+    /// Anti-flood aggregation (DESIGN §6): one page keeps
+    /// ONE live record — a live row for the same page is
+    /// deleted first and the fresh insert replaces it,
+    /// which refreshes the record's timestamp and returns
+    /// it to unread, however many times the page is
+    /// re-pasted.
+    pub(super) fn persist_duplicate_message(
+        &mut self,
+        page_id: &str,
+        title: &str,
+        body: &str,
+    ) {
+        if self.local.is_none() || page_id.is_empty() {
+            return;
+        }
+        let stale = self
+            .messages
+            .iter()
+            .find(|m| s(m, "kind") == "duplicate" && s(m, "ref_id") == page_id)
+            .map(|m| s(m, "id"))
+            .filter(|id| !id.is_empty());
+        if let Some(old_id) = stale {
+            self.msg_delete(&old_id);
+        }
+        let _ = self.call_work(
+            "POST",
+            "/v1/local-messages/system",
+            Some(json!({
+                "title": title,
+                "body": body,
+                "user_id": self.user_id(),
+                "kind": "duplicate",
+                "ref_kind": "page",
+                "ref_id": page_id,
+            })),
+        );
+        self.refresh_messages();
+    }
+
     /// Per-card click: mark read in the mirror and drop the
     /// kind frame at once (the in-memory row flips with the
     /// stored one; the badge re-derives from the list).
@@ -160,6 +217,79 @@ impl App {
             m["read"] = json!(1);
         }
         self.msg_sync_unread();
+    }
+
+    /// Duplicate-card jump (paste dedup, user rulings
+    /// 2026-12-02): the message payload is only the page's
+    /// entity id (`ref_kind = "page"`, `ref_id`); where the
+    /// page lives is re-derived at click time through the
+    /// same classification the paste guard uses, so a block
+    /// deleted — or a version selected — after the message
+    /// landed can never leave the jump pointing at a stale
+    /// home. No live home (the page's last live container
+    /// was deleted or trashed since) earns an honest line,
+    /// never a silent no-op or a jump into the trash.
+    pub(super) fn msg_jump_duplicate(&mut self, page_id: &str) {
+        let home = if page_id.is_empty() {
+            None
+        } else {
+            self.local.as_ref().and_then(|l| l.page_home(page_id))
+        };
+        match home {
+            // A: the page sits in the block's in-use version —
+            // land on the #30 wall with that block selected
+            // and scrolled into view.
+            Some(local_store::PageHome::Wall {
+                unit_id,
+                folder_id,
+            }) => {
+                self.navigate_to(Page::Content);
+                self.content.cache_open = false;
+                self.content.stack.pop_to(0);
+                // The sidebar's folder context follows the
+                // block home. The wall flow renders every
+                // group (the filter is the operational
+                // context, never a display filter); setting
+                // it directly registers no scroll intent —
+                // the one-shot locate below is the scroll.
+                self.content.folder_filter = folder_id;
+                self.content.scroll_intent = None;
+                if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
+                    w.selected = Some(unit_id.clone());
+                    w.multi.clear();
+                    w.empty_selected = None;
+                    w.scroll_to_unit = Some(unit_id);
+                }
+            }
+            // B: the page only lives in a version that is not
+            // in use, or only in the working draft — open the
+            // block's #31 and activate that version card, the
+            // pick_version_dive write-back shape (the working
+            // form mirrors the working card's own click:
+            // content_history.rs writes all three fields).
+            Some(local_store::PageHome::UnitVersion {
+                unit_id,
+                rendition_id,
+                version_id,
+                working,
+            }) => {
+                self.navigate_to(Page::Content);
+                self.open_unit_detail(&unit_id);
+                let opened = matches!(
+                    self.content.stack.top(),
+                    ContentFrame::Unit(st) if st.unit_id == unit_id
+                );
+                if !opened {
+                    return;
+                }
+                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                    st.selected_rendition = Some(rendition_id);
+                    st.selected_version = Some(version_id);
+                    st.selected_working_card = working;
+                }
+            }
+            None => self.say("目标已不存在"),
+        }
     }
 
     /// Per-card delete: removes the local row (core tombstones

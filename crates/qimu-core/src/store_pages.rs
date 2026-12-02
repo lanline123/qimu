@@ -365,6 +365,234 @@ impl Store {
         Ok(out)
     }
 
+    /// Every live container of this page, classified and
+    /// priority-ordered for the paste-dedup guard and its
+    /// message jump (paste dedup, user rulings 2026-12-02).
+    /// This is the ONE classification the paste check and the
+    /// message click share — both read their target from
+    /// here, never from a second implementation.
+    ///
+    /// The scan is `page_ref_slots` widened with the version's
+    /// own row (status / semver / rendition) and the unit's
+    /// folder, minus anything behind the trash overlay: a
+    /// trashed unit contributes nothing, and neither does a
+    /// trashed version of a live unit (the overlay hides it
+    /// exactly like `list_versions` does). A page whose
+    /// references all sit in the trash returns an empty vec —
+    /// from the user's side it is not in the library.
+    ///
+    /// Order (the multi-container priority, user ruling
+    /// 2026-12-02): class A first — a single-page wrapper
+    /// unit before other in-use containers, then the earliest
+    /// registered unit; then class B by newest version
+    /// (created_ms descending, semver parts as tiebreak).
+    /// Index 0 is the target `page_duplicate_target` returns.
+    pub fn page_containers(&self, page_id: &str) -> SResult<Vec<PageContainer>> {
+        let pat = format!("%\"id\":\"{page_id}\"%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT v.id, v.rendition_id, v.semver, v.status, v.major, v.minor, v.patch, v.page_count, v.pages_json, v.created_ms, r.lang, u.id, u.name, u.folder_id, u.group_id, u.created_ms \
+                 FROM versions v \
+                 JOIN renditions r ON r.id = v.rendition_id \
+                 JOIN units u ON u.id = r.unit_id \
+                 WHERE v.pages_json LIKE ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![pat], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, i64>(15)?,
+                ))
+            })
+            .map_err(db_err)?;
+        // One raw slot, kept whole until after the sort: the
+        // B-order tiebreak needs the semver parts and the
+        // A-order needs the unit's registration time, neither
+        // of which the public row carries.
+        struct Raw {
+            version_id: String,
+            rendition_id: String,
+            semver: String,
+            status: String,
+            major: i64,
+            minor: i64,
+            patch: i64,
+            page_count: i64,
+            first_pos: usize,
+            occurrences: i64,
+            version_created_ms: i64,
+            rendition_lang: String,
+            unit_id: String,
+            unit_name: String,
+            unit_folder_id: Option<String>,
+            unit_group_id: String,
+            unit_created_ms: i64,
+        }
+        let trashed_units = self.trashed_ids("unit")?;
+        let trashed_versions = self.trashed_ids("version")?;
+        let mut raws: Vec<Raw> = Vec::new();
+        for row in rows {
+            let (
+                version_id,
+                rendition_id,
+                semver,
+                status,
+                major,
+                minor,
+                patch,
+                page_count,
+                pages_json,
+                version_created_ms,
+                rendition_lang,
+                unit_id,
+                unit_name,
+                unit_folder_id,
+                unit_group_id,
+                unit_created_ms,
+            ) = row.map_err(db_err)?;
+            if trashed_units.contains(&unit_id) || trashed_versions.contains(&version_id) {
+                continue;
+            }
+            let pages: Vec<PageInfo> = serde_json::from_str(&pages_json).unwrap_or_default();
+            let mut first_pos: Option<usize> = None;
+            let mut occurrences: i64 = 0;
+            for (pos, p) in pages.iter().enumerate() {
+                if p.id == page_id {
+                    if first_pos.is_none() {
+                        first_pos = Some(pos);
+                    }
+                    occurrences += 1;
+                }
+            }
+            if let Some(first_pos) = first_pos {
+                raws.push(Raw {
+                    version_id,
+                    rendition_id,
+                    semver,
+                    status,
+                    major,
+                    minor,
+                    patch,
+                    page_count,
+                    first_pos,
+                    occurrences,
+                    version_created_ms,
+                    rendition_lang,
+                    unit_id,
+                    unit_name,
+                    unit_folder_id,
+                    unit_group_id,
+                    unit_created_ms,
+                });
+            }
+        }
+        // The in-use and working version of each touched line,
+        // resolved once per (unit, rendition): the user's
+        // use_sel wins; with no selection the in-use version
+        // is the line's latest version (which itself never
+        // lands on the working draft).
+        let mut lines: Vec<(String, String)> = Vec::new();
+        for r in &raws {
+            let key = (r.unit_id.clone(), r.rendition_id.clone());
+            if !lines.contains(&key) {
+                lines.push(key);
+            }
+        }
+        let mut use_of: std::collections::HashMap<(String, String), Option<String>> =
+            std::collections::HashMap::new();
+        let mut working_of: std::collections::HashMap<(String, String), Option<String>> =
+            std::collections::HashMap::new();
+        for (unit_id, rendition_id) in &lines {
+            let key = (unit_id.clone(), rendition_id.clone());
+            let use_id = match self.get_use_sel(unit_id, rendition_id)? {
+                Some(v) => Some(v),
+                None => self.latest_version(rendition_id)?.map(|v| v.id),
+            };
+            use_of.insert(key.clone(), use_id);
+            working_of.insert(key, self.working_version(rendition_id)?.map(|v| v.id));
+        }
+        let mut keyed: Vec<(PageContainer, i64, (i64, i64, i64))> = raws
+            .into_iter()
+            .map(|r| {
+                let key = (r.unit_id.clone(), r.rendition_id.clone());
+                let is_use =
+                    use_of.get(&key).and_then(|u| u.as_deref()) == Some(r.version_id.as_str());
+                let is_working =
+                    working_of.get(&key).and_then(|w| w.as_deref()) == Some(r.version_id.as_str());
+                let container = PageContainer {
+                    unit_id: r.unit_id,
+                    unit_name: r.unit_name,
+                    unit_folder_id: r.unit_folder_id,
+                    unit_group_id: r.unit_group_id,
+                    rendition_id: r.rendition_id,
+                    rendition_lang: r.rendition_lang,
+                    version_id: r.version_id,
+                    version_status: r.status,
+                    version_semver: r.semver,
+                    version_created_ms: r.version_created_ms,
+                    page_count: r.page_count,
+                    first_pos: r.first_pos,
+                    occurrences: r.occurrences,
+                    is_use_version: is_use,
+                    is_working,
+                    class: if is_use {
+                        PageDupClass::A
+                    } else {
+                        PageDupClass::B
+                    },
+                };
+                (container, r.unit_created_ms, (r.major, r.minor, r.patch))
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            let class_rank = |c: &PageContainer| match c.class {
+                PageDupClass::A => 0,
+                PageDupClass::B => 1,
+            };
+            let (ca, ua, sa) = (&a.0, a.1, a.2);
+            let (cb, ub, sb) = (&b.0, b.1, b.2);
+            class_rank(ca).cmp(&class_rank(cb)).then_with(|| {
+                if ca.class == PageDupClass::A {
+                    let wrap = |c: &PageContainer| if c.page_count == 1 { 0 } else { 1 };
+                    wrap(ca)
+                        .cmp(&wrap(cb))
+                        .then(ua.cmp(&ub))
+                        .then(ca.unit_id.cmp(&cb.unit_id))
+                        .then(ca.rendition_id.cmp(&cb.rendition_id))
+                } else {
+                    cb.version_created_ms
+                        .cmp(&ca.version_created_ms)
+                        .then(sb.cmp(&sa))
+                        .then(ca.version_id.cmp(&cb.version_id))
+                }
+            })
+        });
+        Ok(keyed.into_iter().map(|(c, _, _)| c).collect())
+    }
+
+    /// The preferred jump target for a duplicated page: the
+    /// first of `page_containers`' priority order, or `None`
+    /// when the page has no live container (not a duplicate).
+    pub fn page_duplicate_target(&self, page_id: &str) -> SResult<Option<PageContainer>> {
+        Ok(self.page_containers(page_id)?.into_iter().next())
+    }
+
     /// Thumbnail source for a page from its reference slots:
     /// a single-page version (its wrapper unit) when one
     /// exists, else the first referencing version. The unit

@@ -907,7 +907,11 @@ impl App {
     /// unread card wears its kind's frame color over the kind's
     /// soft fill; clicking the card marks it read in the mirror
     /// and the frame disappears (per-card read — opening the
-    /// page marks nothing). The per-card 删除 button removes
+    /// page marks nothing). A `duplicate` card is the one
+    /// exception (paste dedup, user rulings 2026-12-02): it is
+    /// a jump target, clickable read or unread — the click
+    /// marks it read if needed, then jumps to the page's
+    /// current home (msg_jump_duplicate). The per-card 删除 button removes
     /// the local row (server-origin rows are tombstoned in
     /// core, so a later pull cannot resurrect them). Actions
     /// are collected during the render and applied after it,
@@ -924,6 +928,9 @@ impl App {
             .collect();
         let mut read_id: Option<String> = None;
         let mut delete_id: Option<String> = None;
+        // A clicked duplicate card: (message id, was unread,
+        // the page entity id its ref carries).
+        let mut jump_msg: Option<(String, bool, String)> = None;
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(22, 20))
             .show(ui, |ui| {
@@ -1031,13 +1038,21 @@ impl App {
                                         );
                                     }
                                 });
-                            if unread
+                            if (unread || kind == "duplicate")
                                 && frame
                                     .response
                                     .interact(egui::Sense::click())
                                     .clicked()
                             {
-                                read_id = Some(id.clone());
+                                if kind == "duplicate" {
+                                    jump_msg = Some((
+                                        id.clone(),
+                                        unread,
+                                        s(message, "ref_id"),
+                                    ));
+                                } else {
+                                    read_id = Some(id.clone());
+                                }
                             }
                             ui.add_space(14.0);
                         }
@@ -1045,6 +1060,11 @@ impl App {
             });
         if let Some(id) = delete_id {
             self.msg_delete(&id);
+        } else if let Some((id, was_unread, page_id)) = jump_msg {
+            if was_unread {
+                self.msg_mark_read(&id);
+            }
+            self.msg_jump_duplicate(&page_id);
         } else if let Some(id) = read_id {
             self.msg_mark_read(&id);
         }

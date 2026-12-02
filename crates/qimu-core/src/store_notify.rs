@@ -128,14 +128,34 @@ impl Store {
         body: &str,
         user_id: &str,
     ) -> SResult<NotificationRec> {
+        self.insert_local_message("system", title, body, "", "", user_id)
+    }
+
+    /// The general local-message writer behind
+    /// `insert_local_system_message`: a caller-chosen `kind`
+    /// plus an optional jump reference (`ref_kind` / `ref_id`,
+    /// empty for none) — the form the paste-dedup duplicate
+    /// notices ride (kind `duplicate`, ref to the page entity).
+    /// Local rows are this machine's own feedback: they land
+    /// in the local library with source 'local' and show
+    /// regardless of sign-in, exactly like system rows.
+    pub fn insert_local_message(
+        &self,
+        kind: &str,
+        title: &str,
+        body: &str,
+        ref_kind: &str,
+        ref_id: &str,
+        user_id: &str,
+    ) -> SResult<NotificationRec> {
         let rec = NotificationRec {
             id: new_id("loc"),
             user_id: user_id.to_string(),
-            kind: "system".into(),
+            kind: kind.to_string(),
             title: title.to_string(),
             body: body.to_string(),
-            ref_kind: String::new(),
-            ref_id: String::new(),
+            ref_kind: ref_kind.to_string(),
+            ref_id: ref_id.to_string(),
             created_ms: now_ms(),
             read: 0,
             source: "local".into(),

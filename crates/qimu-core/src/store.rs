@@ -451,6 +451,60 @@ pub struct PageRefSlot {
     pub unit_group_id: String,
 }
 
+/// Which jump family a duplicate-page container belongs to
+/// (paste dedup, user rulings 2026-12-02). `A`: the slot sits
+/// in its line's in-use version, so the message jump lands on
+/// the #30 wall and activates the unit's card. `B`: the slot
+/// sits in a version that is not in use (an older numbered
+/// version, a numbered draft, or the working draft), so the
+/// jump lands on #31 and activates that version card — the
+/// working card when the slot is the working draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageDupClass {
+    A,
+    B,
+}
+
+/// One live container of a page entity, classified for the
+/// paste-dedup guard and its message jump: the public,
+/// widened face of the `page_ref_slots` scan, produced only
+/// by `Store::page_containers` (the one shared classifier —
+/// the paste check and the message click both read their
+/// target from it). Containers behind the trash overlay (a
+/// trashed unit, or a trashed version of a live unit) never
+/// appear here: a page referenced only from the trash has no
+/// containers and counts as not in the library (user ruling
+/// 2026-12-02).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageContainer {
+    pub unit_id: String,
+    pub unit_name: String,
+    /// The unit's home folder — the wall folder context an
+    /// A-class jump must restore. `None` is uncategorized.
+    pub unit_folder_id: Option<String>,
+    pub unit_group_id: String,
+    pub rendition_id: String,
+    pub rendition_lang: String,
+    pub version_id: String,
+    /// normal | recalled | draft | working | rejected.
+    pub version_status: String,
+    /// The version's display number; '' for the working draft.
+    pub version_semver: String,
+    pub version_created_ms: i64,
+    pub page_count: i64,
+    /// First position of the page in the version's sequence.
+    pub first_pos: usize,
+    pub occurrences: i64,
+    /// The slot's version is its (unit, rendition) line's
+    /// in-use version (`version_use_sel` when set, else the
+    /// line's latest version).
+    pub is_use_version: bool,
+    /// The slot's version is its line's unnumbered working
+    /// draft — a jump to it activates the #31 working card.
+    pub is_working: bool,
+    pub class: PageDupClass,
+}
+
 /// A suspected same-page-different-version pair (phase 3):
 /// different content fingerprints, the same slide aspect
 /// ratio, and at least one shared loose signal — the same
