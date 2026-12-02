@@ -811,14 +811,14 @@ impl App {
                             post: post.clone(),
                         },
                     };
-                    match local.undo_insert_version_at(new_version_id, pre, post) {
+                    match local.undo_insert_version_at(&new_version_id, &pre, &post) {
                         Ok(()) => {
                             let open_unit = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == *unit_id,
                                 _ => false,
                             };
                             if open_unit {
-                                self.reload_unit_detail(unit_id);
+                                self.reload_unit_detail(&unit_id);
                             }
                             Ok((vec![Change::Units], Some(redo)))
                         }
@@ -1366,14 +1366,14 @@ impl App {
                         pre: pre.clone(),
                         post: post.clone(),
                     };
-                    match local.redo_insert_version_at(new_version_id, pre, post) {
+                    match local.redo_insert_version_at(&new_version_id, &pre, &post) {
                         Ok(()) => {
                             let open_unit = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == *unit_id,
                                 _ => false,
                             };
                             if open_unit {
-                                self.reload_unit_detail(unit_id);
+                                self.reload_unit_detail(&unit_id);
                             }
                             Ok((vec![Change::Units], Some(counter)))
                         }

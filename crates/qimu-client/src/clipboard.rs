@@ -1112,13 +1112,14 @@ impl App {
                         self.paste_into_unit_detail(&bytes)
                     }
                     ClipTake::Failed => {}
+                    ClipTake::Pending => {}
                     ClipTake::Empty(miss) => {
                         let files = qimu_bridge::platform_bridge()
                             .read_clipboard_files();
                         if files.is_empty() {
                             self.say_clip_miss(&miss);
                         } else {
-                            self.msg = "整份 PPT 请到页面或索引页粘贴".into();
+                            self.say("整份 PPT 请到页面或索引页粘贴");
                         }
                     }
                 }

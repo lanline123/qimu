@@ -1807,7 +1807,7 @@ impl App {
                     })
                     .unwrap_or_default();
                 self.msg = if shifts.is_empty() {
-                    crate::craft_i18n::fmt(
+                    craft_i18n::fmt(
                         &tr("已在缝位新建版本 {semver}（粘贴 {pages} 页）"),
                         &[("semver", &semver), ("pages", &pages.to_string())],
                     )
@@ -1817,7 +1817,7 @@ impl App {
                         .map(|(f, t)| format!("{f} → {t}"))
                         .collect::<Vec<_>>()
                         .join("、");
-                    crate::craft_i18n::fmt(
+                    craft_i18n::fmt(
                         &tr("已在缝位新建版本 {semver}（粘贴 {pages} 页）· 级联顺移：{shifts}"),
                         &[
                             ("semver", &semver),
