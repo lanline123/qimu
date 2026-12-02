@@ -968,7 +968,13 @@ impl App {
         let nonce_before = self.toast_nonce;
         match self.clip_take() {
             ClipTake::Bytes(bytes) => match landing {
-                Landing::Wall => self.paste_into_content_wall(&bytes),
+                Landing::Wall => {
+                    // The keyboard dispatch ignores the created
+                    // ids (the button route's focus step lives in
+                    // clip_paste); the landing itself selects the
+                    // seat and scrolls via scroll_to_unit.
+                    self.paste_into_content_wall(&bytes);
+                }
                 Landing::Unit => self.paste_into_unit_detail(&bytes),
                 Landing::IndexDetail => self.clip_paste_into_index(true),
                 Landing::IndexOverview => self.paste_into_index_overview(&bytes, true),
