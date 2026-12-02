@@ -1555,6 +1555,49 @@ impl Store {
                 params![binding_id, from_pid, to_pid],
             );
         }
+        // Page bindings: backfill the language attribution
+        // (merge-by-language foundation, user ruling
+        // 2026-12-02) for rows written before the column
+        // existed — the bound (to-side) page's language at
+        // migration time, the same value creation writes
+        // today; the from side is the fallback when the
+        // target version is gone. Rows whose endpoints are
+        // both gone keep the empty attribution (readers
+        // derive it live, the pre-attribution behavior).
+        // Best-effort, like the page-id fill above.
+        let unattributed: Vec<(String, String, String)> = {
+            let mut stmt = match self.conn.prepare(
+                "SELECT id, from_version_id, to_version_id FROM page_bindings WHERE lang=''",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Ok(()),
+            };
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows
+        };
+        for (binding_id, from_vid, to_vid) in &unattributed {
+            let lang = if self.get_version(to_vid).is_ok() {
+                self.binding_lang_of(to_vid)
+            } else if self.get_version(from_vid).is_ok() {
+                self.binding_lang_of(from_vid)
+            } else {
+                continue;
+            };
+            let _ = self.conn.execute(
+                "UPDATE page_bindings SET lang=?2 WHERE id=?1",
+                params![binding_id, lang],
+            );
+        }
         Ok(())
     }
 }

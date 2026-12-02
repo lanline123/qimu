@@ -142,6 +142,18 @@ pub(super) enum UndoAction {
         pre: VersionRowSnap,
         post: VersionRowSnap,
     },
+    /// Whole-card merge into a NEW numbered draft (user
+    /// ruling 2026-12-02): delete the draft the merge borned
+    /// in the target and resurrect the dissolved source
+    /// unit. `created` is the undo's whole guard image —
+    /// no target pre-image rides along: the merge touched
+    /// no target row, so there is nothing on that side to
+    /// restore.
+    MergeNewDraft {
+        target_id: String,
+        source: UnitSnapshot,
+        created: VersionRowSnap,
+    },
     /// 缝位新建版本 (user ruling 2026-12-02): the inverse
     /// deletes the seam-born version and restores the whole
     /// line's pre-insert numbers + display positions. `pre` /
@@ -368,6 +380,15 @@ pub(super) enum RedoAction {
         source: UnitSnapshot,
         pre: VersionRowSnap,
         post: VersionRowSnap,
+    },
+    /// Whole-card merge into a new draft: re-apply — the
+    /// created draft row is re-inserted verbatim and the
+    /// source unit (resurrected by the undo, verified
+    /// unchanged against its snapshot) dissolves again.
+    MergeNewDraft {
+        target_id: String,
+        source: UnitSnapshot,
+        created: VersionRowSnap,
     },
     /// 缝位新建版本： re-apply the insert from the recorded
     /// line snapshots — the shifted rows take their
@@ -976,6 +997,43 @@ impl App {
                         },
                     };
                     match local.undo_merge(&source, &pre, &post) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == target_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], Some(redo)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            UndoAction::MergeNewDraft {
+                target_id,
+                source,
+                created,
+            } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the undo entry itself names
+                    // the merge's whole product (the created
+                    // draft row and the source snapshot are
+                    // exactly what re-applying needs), so no
+                    // fresh grab is taken — the redo re-applies
+                    // the recorded merge under
+                    // redo_merge_new_draft's own guards.
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::MergeNewDraft {
+                            target_id: target_id.clone(),
+                            source: source.clone(),
+                            created: created.clone(),
+                        },
+                    };
+                    match local.undo_merge_new_draft(&source, &created) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -1846,6 +1904,42 @@ impl App {
                             })
                     });
                     match local.redo_merge(&source, &pre, &post) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == target_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], counter))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            RedoAction::MergeNewDraft {
+                target_id,
+                source,
+                created,
+            } => match &self.local {
+                Some(local) => {
+                    // Counter-capture: the resurrected source's
+                    // snapshot, re-read so it names the state
+                    // the redo actually found, and the entry's
+                    // own `created` image — the redo re-inserts
+                    // exactly that row, so the entry's image IS
+                    // the state the redo produces (the MergePage
+                    // redo's discipline).
+                    let counter = local.undo_snapshot_unit(&source.unit.id).map(|src| {
+                        UndoAction::MergeNewDraft {
+                            target_id: target_id.clone(),
+                            source: src,
+                            created: created.clone(),
+                        }
+                    });
+                    match local.redo_merge_new_draft(&source, &created) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,

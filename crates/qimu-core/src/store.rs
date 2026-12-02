@@ -543,6 +543,16 @@ pub struct PendingPage {
     pub semver: String,
     pub split: bool,
     pub gone: bool,
+    /// The page entity was NEWLY registered by this record's
+    /// open (import language auto-detection, user ruling
+    /// 2026-12-02): only a fresh page may take a detected
+    /// language — a page the library already held keeps the
+    /// standing resolution, its existing marks untouched.
+    /// Serde-defaulted so pending rows written before this
+    /// field existed still parse (fresh reads false: no
+    /// detection, the standing behavior).
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 /// A deck that has been opened but not fully split (lazy import):
@@ -729,6 +739,21 @@ pub struct LangMountRec {
 }
 
 /// Display name of a language for the header status badges.
+/// Language-code normalization for language values that may
+/// have been entered as display names （中文/英语/…） — the same
+/// table import.rs keeps privately and store_units.rs mirrors
+/// inline for the configured list; this shared copy serves
+/// the page-binding attribution writes and backfill. An
+/// already-code value passes through untouched (trimmed).
+pub(crate) fn lang_code_of(raw: &str) -> String {
+    match raw.trim() {
+        "中文" | "简体中文" => "zh".to_string(),
+        "英语" | "英文" => "en".to_string(),
+        "日语" | "日文" => "ja".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn badge_lang_name(code: &str) -> String {
     match code {
         "en" => "英语".to_string(),
@@ -1222,6 +1247,25 @@ pub struct PageBindingRec {
     pub from_page_id: String,
     #[serde(default)]
     pub to_page_id: String,
+    /// The binding's language attribution (user ruling
+    /// 2026-12-02, merge-by-language foundation): the language
+    /// module this binding is FILED under — #105's grouping
+    /// key. A code (see `lang_code_of`). Written at creation
+    /// as the bound (to-side) page's own language; a rebind
+    /// in #105 rewrites ONLY this field (the row's pages and
+    /// the pages' own language marks never move with it).
+    /// Empty only on rows the Store::open backfill could not
+    /// resolve (both endpoint versions gone); readers treat
+    /// an empty attribution as "derive from the bound page",
+    /// the pre-attribution behavior.
+    #[serde(default)]
+    pub lang: String,
+    /// Module-internal order of this row among the bindings
+    /// of the same anchor page in the same group (#105
+    /// drag-sort, user ruling 2026-12-02): ascending, ties
+    /// and unset rows (0) fall back to created_ms order.
+    #[serde(default)]
+    pub sort: i64,
 }
 
 /// One row of the trash (soft-delete overlay). `kind` is the client
@@ -1780,7 +1824,7 @@ CREATE TABLE IF NOT EXISTS showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER 
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
 CREATE TABLE IF NOT EXISTS assemblies(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, entries_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', author TEXT NOT NULL, created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', author TEXT NOT NULL, created_ms INTEGER NOT NULL, lang TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', text_fp TEXT NOT NULL DEFAULT '', loose_fp TEXT NOT NULL DEFAULT '', thumb_phash TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS page_aliases(loser_id TEXT PRIMARY KEY, winner_id TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS page_variants(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, text_fp TEXT NOT NULL DEFAULT '', loose_fp TEXT NOT NULL DEFAULT '', orig_created_ms INTEGER NOT NULL DEFAULT 0);
@@ -1903,6 +1947,8 @@ impl Store {
             ("shares", "expires_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("page_bindings", "from_page_id", "TEXT NOT NULL DEFAULT ''"),
             ("page_bindings", "to_page_id", "TEXT NOT NULL DEFAULT ''"),
+            ("page_bindings", "lang", "TEXT NOT NULL DEFAULT ''"),
+            ("page_bindings", "sort", "INTEGER NOT NULL DEFAULT 0"),
             ("showroom_pins", "commit_id", "TEXT NOT NULL DEFAULT ''"),
             ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
             ("pages", "desc", "TEXT NOT NULL DEFAULT ''"),

@@ -1200,7 +1200,7 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id FROM page_bindings WHERE from_version_id=?1 OR from_version_id=?2 OR to_version_id=?1 OR to_version_id=?2",
+                    "SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort FROM page_bindings WHERE from_version_id=?1 OR from_version_id=?2 OR to_version_id=?1 OR to_version_id=?2",
                 )
                 .map_err(db_err)?;
             let rows = stmt
@@ -1217,6 +1217,8 @@ impl Store {
                         created_ms: r.get(8)?,
                         from_page_id: r.get(9)?,
                         to_page_id: r.get(10)?,
+                        lang: r.get(11)?,
+                        sort: r.get(12)?,
                     })
                 })
                 .map_err(db_err)?
@@ -1488,7 +1490,7 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1",
+                    "SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1",
                 )
                 .map_err(db_err)?;
             let rows = stmt
@@ -1505,6 +1507,8 @@ impl Store {
                         created_ms: r.get(8)?,
                         from_page_id: r.get(9)?,
                         to_page_id: r.get(10)?,
+                        lang: r.get(11)?,
+                        sort: r.get(12)?,
                     })
                 })
                 .map_err(db_err)?
@@ -3614,6 +3618,28 @@ impl Store {
 
     // ---------- page bindings (§3.12 language binding) ----------
 
+    /// The language attribution a NEW binding to a page of
+    /// `version_id` is filed under (merge-by-language
+    /// foundation, user ruling 2026-12-02): the language of
+    /// the version's rendition, code-normalized — the bound
+    /// page's own language at creation time. An unset
+    /// rendition language is Chinese by the standing default;
+    /// an unresolvable version yields the same default (the
+    /// callers validate the version right after anyway).
+    pub(crate) fn binding_lang_of(&self, version_id: &str) -> String {
+        let code = self
+            .get_version(version_id)
+            .ok()
+            .and_then(|v| self.get_rendition(&v.rendition_id).ok())
+            .map(|r| crate::store::lang_code_of(&r.lang))
+            .unwrap_or_default();
+        if code.is_empty() {
+            "zh".to_string()
+        } else {
+            code
+        }
+    }
+
     /// Bind one page (slot) of one version of a unit to a page of another
     /// version of the SAME unit — the per-page language correspondence.
     /// 1-to-many is allowed in both directions. Idempotent per tuple.
@@ -3676,10 +3702,12 @@ impl Store {
             created_ms: now_ms(),
             from_page_id: page_id_at(from_version_id, from_slot),
             to_page_id: page_id_at(to_version_id, to_slot),
+            lang: self.binding_lang_of(to_version_id),
+            sort: 0,
         };
         self.conn
             .execute(
-                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     rec.id,
                     rec.unit_id,
@@ -3691,7 +3719,9 @@ impl Store {
                     rec.author,
                     rec.created_ms,
                     rec.from_page_id,
-                    rec.to_page_id
+                    rec.to_page_id,
+                    rec.lang,
+                    rec.sort
                 ],
             )
             .map_err(db_err)?;
@@ -3800,10 +3830,12 @@ impl Store {
             created_ms: now_ms(),
             from_page_id,
             to_page_id: to_page_id.into(),
+            lang: self.binding_lang_of(to_version_id),
+            sort: 0,
         };
         self.conn
             .execute(
-                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     rec.id,
                     rec.unit_id,
@@ -3815,7 +3847,9 @@ impl Store {
                     rec.author,
                     rec.created_ms,
                     rec.from_page_id,
-                    rec.to_page_id
+                    rec.to_page_id,
+                    rec.lang,
+                    rec.sort
                 ],
             )
             .map_err(db_err)?;
@@ -3825,7 +3859,7 @@ impl Store {
     pub fn list_page_bindings(&self, unit_id: &str) -> SResult<Vec<PageBindingRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id FROM page_bindings WHERE unit_id=?1 ORDER BY created_ms")
+            .prepare("SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort FROM page_bindings WHERE unit_id=?1 ORDER BY created_ms")
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![unit_id], |r| {
@@ -3841,12 +3875,103 @@ impl Store {
                     created_ms: r.get(8)?,
                     from_page_id: r.get(9)?,
                     to_page_id: r.get(10)?,
+                    lang: r.get(11)?,
+                    sort: r.get(12)?,
                 })
             })
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
         Ok(rows)
+    }
+
+    /// The bound-language digest of one unit (user ruling
+    /// 2026-12-02: language labels follow bindings — a label
+    /// shows for a language only when a page is bound in it):
+    /// for every version named by the unit's real binding
+    /// rows, the OTHER languages its pages are bound to. Both
+    /// directions of each row count (a binding links the pair
+    /// whichever end the row was written from); missing-
+    /// translation marks (kind = "missing", to_slot = -1) are
+    /// not bindings and never contribute. Each language
+    /// appears once per version, in binding-creation order
+    /// (list_page_bindings' created_ms order). Rides both
+    /// unit_json payloads as `bound_langs`, so surfaces that
+    /// never fetch per-unit bindings (the #30 wall card) read
+    /// the same sets the #31 faces compute from the rows.
+    pub fn bound_langs_by_version(
+        &self,
+        unit_id: &str,
+    ) -> SResult<Vec<(String, Vec<String>)>> {
+        let rows = self.list_page_bindings(unit_id)?;
+        let mut lang_cache: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for row in &rows {
+            if row.kind == "missing" || row.to_slot < 0 {
+                continue;
+            }
+            for (near, far, forward) in [
+                (row.from_version_id.as_str(), row.to_version_id.as_str(), true),
+                (row.to_version_id.as_str(), row.from_version_id.as_str(), false),
+            ] {
+                let resolve = |cache: &mut std::collections::HashMap<String, Option<String>>,
+                               id: &str|
+                 -> Option<String> {
+                    if let Some(hit) = cache.get(id) {
+                        return hit.clone();
+                    }
+                    let lang = self
+                        .get_version(id)
+                        .ok()
+                        .and_then(|v| self.get_rendition(&v.rendition_id).ok())
+                        .map(|r| r.lang);
+                    cache.insert(id.to_string(), lang.clone());
+                    lang
+                };
+                // Forward (this version is the anchor the
+                // binding is filed from): the row's own
+                // attribution is the filed language when set
+                // — the same rule the client's bound_langs_of
+                // reads; the reverse direction keeps the far
+                // anchor's rendition language.
+                let far_resolved = if forward && !row.lang.is_empty() {
+                    Some(row.lang.clone())
+                } else {
+                    resolve(&mut lang_cache, far)
+                };
+                let (Some(near_lang), Some(far_lang)) = (
+                    resolve(&mut lang_cache, near),
+                    far_resolved,
+                ) else {
+                    continue;
+                };
+                // Code-normalized comparisons, as in the
+                // client helper: the attribution is a code,
+                // a rendition's lang may be a display name.
+                if far_lang.is_empty()
+                    || crate::store::lang_code_of(&far_lang)
+                        == crate::store::lang_code_of(&near_lang)
+                {
+                    continue;
+                }
+                let entry = match out.iter_mut().find(|(id, _)| id == near) {
+                    Some(e) => e,
+                    None => {
+                        out.push((near.to_string(), Vec::new()));
+                        out.last_mut().expect("just pushed")
+                    }
+                };
+                if !entry
+                    .1
+                    .iter()
+                    .any(|l| crate::store::lang_code_of(l) == crate::store::lang_code_of(&far_lang))
+                {
+                    entry.1.push(far_lang);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_page_binding(&self, unit_id: &str, binding_id: &str) -> SResult<()> {
@@ -3861,6 +3986,96 @@ impl Store {
             return Err("页绑定不存在".into());
         }
         Ok(())
+    }
+
+    /// Re-file one binding under another language (the #105
+    /// rebind, user ruling 2026-12-02): rewrite ONLY the
+    /// row's language attribution. The bound pages, their
+    /// slots and the pages' own language marks are untouched
+    /// — attribution is the module the binding is filed
+    /// under, nothing more. The value is code-normalized the
+    /// same way creation defaults are.
+    pub fn set_page_binding_lang(
+        &self,
+        unit_id: &str,
+        binding_id: &str,
+        lang: &str,
+    ) -> SResult<PageBindingRec> {
+        let code = crate::store::lang_code_of(lang);
+        if code.is_empty() {
+            return Err("语言归属不能为空".into());
+        }
+        let n = self
+            .conn
+            .execute(
+                "UPDATE page_bindings SET lang=?3 WHERE id=?1 AND unit_id=?2",
+                params![binding_id, unit_id, code],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("页绑定不存在".into());
+        }
+        self.list_page_bindings(unit_id)?
+            .into_iter()
+            .find(|b| b.id == binding_id)
+            .ok_or_else(|| "页绑定不存在".into())
+    }
+
+    /// One binding row by id, scoped to its owning unit.
+    pub fn get_page_binding(
+        &self,
+        unit_id: &str,
+        binding_id: &str,
+    ) -> SResult<PageBindingRec> {
+        self.list_page_bindings(unit_id)?
+            .into_iter()
+            .find(|b| b.id == binding_id)
+            .ok_or_else(|| "页绑定不存在".to_string())
+    }
+
+    /// The binding's effective language group in #105 (user
+    /// ruling 2026-12-02): the row's own attribution
+    /// (`lang`) when set — grouping reads the
+    /// attribution, never the page's mark — and the bound
+    /// page's own language (its version's rendition lang)
+    /// while the attribution is unset (rows written before
+    /// the field existed, or by a path that left it empty).
+    /// Empty only when neither resolves.
+    pub fn binding_group_lang(&self, b: &PageBindingRec) -> String {
+        if !b.lang.is_empty() {
+            return b.lang.clone();
+        }
+        self.get_version(&b.to_version_id)
+            .and_then(|v| self.get_rendition(&v.rendition_id))
+            .map(|r| r.lang)
+            .unwrap_or_default()
+    }
+
+    /// Rewrite a binding row's #105 maintenance fields in
+    /// place — the re-bind / re-order write (user ruling
+    /// 2026-12-02): `lang` moves the row to another
+    /// language group （换绑）, `sort` re-orders it inside
+    /// its group. The row's identity and its page pairing
+    /// never change, and no page's own language mark is
+    /// touched — attribution is a property of the binding
+    /// alone. A None field is left as it stands.
+    pub fn update_page_binding_meta(
+        &self,
+        unit_id: &str,
+        binding_id: &str,
+        lang: Option<&str>,
+        sort: Option<i64>,
+    ) -> SResult<PageBindingRec> {
+        let cur = self.get_page_binding(unit_id, binding_id)?;
+        let lang = lang.unwrap_or(&cur.lang);
+        let sort = sort.unwrap_or(cur.sort);
+        self.conn
+            .execute(
+                "UPDATE page_bindings SET lang=?1, sort=?2 WHERE id=?3 AND unit_id=?4",
+                params![lang, sort, binding_id, unit_id],
+            )
+            .map_err(db_err)?;
+        self.get_page_binding(unit_id, binding_id)
     }
 
     // ---------- search ----------

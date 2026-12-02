@@ -836,6 +836,10 @@ async fn main() {
             "/v1/units/:id/page-bindings/:bid/delete",
             post(delete_page_binding),
         )
+        .route(
+            "/v1/units/:id/page-bindings/:bid/meta",
+            post(update_page_binding_meta),
+        )
         .route("/v1/search", get(search))
         .route("/v1/indexes", get(list_indexes).post(create_index))
         .route("/v1/index-graphs", get(index_graphs))

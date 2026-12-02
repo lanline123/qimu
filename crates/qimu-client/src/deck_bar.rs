@@ -8,6 +8,21 @@
 
 use super::*;
 
+use super::local_dispatch::UnitPagesSpec;
+
+/// Which content face's page selection the bottom bar's
+/// export buttons act on (#30 / #31 / #105, user ruling
+/// 2026-12-02) — see App::unit_export_context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnitExportCtx {
+    /// An open #105 light in Unit context.
+    Light,
+    /// The #31 unit detail frame.
+    Unit,
+    /// The #30 pages wall, with a card selection standing.
+    Wall,
+}
+
 /// One target of a wall export (user ruling 2026-12-02:
 /// the bottom bar's 导出 PPTX / 导出 PDF act on the wall
 /// selection — one selected card exports its one file, a
@@ -694,6 +709,440 @@ impl App {
                 &[("count", &count.to_string()), ("sample", &sample)],
             )),
             Err(local_render::PdfFail::Other(e)) => Err(e),
+        }
+    }
+
+    /// The content faces' export context (#30 / #31 / #105,
+    /// user ruling 2026-12-02): which face's page selection
+    /// the bar's export buttons would act on, in the same
+    /// priority the view buttons follow — an open #105 light
+    /// (Unit context) first, then the #31 unit frame, then
+    /// the #30 wall's card selection. Cheap per frame: the
+    /// full resolution (which may fetch a unit detail for the
+    /// #105 whole-line case) runs only inside the click
+    /// branches, in resolve_unit_export.
+    fn unit_export_context(&self) -> Option<UnitExportCtx> {
+        if let Some(Overlay::Light(l)) = self.overlays.last() {
+            if matches!(l.ctx, LightCtx::Unit) && !l.unit_id.is_empty() {
+                return Some(UnitExportCtx::Light);
+            }
+        }
+        if self.page == Page::Content {
+            match self.content.stack.top() {
+                ContentFrame::Unit(st) => {
+                    let has_pages = super::content_detail::unit_wall_shown_version(st)
+                        .map(|v| {
+                            !super::content_detail::unit_page_targets(
+                                st,
+                                i(&v, "page_count").max(0) as usize,
+                            )
+                            .is_empty()
+                        })
+                        .unwrap_or(false);
+                    if has_pages || super::content_detail::resolve_unit_bar_version(st).is_some() {
+                        return Some(UnitExportCtx::Unit);
+                    }
+                }
+                ContentFrame::Wall(w) => {
+                    if !w.multi.is_empty() || w.selected.is_some() {
+                        return Some(UnitExportCtx::Wall);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Resolve the export spec list + file stem for the
+    /// context unit_export_context named. The three faces'
+    /// selection reads:
+    /// - #105 (a Unit light): the host unit frame's standing
+    ///   page targets when the light stands over its own
+    ///   frame on the frame's shown version; else the light's
+    ///   single page when it is a single-page light; else the
+    ///   whole language line the language priority order
+    ///   reaches first among the block's renditions (its
+    ///   shown version, all pages — user ruling 2026-12-02
+    ///   22:40).
+    /// - #31: the page wall's effective targets
+    ///   (unit_page_targets) of the shown version; with no
+    ///   page picked, the bar version whole
+    ///   (resolve_unit_bar_version — a picked version card
+    ///   exports its version, the standing resolution).
+    /// - #30: the effectively selected cards (a
+    ///   multi-selection in wall display order, else the
+    ///   anchor card), each contributing its shown version
+    ///   whole — the first rendition's latest, the wall
+    ///   card's own payload resolution (unit_latest_version's
+    ///   read), concatenated in that order into one file.
+    fn resolve_unit_export(&mut self) -> Option<(Vec<UnitPagesSpec>, String)> {
+        match self.unit_export_context()? {
+            UnitExportCtx::Light => self.resolve_light_export(),
+            UnitExportCtx::Unit => self.resolve_unit31_export(),
+            UnitExportCtx::Wall => self.resolve_wall30_export(),
+        }
+    }
+
+    fn resolve_light_export(&mut self) -> Option<(Vec<UnitPagesSpec>, String)> {
+        let (unit_id, single, stage_version_id) = match self.overlays.last() {
+            Some(Overlay::Light(l)) => (
+                l.unit_id.clone(),
+                if l.pages.len() == 1 {
+                    l.pages
+                        .first()
+                        .map(|p| (s(&p.version, "id"), s(&p.version, "rendition_id"), p.slot))
+                } else {
+                    None
+                },
+                s(&l.version, "id"),
+            ),
+            _ => return None,
+        };
+        // The host frame's standing page selection, when the
+        // light stands over its own block's #31 frame and the
+        // frame's shown version is the version on stage.
+        if self.page == Page::Content {
+            if let ContentFrame::Unit(st) = self.content.stack.top() {
+                if st.unit_id == unit_id {
+                    if let Some(shown) = super::content_detail::unit_wall_shown_version(st) {
+                        if s(&shown, "id") == stage_version_id {
+                            let targets = super::content_detail::unit_page_targets(
+                                st,
+                                i(&shown, "page_count").max(0) as usize,
+                            );
+                            if !targets.is_empty() {
+                                let name = st
+                                    .detail
+                                    .get("unit")
+                                    .map(|u| s(u, "name"))
+                                    .unwrap_or_default();
+                                return Some((
+                                    vec![UnitPagesSpec {
+                                        unit_id: unit_id.clone(),
+                                        rendition_id: s(&shown, "rendition_id"),
+                                        version_id: s(&shown, "id"),
+                                        slots: Some(targets),
+                                    }],
+                                    name,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A single-page light is a page the user picked to
+        // look at: that page alone.
+        if let Some((version_id, rendition_id, slot)) = single {
+            let name = self
+                .unit_detail_for_export(&unit_id)
+                .and_then(|d| d.get("unit").map(|u| s(u, "name")))
+                .unwrap_or_default();
+            return Some((
+                vec![UnitPagesSpec {
+                    unit_id,
+                    rendition_id,
+                    version_id,
+                    slots: Some(vec![slot]),
+                }],
+                name,
+            ));
+        }
+        // No page picked: the whole language line the
+        // priority order reaches first — the line's shown
+        // version (row_shown_version: the working head, else
+        // the in-use version, else the latest), all pages.
+        let detail = self.unit_detail_for_export(&unit_id)?;
+        let rows = super::content_detail::rendition_rows(&detail);
+        let row = self.priority_line_row(&rows)?;
+        let version = super::content_detail::row_shown_version(row)?;
+        let name = detail.get("unit").map(|u| s(u, "name")).unwrap_or_default();
+        Some((
+            vec![UnitPagesSpec {
+                unit_id,
+                rendition_id: row.rendition_id.clone(),
+                version_id: s(&version, "id"),
+                slots: None,
+            }],
+            name,
+        ))
+    }
+
+    /// The unit detail payload for an export resolution: the
+    /// open #31 frame's own payload when it is this unit's
+    /// frame (no round-trip), else a direct read —
+    /// light_bind_data's channel.
+    fn unit_detail_for_export(&mut self, unit_id: &str) -> Option<Value> {
+        if self.page == Page::Content {
+            if let ContentFrame::Unit(st) = self.content.stack.top() {
+                if st.unit_id == unit_id {
+                    return Some(st.detail.clone());
+                }
+            }
+        }
+        self.call_work("GET", &format!("/v1/units/{unit_id}"), None)
+            .ok()
+    }
+
+    /// The rendition row the language priority order reaches
+    /// first: the earliest code of the ordered
+    /// content-language list (lang_priority_codes — the
+    /// unified read port of the language priority discipline)
+    /// that a row carries; no row on the list falls back to
+    /// the lead row, resolve_unit_bar_version's own fallback.
+    fn priority_line_row<'a>(
+        &self,
+        rows: &'a [super::content_detail::RendRow],
+    ) -> Option<&'a super::content_detail::RendRow> {
+        for code in self.lang_priority_codes() {
+            if let Some(row) = rows
+                .iter()
+                .find(|r| super::content_detail::lang_code_of(&r.lang) == code)
+            {
+                return Some(row);
+            }
+        }
+        rows.first()
+    }
+
+    fn resolve_unit31_export(&mut self) -> Option<(Vec<UnitPagesSpec>, String)> {
+        let st = match self.content.stack.top() {
+            ContentFrame::Unit(st) => st,
+            _ => return None,
+        };
+        let name = st
+            .detail
+            .get("unit")
+            .map(|u| s(u, "name"))
+            .unwrap_or_default();
+        if let Some(shown) = super::content_detail::unit_wall_shown_version(st) {
+            let targets = super::content_detail::unit_page_targets(
+                st,
+                i(&shown, "page_count").max(0) as usize,
+            );
+            if !targets.is_empty() {
+                return Some((
+                    vec![UnitPagesSpec {
+                        unit_id: st.unit_id.clone(),
+                        rendition_id: s(&shown, "rendition_id"),
+                        version_id: s(&shown, "id"),
+                        slots: Some(targets),
+                    }],
+                    name,
+                ));
+            }
+        }
+        let (t, _non_latest) = super::content_detail::resolve_unit_bar_version(st)?;
+        Some((
+            vec![UnitPagesSpec {
+                unit_id: st.unit_id.clone(),
+                rendition_id: t.rendition_id.clone(),
+                version_id: s(&t.version, "id"),
+                slots: None,
+            }],
+            name,
+        ))
+    }
+
+    fn resolve_wall30_export(&mut self) -> Option<(Vec<UnitPagesSpec>, String)> {
+        let w = match self.content.stack.top() {
+            ContentFrame::Wall(w) => w,
+            _ => return None,
+        };
+        // The effective selection in wall display order —
+        // bar_view_target's wall sequencing: rendered cards
+        // in display order first, unrendered selected ids in
+        // selection order at the tail; a lone anchor card is
+        // the selection when no multi-selection stands.
+        let mut ordered: Vec<String> = Vec::new();
+        if w.multi.len() > 1 {
+            for (uid, _, _) in &w.card_rects {
+                if w.multi.contains(uid) && !ordered.contains(uid) {
+                    ordered.push(uid.clone());
+                }
+            }
+            for uid in &w.multi {
+                if !ordered.contains(uid) {
+                    ordered.push(uid.clone());
+                }
+            }
+        } else if w.multi.len() == 1 {
+            ordered.push(w.multi[0].clone());
+        } else if let Some(uid) = &w.selected {
+            ordered.push(uid.clone());
+        }
+        let mut specs = Vec::new();
+        let mut names = Vec::new();
+        for uid in &ordered {
+            // The wall card's shown version: the wall-display
+            // rendition's latest (language priority — the
+            // rendition the card itself shows), with its
+            // rendition beside it.
+            let Some(item) = self
+                .units
+                .iter()
+                .find(|x| x.get("unit").map(|u| s(u, "id")).as_deref() == Some(uid.as_str()))
+            else {
+                continue;
+            };
+            let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) else {
+                continue;
+            };
+            let Some(rend) =
+                super::content::wall_display_rendition(&self.lang_priority_codes(), rends)
+            else {
+                continue;
+            };
+            let latest = rend.get("latest").cloned().unwrap_or(Value::Null);
+            if !latest.is_object() || s(&latest, "id").is_empty() {
+                continue;
+            }
+            let rendition_id = rend
+                .get("rendition")
+                .map(|r| s(r, "id"))
+                .unwrap_or_default();
+            names.push(item.get("unit").map(|u| s(u, "name")).unwrap_or_default());
+            specs.push(UnitPagesSpec {
+                unit_id: uid.clone(),
+                rendition_id,
+                version_id: s(&latest, "id"),
+                slots: None,
+            });
+        }
+        if specs.is_empty() {
+            return None;
+        }
+        let stem = if specs.len() == 1 {
+            names.into_iter().next().unwrap_or_default()
+        } else {
+            format!("所选 {} 个内容块", specs.len())
+        };
+        Some((specs, stem))
+    }
+
+    /// The PPTX bytes of a resolved page selection, with the
+    /// exported page count: the local library assembles
+    /// in-process first (assemble_unit_pages_deck — the index
+    /// export's own funnel), the export-pages route is the
+    /// fallback for a selection whose block is not in this
+    /// library.
+    fn unit_pages_pptx_bytes(&mut self, specs: &[UnitPagesSpec]) -> Result<(Vec<u8>, i64), String> {
+        if let Some(local) = &self.local {
+            match local.assemble_unit_pages_deck(specs) {
+                Some(Ok(pair)) => return Ok(pair),
+                Some(Err(e)) => {
+                    eprintln!("[qimu] 本地组装选页稿件失败，回退导出通道：{e}");
+                }
+                None => {}
+            }
+        }
+        let targets: Vec<Value> = specs
+            .iter()
+            .map(|sp| {
+                json!({
+                    "unit_id": sp.unit_id,
+                    "rendition_id": sp.rendition_id,
+                    "version_id": sp.version_id,
+                    "slots": sp.slots,
+                })
+            })
+            .collect();
+        let v = self.call_work(
+            "POST",
+            "/v1/units/export-pages",
+            Some(json!({
+                "targets": targets,
+                "kind": "personal",
+                "include_notes": true,
+            })),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
+        let bytes = b64d(data)?;
+        Ok((
+            bytes,
+            v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
+        ))
+    }
+
+    /// 导出 PPTX for a resolved page selection (#30 / #31 /
+    /// #105): export_showroom_pptx's write-point discipline
+    /// (bytes first, the exportable gate on the exact bytes,
+    /// then the save dialog) with the index bar flow's
+    /// page-count message.
+    fn export_unit_pages_pptx(&mut self, specs: &[UnitPagesSpec], stem: &str) {
+        let (bytes, pages) = match self.unit_pages_pptx_bytes(specs) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = format!("导出失败：{e}");
+                return;
+            }
+        };
+        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
+            self.msg = format!("导出失败：{e}");
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}.pptx"))
+            .save_file()
+        {
+            self.msg = match std::fs::write(path, bytes) {
+                Ok(()) => craft_i18n::fmt(
+                    tr("已导出 {pages} 页（个人版）"),
+                    &[("pages", &pages.to_string())],
+                ),
+                Err(e) => format!("导出失败：{e}"),
+            };
+        }
+    }
+
+    /// 导出 PDF for a resolved page selection: its assembled
+    /// deck fed to the in-process renderer, the index bar PDF
+    /// flow's shape — a TextLoss raises the same
+    /// raster-fallback prompt (the deck bytes ride the
+    /// ConfirmAction unchanged).
+    fn export_unit_pages_pdf(&mut self, specs: &[UnitPagesSpec], stem: &str) {
+        let (deck, _) = match self.unit_pages_pptx_bytes(specs) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = format!("导出 PDF 失败：{e}");
+                return;
+            }
+        };
+        match local_render::export_pdf(&deck, "slides", None, true) {
+            Ok(bytes) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{stem}.pdf"))
+                    .save_file()
+                {
+                    self.msg = match std::fs::write(path, bytes) {
+                        Ok(()) => "已保存".into(),
+                        Err(e) => format!("保存 PDF 失败：{e}"),
+                    };
+                }
+            }
+            Err(local_render::PdfFail::TextLoss { count, sample }) => {
+                self.overlays.push(Overlay::Confirm(ConfirmState {
+                    title: "导出 PDF".into(),
+                    body: format!(
+                        "这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"
+                    ),
+                    confirm_label: "纯图片导出".into(),
+                    danger: false,
+                    action: ConfirmAction::PdfRasterFallback {
+                        deck,
+                        form: "slides".to_string(),
+                        page: None,
+                        stem: stem.to_string(),
+                    },
+                }));
+            }
+            Err(local_render::PdfFail::Other(e)) => {
+                self.msg = format!("导出 PDF 失败：{e}");
+            }
         }
     }
 
@@ -1776,6 +2225,16 @@ impl App {
             } else {
                 None
             };
+        // Selection export (#30 / #31 / #105, user ruling
+        // 2026-12-02): the content faces' own context,
+        // resolved BEFORE the three standing contexts below —
+        // an open #105 light, a #31 frame or a #30 selection
+        // is the page the user is on, and its pages must
+        // never be exported as the standing deck snapshot's
+        // (the page-scoped discipline the view buttons
+        // follow). Only the cheap context is named here; the
+        // full resolution runs inside the click branches.
+        let unit_ctx = self.unit_export_context();
         // On the index overview the export set is NOT
         // computed per frame (drag-lag fix): the full
         // wall_export_indexes walk — targets resolved
@@ -1812,7 +2271,8 @@ impl App {
             && (deck_open
                 || !wall_items.is_empty()
                 || detail_index.is_some()
-                || index_wall_has_targets);
+                || index_wall_has_targets
+                || unit_ctx.is_some());
         let pdf_label = if matches!(&self.export_batch, Some(b) if b.kind == "pdf") {
             "导出中…"
         } else {
@@ -1827,7 +2287,11 @@ impl App {
             .tool(ui, ChromeIcon::Pdf, pdf_label, export_enabled, false, true)
             .clicked()
         {
-            if let Some((_, id, branch, include_notes, name)) = &detail_index {
+            if unit_ctx.is_some() {
+                if let Some((specs, stem)) = self.resolve_unit_export() {
+                    self.export_unit_pages_pdf(&specs, &stem);
+                }
+            } else if let Some((_, id, branch, include_notes, name)) = &detail_index {
                 let (id, branch, name) = (id.clone(), branch.clone(), name.clone());
                 self.export_index_bar_pdf(&id, &branch, *include_notes, &name);
             } else if index_wall {
@@ -1853,7 +2317,11 @@ impl App {
             .tool(ui, ChromeIcon::Export, pptx_label, export_enabled, false, true)
             .clicked()
         {
-            if let Some((index, _, _, _, _)) = &detail_index {
+            if unit_ctx.is_some() {
+                if let Some((specs, stem)) = self.resolve_unit_export() {
+                    self.export_unit_pages_pptx(&specs, &stem);
+                }
+            } else if let Some((index, _, _, _, _)) = &detail_index {
                 let index = index.clone();
                 self.export_index_file(&index, "personal");
             } else if index_wall {

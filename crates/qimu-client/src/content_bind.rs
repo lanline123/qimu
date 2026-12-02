@@ -181,6 +181,23 @@ pub(super) fn exact_binding(bindings: &[Value], request: &PageBindingRequest) ->
         .cloned()
 }
 
+/// A binding row's effective language group in #105 (user
+/// ruling 2026-12-02): the row's own attribution
+/// (`lang`) when set — grouping reads the attribution,
+/// never the bound page's mark — and `fallback` (the bound
+/// page's own language, resolved by the caller) while the
+/// attribution is unset (rows written before the field
+/// existed). Re-binding rewrites the attribution alone; no
+/// page mark ever moves with it.
+pub(super) fn binding_group_lang(binding: &Value, fallback: &str) -> String {
+    let own = s(binding, "lang");
+    if own.is_empty() {
+        fallback.to_string()
+    } else {
+        own
+    }
+}
+
 pub(super) fn occupied_binding(bindings: &[Value], request: &PageBindingRequest) -> Option<Value> {
     bindings
         .iter()
@@ -227,6 +244,118 @@ pub(super) fn page_bind_state(
         Some(binding) => PageBindState::Missing(binding),
         None => PageBindState::Unbound,
     }
+}
+
+/// The language of the rendition owning a version, resolved
+/// frame-locally: the frame detail's rendition rows first
+/// (their working / latest / numbered versions — the
+/// same-unit case), then the library list the client already
+/// holds (a cross-unit binding end, via version_owner).
+fn version_lang_of(detail: &Value, units: &[Value], version_id: &str) -> Option<String> {
+    for row in rendition_rows(detail) {
+        let hit = row
+            .working
+            .as_ref()
+            .is_some_and(|v| s(v, "id") == version_id)
+            || row
+                .latest
+                .as_ref()
+                .is_some_and(|v| s(v, "id") == version_id)
+            || row.versions.iter().any(|v| s(v, "id") == version_id);
+        if hit && !row.lang.is_empty() {
+            return Some(row.lang.clone());
+        }
+    }
+    version_owner(units, version_id)
+        .map(|(_, _, lang, _)| lang)
+        .filter(|l| !l.is_empty())
+}
+
+/// The languages bound to one page (`slot` = Some) or to a
+/// whole version's pages (`slot` = None) — the label set of
+/// the language-label-follows-bindings ruling (user ruling
+/// 2026-12-02): a language shows only when a real binding
+/// links this page / version to a page of that language.
+/// Both directions of a row count (the same read
+/// apply_main_swap makes: after a swap the stored rows run
+/// stage-ward); missing-translation marks are not bindings
+/// and never contribute. The version's own language is
+/// excluded (callers render it first, as the standing own
+/// label); the rest keep binding-creation order — the rows
+/// arrive in created_ms order from the bindings read.
+/// MERGE HOOKUP (batch45, both lines landed): in the
+/// FORWARD direction (this page is the anchor the binding
+/// is filed from) the language is the row's own
+/// attribution (`lang`) when set — a re-bind in #105
+/// re-files the row, and the anchor's labels follow the
+/// filing; while unset it falls back to the bound page's
+/// rendition language, the pre-attribution read. The
+/// REVERSE direction (this page is the bound-to end) keeps
+/// reading the far anchor's rendition language — the
+/// attribution is the anchor side's filing, not the far
+/// page's mark. Callers re-sort the set by the global
+/// language priority list (sort_langs_by_priority); the
+/// core digest (Store::bound_langs_by_version) applies the
+/// same forward rule and keeps creation order.
+pub(super) fn bound_langs_of(
+    bindings: &[Value],
+    detail: &Value,
+    units: &[Value],
+    version_id: &str,
+    slot: Option<i64>,
+) -> Vec<String> {
+    let own = version_lang_of(detail, units, version_id).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for b in bindings {
+        if s(b, "kind") == "missing" || i(b, "to_slot") < 0 {
+            continue;
+        }
+        let (far, filed) = if s(b, "from_version_id") == version_id
+            && slot.map_or(true, |sl| i(b, "from_slot") == sl)
+        {
+            (s(b, "to_version_id"), s(b, "lang"))
+        } else if s(b, "to_version_id") == version_id
+            && slot.map_or(true, |sl| i(b, "to_slot") == sl)
+        {
+            (s(b, "from_version_id"), String::new())
+        } else {
+            continue;
+        };
+        let lang = if !filed.is_empty() {
+            filed
+        } else {
+            let Some(lang) = version_lang_of(detail, units, &far) else {
+                continue;
+            };
+            lang
+        };
+        // The exclusion / dedupe compare language CODES:
+        // the attribution is stored as a code while a
+        // rendition's lang may still carry a display name —
+        // compared raw, the same language in two forms
+        // would wear two labels (or its own label twice).
+        if lang_code_of(&lang) != lang_code_of(&own)
+            && !out.iter().any(|l| lang_code_of(l) == lang_code_of(&lang))
+        {
+            out.push(lang);
+        }
+    }
+    out
+}
+
+/// Re-order a bound-language set by the global language
+/// priority list (the language-priority line's ordered
+/// list, read through App::lang_priority_codes): languages
+/// on the list come first in list order, unlisted ones
+/// keep their relative order at the back. Stable, and the
+/// stored strings are untouched — only their sequence
+/// changes (batch45 merge hookup of the label line's
+/// ordering read point).
+pub(super) fn sort_langs_by_priority(langs: &mut Vec<String>, order: &[String]) {
+    langs.sort_by_key(|l| {
+        let code = lang_code_of(l);
+        order.iter().position(|c| c == &code).unwrap_or(usize::MAX)
+    });
 }
 
 impl App {
@@ -963,17 +1092,118 @@ impl App {
     }
 
     fn restore_page_binding(&mut self, unit_id: &str, binding: &Value) {
+        let mut body = json!({
+            "from_version_id": s(binding, "from_version_id"),
+            "from_slot": i(binding, "from_slot"),
+            "to_version_id": s(binding, "to_version_id"),
+            "to_slot": i(binding, "to_slot"),
+            "kind": s(binding, "kind"),
+        });
+        // The row's language attribution rides along (merge-
+        // by-language foundation): without it a restore would
+        // silently re-file the binding under the bound page's
+        // own language, losing a rebind.
+        if !s(binding, "lang").is_empty() {
+            body["lang"] = json!(s(binding, "lang"));
+        }
+        body["sort"] = json!(i(binding, "sort"));
         let _ = self.call_work(
             "POST",
-            &format!("/v1/units/{unit_id}/page-bindings"),
-            Some(json!({
-                "from_version_id": s(binding, "from_version_id"),
-                "from_slot": i(binding, "from_slot"),
-                "to_version_id": s(binding, "to_version_id"),
-                "to_slot": i(binding, "to_slot"),
-                "kind": s(binding, "kind"),
-            })),
+                     Some(body),
+rebind-src/crates/qimu-client/src/content_bind.rs
         );
+    }
+
+    /// One #105 binding-maintenance write (user ruling
+    /// 2026-12-02): rewrite the language group （换绑） and/or
+    /// the module-internal order of existing binding rows, in
+    /// place — the rows keep their ids and their page
+    /// pairings, and no page's own language mark is touched.
+    /// `changes` names (binding id, new group, new sort) with
+    /// None for a field that stands. The whole batch is ONE
+    /// undo entry (Ctrl+Z, the D10 discipline): the rows'
+    /// pre-write images ride verbatim in `removed`, their ids
+    /// in `added_ids` — the swap that undoes it deletes those
+    /// ids and restores the images through the add door,
+    /// whose body now carries the maintenance fields too, so
+    /// group and order come back exactly. Returns whether the
+    /// write landed; a partial failure rolls the landed rows
+    /// back to their pre-write meta before reporting.
+    pub(super) fn apply_binding_meta(
+        &mut self,
+        unit_id: &str,
+        changes: &[(String, Option<String>, Option<i64>)],
+        label: &str,
+    ) -> bool {
+        if changes.is_empty() {
+            return false;
+        }
+        let Ok(rows) = self.fetch_page_bindings(unit_id) else {
+            self.msg = "读取绑定失败".into();
+            return false;
+        };
+        let mut removed: Vec<Value> = Vec::new();
+        for (id, _, _) in changes {
+            match rows.iter().find(|b| s(b, "id") == *id) {
+                Some(row) => removed.push(row.clone()),
+                None => {
+                    self.msg = "绑定已不存在，无法完成操作".into();
+                    return false;
+                }
+            }
+        }
+        let mut landed: Vec<String> = Vec::new();
+        for (id, new_lang, sort) in changes {
+            let mut body = json!({});
+            if let Some(lang) = new_lang {
+                body["lang"] = json!(lang);
+            }
+            if let Some(sort) = sort {
+                body["sort"] = json!(sort);
+            }
+            match self.call_work(
+                "POST",
+                &format!("/v1/units/{unit_id}/page-bindings/{id}/meta"),
+                Some(body),
+            ) {
+                Ok(_) => landed.push(id.clone()),
+                Err(error) => {
+                    // Roll the landed rows back to their
+                    // pre-write meta (best effort, the
+                    // swap discipline): group and order are
+                    // plain fields, written back verbatim.
+                    for row in &removed {
+                        if landed.contains(&s(row, "id")) {
+                            let _ = self.call_work(
+                                "POST",
+                                &format!(
+                                    "/v1/units/{unit_id}/page-bindings/{}/meta",
+                                    s(row, "id")
+                                ),
+                                Some(json!({
+                                    "lang": s(row, "lang"),
+                                    "sort": i(row, "sort"),
+                                })),
+                            );
+                        }
+                    }
+                    self.msg = format!("{label}失败：{error}");
+                    return false;
+                }
+            }
+        }
+        let added_ids: Vec<String> = changes.iter().map(|(id, _, _)| id.clone()).collect();
+        self.push_undo(
+            label.to_string(),
+            UndoAction::PageBindings {
+                unit_id: unit_id.to_string(),
+                removed,
+                added_ids,
+            },
+        );
+        self.reload_unit_detail_if_open(unit_id);
+        self.changed(Change::Units);
+        true
     }
 
     pub(super) fn delete_page_binding(&mut self, unit_id: &str, binding_id: &str) {
@@ -1061,6 +1291,14 @@ impl App {
                 "to_version_id": s(row, "to_version_id"),
                 "to_slot": i(row, "to_slot"),
                 "kind": s(row, "kind"),
+                // Verbatim means the whole row: the #105
+                // maintenance fields (attribution / module
+                // order, user ruling 2026-12-02) ride along,
+                // so undoing a bind never strips a row's
+                // group, and undoing a re-bind restores the
+                // group the row had before it.
+                "lang": s(row, "lang"),
+                "sort": i(row, "sort"),
             });
             // A cross-unit row (phase 2) only re-lands through
             // the cross door: both dispatchers route on a
@@ -1070,6 +1308,13 @@ impl App {
             // therefore rides only for genuinely cross rows.
             if is_cross_binding(&self.units, unit_id, row) {
                 body["to_page_id"] = json!(s(row, "to_page_id"));
+            }
+            // The row's language attribution rides along, as
+            // in restore_page_binding: a swap must re-file the
+            // row under the language it was filed under, not
+            // the creation default.
+            if !s(row, "lang").is_empty() {
+                body["lang"] = json!(s(row, "lang"));
             }
             self.call_work(
                 "POST",

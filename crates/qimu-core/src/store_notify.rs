@@ -1173,6 +1173,146 @@ impl Store {
         Ok(draft)
     }
 
+    /// Merge a whole unit into a NEW numbered draft of
+    /// another unit (content-wall card drag onto a card,
+    /// user ruling 2026-12-02 — the drag's landing half,
+    /// superseding `merge_unit_page_into`'s for this
+    /// gesture): the source lead rendition's latest
+    /// version's pages — ALL of them, any count — are born
+    /// as a fresh numbered draft (status "draft") in the
+    /// target's lead rendition, and the source unit then
+    /// dissolves, exactly as in the single-page merge.
+    /// Nothing the target already holds is touched: no
+    /// existing version is extended, seeded over or
+    /// renumbered — the new draft takes the line's next
+    /// free number above its newest numbered version (the
+    /// publish path's candidate rule: the head's minor
+    /// bump, bumped again while the number is taken; a
+    /// line with no numbered version starts at 1.0.0,
+    /// import's first-version number), and
+    /// `insert_version_from_pages`' birth position puts
+    /// it at the head of the display line. An unnumbered
+    /// working draft the target may hold is left exactly
+    /// as it stands — the numbered draft is born beside
+    /// it, never over it.
+    /// Source resolution and guards are
+    /// `merge_unit_page_into`'s, verbatim, widened only in
+    /// page count: the source version must be fully split
+    /// and every page entity-backed, and the publish-pin
+    /// guard runs up front, so the merge can never
+    /// half-land (draft born, source stuck).
+    pub fn merge_unit_into_new_draft(
+        &self,
+        target_id: &str,
+        source_id: &str,
+        author: &str,
+    ) -> SResult<VersionRec> {
+        if target_id == source_id {
+            return Err("不能把内容块并入它自己".into());
+        }
+        // --- source: the merge's own resolution, verbatim
+        // (lead rendition's latest version), widened from
+        // exactly-one-page to the version's whole sequence ---
+        let src_unit = self.get_unit(source_id)?;
+        let src_rends = self.list_renditions(&src_unit.id)?;
+        let src_rend = src_rends.first().ok_or("源内容块暂无版本")?;
+        let src_ver = self
+            .latest_version(&src_rend.id)?
+            .ok_or("源内容块暂无版本")?;
+        if src_ver.pages.is_empty() {
+            return Err("源内容块暂无页面，不能并入".into());
+        }
+        if src_ver.fragment_hash.is_empty() {
+            return Err("源内容块尚未拆分完成，不能并入".into());
+        }
+        for page in &src_ver.pages {
+            if page.id.is_empty() || self.get_page(&page.id)?.is_none() {
+                return Err("源页面尚未实体化，不能并入".into());
+            }
+        }
+        // Publish-pin guard, up front, verbatim.
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
+                params![source_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        // --- target: the lead rendition, the merge's own
+        // resolution. No landing row is resolved — the
+        // draft is born beside the line, not into it, so
+        // nothing the target holds is read for writing.
+        let tgt_unit = self.get_unit(target_id)?;
+        let tgt_rends = self.list_renditions(&tgt_unit.id)?;
+        let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
+        // --- build the draft's fragment from the source
+        // version's own page packages (the merge's assembly
+        // discipline, the source's packages alone): the
+        // draft's pages are the source version's page
+        // references verbatim, its scripts the source's.
+        let src_pkgs = self.version_page_packages(&src_ver)?;
+        if src_pkgs.len() != src_ver.pages.len() {
+            return Err("源内容块的页面组包不完整，不能并入".into());
+        }
+        let mut texts: Vec<String> = Vec::with_capacity(src_pkgs.len());
+        for pkg in &src_pkgs {
+            let slide_refs = crate::pptx::slides(pkg)?;
+            let first = slide_refs.first().ok_or("页面组包缺少幻灯片")?;
+            let xml = pkg.get_text(&first.part)?;
+            texts.push(slide_full_text(&xml));
+        }
+        let frag = crate::assemble::assemble(&src_pkgs)?;
+        let frag_bytes = frag.to_bytes()?;
+        let mut scripts: Vec<String> = src_ver.scripts.clone();
+        scripts.resize(src_ver.pages.len(), String::new());
+        // --- the number: the next free one above the
+        // line's newest numbered version (a numbered draft
+        // head counts — it is the line's head); a line with
+        // no numbered version starts at 1.0.0. The basis
+        // revision follows the seam birth's rule: the line
+        // head's, or the unit's current revision when the
+        // line has no numbered version to take it from.
+        let (semver, basis_revision) = match self.latest_version(&tgt_rend.id)? {
+            Some(head) => {
+                let base = SemVer::parse(&head.semver)
+                    .map_err(|_| "目标内容块的版本编号无效".to_string())?;
+                let mut cand = base.bumped(crate::semver::Increment::Minor);
+                let mut guard = 0;
+                while self.check_semver_free(&tgt_rend.id, cand, None).is_err() {
+                    cand = cand.bumped(crate::semver::Increment::Minor);
+                    guard += 1;
+                    if guard > 10000 {
+                        return Err("版本号分配失败".into());
+                    }
+                }
+                (cand, head.basis_revision)
+            }
+            None => (SemVer::new(1, 0, 0), tgt_unit.current_revision),
+        };
+        let draft = self.insert_version_from_pages(
+            &tgt_rend.id,
+            semver,
+            basis_revision,
+            author,
+            &format!("由《{}》拖入新建的草稿", src_unit.name),
+            "draft",
+            &src_ver.pages,
+            &texts,
+            &scripts,
+            Some(&frag_bytes),
+        )?;
+        // --- dissolve the source (its page entities stay) ---
+        self.delete_unit_permanent(source_id)?;
+        Ok(draft)
+    }
+
     pub fn delete_unit_permanent(&self, unit_id: &str) -> SResult<()> {
         // Same publish-pin guard as delete_version (pin audit
         // N1): permanently deleting a unit whose version a live

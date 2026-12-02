@@ -530,7 +530,7 @@ impl Store {
         }
         for b in &snap.bindings {
             tx.execute(
-                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     b.id,
                     b.unit_id,
@@ -542,7 +542,9 @@ impl Store {
                     b.author,
                     b.created_ms,
                     b.from_page_id,
-                    b.to_page_id
+                    b.to_page_id,
+                    b.lang,
+                    b.sort
                 ],
             )
             .map_err(db_err)?;
@@ -1149,6 +1151,138 @@ impl Store {
             )
             .map_err(db_err)?;
         }
+        Self::delete_unit_rows(&tx, &source.unit.id)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Undo a `merge_unit_into_new_draft`: delete the
+    /// numbered draft the merge borned in the target and
+    /// resurrect the dissolved source unit from its
+    /// snapshot. The target's own versions were never
+    /// touched, so there is no target row to restore —
+    /// `created` is the undo's whole guard image: it must
+    /// still equal its snapshot (a draft edited after the
+    /// merge refuses — deleting it would silently discard
+    /// that edit) and it must not have gained bindings or
+    /// tags. The source resurrection is undo_merge's,
+    /// verbatim.
+    pub fn undo_merge_new_draft(
+        &self,
+        source: &UnitSnapshot,
+        created: &VersionRowSnap,
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let cur = Self::version_snap_on(&tx, &created.id)?.ok_or(
+            "并入生成的草稿已不存在，无法撤回并入".to_string(),
+        )?;
+        if !Self::version_snap_same(&cur, created) {
+            return Err(
+                "并入生成的草稿在并入后又被修改，无法撤回并入；请先处理草稿的后续修改"
+                    .into(),
+            );
+        }
+        let refs: i64 = tx
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                params![created.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if refs > 0 {
+            return Err(
+                "并入生成的草稿已被引用（页面绑定或标签），无法撤回并入".into(),
+            );
+        }
+        tx.execute("DELETE FROM versions WHERE id=?1", params![created.id])
+            .map_err(db_err)?;
+        // Resurrect the source: every id it owned must still
+        // be free (undo_merge's rule, verbatim).
+        if Self::object_exists_on(&tx, "unit", &source.unit.id)? {
+            return Err("源内容块已重新存在，无法撤回并入".into());
+        }
+        for v in &source.versions {
+            if Self::object_exists_on(&tx, "version", &v.id)? {
+                return Err("源内容块的版本已重新存在，无法撤回并入".into());
+            }
+        }
+        Self::insert_unit_snapshot(&tx, source)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a `merge_unit_into_new_draft` that
+    /// `undo_merge_new_draft` reversed (Ctrl+Y): re-insert
+    /// the created draft row verbatim and dissolve the
+    /// source unit again. Guards mirror redo_merge's: the
+    /// created row's id must still be free; the resurrected
+    /// source must still match its snapshot (an edit to it
+    /// after the undo refuses — dissolving would destroy
+    /// it); and the publish-pin guard the forward merge
+    /// carries is re-checked, since a version could have
+    /// been pinned while the source lived again.
+    pub fn redo_merge_new_draft(
+        &self,
+        source: &UnitSnapshot,
+        created: &VersionRowSnap,
+    ) -> SResult<()> {
+        if Self::version_snap_on(&self.conn, &created.id)?.is_some() {
+            return Err("并入生成的草稿已重新存在，无法重做并入".into());
+        }
+        if !Self::object_exists_on(&self.conn, "unit", &source.unit.id)? {
+            return Err("源内容块已不存在，无法重做并入".into());
+        }
+        if !self.unit_snapshot_intact(source)? {
+            return Err(
+                "源内容块在撤回并入后已被修改，无法重做并入；重做会丢失这些修改"
+                    .into(),
+            );
+        }
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
+                params![source.unit.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "该内容块的版本正被演示厅条目钉为正式版，不能重做并入；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        // The row returns verbatim (redo_merge's re-insert,
+        // same column set and the same published-stamp rule:
+        // a draft's stamp is 0).
+        tx.execute(
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                created.id,
+                created.rendition_id,
+                created.semver,
+                created.major,
+                created.minor,
+                created.patch,
+                created.basis_revision,
+                created.author,
+                created.note,
+                created.created_ms,
+                created.fragment_hash,
+                created.page_count,
+                created.pages_json,
+                created.text_all,
+                created.status,
+                created.scripts_json,
+                if created.status == "normal" || created.status == "recalled" {
+                    created.created_ms
+                } else {
+                    0
+                }
+            ],
+        )
+        .map_err(db_err)?;
         Self::delete_unit_rows(&tx, &source.unit.id)?;
         tx.commit().map_err(db_err)?;
         Ok(())
@@ -3000,6 +3134,33 @@ impl Store {
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    /// The content languages this library actually holds
+    /// content in (language priority, user ruling 2026-12-02):
+    /// the distinct languages of every rendition, plus every
+    /// language a version's language-mount row names.
+    /// Page-language marks live ON renditions and #105 page
+    /// bindings point at versions of renditions, so both are
+    /// covered by the rendition leg; the mount leg catches a
+    /// language a version line tracks before any rendition of
+    /// it exists. Raw stored strings — callers normalize with
+    /// their language-code table. The settings language
+    /// manager refuses to delete any language listed here.
+    pub fn languages_in_use(&self) -> SResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT lang FROM renditions \
+                 UNION SELECT lang FROM version_lang_mounts",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
     }
 
     /// Create a consistent snapshot backup of `qimu.db` (via `VACUUM INTO`)

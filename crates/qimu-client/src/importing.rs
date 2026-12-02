@@ -45,6 +45,12 @@ pub(super) struct LazyProgressInfo {
     pub(super) done: bool,
     pub(super) failed: bool,
     pub(super) error: String,
+    /// Import language auto-detection (user ruling
+    /// 2026-12-02): on the completing step, the non-default
+    /// language marks the deck's import applied, as
+    /// (display name, page count) pairs — the completion
+    /// summary's material. Empty on every other step.
+    pub(super) lang_marks: Vec<(String, usize)>,
 }
 
 /// One still-splitting deck as the UI mirrors it (the durable
@@ -465,6 +471,27 @@ pub(super) fn lazy_worker_thread(
                     done: v.get("done").and_then(|x| x.as_bool()).unwrap_or(false),
                     failed: v.get("failed").and_then(|x| x.as_bool()).unwrap_or(false),
                     error: s(&v, "error"),
+                    lang_marks: v
+                        .get("lang_marks")
+                        .and_then(|m| m.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|pair| {
+                                    let a = pair.as_array()?;
+                                    Some((
+                                        a.first()
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        a.get(1)
+                                            .and_then(|x| x.as_u64())
+                                            .unwrap_or(0)
+                                            as usize,
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 };
                 if info.failed || info.done {
                     boost.retain(|(p, _)| p != &pending_id);
@@ -522,6 +549,7 @@ pub(super) fn lazy_worker_thread(
                         done: false,
                         failed: true,
                         error: e,
+                        lang_marks: Vec::new(),
                     };
                     let _ = tx.send(ImportEvent::LazyProgress(info));
                     if let Some(ctx) = &wake {
@@ -923,7 +951,22 @@ impl App {
             self.lazy_pendings.remove(&info.pending_id);
             self.lazy_unit_page
                 .retain(|_, (p, _)| p != &info.pending_id);
-            self.msg = format!("「{stem}」分割完成");
+            // The standing completion line, plus the
+            // auto-detection sentence when the import marked
+            // pages (user ruling 2026-12-02): what language,
+            // how many pages — no new dialog, the summary
+            // line itself carries it.
+            self.msg = if info.lang_marks.is_empty() {
+                format!("「{stem}」分割完成")
+            } else {
+                let marks = info
+                    .lang_marks
+                    .iter()
+                    .map(|(name, n)| format!("{name} {n} 页"))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                format!("「{stem}」分割完成（自动标注：{marks}）")
+            };
             // Phase-1 (design §3.1 point 2): the terminal beat —
             // full local snapshot + index meta, consumed at once;
             // the split throttle never defers completion.
@@ -1466,10 +1509,32 @@ impl App {
                     wake.as_ref(),
                 );
                 let done = match r {
-                    Ok(v) => Ok(format!(
-                        "导入完成：{} 页，校验通过",
-                        v.get("slide_count").and_then(|x| x.as_i64()).unwrap_or(0)
-                    )),
+                    Ok(v) => {
+                        let mut msg = format!(
+                            "导入完成：{} 页，校验通过",
+                            v.get("slide_count").and_then(|x| x.as_i64()).unwrap_or(0)
+                        );
+                        // The auto-detection sentence (user
+                        // ruling 2026-12-02), in the standing
+                        // summary's own shape.
+                        if let Some(marks) =
+                            v.get("lang_marks").and_then(|m| m.as_array())
+                        {
+                            let parts: Vec<String> = marks
+                                .iter()
+                                .filter_map(|pair| {
+                                    let a = pair.as_array()?;
+                                    let name = a.first().and_then(|x| x.as_str())?;
+                                    let n = a.get(1).and_then(|x| x.as_i64())?;
+                                    Some(format!("{name} {n} 页"))
+                                })
+                                .collect();
+                            if !parts.is_empty() {
+                                msg = format!("{msg}（自动标注：{}）", parts.join("、"));
+                            }
+                        }
+                        Ok(msg)
+                    }
                     Err(e) => Err(format!("导入失败：{e}")),
                 };
                 let _ = tx.send(ImportEvent::Done(gen, done));

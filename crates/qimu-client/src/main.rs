@@ -95,14 +95,15 @@ use cards::*;
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
 use content_bind::{
-    binding_targets, exact_binding, is_cross_binding, occupied_binding, page_bind_state,
-    version_owner, BindPanelState, CrossBindingRequest, CrossTarget, PageBindState,
-    PageBindingPick, PageBindingRequest,
+    binding_targets, bound_langs_of, exact_binding, is_cross_binding, occupied_binding,
+    sort_langs_by_priority,
+    page_bind_state, version_owner, BindPanelState, CrossBindingRequest, CrossTarget,
+    PageBindState, PageBindingPick, PageBindingRequest,
 };
 use content_drawer::{BindDrawerState, DrawerActions, DrawerPageRef};
 use content_detail::{
     desc_line, display_versions, lang_code_of, lang_display_name, latest_version, load_my_note,
-    my_note_key, page_desc, page_note, page_title, rendition_rows,
+    my_note_key, page_desc, page_note, page_title, rendition_rows, resolve_priority_lang,
     resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
     store_my_note, unit_note_shown, unit_notes_payload, unit_page_is_selected,
     unit_page_note_click, unit_page_targets, unit_versions, DetailAct,

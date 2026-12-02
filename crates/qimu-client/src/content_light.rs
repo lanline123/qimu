@@ -114,17 +114,21 @@ pub(super) struct LightState {
     /// frame and ignore this copy, but a Plain light has no
     /// frame — this is its only source. Empty = unknown.
     pub cur_lang: String,
-    /// The #105 main language chosen with a module's
-    /// 设为主语言 button (user ruling 2026-12-01): while set,
-    /// the stage pages through that language's version
-    /// instead of the page's own, and the rail's modules are
-    /// derived from the stage version — so the page's own
-    /// language joins the modules with its standard
-    /// candidate cards. View-local state of this light only,
-    /// never persisted; None = the page's own language is
-    /// the main language. `cur_lang` above stays the record
-    /// of the page's own language (set at open, never
-    /// rewritten), which is what a swap back compares to.
+    /// The language the #105 stage is switched to, away
+    /// from the page's own (user ruling 2026-12-01; switch
+    /// button and priority default, user ruling 2026-12-02):
+    /// while set, the stage pages through that language's
+    /// version instead of the page's own, and the rail's
+    /// modules are derived from the stage version — so the
+    /// page's own language joins the modules with its
+    /// standard candidate cards. Seeded at open by the
+    /// language-priority default (apply_priority_default),
+    /// afterwards moved only by a module's switch button.
+    /// View-local state of this light only, never persisted;
+    /// None = the page's own language is on stage.
+    /// `cur_lang` above stays the record of the page's own
+    /// language (set at open, never rewritten), which is
+    /// what a swap back compares to.
     pub main_lang: Option<String>,
     /// An in-progress press on a language-module page card
     /// (drag-bind design, 2026-12-01): pending until the
@@ -133,6 +137,39 @@ pub(super) struct LightState {
     /// whole world — source cards, stage and unbind zone all
     /// render inside light_ui.
     pub bind_press: Option<BindPress>,
+    /// The language-module card selection (user ruling
+    /// 2026-12-02: a module card's thumbnail takes the same
+    /// click the card itself does): (anchor version, anchor
+    /// slot, target version, target slot) of the card last
+    /// clicked in a language module. Single-select — the
+    /// module had no card selection at all before this (a
+    /// click on an unbound card only bound; a click on a
+    /// bound card was a silent no-op), so the selection is
+    /// the #31 page wall's model transplanted: one card,
+    /// accent-marked, retired when its context moves on.
+    /// It renders only while the anchor still names the
+    /// stage's current page, so paging retires it without a
+    /// write path. View-local, never persisted.
+    pub module_sel: Option<(String, i64, String, i64)>,
+    /// An in-progress press on a cross-source bound card
+    /// (binding maintenance, user ruling 2026-12-02): the
+    /// CrossPress counterpart of bind_press for the
+    /// cross-source groups — its drag re-binds the row to
+    /// another language group or re-orders it inside its
+    /// own. Lives on the light for the same reason
+    /// bind_press does.
+    pub cross_press: Option<CrossPress>,
+    /// A cross-source binding row marked by the right-click
+    /// cut (binding maintenance, user ruling 2026-12-02),
+    /// waiting for its paste onto a group header: the row
+    /// stays in place, dimmed, until the paste lands the
+    /// re-bind or the cut is cancelled — the deferred-cut
+    /// discipline the page cuts use site-wide. The anchor
+    /// (from_version_id / from_slot) and the group it was
+    /// cut from ride along: the paste targets only render
+    /// while the light still shows that anchor page, and a
+    /// paste back onto the home group is a plain return.
+    pub bind_cut: Option<BindCut>,
     /// A single click on a language module's merged "+"
     /// button, waiting out the double-click window before
     /// it commits to the #31 bind pick (user ruling
@@ -179,14 +216,30 @@ pub(super) struct PlusPending {
     pub version_id: String,
 }
 
+/// A cross-source binding row held by the #105 cut
+/// (binding maintenance, user ruling 2026-12-02): which row,
+/// the anchor page it binds (the paste targets render only
+/// for that page), and the group it was cut from (a paste
+/// back onto it is a return, not a re-bind).
+#[derive(Clone)]
+pub(super) struct BindCut {
+    pub binding_id: String,
+    pub from_version_id: String,
+    pub from_slot: i64,
+    pub group: String,
+}
+
 /// One rendered language-module card's hit geometry, kept for
 /// the frame's drag resolve pass (the bound source card's
-/// dim-out paints over its card rect).
-struct BindCardHit {
-    to_version_id: String,
-    to_slot: i64,
-    card_rect: egui::Rect,
-    exact: bool,
+/// dim-out paints over its card rect). The cross-source bound
+/// cards register here too (user ruling 2026-12-02: that
+/// section takes the module cards' gestures whole), so the
+/// type is visible to the drawer's section code.
+pub(super) struct BindCardHit {
+    pub(super) to_version_id: String,
+    pub(super) to_slot: i64,
+    pub(super) card_rect: egui::Rect,
+    pub(super) exact: bool,
 }
 
 impl LightState {
@@ -235,9 +288,7 @@ impl App {
         st.selected_page = Some(slot);
         st.visual_sel = Some(UnitVisualSel::Page(slot));
         st.bind_pick = None;
-        self.overlays
-            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
-        self.overlays.push(Overlay::Light(LightState {
+        let mut light = LightState {
             unit_id,
             version: version.clone(),
             slot,
@@ -257,10 +308,20 @@ impl App {
             cur_lang,
             main_lang: None,
             bind_press: None,
+            module_sel: None,
             plus_pending: None,
+            cross_press: None,
+            bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
-        }));
+        };
+        // Entry default (language priority, user ruling
+        // 2026-12-02): the stage opens on the
+        // highest-priority language this page has.
+        self.apply_priority_default(&mut light);
+        self.overlays
+            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
+        self.overlays.push(Overlay::Light(light));
     }
 
     /// The rerouted content-block view entry (user ruling
@@ -344,9 +405,7 @@ impl App {
             light_pages_of(version)
         };
         let index = if single_page { 0 } else { slot };
-        self.overlays
-            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
-        self.overlays.push(Overlay::Light(LightState {
+        let mut light = LightState {
             unit_id: unit_id.to_string(),
             version: version.clone(),
             slot,
@@ -366,10 +425,25 @@ impl App {
             cur_lang,
             main_lang: None,
             bind_press: None,
+            module_sel: None,
             plus_pending: None,
+            cross_press: None,
+            bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
-        }));
+        };
+        // Entry default (language priority, user ruling
+        // 2026-12-02): the stage opens on the
+        // highest-priority language this page has. A
+        // single-page light keeps its one page — the
+        // retired view's single-page form names its page,
+        // not a language line, so no swap applies.
+        if !single_page {
+            self.apply_priority_default(&mut light);
+        }
+        self.overlays
+            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
+        self.overlays.push(Overlay::Light(light));
     }
 
     /// Bind data for a light whose unit frame is not
@@ -424,7 +498,9 @@ impl App {
         light.targets = targets;
     }
 
-    /// 设为主语言 (user ruling 2026-12-01): swap the light's
+    /// Switch the stage language (user ruling 2026-12-01;
+    /// the module switch button and the priority entry
+    /// default, user ruling 2026-12-02): swap the light's
     /// stage to the target language's version — landing on
     /// the bound counterpart of the current page when a
     /// binding links the pair (either direction: after a
@@ -432,7 +508,7 @@ impl App {
     /// slot clamped — and record the choice on the light.
     /// The rail then re-derives from the stage version (the
     /// frame derivation reads the stage version's rendition),
-    /// so the main language builds no module and the page's
+    /// so the stage language builds no module and the page's
     /// own language joins the modules, its pages shown as
     /// the standard candidate cards. View-local only: the
     /// choice dies with the light and is never persisted;
@@ -444,7 +520,7 @@ impl App {
             .find(|t| lang_code_of(&t.lang) == code)
             .cloned()
         else {
-            self.msg = tr("尚无此语言版本，无法设为主语言").to_string();
+            self.msg = tr("尚无此语言版本，无法切换").to_string();
             return;
         };
         let from_vid = s(&light.version, "id");
@@ -489,6 +565,7 @@ impl App {
             Some(code.to_string())
         };
         light.bind_press = None;
+        light.cross_press = None;
         light.sync_to(landing);
         self.refresh_light_bindings(light);
     }
@@ -505,6 +582,45 @@ impl App {
                 .collect()
         } else {
             self.lang_options.clone()
+        }
+    }
+
+    /// The global language list's codes in list order —
+    /// the priority order every display resolution walks
+    /// (language priority, user ruling 2026-12-02): index 0
+    /// is the primary language.
+    pub(super) fn lang_priority_codes(&self) -> Vec<String> {
+        self.content_language_pairs()
+            .into_iter()
+            .map(|(code, _)| code)
+            .collect()
+    }
+
+    /// The #105 entry default (language priority, user
+    /// ruling 2026-12-02): a freshly opened light's stage
+    /// shows the highest-priority language this page has —
+    /// its own language or a target language's — the global
+    /// list walked in order. Runs once at open; a pick equal
+    /// to the page's own language leaves the light
+    /// untouched. The module switch button is the manual
+    /// override afterwards: this default is applied at open
+    /// only and never re-applied while the light lives.
+    pub(super) fn apply_priority_default(&mut self, light: &mut LightState) {
+        let own = {
+            let c = lang_code_of(&light.cur_lang);
+            if c.is_empty() {
+                "zh".to_string()
+            } else {
+                c
+            }
+        };
+        let mut owned: Vec<String> = vec![light.cur_lang.clone()];
+        owned.extend(light.targets.iter().map(|t| t.lang.clone()));
+        let Some(pick) = resolve_priority_lang(&self.lang_priority_codes(), &owned) else {
+            return;
+        };
+        if pick != own {
+            self.apply_main_swap(light, &pick);
         }
     }
 
@@ -1803,6 +1919,11 @@ impl App {
     pub(super) fn light_ui(&mut self, ui: &mut egui::Ui, mut light: LightState) -> Option<Overlay> {
         let mut request = None;
         let mut unbind = None;
+        // The language-module card clicked this frame
+        // (target version + slot), recorded by the render
+        // pass and applied to the light's module selection
+        // in the epilogue, beside the bind it may ride with.
+        let mut select_card: Option<(String, i64)> = None;
         // The module whose "+" button was double-clicked
         // this frame (language code + display name); the
         // epilogue jumps to the #30 wall bind pick for
@@ -1818,8 +1939,8 @@ impl App {
         // the render pass has already written the pending
         // item's new state.
         let mut plus_touched = false;
-        // The module whose 设为主语言 button was clicked
-        // this frame (language code); the epilogue swaps the
+        // The module whose switch button was clicked this
+        // frame (language code); the epilogue swaps the
         // stage to that language's version.
         let mut set_main: Option<String> = None;
         // A drag-bind drop on the stage / own module: applied
@@ -1839,6 +1960,13 @@ impl App {
         let mut stage_rect = egui::Rect::NOTHING;
         let mut module_rects: Vec<(String, egui::Rect)> = Vec::new();
         let mut card_hits: Vec<BindCardHit> = Vec::new();
+        // Cross-source binding maintenance (user ruling
+        // 2026-12-02): the cross section's group geometry
+        // and card hits for the CrossPress resolve pass, and
+        // its deferred cut / paste actions for the epilogue.
+        let mut cross_groups: Vec<(String, egui::Rect)> = Vec::new();
+        let mut cross_hits: Vec<CrossCardHit> = Vec::new();
+        let mut cross_acts = CrossActs::default();
         let mut side_zone: Option<(f32, f32, f32)> = None;
         // #105 drawer (phase 2): its rail entry button was
         // removed by the 2026-12-01 module redesign (the
@@ -2023,14 +2151,16 @@ impl App {
         let mut launch_present = false;
 
         // Language modules (language module phase 1, PLAN
-        // §3.1): one module per language of the global list,
-        // in list order — the current page's own language
-        // builds none — then any target language the list
-        // does not name, in target order. A module's target is
-        // the block's latest version in that language, when
-        // one exists. The module set is what replaces the old
-        // single-target segctl rail: every language is present
-        // whether or not this block has a version in it.
+        // §3.1): one candidate module per language of the
+        // global list, in list order — the current page's own
+        // language builds none — then any target language the
+        // list does not name, in target order. A module's
+        // target is the block's latest version in that
+        // language, when one exists. The candidate set is
+        // what replaces the old single-target segctl rail;
+        // which candidates reach the rail is the membership
+        // filter below (language priority, user ruling
+        // 2026-12-02: bound languages only).
         // The current page's own language, as a CODE: the
         // derivations above hand back the rendition row's raw
         // `lang` string, which is not guaranteed code-form (it
@@ -2101,18 +2231,34 @@ impl App {
         // stable partition — group-internal order stays the
         // list order (bound measured by the same predicate
         // the module status line uses).
+        // Rail membership (language priority, user ruling
+        // 2026-12-02): only languages the current page is
+        // actually bound into keep a module — a language the
+        // list names but this page has nothing in (one added
+        // a moment ago included) builds none. It is reached
+        // through the 新增语言 panel instead, whose rows
+        // jump straight into the bind pick; the module
+        // appears once the first binding lands. Bound is the
+        // status line's own measure: a binding between the
+        // stage version and the module's target version, in
+        // either direction while a main-language swap is
+        // live (the stored rows may run stage-ward).
         {
             let cur_vid = s(&light.version, "id");
             let bound_of = |m: &LangModule| -> bool {
                 m.target.as_ref().is_some_and(|t| {
                     let tid = s(&t.version, "id");
                     light.bindings.iter().any(|b| {
-                        s(b, "from_version_id") == cur_vid
-                            && s(b, "to_version_id") == tid
+                        (s(b, "from_version_id") == cur_vid
+                            && s(b, "to_version_id") == tid)
+                            || (light.main_lang.is_some()
+                                && s(b, "from_version_id") == tid
+                                && s(b, "to_version_id") == cur_vid)
                     })
                 })
             };
             modules.sort_by_key(|m| if bound_of(m) { 0 } else { 1 });
+            modules.retain(|m| bound_of(m));
         }
         // The drag state at render time: an armed press
         // suppresses the cards' click-bind (the release that
@@ -2787,6 +2933,61 @@ impl App {
                                                 .into_iter()
                                                 .map(|(_, n)| n)
                                                 .collect();
+                                            // Listed languages this
+                                            // page has nothing bound
+                                            // in yet (rail membership,
+                                            // user ruling 2026-12-02):
+                                            // they build no module, so
+                                            // this panel is their bind
+                                            // door — a row jumps
+                                            // straight into the #31
+                                            // bind pick for that
+                                            // language (the module
+                                            // "+" single click from
+                                            // another seat); once the
+                                            // first binding lands the
+                                            // module appears.
+                                            let unbound_listed: Vec<(String, String)> =
+                                                self.content_language_pairs()
+                                                    .into_iter()
+                                                    .filter(|(code, _)| {
+                                                        *code != bind_cur_lang
+                                                            && !modules
+                                                                .iter()
+                                                                .any(|m| &m.code == code)
+                                                    })
+                                                    .collect();
+                                            if !unbound_listed.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(tr("尚未绑定"))
+                                                        .size(12.0)
+                                                        .color(palette_color(TEXT_FAINT)),
+                                                );
+                                                ui.add_space(4.0);
+                                                for (code, name) in &unbound_listed {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(format!(
+                                                                "{} · {}",
+                                                                name,
+                                                                tr("去绑定")
+                                                            ))
+                                                            .min_size(egui::vec2(
+                                                                side_width - 20.0,
+                                                                26.0,
+                                                            )),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        bind31_jump =
+                                                            Some((code.clone(), name.clone()));
+                                                        light.lang_menu_open = false;
+                                                    }
+                                                }
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                            }
                                             let presets = [
                                                 "英语",
                                                 "日语",
@@ -2905,7 +3106,7 @@ impl App {
                                     // same row at its right, the
                                     // module's two tool buttons —
                                     // the merged "+" and the
-                                    // set-main star. There is no
+                                    // switch button. There is no
                                     // separate action row any
                                     // more: the retired 绑定 text
                                     // button's #31 bind pick is
@@ -2914,15 +3115,19 @@ impl App {
                                     // double-click window), the
                                     // old "+" button's #30 wall
                                     // pick is the "+" double
-                                    // click, and 设为主语言 is the
-                                    // star icon button (its jump
-                                    // and its no-target disabling
-                                    // unchanged). In the
+                                    // click, and the switch
+                                    // button (user ruling
+                                    // 2026-12-02, replacing the
+                                    // set-main star) swaps this
+                                    // language onto the stage —
+                                    // its jump and its no-target
+                                    // disabling unchanged from
+                                    // the star's. In the
                                     // right-to-left row the add
                                     // order is rightmost-first,
-                                    // so the star is added first
-                                    // and the visual order reads
-                                    // + then star.
+                                    // so the switch is added
+                                    // first and the visual order
+                                    // reads + then 切换.
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             egui::RichText::new(&module.name)
@@ -2933,15 +3138,15 @@ impl App {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                                if ChromeIcons
-                                                    .tool(
-                                                        ui,
-                                                        ChromeIcon::Star,
-                                                        "设为主语言",
+                                                if ui
+                                                    .add_enabled(
                                                         module.target.is_some(),
-                                                        false,
-                                                        true,
+                                                        egui::Button::new(
+                                                            egui::RichText::new(tr("切换"))
+                                                                .size(12.5),
+                                                        ),
                                                     )
+                                                    .on_hover_text(tr("切换到此语言显示"))
                                                     .clicked()
                                                 {
                                                     set_main = Some(module.code.clone());
@@ -3185,6 +3390,32 @@ impl App {
                                                     },
                                                 );
                                                 let card_rect = card_resp.response.rect;
+                                                // The module's card selection,
+                                                // anchor-checked (the selection
+                                                // names the stage page it was
+                                                // made against; paging retires
+                                                // it silently): a SEL_BG tint
+                                                // over the whole card — the
+                                                // rail's own over-card paint,
+                                                // the same technique as the
+                                                // bound source's dim-out in the
+                                                // drag resolve below. The ×
+                                                // button painted next lands
+                                                // over the tint.
+                                                if light.module_sel.as_ref().is_some_and(
+                                                    |(av, aslot, tv, tslot)| {
+                                                        av == &s(&light.version, "id")
+                                                            && *aslot == light.slot as i64
+                                                            && tv == &target_id
+                                                            && *tslot == slot as i64
+                                                    },
+                                                ) {
+                                                    ui.painter().rect_filled(
+                                                        card_rect,
+                                                        6.0,
+                                                        SEL_BG,
+                                                    );
+                                                }
                                                 // Top-right corner × button on bound cards (.cache-corner > .cache-ic).
                                                 if exact.is_some() && cover_rect.is_positive() {
                                                     let btn_rect = egui::Rect::from_min_size(
@@ -3241,7 +3472,9 @@ impl App {
                                                             egui::CursorIcon::PointingHand,
                                                         );
                                                 }
-                                                // Whole-card click binds (unless click landed on ×).
+                                                // Whole-card click selects the card
+                                                // and, on an unbound card, binds
+                                                // (unless the click landed on ×).
                                                 // While a drag press is armed the release
                                                 // belongs to the resolve pass, not to this
                                                 // click (drag-bind design §三).
@@ -3256,21 +3489,51 @@ impl App {
                                                     {
                                                         if card_rect.contains(pos)
                                                             && !unbind_rect.contains(pos)
-                                                            && exact.is_none()
                                                         {
-                                                            request = Some(candidate.clone());
+                                                            // Every card click
+                                                            // lands on the
+                                                            // module's card
+                                                            // selection — the
+                                                            // thumbnail takes
+                                                            // the same click
+                                                            // the card does
+                                                            // (user ruling
+                                                            // 2026-12-02). An
+                                                            // unbound card's
+                                                            // bind rides along
+                                                            // exactly as
+                                                            // before; a bound
+                                                            // card's click,
+                                                            // previously a
+                                                            // silent no-op,
+                                                            // now selects.
+                                                            select_card = Some((
+                                                                target_id.clone(),
+                                                                slot as i64,
+                                                            ));
+                                                            if exact.is_none() {
+                                                                request =
+                                                                    Some(candidate.clone());
+                                                            }
                                                         }
                                                     }
                                                 }
-                                                // Drag-bind press (drag-bind design §三):
-                                                // a primary press starting on the card
-                                                // body (not on the ×) becomes a
+                                                // Drag-bind press (drag-bind design §三,
+                                                // widened by user ruling 2026-12-02):
+                                                // a primary press starting anywhere
+                                                // on the card — its thumbnail or its
+                                                // body — (not on the ×) becomes a
                                                 // candidate drag; the long-press gate
-                                                // arms it after 0.25s. The click path
-                                                // above stays as it was — an armed
-                                                // release is owned by the resolve pass.
+                                                // arms it after 0.25s. The press used
+                                                // to arm on the cover rect only, so
+                                                // the card's two halves took different
+                                                // gestures; the payload, targets and
+                                                // ghost are the one BindPress either
+                                                // way. The click path above stays as
+                                                // it was — an armed release is owned
+                                                // by the resolve pass.
                                                 if light.bind_press.is_none()
-                                                    && cover_rect.is_positive()
+                                                    && card_rect.is_positive()
                                                     && ui.input(|inp| {
                                                         inp.pointer.primary_pressed()
                                                     })
@@ -3278,7 +3541,7 @@ impl App {
                                                     if let Some(origin) =
                                                         ui.input(|inp| inp.pointer.press_origin())
                                                     {
-                                                        if cover_rect.contains(origin)
+                                                        if card_rect.contains(origin)
                                                             && !unbind_rect.contains(origin)
                                                         {
                                                             let now = ui.input(|inp| inp.time);
@@ -3297,7 +3560,35 @@ impl App {
                                                                 gate: LongPressGate::start(
                                                                     now, origin,
                                                                 ),
-                                                                grab: origin - cover_rect.min,
+                                                                // The ghost is the
+                                                                // cover at cover
+                                                                // size; a press that
+                                                                // started on the
+                                                                // card body below
+                                                                // the cover clamps
+                                                                // its grip into the
+                                                                // cover, so the
+                                                                // ghost rides at
+                                                                // the pointer
+                                                                // instead of
+                                                                // floating above
+                                                                // it.
+                                                                grab: egui::vec2(
+                                                                    (origin.x
+                                                                        - cover_rect.min.x)
+                                                                        .clamp(
+                                                                            0.0,
+                                                                            cover_rect
+                                                                                .width(),
+                                                                        ),
+                                                                    (origin.y
+                                                                        - cover_rect.min.y)
+                                                                        .clamp(
+                                                                            0.0,
+                                                                            cover_rect
+                                                                                .height(),
+                                                                        ),
+                                                                ),
                                                                 cover_size: cover_rect.size(),
                                                             });
                                                         }
@@ -3332,7 +3623,17 @@ impl App {
                                 // from other blocks, grouped by
                                 // their own language below the
                                 // modules.
-                                self.cross_bound_section(ui, &light, &mut unbind);
+                                self.cross_bound_section(
+                                    ui,
+                                    &mut light,
+                                    &mut unbind,
+                                    &mut select_card,
+                                    &mut card_hits,
+                                    bind_drag_armed,
+                                    &mut cross_groups,
+                                    &mut cross_hits,
+                                    &mut cross_acts,
+                                );
                             });
                         });
                     });
@@ -3624,6 +3925,366 @@ impl App {
             }
         }
 
+        // ---- Cross-source re-bind / re-order resolve
+        // (binding maintenance, user ruling 2026-12-02) ----
+        // The CrossPress counterpart of the drag-bind resolve
+        // above: the press carries one cross-source binding
+        // row; an armed release over ANOTHER language group
+        // — or over that language's module — re-binds it (the
+        // row's attribution is rewritten to that group and it
+        // lands at the group's end), a release inside its OWN
+        // group re-orders it among the group's rows. Both
+        // writes ride apply_binding_meta —
+        // one undo entry each, group and order restored
+        // verbatim by Ctrl+Z. A release anywhere else is a
+        // no-op, and an unarmed release was never a gesture
+        // on these cards at all.
+        if light.cross_press.is_some() {
+            let released = ui.input(|inp| inp.pointer.primary_released());
+            let mut press = light.cross_press.take().unwrap();
+            let mut keep = false;
+            if released {
+                if press.gate.armed {
+                    let pos = ui.input(|inp| inp.pointer.interact_pos());
+                    if let Some(pos) = pos {
+                        // Drop targets: the cross groups
+                        // themselves, and the language modules
+                        // above them — a cross card dropped on
+                        // a language module re-binds to that
+                        // language exactly as if it had landed
+                        // on the language's cross group (the
+                        // two are one language's two faces in
+                        // this rail; cross cards participate
+                        // with full rights, user ruling
+                        // 2026-12-02 22:35). The home cross
+                        // group is the re-order landing; the
+                        // home language's module is a plain
+                        // return (no-op).
+                        let over_group = cross_groups
+                            .iter()
+                            .find(|(_, r)| r.contains(pos))
+                            .map(|(g, _)| g.clone());
+                        let over_module = module_rects
+                            .iter()
+                            .find(|(_, r)| r.contains(pos))
+                            .map(|(g, _)| g.clone());
+                        let home =
+                            over_group.as_deref() == Some(press.group.as_str());
+                        let target = over_group
+                            .filter(|g| *g != press.group)
+                            .or_else(|| over_module.filter(|c| *c != press.group));
+                        if home {
+                                // Re-order inside the group:
+                                // the insertion index counts
+                                // the group's OTHER cards whose
+                                // centers sit above the pointer
+                                // (the hits ride in display
+                                // order), then the group's
+                                // sorts are rewritten whole —
+                                // one meta write, one undo
+                                // entry.
+                                let group_hits: Vec<&CrossCardHit> = cross_hits
+                                    .iter()
+                                    .filter(|h| h.group == press.group)
+                                    .collect();
+                                let old_idx = group_hits
+                                    .iter()
+                                    .position(|h| h.binding_id == press.binding_id);
+                                if let Some(old_idx) = old_idx {
+                                    let new_idx = group_hits
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i2, h)| {
+                                            *i2 != old_idx
+                                                && h.card_rect.center().y < pos.y
+                                        })
+                                        .count();
+                                    if new_idx != old_idx {
+                                        let mut order: Vec<String> = group_hits
+                                            .iter()
+                                            .map(|h| h.binding_id.clone())
+                                            .collect();
+                                        let moved = order.remove(old_idx);
+                                        order.insert(new_idx, moved);
+                                        let changes: Vec<(
+                                            String,
+                                            Option<String>,
+                                            Option<i64>,
+                                        )> = order
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i2, bid)| {
+                                                (
+                                                    bid.clone(),
+                                                    None,
+                                                    Some(((i2 + 1) * 1024) as i64),
+                                                )
+                                            })
+                                            .collect();
+                                        if self.apply_binding_meta(
+                                            &light.unit_id,
+                                            &changes,
+                                            "绑定排序",
+                                        ) {
+                                            self.msg = "已调整绑定顺序".into();
+                                            self.refresh_light_bindings(&mut light);
+                                        }
+                                    }
+                                }
+                            } else if let Some(group) = target {
+                                // Re-bind: attribution becomes
+                                // the drop group; the row lands
+                                // at the group's end.
+                                let max_sort = cross_hits
+                                    .iter()
+                                    .filter(|h| h.group == group)
+                                    .filter_map(|h| {
+                                        light
+                                            .bindings
+                                            .iter()
+                                            .find(|b| s(b, "id") == h.binding_id)
+                                    })
+                                    .map(|b| i(b, "sort"))
+                                    .max()
+                                    .unwrap_or(0);
+                                let changes = vec![(
+                                    press.binding_id.clone(),
+                                    Some(group.clone()),
+                                    Some(max_sort + 1024),
+                                )];
+                                if self.apply_binding_meta(
+                                    &light.unit_id,
+                                    &changes,
+                                    "换绑",
+                                ) {
+                                    self.msg = format!(
+                                        "已换绑到{}。",
+                                        lang_display_name(&group)
+                                    );
+                                    self.refresh_light_bindings(&mut light);
+                                }
+                            }
+                    }
+                }
+            } else {
+                match press.gate.update(ui.ctx()) {
+                    LongPressStep::Cancel => {}
+                    LongPressStep::Arm | LongPressStep::Keep => {
+                        keep = true;
+                    }
+                }
+            }
+            if keep {
+                // Paint the drag in the drag-bind family form:
+                // every cross group and every language module
+                // announces itself with the dashed valid-target
+                // frame, the hovered target previews its
+                // outcome (a re-bind chip, or the insertion
+                // seam inside the home group), the source card
+                // dims, and the ghost follows the pointer.
+                let pos = ui.input(|inp| inp.pointer.interact_pos());
+                let painter = ui.painter().clone();
+                let dashed = |r: egui::Rect| {
+                    let r = r.shrink(0.5);
+                    let corners = [
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ];
+                    for shape in egui::Shape::dashed_line(
+                        &corners,
+                        egui::Stroke::new(1.0, ACCENT),
+                        5.0,
+                        4.0,
+                    ) {
+                        painter.add(shape);
+                    }
+                };
+                for (_, r) in &cross_groups {
+                    dashed(*r);
+                }
+                for (_, r) in &module_rects {
+                    dashed(*r);
+                }
+                if let Some(hit) = cross_hits
+                    .iter()
+                    .find(|h| h.binding_id == press.binding_id)
+                {
+                    painter.rect_filled(
+                        hit.card_rect,
+                        6.0,
+                        egui::Color32::from_rgba_unmultiplied(10, 10, 14, 153),
+                    );
+                }
+                if let Some(pos) = pos {
+                    if let Some((group, r)) =
+                        cross_groups.iter().find(|(_, r)| r.contains(pos))
+                    {
+                        painter.rect_filled(
+                            *r,
+                            6.0,
+                            ACCENT.gamma_multiply(0.10),
+                        );
+                        painter.rect_stroke(
+                            *r,
+                            6.0,
+                            egui::Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        let chip_text = if *group == press.group {
+                            // The insertion seam inside the
+                            // home group, at the position the
+                            // release would take.
+                            let group_hits: Vec<&CrossCardHit> = cross_hits
+                                .iter()
+                                .filter(|h| h.group == press.group)
+                                .collect();
+                            if let Some(old_idx) = group_hits
+                                .iter()
+                                .position(|h| h.binding_id == press.binding_id)
+                            {
+                                let others: Vec<&&CrossCardHit> = group_hits
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i2, _)| *i2 != old_idx)
+                                    .map(|(_, h)| h)
+                                    .collect();
+                                let new_idx = others
+                                    .iter()
+                                    .filter(|h| h.card_rect.center().y < pos.y)
+                                    .count();
+                                if new_idx != old_idx && !others.is_empty() {
+                                    let seam_y = if new_idx == 0 {
+                                        others[0].card_rect.top() - 3.0
+                                    } else if new_idx >= others.len() {
+                                        others[others.len() - 1].card_rect.bottom()
+                                            + 3.0
+                                    } else {
+                                        (others[new_idx - 1].card_rect.bottom()
+                                            + others[new_idx].card_rect.top())
+                                            / 2.0
+                                    };
+                                    painter.rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(r.left() + 2.0, seam_y - 1.0),
+                                            egui::pos2(r.right() - 2.0, seam_y + 1.0),
+                                        ),
+                                        1.0,
+                                        ACCENT,
+                                    );
+                                }
+                            }
+                            "松开：调整顺序".to_string()
+                        } else {
+                            format!(
+                                "松开：换绑到{}",
+                                lang_display_name(group)
+                            )
+                        };
+                        let galley = painter.layout_no_wrap(
+                            chip_text,
+                            egui::FontId::proportional(12.5),
+                            ACCENT,
+                        );
+                        let chip_rect = egui::Rect::from_min_size(
+                            r.center()
+                                - galley.size() / 2.0
+                                - egui::vec2(10.0, 5.0),
+                            galley.size() + egui::vec2(20.0, 10.0),
+                        );
+                        painter.rect_filled(
+                            chip_rect,
+                            6.0,
+                            palette_color(PANEL_BG),
+                        );
+                        painter.galley(
+                            chip_rect.min + egui::vec2(10.0, 5.0),
+                            galley,
+                            ACCENT,
+                        );
+                    } else if let Some((code, r)) = module_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(pos))
+                        .filter(|(code, _)| *code != press.group)
+                    {
+                        // Hovering another language's module:
+                        // the same re-bind preview the cross
+                        // groups paint (the drop lands the
+                        // row in that language's cross group).
+                        painter.rect_filled(
+                            *r,
+                            6.0,
+                            ACCENT.gamma_multiply(0.10),
+                        );
+                        painter.rect_stroke(
+                            *r,
+                            6.0,
+                            egui::Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        let chip_text = format!(
+                            "松开：换绑到{}",
+                            lang_display_name(code)
+                        );
+                        let galley = painter.layout_no_wrap(
+                            chip_text,
+                            egui::FontId::proportional(12.5),
+                            ACCENT,
+                        );
+                        let chip_rect = egui::Rect::from_min_size(
+                            r.center()
+                                - galley.size() / 2.0
+                                - egui::vec2(10.0, 5.0),
+                            galley.size() + egui::vec2(20.0, 10.0),
+                        );
+                        painter.rect_filled(
+                            chip_rect,
+                            6.0,
+                            palette_color(PANEL_BG),
+                        );
+                        painter.galley(
+                            chip_rect.min + egui::vec2(10.0, 5.0),
+                            galley,
+                            ACCENT,
+                        );
+                    }
+                    // The ghost: the bound page's own
+                    // thumbnail, the BindPress form.
+                    let ghost_rect =
+                        egui::Rect::from_min_size(pos - press.grab, press.cover_size);
+                    match self.thumb(&press.to_version_id, press.to_slot as usize) {
+                        Some(tex) => {
+                            painter.image(
+                                tex.id(),
+                                ghost_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+                            );
+                        }
+                        None => {
+                            painter.rect_filled(
+                                ghost_rect,
+                                0.0,
+                                palette_color(HOVER_BG).gamma_multiply(0.85),
+                            );
+                        }
+                    }
+                    painter.rect_stroke(
+                        ghost_rect,
+                        0.0,
+                        egui::Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                light.cross_press = Some(press);
+            }
+        }
+
         // ---- #105 drawer settlement (phase 2) ----
         if open_drawer {
             self.bind_drawer = Some(BindDrawerState::new(
@@ -3903,9 +4564,89 @@ impl App {
             }
         }
 
+        if let Some((to_version_id, to_slot)) = select_card {
+            light.module_sel = Some((
+                s(&light.version, "id"),
+                light.slot as i64,
+                to_version_id,
+                to_slot,
+            ));
+        }
         if let Some(binding) = unbind {
+            // A cut naming the row that just went away dies
+            // with it — its paste targets would have nothing
+            // left to land.
+            if light
+                .bind_cut
+                .as_ref()
+                .is_some_and(|cut| cut.binding_id == s(&binding, "id"))
+            {
+                light.bind_cut = None;
+            }
             self.delete_page_binding(&light.unit_id, &s(&binding, "id"));
             self.refresh_light_bindings(&mut light);
+        }
+        // Binding maintenance (user ruling 2026-12-02): the
+        // cross section's cut / paste actions land here.
+        if cross_acts.cancel_cut {
+            light.bind_cut = None;
+        }
+        if let Some((row, group)) = cross_acts.cut {
+            light.bind_cut = Some(BindCut {
+                binding_id: s(&row, "id"),
+                from_version_id: s(&row, "from_version_id"),
+                from_slot: i(&row, "from_slot"),
+                group,
+            });
+            self.msg = "已剪切绑定卡：在目标语言组点「粘贴到此组」完成换绑".into();
+        }
+        if let Some(target_group) = cross_acts.paste_to {
+            if let Some(cut) = light.bind_cut.take() {
+                if cut.group == target_group {
+                    // Pasted back onto its home group: a
+                    // return, not a re-bind — the row never
+                    // moved.
+                    self.msg = "绑定卡已回原位".into();
+                } else {
+                    let anchor_vid = s(&light.version, "id");
+                    let max_sort = light
+                        .bindings
+                        .iter()
+                        .filter(|b| {
+                            s(b, "from_version_id") == anchor_vid
+                                && i(b, "from_slot") == light.slot as i64
+                                && is_cross_binding(&self.units, &light.unit_id, b)
+                        })
+                        .filter(|b| {
+                            let fallback = version_owner(
+                                &self.units,
+                                &s(b, "to_version_id"),
+                            )
+                            .map(|(_, _, lang, _)| lang)
+                            .unwrap_or_default();
+                            binding_group_lang(b, &fallback) == target_group
+                        })
+                        .map(|b| i(b, "sort"))
+                        .max()
+                        .unwrap_or(0);
+                    let changes = vec![(
+                        cut.binding_id.clone(),
+                        Some(target_group.clone()),
+                        Some(max_sort + 1024),
+                    )];
+                    if self.apply_binding_meta(&light.unit_id, &changes, "换绑") {
+                        self.msg = format!(
+                            "已换绑到{}。",
+                            lang_display_name(&target_group)
+                        );
+                        self.refresh_light_bindings(&mut light);
+                    } else {
+                        // The write refused: the cut stands
+                        // so the paste can be retried.
+                        light.bind_cut = Some(cut);
+                    }
+                }
+            }
         }
         if let Some(request) = request {
             self.request_page_binding(request, &light.bindings);
@@ -3922,6 +4663,14 @@ impl App {
             if self.add_content_language(&name) {
                 light.lang_menu_open = false;
                 light.lang_input.clear();
+                // The bind door (rail membership, user ruling
+                // 2026-12-02): a just-added language has no
+                // bindings, so it builds no module to carry a
+                // "+" — adding it here continues straight
+                // into the #31 bind pick for it, and the
+                // module appears once the first binding
+                // lands.
+                bind31_jump = Some((lang_code_of(&name), name.clone()));
             }
             // On failure the panel stays open (its state is
             // untouched) so the name can be corrected.

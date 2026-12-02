@@ -40,7 +40,8 @@ pub use crate::library_discovery::{
 };
 use crate::local_dispatch::{
     build_deck_local, entries_deck_spec, resolved_entries,
-    resolved_entries_pinned, spec_pages_for, unit_json,
+    resolved_entries_pinned, spec_pages_for, unit_json, unit_pages_entries,
+    UnitPagesSpec,
 };
 
 /// Serialize a record list into the `Vec<Value>` shape the UI consumes
@@ -880,6 +881,28 @@ impl LocalStore {
         store.redo_merge(source, pre, post)
     }
 
+    /// Whole-card merge into a new draft (user ruling
+    /// 2026-12-02): the undo deletes the born draft and
+    /// resurrects the source; the redo re-inserts the
+    /// draft verbatim and dissolves the source again.
+    pub fn undo_merge_new_draft(
+        &self,
+        source: &UnitSnapshot,
+        created: &VersionRowSnap,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.undo_merge_new_draft(source, created)
+    }
+
+    pub fn redo_merge_new_draft(
+        &self,
+        source: &UnitSnapshot,
+        created: &VersionRowSnap,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.redo_merge_new_draft(source, created)
+    }
+
     pub fn redo_trash_apply(&self, rows: &[TrashRec]) -> Result<Vec<TrashRec>, String> {
         let store = self.store.lock().unwrap();
         store.redo_trash_apply(rows)
@@ -1271,6 +1294,44 @@ impl LocalStore {
         crate::perf_log(&format!(
             "show.byte assemble_index index={} ms={}",
             index_id,
+            t0.elapsed().as_millis()
+        ));
+        Some(out)
+    }
+
+    /// Assemble a deck from explicit version page selections
+    /// (selection export, #30 / #31 / #105 — user ruling
+    /// 2026-12-02): each spec's version pinned whole or
+    /// excerpted to its slots, the specs concatenated in the
+    /// given order, assembled by the very same
+    /// `build_deck_local` the index export dispatch arm runs
+    /// (unit_pages_entries' locked + excerpt entries, kind
+    /// "personal", notes included) — media derivatives,
+    /// layout pruning and the personalization verdicts all
+    /// ride along, and the manifest is embedded exactly as
+    /// an index export embeds it. `None` when the first
+    /// spec's unit is not in this library; the caller then
+    /// takes the export-pages route.
+    pub fn assemble_unit_pages_deck(
+        &self,
+        specs: &[UnitPagesSpec],
+    ) -> Option<Result<(Vec<u8>, i64), String>> {
+        let store = self.store.lock().unwrap();
+        let first = specs.first()?;
+        if store.get_unit(&first.unit_id).is_err() {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let run = || -> Result<(Vec<u8>, i64), String> {
+            let entries = unit_pages_entries(&store, specs)?;
+            let (deck, _manifest, page_count) =
+                build_deck_local(&store, &self.owner, &entries, None, "personal", true)?;
+            Ok((deck, page_count))
+        };
+        let out = run();
+        crate::perf_log(&format!(
+            "show.byte assemble_unit_pages specs={} ms={}",
+            specs.len(),
             t0.elapsed().as_millis()
         ));
         Some(out)

@@ -294,6 +294,32 @@ pub(super) struct BindPress {
     pub(super) cover_size: egui::Vec2,
 }
 
+/// One in-progress press on a #105 cross-source bound card
+/// (binding maintenance, user ruling 2026-12-02): the press
+/// carries ONE binding row between the cross-source language
+/// groups of the rail — a release over another group
+/// re-binds the row to that group （换绑： the row's language
+/// attribution is rewritten), a release inside its own group
+/// re-orders it among the group's rows. The anchor (the
+/// stage page the row binds) cannot change mid-gesture —
+/// paging is impossible while the pointer is held — so the
+/// row id and its group at press time are the whole payload;
+/// the drop is resolved against the group geometry the
+/// frame collected. `group` is the row's effective group at
+/// press time (its attribution, falling back to the bound
+/// page's own language). `grab` / `cover_size` shape the
+/// thumbnail ghost exactly as BindPress's do.
+#[derive(Clone)]
+pub(super) struct CrossPress {
+    pub(super) binding_id: String,
+    pub(super) group: String,
+    pub(super) to_version_id: String,
+    pub(super) to_slot: i64,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) cover_size: egui::Vec2,
+}
+
 /// Drag-and-drop payload for an inbox （分享） wall card dragged
 /// out to the sidebar folder tree (user ruling 2026-12-02:
 /// move-to-folder is one site-wide feature; the inbox wall is

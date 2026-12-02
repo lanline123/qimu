@@ -530,9 +530,20 @@ pub(crate) async fn languages(State(st): State<St>, headers: HeaderMap) -> Api<V
     let langs: Value = raw
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!(["中文", "英语", "日语"]));
+    // The languages with content in this library (language
+    // priority, user ruling 2026-12-02): the settings
+    // language manager refuses to delete these.
+    let mut used_codes: Vec<String> = Vec::new();
+    for raw_lang in store.languages_in_use().map_err(bad)? {
+        let code = lang_code_of(&raw_lang);
+        if !code.is_empty() && !used_codes.contains(&code) {
+            used_codes.push(code);
+        }
+    }
     Ok(Json(json!({
         "languages": langs,
         "codes": load_language_codes(&store),
+        "used_codes": used_codes,
     })))
 }
 

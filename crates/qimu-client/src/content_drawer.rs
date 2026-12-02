@@ -384,21 +384,79 @@ impl App {
     }
 }
 
+/// One rendered cross-source bound card's hit geometry,
+/// kept for the frame's drag resolve pass (binding
+/// maintenance, user ruling 2026-12-02): the card's group
+/// (its row's effective attribution) and its rect — the
+/// reorder's insertion index is counted over the group's
+/// hits in display order. Gone cards ride along as
+/// positional anchors (they keep their place in the group's
+/// order) but are never themselves draggable.
+pub(super) struct CrossCardHit {
+    pub binding_id: String,
+    pub group: String,
+    pub card_rect: egui::Rect,
+    pub live: bool,
+}
+
+/// The cross section's deferred maintenance actions,
+/// consumed by the light epilogue (the unbind channel
+/// predates them and keeps its own local): a cut registered
+/// on a bound card, its cancellation, and a paste landing
+/// on a group header.
+#[derive(Default)]
+pub(super) struct CrossActs {
+    /// The cut row and the group it was cut from (its
+    /// effective attribution at render time).
+    pub cut: Option<(Value, String)>,
+    pub cancel_cut: bool,
+    pub paste_to: Option<String>,
+}
+
 impl App {
     /// The cross-source bound cards of the light sidebar:
-    /// this page's cross-unit rows, grouped by target
-    /// language, each card resolved read-side (see
-    /// resolve_cross_target). Live cards wear the candidate
-    /// cards' own form plus a source chip and the corner ×
-    /// (unbind, through the caller's `unbind` local — the
-    /// delete route is the source unit's, cross rows
-    /// included). Gone cards render grey, are never
+    /// The cross-source bound cards of the light sidebar:
+    /// this page's cross-unit rows, grouped by language,
+    /// each card resolved read-side (see
+    /// resolve_cross_target). Grouping reads the row's
+    /// ATTRIBUTION (binding_group_lang over the resolved
+    /// page language — user ruling 2026-12-02), never the
+    /// bound page's mark alone: a re-bind moves a row
+    /// between these groups by rewriting the attribution.
+    /// Live cards wear the candidate cards' own form plus a
+    /// source chip and the corner × (unbind, through the
+    /// caller's `unbind` local — the delete route is the
+    /// source unit's, cross rows included). Live cards take
+    /// the language-module cards' whole gesture set: a
+    /// whole-card click records the light's module
+    /// selection (named by the card's displayed target, so
+    /// a later relocation retires it); a long press on the
+    /// cover drags the row to another group or re-orders
+    /// it inside its own (the CrossPress resolve in
+    /// light_ui), and the right-click menu cuts it for a
+    /// paste onto a group header; a press starting on the
+    /// card body outside the cover arms the module cards'
+    /// BindPress instead — a bound press whose only drop
+    /// is the rail-foot unbind zone, naming the binding
+    /// row's own pinned target (not the possibly relocated
+    /// display target) so the resolve pass's exact probe
+    /// always finds the row. Gone cards render grey, are never
     /// draggable, and offer only the clear-row action.
+    /// The frame's group rects and maintenance hits ride
+    /// out through `groups` / `hits` / `acts`, its selection
+    /// and drag hits through `select_card` / `card_hits`,
+    /// all for the resolve pass.
     pub(super) fn cross_bound_section(
         &mut self,
         ui: &mut egui::Ui,
-        light: &LightState,
+        light: &mut LightState,
         unbind: &mut Option<Value>,
+        select_card: &mut Option<(String, i64)>,
+        card_hits: &mut Vec<BindCardHit>,
+        bind_drag_armed: bool,
+        groups: &mut Vec<(String, egui::Rect)>,
+        hits: &mut Vec<CrossCardHit>,
+        acts: &mut CrossActs,
     ) {
         let from_version_id = s(&light.version, "id");
         let rows: Vec<Value> = light
@@ -430,34 +488,80 @@ impl App {
             })
             .collect();
         let side_width = 300.0;
-        let mut langs: Vec<String> = Vec::new();
-        for (_, target) in &resolved {
-            let lang = match target {
+        // The effective group of a row: its attribution over
+        // the resolved page language (see the section doc) —
+        // the row's `lang` when set, the resolved target
+        // language while unset, both sides code-normalized
+        // so a rendition still carrying a display name
+        // groups with its code.
+        let group_of = |b: &Value, target: &CrossTarget| -> String {
+            let resolved_lang = match target {
                 CrossTarget::Live { lang, .. } => lang.clone(),
                 CrossTarget::Gone { lang, .. } => lang.clone(),
             };
+            lang_code_of(&binding_group_lang(b, &resolved_lang))
+        };
+        let mut langs: Vec<String> = Vec::new();
+        for (b, target) in &resolved {
+            let lang = group_of(b, target);
             if !langs.contains(&lang) {
                 langs.push(lang);
             }
         }
+        // While any rail drag is armed, the release belongs
+        // to its resolve pass — the cards' own click targets
+        // (the corner ×) stand down, the module cards'
+        // discipline.
+        let drag_armed = light
+            .cross_press
+            .as_ref()
+            .is_some_and(|p| p.gate.armed)
+            || light.bind_press.as_ref().is_some_and(|p| p.gate.armed);
+        // A pending binding cut anchored at THIS page turns
+        // every group header into its paste target.
+        let cut_anchor_here = light.bind_cut.as_ref().is_some_and(|cut| {
+            cut.from_version_id == from_version_id
+                && cut.from_slot == light.slot as i64
+        });
         for lang in &langs {
+            let group_top = ui.cursor().min.y;
             ui.add_space(10.0);
             let head = if lang.is_empty() {
                 "跨来源绑定".to_string()
             } else {
                 format!("{} · 跨来源", lang_display_name(lang))
             };
-            ui.label(egui::RichText::new(head).strong().size(13.0));
-            ui.add_space(6.0);
-            let mut first = true;
-            for (binding, target) in &resolved {
-                let row_lang = match target {
-                    CrossTarget::Live { lang, .. } => lang,
-                    CrossTarget::Gone { lang, .. } => lang,
-                };
-                if row_lang != lang {
-                    continue;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(head).strong().size(13.0));
+                if cut_anchor_here {
+                    let is_home = light
+                        .bind_cut
+                        .as_ref()
+                        .is_some_and(|cut| cut.group == *lang);
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let label = if is_home { "回原位" } else { "粘贴到此组" };
+                            if btn_default(ui, tr(label)).clicked() {
+                                acts.paste_to = Some(lang.clone());
+                            }
+                        },
+                    );
                 }
+            });
+            ui.add_space(6.0);
+            // Inside a group: the rows' module order (sort),
+            // ties and unset rows by creation — the order the
+            // drag-sort rewrites and the resolve pass counts
+            // insertion over.
+            let mut group_rows: Vec<&(Value, CrossTarget)> = resolved
+                .iter()
+                .filter(|(b, target)| group_of(b, target) == *lang)
+                .collect();
+            group_rows
+                .sort_by_key(|(b, _)| (i(b, "sort"), i(b, "created_ms")));
+            let mut first = true;
+            for (binding, target) in &group_rows {
                 if !first {
                     ui.add_space(6.0);
                 }
@@ -547,7 +651,27 @@ impl App {
                                     });
                             },
                         );
-                        let _ = card_resp;
+                        let card_rect = card_resp.response.rect;
+                        let mut unbind_rect = egui::Rect::NOTHING;
+                        // The light's module selection, anchor-
+                        // checked exactly as on a module card:
+                        // a SEL_BG tint over the whole card when
+                        // this card — by the target it displays
+                        // — is the selected one. The × painted
+                        // below lands over the tint.
+                        if light.module_sel.as_ref().is_some_and(
+                            |(av, aslot, tv, tslot)| {
+                                av == &s(&light.version, "id")
+                                    && *aslot == light.slot as i64
+                                    && tv == &version_id
+                                    && *tslot == *slot as i64
+                            },
+                        ) {
+                            ui.painter().rect_filled(card_rect, 6.0, SEL_BG);
+                        }
+                        let is_cut = light.bind_cut.as_ref().is_some_and(|cut| {
+                            cut.binding_id == s(binding, "id")
+                        });
                         if cover_rect.is_positive() {
                             let btn_rect = egui::Rect::from_min_size(
                                 egui::pos2(
@@ -556,6 +680,7 @@ impl App {
                                 ),
                                 egui::vec2(26.0, 26.0),
                             );
+                            unbind_rect = btn_rect;
                             let u_resp = ui.interact(
                                 btn_rect,
                                 ui.scope_id().with(("lb_x_unbind", s(binding, "id"))),
@@ -583,16 +708,168 @@ impl App {
                                 egui::FontId::proportional(14.0),
                                 egui::Color32::WHITE,
                             );
-                            if u_resp.clicked() {
+                            if u_resp.clicked() && !drag_armed {
                                 *unbind = Some(binding.clone());
                             }
                             let _ = u_resp
                                 .on_hover_text(tr("解除绑定"))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            // Maintenance press (user ruling
+                            // 2026-12-02): a primary press on
+                            // the cover (not on the ×) becomes
+                            // a candidate CrossPress; the
+                            // long-press gate arms it into the
+                            // re-bind / re-order drag the
+                            // light's resolve pass settles. An
+                            // unarmed release is no gesture at
+                            // all on this card — it never had a
+                            // click action.
+                            if light.cross_press.is_none()
+                                && light.bind_press.is_none()
+                                && ui.input(|inp| inp.pointer.primary_pressed())
+                            {
+                                if let Some(origin) =
+                                    ui.input(|inp| inp.pointer.press_origin())
+                                {
+                                    if cover_rect.contains(origin)
+                                        && !btn_rect.contains(origin)
+                                    {
+                                        let now = ui.input(|inp| inp.time);
+                                        light.cross_press = Some(CrossPress {
+                                            binding_id: s(binding, "id"),
+                                            group: lang.clone(),
+                                            to_version_id: version_id.clone(),
+                                            to_slot: *slot as i64,
+                                            gate: LongPressGate::start(now, origin),
+                                            grab: origin - cover_rect.min,
+                                            cover_size: cover_rect.size(),
+                                        });
+                                    }
+                                }
+                            }
                         }
+                        // The cut entry (right-click): the
+                        // row stays in place, marked — the
+                        // paste onto a group header lands the
+                        // re-bind (the deferred-cut discipline
+                        // the page cuts use site-wide).
+                        card_resp.response.context_menu(|ui| {
+                            if is_cut {
+                                if ui.button(tr("取消剪切")).clicked() {
+                                    acts.cancel_cut = true;
+                                    ui.close();
+                                }
+                            } else if ui.button(tr("剪切")).clicked() {
+                                acts.cut = Some((binding.clone(), lang.clone()));
+                                ui.close();
+                            }
+                        });
+                        if is_cut {
+                            // The pending-cut mark: the card
+                            // dims under its group until the
+                            // paste lands or the cut is
+                            // cancelled — the module drag's
+                            // source dim, held steady.
+                            ui.painter().rect_filled(
+                                card_rect,
+                                6.0,
+                                egui::Color32::from_rgba_unmultiplied(10, 10, 14, 110),
+                            );
+                        }
+                        // Whole-card click records the light's
+                        // module selection, exactly as on a
+                        // module card (the card is bound, so no
+                        // bind rides along); the × is excluded,
+                        // and an armed drag's release belongs to
+                        // the resolve pass, not to this click.
+                        // The selection names the card's
+                        // displayed target, so a later
+                        // relocation of that target retires it,
+                        // as a module target change does there.
+                        if card_rect.is_positive()
+                            && !bind_drag_armed
+                            && ui.input(|inp| inp.pointer.primary_clicked())
+                        {
+                            if let Some(pos) =
+                                ui.input(|inp| inp.pointer.interact_pos())
+                            {
+                                if card_rect.contains(pos)
+                                    && !unbind_rect.contains(pos)
+                                {
+                                    *select_card =
+                                        Some((version_id.clone(), *slot as i64));
+                                }
+                            }
+                        }
+                        // Whole-card long press arms the same
+                        // BindPress a module card arms (drag-bind
+                        // design §三): the payload is this
+                        // binding's page, bound — its only drop
+                        // is the rail-foot unbind zone. The press
+                        // names the binding row's pinned target,
+                        // not the card's displayed one: the row
+                        // is what the drag carries, and the
+                        // resolve pass finds the row by exact
+                        // probe on the pinned values, even when
+                        // the card displays the page relocated
+                        // into the target's current version.
+                        if light.bind_press.is_none()
+                            && light.cross_press.is_none()
+                            && card_rect.is_positive()
+                            && ui.input(|inp| inp.pointer.primary_pressed())
+                        {
+                            if let Some(origin) =
+                                ui.input(|inp| inp.pointer.press_origin())
+                            {
+                                if card_rect.contains(origin)
+                                    && !cover_rect.contains(origin)
+                                    && !unbind_rect.contains(origin)
+                                {
+                                    let now = ui.input(|inp| inp.time);
+                                    light.bind_press = Some(BindPress {
+                                        from_version_id: s(&light.version, "id"),
+                                        from_slot: light.slot as i64,
+                                        to_version_id: s(binding, "to_version_id"),
+                                        to_slot: i(binding, "to_slot"),
+                                        lang: lang.clone(),
+                                        bound: true,
+                                        occupied: false,
+                                        gate: LongPressGate::start(now, origin),
+                                        // The ghost is the cover
+                                        // at cover size; a press
+                                        // that started on the card
+                                        // body clamps its grip
+                                        // into the cover, as on a
+                                        // module card.
+                                        grab: egui::vec2(
+                                            (origin.x - cover_rect.min.x)
+                                                .clamp(0.0, cover_rect.width()),
+                                            (origin.y - cover_rect.min.y)
+                                                .clamp(0.0, cover_rect.height()),
+                                        ),
+                                        cover_size: cover_rect.size(),
+                                    });
+                                }
+                            }
+                        }
+                        // The drag resolve's source dim-out
+                        // finds this card by the press's target
+                        // (the row's pinned values, as above).
+                        card_hits.push(BindCardHit {
+                            to_version_id: s(binding, "to_version_id"),
+                            to_slot: i(binding, "to_slot"),
+                            card_rect,
+                            exact: true,
+                        });
+                        hits.push(CrossCardHit {
+                            binding_id: s(binding, "id"),
+                            group: lang.clone(),
+                            card_rect,
+                            live: true,
+                        });
                     }
                     CrossTarget::Gone { unit_name, .. } => {
-                        egui::Frame::NONE
+                        let gone_rect = egui::Frame::NONE
                             .fill(palette_color(HOVER_BG))
                             .stroke(egui::Stroke::new(
                                 1.0,
@@ -633,10 +910,27 @@ impl App {
                                         },
                                     );
                                 });
-                            });
+                            })
+                            .response
+                            .rect;
+                        hits.push(CrossCardHit {
+                            binding_id: s(binding, "id"),
+                            group: lang.clone(),
+                            card_rect: gone_rect,
+                            live: false,
+                        });
                     }
                 }
             }
+            let group_bottom = ui.cursor().min.y;
+            let group_left = ui.max_rect().min.x;
+            groups.push((
+                lang.clone(),
+                egui::Rect::from_min_max(
+                    egui::pos2(group_left, group_top),
+                    egui::pos2(group_left + side_width, group_bottom),
+                ),
+            ));
         }
     }
 }
@@ -985,30 +1279,45 @@ impl App {
                     });
             },
         );
-        // Press creation on the cover rect only (the #31
-        // wall's discipline: the card's lower body never arms
-        // a drag). The release-side click settlement lives in
-        // bind_drawer_sidebar's press servicing.
+        let card_rect = card_resp.response.rect;
+        // Press creation on the whole card (user ruling
+        // 2026-12-02: the thumbnail and the card body are one
+        // handle). The press used to arm on the cover rect
+        // only — the #31 wall's discipline — so a grip on the
+        // card's lower body neither dragged nor, the release
+        // settling against that same cover rect, selected.
+        // The payload is the card's page either way, and the
+        // release-side click settlement in
+        // bind_drawer_sidebar's press servicing tests this
+        // press's rect, so a click anywhere on the card now
+        // settles as a select click too.
         if !inert
             && drawer.press.is_none()
             && drawer.drag.is_none()
-            && cover_rect.is_positive()
+            && card_rect.is_positive()
             && ui.input(|i| i.pointer.primary_pressed())
         {
             if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
-                if cover_rect.contains(origin) {
+                if card_rect.contains(origin) {
                     let now = ui.input(|i| i.time);
                     drawer.press = Some(DrawerPress {
                         page: page.clone(),
                         gate: LongPressGate::start(now, origin),
-                        grab: origin - cover_rect.min,
+                        // The ghost is the cover at cover size;
+                        // a body-started press clamps its grip
+                        // into the cover, so the ghost rides at
+                        // the pointer instead of floating above
+                        // it.
+                        grab: egui::vec2(
+                            (origin.x - cover_rect.min.x).clamp(0.0, cover_rect.width()),
+                            (origin.y - cover_rect.min.y).clamp(0.0, cover_rect.height()),
+                        ),
                         size: cover_rect.size(),
-                        rect: cover_rect,
+                        rect: card_rect,
                     });
                 }
             }
         }
-        let _ = card_resp;
     }
 }
 

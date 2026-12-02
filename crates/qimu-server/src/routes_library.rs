@@ -600,11 +600,27 @@ pub(crate) fn unit_json(st: &St, unit: &UnitRec, with_versions: bool) -> Value {
     } else {
         vec![]
     };
+    // Bound-language digest (user ruling 2026-12-02): one
+    // indexed bindings read per unit, carried on list rows
+    // too — the #30 wall card's language labels read their
+    // bound set from here (the local face's unit_json parity).
+    let bound_langs: serde_json::Map<String, Value> = store
+        .bound_langs_by_version(&unit.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(vid, langs)| {
+            (
+                vid,
+                Value::Array(langs.into_iter().map(Value::String).collect()),
+            )
+        })
+        .collect();
     json!({
         "unit": unit,
         "renditions": rends,
         "status_badges": status_badges,
         "lang_mounts": lang_mounts,
+        "bound_langs": Value::Object(bound_langs),
     })
 }
 
@@ -813,6 +829,7 @@ pub(crate) async fn import_deck(
         "slide_count": outcome.slide_count,
         "fingerprints_match": outcome.fingerprints_match,
         "units": outcome.units,
+        "lang_marks": outcome.lang_marks,
     })))
 }
 
@@ -1621,6 +1638,14 @@ pub(crate) struct PageBindingReq {
     /// core's controlled cross branch. Absent for same-unit
     /// binds, which keep the original path.
     to_page_id: Option<String>,
+    /// #105 binding maintenance fields (user ruling
+    /// 2026-12-02): the row's language group （归属） and its
+    /// module-internal order. The undo swap's verbatim
+    /// restore carries them so a restored row keeps the
+    /// group and order it was snapshotted with; ordinary
+    /// binds omit both.
+    lang: Option<String>,
+    sort: Option<i64>,
 }
 
 pub(crate) async fn list_page_bindings(
@@ -1651,7 +1676,7 @@ pub(crate) async fn add_page_binding(
     };
     need_cap(&st, &user, &unit.group_id, "publish")?;
     let store = st.store.lock().unwrap();
-    let b = match req.to_page_id.as_deref().filter(|p| !p.is_empty()) {
+    let mut b = match req.to_page_id.as_deref().filter(|p| !p.is_empty()) {
         // Cross-unit bind (plan A): the core verifies the named
         // page entity sits at the named target slot.
         Some(to_page_id) => store
@@ -1677,6 +1702,53 @@ pub(crate) async fn add_page_binding(
             )
             .map_err(bad)?,
     };
+    let mut b = match req.lang.as_deref().filter(|l| !l.is_empty() && *l != b.lang) {
+        Some(lang) => store
+            .set_page_binding_lang(&id, &b.id, lang)
+            .map_err(bad)?,
+        None => b,
+    };
+    if req.lang.is_some() || req.sort.is_some() {
+        let landed_id = b.id.clone();
+        b = store
+            .update_page_binding_meta(
+                &id,
+                &landed_id,
+                req.lang.as_deref(),
+                req.sort,
+            )
+            .map_err(bad)?;
+    }
+    Ok(Json(json!(b)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PageBindingMetaReq {
+    lang: Option<String>,
+    sort: Option<i64>,
+}
+
+/// #105 binding maintenance (user ruling 2026-12-02):
+/// re-bind （换绑 — rewrite the row's language group) and
+/// module-internal re-order, in place; absent fields keep
+/// their stored values. The page pairing and every page's
+/// own language mark stay untouched.
+pub(crate) async fn update_page_binding_meta(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, bid)): Path<(String, String)>,
+    Json(req): Json<PageBindingMetaReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        store.get_unit(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let b = store
+        .update_page_binding_meta(&id, &bid, req.lang.as_deref(), req.sort)
+        .map_err(bad)?;
     Ok(Json(json!(b)))
 }
 

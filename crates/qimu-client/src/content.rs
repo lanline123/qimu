@@ -242,13 +242,42 @@ impl FlowMetrics {
     }
 }
 
-/// Whether a wall item's lead rendition has a latest version —
-/// the card-variant key of the flow metrics. Must agree with
-/// the `latest` extraction in `App::flow_unit_card`.
-pub(super) fn flow_item_has_version(item: &Value) -> bool {
+/// The rendition row a #30 wall card displays (language
+/// priority, user ruling 2026-12-02): the highest-priority
+/// language line the block has — the global list walked in
+/// order — or the lead row when none of the block's
+/// languages is listed. Display only: the lead row keeps
+/// its other jobs (the marking target, the version the
+/// open / play actions resolve).
+pub(super) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Value]) -> Option<&'a Value> {
+    let owned: Vec<String> = rends
+        .iter()
+        .map(|r| {
+            r.get("rendition")
+                .map(|rend| s(rend, "lang"))
+                .unwrap_or_default()
+        })
+        .collect();
+    resolve_priority_lang(order_codes, &owned)
+        .and_then(|code| {
+            rends.iter().find(|r| {
+                r.get("rendition")
+                    .map(|rend| lang_code_of(&s(rend, "lang")) == code)
+                    .unwrap_or(false)
+            })
+        })
+        .or_else(|| rends.first())
+}
+
+/// Whether a wall item's displayed rendition has a latest
+/// version — the card-variant key of the flow metrics. Must
+/// agree with the `latest` extraction in
+/// `App::flow_unit_card` (both read the display rendition,
+/// language priority, user ruling 2026-12-02).
+pub(super) fn flow_item_has_version(item: &Value, order_codes: &[String]) -> bool {
     item.get("renditions")
         .and_then(|r| r.as_array())
-        .and_then(|a| a.first())
+        .and_then(|a| wall_display_rendition(order_codes, a))
         .and_then(|r| r.get("latest"))
         .is_some_and(|l| l.is_object())
 }
@@ -2223,8 +2252,8 @@ impl App {
 
     /// The page count of a unit's latest version, from the wall
     /// payload (None when the unit is unknown or has no latest
-    /// version). The card drag reads it for the merge gate: a
-    /// source must be exactly one page, a target at least one.
+    /// version). The card drag reads it for the merge gate:
+    /// source and target must each hold at least one page.
     pub(super) fn unit_page_count(&self, uid: &str) -> Option<i64> {
         let item = self.units.iter().find(|it| {
             it.get("unit").and_then(|u| u.get("id")).and_then(|v| v.as_str())
@@ -2279,15 +2308,20 @@ impl App {
             .find(|(_, _, r)| r.contains(pos))
             .map(|(id, _, r)| (id.clone(), *r))
         {
-            // Merge eligibility (user ruling 2026-11-25): a
-            // lone, fully split single-page source dropped on a
-            // different, fully split target. Anything else — a
-            // multi-page source, a multi-select drag, an
-            // unsplit side — falls through to the plain seam,
-            // so a mistaken merge can never happen.
+            // Merge eligibility (user ruling 2026-11-25,
+            // widened 2026-12-02): a lone, fully split source
+            // of ANY page count dropped on a different, fully
+            // split target — the whole card becomes a new
+            // draft of the target, so the old single-page
+            // limit no longer applies. Anything else — a
+            // multi-select drag, an unsplit side — falls
+            // through to the plain seam, so a mistaken merge
+            // can never happen. The hit geometry is unchanged:
+            // the card's centre is the merge, the gaps are
+            // the seam.
             let merge_ok = press.ids.len() == 1
                 && press.ids[0] != hid
-                && self.unit_page_count(&press.ids[0]) == Some(1)
+                && self.unit_page_count(&press.ids[0]).is_some_and(|n| n >= 1)
                 && !self.lazy_unit_page.contains_key(&hid)
                 && self.unit_page_count(&hid).is_some_and(|n| n >= 1);
             let centre = egui::Rect::from_center_size(hrect.center(), hrect.size() * 0.5);
@@ -2710,12 +2744,15 @@ impl App {
         }
     }
 
-    /// Perform a card drag's merge: append the source
-    /// single-page unit's page to the target's draft and
-    /// dissolve the source (see Store::merge_unit_page_into —
-    /// the source does NOT go to the trash; what merged was the
-    /// reference layer, and its page entity stays in the page
-    /// store).
+    /// Perform a card drag's merge: the source unit's pages
+    /// are born as a NEW numbered draft of the target and the
+    /// source dissolves (see Store::merge_unit_into_new_draft
+    /// — the source does NOT go to the trash; what moved was
+    /// the reference layer, and its page entities stay in the
+    /// page store). Nothing the target already holds is
+    /// touched: its displayed version keeps exactly the pages
+    /// it had, and the dragged pages arrive as a separate
+    /// draft card in its version line.
     pub(super) fn card_drag_merge(&mut self, source: &str, target: &str, w: &mut WallState) {
         if !self.need_identity_local("并入页面") {
             return;
@@ -2729,45 +2766,42 @@ impl App {
             })
             .map(|it| it.get("unit").map(|u| s(u, "name")).unwrap_or_default())
             .unwrap_or_default();
-        // Undo snapshots (Ctrl+Z): the source unit's full
-        // pre-image (the merge dissolves it) and the target's
-        // working-version row, resolved by the merge's own rule
-        // inside the store moments before the call. If either
-        // snapshot is unavailable the merge still runs — it
-        // simply records no undo entry.
-        let undo_snaps = self.local.as_ref().and_then(|l| {
-            let src = l.undo_snapshot_unit(source)?;
-            let pre = l.undo_snapshot_working_version(target)?;
-            Some((src, pre))
-        });
+        // Undo snapshot (Ctrl+Z): the source unit's full
+        // pre-image (the merge dissolves it). No target
+        // pre-image is taken — the merge touches no target
+        // row, so the undo's target side is the created
+        // draft's own post-image, grabbed after the call. If
+        // the snapshot is unavailable the merge still runs —
+        // it simply records no undo entry.
+        let undo_snap = self
+            .local
+            .as_ref()
+            .and_then(|l| l.undo_snapshot_unit(source));
         let merge_resp = self.call_work(
             "POST",
-            &format!("/v1/units/{target}/merge-page"),
+            &format!("/v1/units/{target}/merge-new-draft"),
             Some(json!({ "source_id": source })),
         );
         match merge_resp {
             Ok(v) => {
-                if let (Some(local), Some((src_snap, pre_snap))) =
-                    (self.local.clone(), undo_snaps)
-                {
+                if let (Some(local), Some(src_snap)) = (self.local.clone(), undo_snap) {
                     let post_id = v
                         .get("version")
                         .map(|ver| s(ver, "id"))
                         .filter(|id| !id.is_empty())
                         .unwrap_or_else(|| s(&v, "id"));
-                    if let Some(post_snap) = local.undo_snapshot_version(&post_id) {
+                    if let Some(created_snap) = local.undo_snapshot_version(&post_id) {
                         self.push_undo(
                             format!("并入页面到《{target_name}》"),
-                            UndoAction::MergePage {
+                            UndoAction::MergeNewDraft {
                                 target_id: target.to_string(),
                                 source: src_snap,
-                                pre: pre_snap,
-                                post: post_snap,
+                                created: created_snap,
                             },
                         );
                     }
                 }
-                self.msg = format!("已并入《{target_name}》的草稿");
+                self.msg = format!("已并入《{target_name}》，并生成新草稿");
                 // The source unit is gone: prune it from the
                 // selection so the deck bar never counts a
                 // dissolved card.
@@ -2849,6 +2883,7 @@ impl App {
         force_real: bool,
     ) {
         let insert = matches!(self.pick, Some(PickState::Insert { .. }));
+        let order_codes = self.lang_priority_codes();
         for row in items.chunks(per_row) {
             let row_h: Option<f32> = if force_real {
                 None
@@ -2858,7 +2893,7 @@ impl App {
                 for item in row {
                     match w
                         .flow_metrics
-                        .card_h(insert, flow_item_has_version(item), cover_h)
+                        .card_h(insert, flow_item_has_version(item, &order_codes), cover_h)
                     {
                         Some(h) => acc = acc.max(h),
                         None => {
@@ -3286,8 +3321,16 @@ impl App {
             .and_then(|r| r.as_array())
             .cloned()
             .unwrap_or_default();
-        let latest = rends
-            .first()
+        // The card displays the priority rendition's line
+        // (language priority, user ruling 2026-12-02): the
+        // highest-priority language the block has, the lead
+        // row only as the fallback. Cover, version chip,
+        // language chip and page count below all read this
+        // one row, so the card never mixes lines.
+        let order_codes = self.lang_priority_codes();
+        let display_row = wall_display_rendition(&order_codes, &rends).cloned();
+        let latest = display_row
+            .as_ref()
             .and_then(|r| r.get("latest"))
             .cloned()
             .unwrap_or(Value::Null);
@@ -3347,26 +3390,53 @@ impl App {
                             palette_color(ACCENT_DEEP),
                             CHIP_BLUE_BG,
                         );
-                        // Language label (user ruling
-                        // 2026-12-01): the lead rendition's
-                        // language — the language this card's
-                        // displayed version is in, and the one
-                        // the right-click marking rewrites. A
-                        // plain display chip (chip() takes no
-                        // clicks), so a marking shows on the
-                        // card as soon as the wall reloads.
-                        if let Some(lead_lang) = rends
-                            .first()
+                        // Language labels (user ruling
+                        // 2026-12-01, set rule 2026-12-02):
+                        // the displayed rendition's language
+                        // first — the language this card's
+                        // displayed version is in (the priority
+                        // line since 2026-12-02; the right-click
+                        // marking still rewrites the lead
+                        // rendition, its own standing target) —
+                        // then one label per language actually
+                        // BOUND to the displayed version's
+                        // pages, read from the unit payload's
+                        // bound_langs digest (the same set #31
+                        // computes from the binding rows; a
+                        // language with nothing bound in it
+                        // wears no label, and unbinding takes
+                        // the label away). Plain display chips
+                        // (chip() takes no clicks), so a marking
+                        // / binding shows on the card as soon as
+                        // the wall reloads.
+                        if let Some(disp_lang) = display_row
+                            .as_ref()
                             .and_then(|r| r.get("rendition"))
                             .map(|r| s(r, "lang"))
                             .filter(|l| !l.is_empty())
                         {
                             chip(
                                 ui,
-                                &lang_display_name(&lead_lang),
+                                &lang_display_name(&disp_lang),
                                 palette_color(CHIP_GRAY_FG),
                                 CHIP_GRAY_BG,
                             );
+                            if let Some(bound) = item
+                                .get("bound_langs")
+                                .and_then(|m| m.get(&s(&latest, "id")))
+                                .and_then(Value::as_array)
+                            {
+                                for code in bound.iter().filter_map(Value::as_str) {
+                                    if code != disp_lang {
+                                        chip(
+                                            ui,
+                                            &lang_display_name(code),
+                                            palette_color(CHIP_GRAY_FG),
+                                            CHIP_GRAY_BG,
+                                        );
+                                    }
+                                }
+                            }
                         }
                         // Page count only on multi-page cards
                         // (user ruling 2026-12-01): a 1-page

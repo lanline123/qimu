@@ -95,9 +95,12 @@ struct HistCtx {
     /// The current published head version (first normal in
     /// payload order), for 新增 counts and derivations.
     head_normal: Option<Value>,
-    /// Enabled history languages: en first, then the other
-    /// renditions' languages.
-    langs: Vec<String>,
+    /// Bound languages per numbered version (user ruling
+    /// 2026-12-02: language labels follow bindings): version
+    /// id → the languages its pages are bound to, in
+    /// binding-creation order. These are the ONLY languages
+    /// whose chips a card renders (see bound_langs_of).
+    bound_langs: Vec<(String, Vec<String>)>,
     mounts: Vec<Value>,
     is_super: bool,
     my_name: String,
@@ -232,15 +235,23 @@ impl App {
             .use_sel
             .clone()
             .or_else(|| head_normal.as_ref().map(|v| s(v, "id")));
-        let mut langs: Vec<String> = vec!["en".to_string()];
-        for r in &rows {
-            if r.rendition_id != row.rendition_id
-                && r.lang != row.lang
-                && !langs.contains(&r.lang)
-            {
-                langs.push(r.lang.clone());
-            }
-        }
+        // Bound languages per version (user ruling
+        // 2026-12-02): the history chips follow bindings, not
+        // the block's other language lines — a language with
+        // no page of a version bound in it wears no chip on
+        // that version's card.
+        let priority_order = self.lang_priority_codes();
+        let bound_langs: Vec<(String, Vec<String>)> = row
+            .versions
+            .iter()
+            .map(|v| {
+                let vid = s(v, "id");
+                let mut langs =
+                    bound_langs_of(&st.bindings, &st.detail, &self.units, &vid, None);
+                sort_langs_by_priority(&mut langs, &priority_order);
+                (vid, langs)
+            })
+            .collect();
         // Page edit lock badges (phase 2): which versions
         // a live lock names, and which renditions' working
         // slots one writes through.
@@ -259,7 +270,7 @@ impl App {
         let ctx = HistCtx {
             using_id,
             head_normal,
-            langs,
+            bound_langs,
             mounts: st
                 .detail
                 .get("lang_mounts")
@@ -651,6 +662,19 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
+                        // Tag-height unification (user ruling
+                        // 2026-12-02): every tag in the card
+                        // stands at the version chip's height.
+                        // The hand-painted chips allocate
+                        // VH_TAG_H exactly, but an egui Button's
+                        // height is floored by the theme at
+                        // interact_size.y (28 app-wide), so the
+                        // head's buttons stood 4px taller than
+                        // the chips beside them and set the row
+                        // height. Pin this row's floor to
+                        // VH_TAG_H — height only: text, colours,
+                        // radius and widths are untouched.
+                        ui.spacing_mut().interact_size.y = VH_TAG_H;
                         self.bigver_chip(ui, tr("未定号"), false);
                         vh_badge(ui, tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
                         if ctx.editing_versions.iter().any(|id| id == &s(&src, "id"))
@@ -845,6 +869,13 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
+                    // Tag-height unification (user ruling
+                    // 2026-12-02): pin this row's Button height
+                    // floor to VH_TAG_H — see the working card
+                    // head's note. The renumber TextEdit in
+                    // this row takes the same floor while it
+                    // stands in for the chip.
+                    ui.spacing_mut().interact_size.y = VH_TAG_H;
                     if editing_renum {
                         if let Some((_, text)) = &mut st.renum_edit {
                             let resp = ui.add(
@@ -930,10 +961,24 @@ impl App {
                         }
                         v
                     };
-                    let show_langs = !is_draft && !ctx.langs.is_empty();
+                    // The card's bound languages (user ruling
+                    // 2026-12-02): the chip row follows
+                    // bindings — only languages with a page of
+                    // THIS version bound in them render. The
+                    // chips themselves are the standing
+                    // mount-state chips and their states are
+                    // unchanged; this set decides WHICH
+                    // languages appear at all.
+                    let card_langs: &[String] = ctx
+                        .bound_langs
+                        .iter()
+                        .find(|(id, _)| id == &vid)
+                        .map(|(_, langs)| langs.as_slice())
+                        .unwrap_or(&[]);
+                    let show_langs = !is_draft && !card_langs.is_empty();
                     let badges_w = badges.len() as f32 * 56.0;
                     let langs_w = if show_langs {
-                        ctx.langs.len() as f32 * 36.0
+                        card_langs.len() as f32 * 36.0
                     } else {
                         0.0
                     };
@@ -949,7 +994,7 @@ impl App {
                     if show_langs && !hide_langs {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            for lang in &ctx.langs {
+                            for lang in card_langs {
                                 let state = hist_lang_state(ctx, &st.detail, version, lang);
                                 let (fill, fg) = match state {
                                     "synced" => (ACCENT, egui::Color32::WHITE),
@@ -1243,8 +1288,9 @@ impl App {
     /// double-click opens #406 at that page. On the WORKING
     /// card the click also notes the page in the #31
     /// multi-selection (the wall model — Ctrl toggles,
-    /// Shift ranges) and selected pages wear a translucent
-    /// accent wash; numbered cards' pages stay inert
+    /// Shift ranges) — a state write only: the strip paints
+    /// no selection wash of its own (display decoupling,
+    /// user ruling 2026-12-02); numbered cards' pages stay inert
     /// snapshots for clicks — their only gesture is the
     /// right-click whole-line language marking menu
     /// (card_mark). No thumbnail on this face carries a
@@ -1305,10 +1351,13 @@ impl App {
                     // no line around it. A click still picks
                     // the CONTAINING card (the selection
                     // fields below); the thumbnail itself
-                    // carries no border marker in any state —
-                    // on the working card a selected page
-                    // wears a translucent accent WASH over
-                    // the art (fill, never an outline).
+                    // carries no border marker in any state,
+                    // and no selection wash either — the
+                    // strip's display is decoupled from the
+                    // page face's selection (user ruling
+                    // 2026-12-02); the only wash left here
+                    // is the pending-cut ghost, an action
+                    // state rather than a selection state.
                     let resp = self.thumb_response_art_flat(
                         ui,
                         thumb_version_id,
@@ -1319,18 +1368,17 @@ impl App {
                         &page_title(version, p),
                     );
                     if working_card {
-                        if unit_page_is_selected(st, p) {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(
-                                    ACCENT.r(),
-                                    ACCENT.g(),
-                                    ACCENT.b(),
-                                    64,
-                                ),
-                            );
-                        }
+                        // Display decoupling (user ruling
+                        // 2026-12-02): the strip does NOT wear
+                        // the page face's selection wash. The
+                        // click below still records the page
+                        // in the shared selection (bottom-bar
+                        // page ops, the mark menu and the
+                        // share resolution address it), but
+                        // this face paints no selection state
+                        // of its own — a page picked on the
+                        // wall must not light the card's
+                        // thumbnails, and vice versa.
                         if self.pending_cut_covers(thumb_version_id, &page_id_at(version, p)) {
                             // Deferred cut (phase 2): the
                             // same ghost wash the page wall

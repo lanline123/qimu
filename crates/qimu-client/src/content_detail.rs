@@ -210,6 +210,81 @@ pub(super) fn unit_versions(detail: &Value) -> Vec<UnitVersion> {
         .collect()
 }
 
+/// The rendition language (code form) of one version in a
+/// unit detail payload — the language every page of that
+/// version carries (language marking lives on the
+/// rendition). An unset rendition language is Chinese by
+/// the standing default. None when the payload does not
+/// carry the version at all: the merge-by-language split
+/// (user ruling 2026-12-02) is only ever decided on a
+/// positively-known language, so an unresolved version
+/// falls through to the standing merge path, which speaks
+/// for itself.
+pub(super) fn detail_version_lang(detail: &Value, version_id: &str) -> Option<String> {
+    let rows = rendition_rows(detail);
+    let row = rows.iter().find(|r| {
+        r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
+            || r.versions.iter().any(|v| s(v, "id") == version_id)
+    })?;
+    let code = lang_code_of(&row.lang);
+    Some(if code.is_empty() {
+        "zh".to_string()
+    } else {
+        code
+    })
+}
+
+/// The page entity ids of one version in a unit detail
+/// payload, in sequence order; None when the payload does
+/// not carry the version.
+pub(super) fn detail_version_page_ids(detail: &Value, version_id: &str) -> Option<Vec<String>> {
+    let rows = rendition_rows(detail);
+    for row in &rows {
+        if let Some(w) = &row.working {
+            if s(w, "id") == version_id {
+                return Some(version_page_ids(w));
+            }
+        }
+        for v in &row.versions {
+            if s(v, "id") == version_id {
+                return Some(version_page_ids(v));
+            }
+        }
+    }
+    None
+}
+
+/// The version a version seam's bindings anchor to (the
+/// merge-by-language split at a seam): the seam birth's own
+/// base resolution (paste_into_unit_version_seam, kept in
+/// step) — the version displayed at the seat; at the tail
+/// seat, where the birth's base is None, the line's last
+/// displayed version is the seam's neighbour and anchors.
+pub(super) fn seam_anchor_version(
+    detail: &Value,
+    rendition_id: &str,
+    seat: usize,
+) -> Option<(String, Vec<String>)> {
+    let rows = rendition_rows(detail);
+    let row = rows.iter().find(|r| r.rendition_id == rendition_id)?;
+    let versions = display_versions(row);
+    if versions.is_empty() {
+        return None;
+    }
+    let seat = seat.min(versions.len());
+    let base = versions.get(seat).or_else(|| versions.last())?;
+    Some((s(base, "id"), version_page_ids(base)))
+}
+
+/// Where a deferred cut's language-split bindings anchor
+/// (user ruling 2026-12-02): the base version of a pinned
+/// version seam, or one named version (the selected version
+/// card / the shown version of the page landing).
+pub(super) enum CutBindAnchor {
+    Seam { rendition_id: String, seat: usize },
+    Version { version_id: String },
+}
+
 /// Resolve which rendition version is active for the bottom-bar play /
 /// view actions when #101 is open:
 /// - selected working card -> `row.working.or(row.latest)`
@@ -401,6 +476,23 @@ pub(super) fn lang_display_name(code: &str) -> String {
 /// (qimu-server routes_ai.rs) and the local dispatcher's
 /// languages route use, kept in step by hand. The settings
 /// list stores names; codes are always derived, never stored.
+/// Language priority resolution (user ruling 2026-12-02):
+/// given the global language list's codes IN LIST ORDER and
+/// the languages one block / page owns (raw stored strings,
+/// normalized here), the first listed language the owner
+/// actually has — list position 1 is the primary language,
+/// and display selection everywhere walks the list from the
+/// top. None when the owner holds none of the listed
+/// languages: callers then keep their standing default (the
+/// lead rendition / the page's own language).
+pub(super) fn resolve_priority_lang(order_codes: &[String], owned: &[String]) -> Option<String> {
+    let owned_codes: Vec<String> = owned.iter().map(|l| lang_code_of(l)).collect();
+    order_codes
+        .iter()
+        .find(|code| owned_codes.iter().any(|o| o == *code))
+        .cloned()
+}
+
 pub(super) fn lang_code_of(name: &str) -> String {
     match name.trim() {
         "中文" | "简体中文" => "zh".to_string(),
@@ -2074,6 +2166,219 @@ impl App {
         }
     }
 
+    /// A unit's detail payload without navigating: the open
+    /// frame's own copy when it shows this unit, else a fresh
+    /// read through the work channel.
+    fn unit_detail_snapshot(&mut self, unit_id: &str) -> Option<Value> {
+        if let ContentFrame::Unit(st) = self.content.stack.top() {
+            if st.unit_id == unit_id {
+                return Some(st.detail.clone());
+            }
+        }
+        self.call_work("GET", &format!("/v1/units/{unit_id}"), None)
+            .ok()
+    }
+
+    /// The language-split landing shared by the #31 merge
+    /// gestures (user ruling 2026-12-02): the incoming pages
+    /// do NOT join the target's page wall — each is bound to
+    /// a page of the anchor version, paired by sequence
+    /// order (incoming page k pairs with anchor page k;
+    /// incoming pages past the anchor's end all pair with
+    /// its last page — one anchor page may hold many bound
+    /// pages). The incoming pages stay in their own block;
+    /// nothing is removed anywhere. Rows land through the
+    /// plain binding doors (same-unit, or cross with the
+    /// page entity named) — deliberately NOT through
+    /// apply_page_binding, whose occupation replacement is
+    /// #105 / bind-panel semantics: a merge-split binds
+    /// additionally, it never steals a page another binding
+    /// holds. Returns (landed, added_ids): pairs standing at
+    /// the end (pre-existing rows count as landed, never as
+    /// added) and the ids this call minted.
+    fn bind_split_batch(
+        &mut self,
+        owner_unit_id: &str,
+        anchor_version_id: &str,
+        anchor_len: usize,
+        source_unit_id: &str,
+        source_version_id: &str,
+        source_pages: &[(String, i64)],
+    ) -> (usize, Vec<String>) {
+        let total = source_pages.len();
+        if total == 0 || anchor_len == 0 {
+            return (0, Vec::new());
+        }
+        let before = self.fetch_page_bindings(owner_unit_id).unwrap_or_default();
+        let before_ids: Vec<String> = before.iter().map(|b| s(b, "id")).collect();
+        let stands = |rows: &[Value], from_slot: i64, to_slot: i64| {
+            rows.iter().any(|b| {
+                s(b, "from_version_id") == anchor_version_id
+                    && i(b, "from_slot") == from_slot
+                    && s(b, "to_version_id") == source_version_id
+                    && i(b, "to_slot") == to_slot
+            })
+        };
+        let mut landed = 0usize;
+        for (k, (page_id, src_slot)) in source_pages.iter().enumerate() {
+            let anchor_slot = k.min(anchor_len - 1) as i64;
+            if stands(&before, anchor_slot, *src_slot) {
+                landed += 1;
+                continue;
+            }
+            let mut body = json!({
+                "from_version_id": anchor_version_id,
+                "from_slot": anchor_slot,
+                "to_version_id": source_version_id,
+                "to_slot": src_slot,
+            });
+            if source_unit_id != owner_unit_id {
+                body["to_page_id"] = json!(page_id);
+            }
+            if self
+                .call_work(
+                    "POST",
+                    &format!("/v1/units/{owner_unit_id}/page-bindings"),
+                    Some(body),
+                )
+                .is_ok()
+            {
+                landed += 1;
+            }
+        }
+        if landed == 0 {
+            return (0, Vec::new());
+        }
+        let after = self.fetch_page_bindings(owner_unit_id).unwrap_or_default();
+        let mut added_ids: Vec<String> = Vec::new();
+        for (k, (_, src_slot)) in source_pages.iter().enumerate() {
+            let anchor_slot = k.min(anchor_len - 1) as i64;
+            if let Some(row) = after.iter().find(|b| {
+                !before_ids.contains(&s(b, "id"))
+                    && s(b, "from_version_id") == anchor_version_id
+                    && i(b, "from_slot") == anchor_slot
+                    && s(b, "to_version_id") == source_version_id
+                    && i(b, "to_slot") == *src_slot
+            }) {
+                let id = s(row, "id");
+                if !added_ids.contains(&id) {
+                    added_ids.push(id);
+                }
+            }
+        }
+        (landed, added_ids)
+    }
+
+    /// One Ctrl+Z entry for a landed split batch (the
+    /// standing binding-write undo shape, D10): the undo
+    /// drops the minted rows and nothing else — the pages
+    /// and both blocks are never touched by it.
+    fn push_bind_split_undo(&mut self, owner_unit_id: &str, added_ids: Vec<String>) {
+        if added_ids.is_empty() {
+            return;
+        }
+        let n = added_ids.len();
+        self.push_undo(
+            format!("绑定 {n} 页"),
+            UndoAction::PageBindings {
+                unit_id: owner_unit_id.to_string(),
+                removed: Vec::new(),
+                added_ids,
+            },
+        );
+    }
+
+    /// A deferred cut's language-split attempt at one #31
+    /// landing (user ruling 2026-12-02). None = not a split
+    /// case — the languages match or could not be positively
+    /// resolved — and the caller falls through to the
+    /// standing merge path untouched. Some(()) = the split
+    /// spoke for itself: fully landed (the record is
+    /// consumed WITHOUT removing any page — a binding is a
+    /// reference, the source block stands untouched), or
+    /// refused / partial (the record and the seam pin stand,
+    /// exactly like a refused move).
+    fn cut_bind_split(
+        &mut self,
+        cut: &PendingCut,
+        open_unit_id: &str,
+        anchor: &CutBindAnchor,
+    ) -> Option<()> {
+        let open_detail = self.unit_detail_snapshot(open_unit_id)?;
+        let src_detail = if cut.unit_id == open_unit_id {
+            open_detail.clone()
+        } else {
+            self.unit_detail_snapshot(&cut.unit_id)?
+        };
+        let src_lang = detail_version_lang(&src_detail, &cut.version_id)?;
+        let src_page_ids = detail_version_page_ids(&src_detail, &cut.version_id)?;
+        let mut source_pages: Vec<(String, i64)> = Vec::new();
+        for pid in &cut.page_ids {
+            let slot = src_page_ids.iter().position(|p| p == pid)? as i64;
+            source_pages.push((pid.clone(), slot));
+        }
+        let (anchor_vid, anchor_ids, anchor_lang) = match anchor {
+            CutBindAnchor::Seam {
+                rendition_id,
+                seat,
+            } => {
+                let (vid, ids) = seam_anchor_version(&open_detail, rendition_id, *seat)?;
+                let lang = detail_version_lang(&open_detail, &vid)?;
+                (vid, ids, lang)
+            }
+            CutBindAnchor::Version { version_id } => {
+                let ids = detail_version_page_ids(&open_detail, version_id)?;
+                let lang = detail_version_lang(&open_detail, version_id)?;
+                (version_id.clone(), ids, lang)
+            }
+        };
+        if src_lang == anchor_lang {
+            return None;
+        }
+        if anchor_ids.is_empty() {
+            self.say("绑定失败：目标版本没有页面可配对（源页未动，待剪切保留）");
+            return Some(());
+        }
+        let total = source_pages.len();
+        let (landed, added) = self.bind_split_batch(
+            open_unit_id,
+            &anchor_vid,
+            anchor_ids.len(),
+            &cut.unit_id,
+            &cut.version_id,
+            &source_pages,
+        );
+        if landed == 0 {
+            self.say("绑定失败：绑定未能写入（源页未动，待剪切保留）");
+            return Some(());
+        }
+        self.push_bind_split_undo(open_unit_id, added);
+        if landed < total {
+            self.msg = format!(
+                "已绑定 {landed}/{total} 页（语言不同，按绑定处理）· 剪切未完成：待剪切保留"
+            );
+            self.reload_unit_detail(open_unit_id);
+            self.changed(Change::Units);
+            return Some(());
+        }
+        self.clear_pending_cut();
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            st.vh_pinned_seam = None;
+            st.vh_seam_press = None;
+            st.pinned_seam = None;
+            st.seam_press = None;
+            st.page_anchor = None;
+            st.page_sel.clear();
+        }
+        self.reload_unit_detail(open_unit_id);
+        self.changed(Change::Units);
+        self.say(format!(
+            "已将 {total} 页按序绑定（{}，语言不同未并入页面）· 源页保留，剪切完成",
+            lang_display_name(&src_lang)
+        ));
+        Some(())
+    }
+
     /// #31 landing of a deferred cut (stage 3): the cut
     /// pages MOVE into the open block through the core's
     /// atomic move-pages. The landing resolution mirrors
@@ -2127,6 +2432,27 @@ impl App {
             Some((st.unit_id.clone(), rid, seat))
         })();
         if let Some((unit_id, rid, seat)) = vh_seam {
+            // Language split (user ruling 2026-12-02): cut
+            // pages of another language do not birth versions
+            // in this line — they bind to the seam base
+            // version's pages instead, and the cut completes
+            // as a binding. A None from the split (same
+            // language, or the languages could not be
+            // positively resolved) falls through to the
+            // birth + move below, untouched.
+            if self
+                .cut_bind_split(
+                    &cut,
+                    &unit_id,
+                    &CutBindAnchor::Seam {
+                        rendition_id: rid.clone(),
+                        seat,
+                    },
+                )
+                .is_some()
+            {
+                return;
+            }
             // Seam landing of a cut (user supplement
             // 2026-12-02): the seam births the cut pages
             // as new version(s) — per-page or whole, the
@@ -2267,6 +2593,25 @@ impl App {
         })() else {
             return;
         };
+        // Language split (user ruling 2026-12-02): cut
+        // pages of another language do not move into the
+        // targeted version — they bind to its pages instead,
+        // paired by sequence order, and stay in their own
+        // block. A None from the split (same language, or
+        // the languages could not be positively resolved)
+        // falls through to the move below, untouched.
+        if self
+            .cut_bind_split(
+                &cut,
+                &unit_id,
+                &CutBindAnchor::Version {
+                    version_id: dst_input.clone(),
+                },
+            )
+            .is_some()
+        {
+            return;
+        }
         // Effective endpoints (stage-1 contract: the
         // primitive only writes draft / working versions;
         // a sealed endpoint lands on its rendition's
@@ -2486,6 +2831,51 @@ impl App {
         slot: usize,
         target_version_id: &str,
     ) {
+        // Language split (user ruling 2026-12-02): a page
+        // dropped on a version of ANOTHER language does not
+        // move — it binds to that version's pages, paired by
+        // sequence order (its own ordinal, clamped to the
+        // target's last page), and stays in its own version.
+        // Only a positively-known difference splits; anything
+        // unresolved falls through to the move below.
+        if let Some(detail) = self.unit_detail_snapshot(unit_id) {
+            let src_lang = detail_version_lang(&detail, src_version_id);
+            let dst_lang = detail_version_lang(&detail, target_version_id);
+            if let (Some(src_lang), Some(dst_lang)) = (src_lang, dst_lang) {
+                if src_lang != dst_lang {
+                    let anchor_ids =
+                        detail_version_page_ids(&detail, target_version_id)
+                            .unwrap_or_default();
+                    if anchor_ids.is_empty() {
+                        self.say("绑定失败：目标版本没有页面可配对（源页未动）");
+                        return;
+                    }
+                    let anchor_slot = slot.min(anchor_ids.len() - 1);
+                    let (landed, added) = self.bind_split_batch(
+                        unit_id,
+                        target_version_id,
+                        anchor_ids.len(),
+                        unit_id,
+                        src_version_id,
+                        &[(page_id.to_string(), slot as i64)],
+                    );
+                    if landed == 0 {
+                        self.say("绑定失败：绑定未能写入（源页未动）");
+                        return;
+                    }
+                    self.push_bind_split_undo(unit_id, added);
+                    self.reload_unit_detail(unit_id);
+                    self.changed(Change::Units);
+                    self.say(format!(
+                        "已绑定：第 {} 页 · {} ↔ 第 {} 页（语言不同，未并入页面）",
+                        anchor_slot + 1,
+                        lang_display_name(&src_lang),
+                        slot + 1
+                    ));
+                    return;
+                }
+            }
+        }
         let page_ids = [page_id.to_string()];
         let eff_src = match self.move_editable_endpoint(src_version_id) {
             Ok(v) => v,
@@ -2579,6 +2969,63 @@ impl App {
         rendition_id: &str,
         seat: usize,
     ) {
+        // Language split (user ruling 2026-12-02): a page
+        // dropped on a seam of ANOTHER language's line does
+        // not birth a version there — it binds to the seam
+        // base version's pages instead, paired by sequence
+        // order, and stays in its own version. Only a
+        // positively-known difference splits; anything
+        // unresolved falls through to the birth + move below.
+        if let Some(detail) = self.unit_detail_snapshot(unit_id) {
+            let src_lang = detail_version_lang(&detail, src_version_id);
+            let line_lang = rendition_rows(&detail)
+                .iter()
+                .find(|r| r.rendition_id == rendition_id)
+                .map(|r| {
+                    let code = lang_code_of(&r.lang);
+                    if code.is_empty() {
+                        "zh".to_string()
+                    } else {
+                        code
+                    }
+                });
+            if let (Some(src_lang), Some(line_lang)) = (src_lang, line_lang) {
+                if src_lang != line_lang {
+                    let anchor = seam_anchor_version(&detail, rendition_id, seat);
+                    let Some((anchor_vid, anchor_ids)) = anchor else {
+                        self.say("绑定失败：目标版本线没有页面可配对（源页未动）");
+                        return;
+                    };
+                    if anchor_ids.is_empty() {
+                        self.say("绑定失败：目标版本没有页面可配对（源页未动）");
+                        return;
+                    }
+                    let anchor_slot = slot.min(anchor_ids.len() - 1);
+                    let (landed, added) = self.bind_split_batch(
+                        unit_id,
+                        &anchor_vid,
+                        anchor_ids.len(),
+                        unit_id,
+                        src_version_id,
+                        &[(page_id.to_string(), slot as i64)],
+                    );
+                    if landed == 0 {
+                        self.say("绑定失败：绑定未能写入（源页未动）");
+                        return;
+                    }
+                    self.push_bind_split_undo(unit_id, added);
+                    self.reload_unit_detail(unit_id);
+                    self.changed(Change::Units);
+                    self.say(format!(
+                        "已绑定：第 {} 页 · {} ↔ 第 {} 页（语言不同，未并入页面）",
+                        anchor_slot + 1,
+                        lang_display_name(&src_lang),
+                        slot + 1
+                    ));
+                    return;
+                }
+            }
+        }
         let page_ids = [page_id.to_string()];
         let eff_src = match self.move_editable_endpoint(src_version_id) {
             Ok(v) => v,
@@ -2670,7 +3117,18 @@ impl App {
             .as_ref()
             .is_none_or(|id| rows.iter().all(|r| &r.rendition_id != id))
         {
-            st.selected_rendition = Some(first.rendition_id.clone());
+            // Entry default (language priority, user ruling
+            // 2026-12-02): land on the highest-priority
+            // language line this block has — the global list
+            // walked in order — not blindly the lead row.
+            // This branch only runs when no valid pick is
+            // recorded, so a line the user switched to while
+            // inside is never overridden; the resolution is
+            // the default, the manual pick is the exception.
+            let owned: Vec<String> = rows.iter().map(|r| r.lang.clone()).collect();
+            let resolved = resolve_priority_lang(&self.lang_priority_codes(), &owned)
+                .and_then(|code| rows.iter().find(|r| lang_code_of(&r.lang) == code));
+            st.selected_rendition = Some(resolved.unwrap_or(first).rendition_id.clone());
         }
         let selected_id = st.selected_rendition.clone().unwrap_or_default();
         let Some(row) = rows.iter().find(|r| r.rendition_id == selected_id) else {
@@ -3317,25 +3775,50 @@ impl App {
                                         ui.set_width(tb_w);
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                            // Tag-height unification
+                                            // (user ruling 2026-12-02):
+                                            // the bind bar's Button-form
+                                            // chips are floored by the
+                                            // theme at interact_size.y
+                                            // (28 app-wide), 4px taller
+                                            // than the version chip's
+                                            // VH_TAG_H beside them — pin
+                                            // this row's floor to
+                                            // VH_TAG_H (height only:
+                                            // text, colours, radius and
+                                            // widths are untouched).
+                                            ui.spacing_mut().interact_size.y = VH_TAG_H;
                                             self.bigver_chip(
                                                 ui,
                                                 &shown_tag_label,
                                                 shown_tag_accent,
                                             );
-                                            // Language label (user
-                                            // ruling 2026-12-01):
-                                            // the shown line's
-                                            // language as a plain
-                                            // display chip — chip()
-                                            // takes no clicks, so
-                                            // the label shows the
-                                            // marking result and
-                                            // never acts. Its height
-                                            // is the bigver chip's
-                                            // (VH_TAG_H): every tag
-                                            // on a #31 card stands
-                                            // as tall as the version
-                                            // number (user ruling
+                                            // Language labels (user
+                                            // ruling 2026-12-01, set
+                                            // rule 2026-12-02): the
+                                            // shown line's own
+                                            // language first, then
+                                            // one label per language
+                                            // actually BOUND to this
+                                            // page (bound_langs_of
+                                            // over the frame's
+                                            // binding rows — a
+                                            // language with no page
+                                            // bound in it wears no
+                                            // label, and unbinding
+                                            // takes the label away).
+                                            // Plain display chips —
+                                            // chip_h takes no
+                                            // clicks, so the labels
+                                            // show the marking /
+                                            // binding result and
+                                            // never act. Their
+                                            // height is the bigver
+                                            // chip's (VH_TAG_H):
+                                            // every tag on a #31
+                                            // card stands as tall
+                                            // as the version number
+                                            // (user ruling
                                             // 2026-12-01).
                                             chip_h(
                                                 ui,
@@ -3344,6 +3827,26 @@ impl App {
                                                 CHIP_GRAY_BG,
                                                 VH_TAG_H,
                                             );
+                                            let mut bound_here = bound_langs_of(
+                                                &st.bindings,
+                                                &st.detail,
+                                                &self.units,
+                                                &version_id,
+                                                Some(slot as i64),
+                                            );
+                                            sort_langs_by_priority(
+                                                &mut bound_here,
+                                                &self.lang_priority_codes(),
+                                            );
+                                            for lang in bound_here {
+                                                chip_h(
+                                                    ui,
+                                                    &lang_display_name(&lang),
+                                                    palette_color(CHIP_GRAY_FG),
+                                                    CHIP_GRAY_BG,
+                                                    VH_TAG_H,
+                                                );
+                                            }
                                             self.bind_bar_ui(
                                                 ui,
                                                 st,

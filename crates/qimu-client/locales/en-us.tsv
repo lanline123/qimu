@@ -623,11 +623,11 @@
 	暂无发布版本 · 在工具栏点「打 tag 发布新版本」，或到提交图（20.1.2）打 tag 后，这里会显示版本号	No published version yet · Tag the latest commit from the toolbar “Tag & publish new version” or in the commit graph (20.1.2), and version numbers will appear here
 	条目级三方合并	Entry-level three-way merge
 	确认合并	Confirm merge
-	设为主语言	Set as main language
+	切换	Switch
 	选页绑定	Pick pages to bind
 	单击：从版本中选页绑定 · 双击：从页面墙选页	Click: pick pages from a version to bind · Double-click: pick pages from the page wall
 	无法打开该内容块详情，绑定未开始	Couldn't open this block's detail; binding not started
-	尚无此语言版本，无法设为主语言	No version in this language yet; can't set it as the main language
+	尚无此语言版本，无法切换	No version in this language yet; can't switch
 	为第 {page} 页绑{lang}页——在下方版本管理中点选或拖动缩略图	Bind {lang} pages for page {page} — pick or drag thumbnails in version management below
 	点选目标版本的页完成绑定，或把页拖到顶部当前页缩略图上	Click a page of the target version to bind it, or drag a page onto the current-page thumbnail at the top
 	这一页已绑在其他页上，未绑定	This page is already bound to another page; nothing was bound
@@ -812,3 +812,6 @@
 	JPEG	JPEG
 	另有 {n} 处无法建立工作草稿，其引用页将跳过本次原件压缩：{reasons}	{n} further spots cannot take a working draft; their referencing pages will be skipped in this original compression: {reasons}
 自定义数据根目录	Custom data root directory
+	切换到此语言显示	Switch the stage to this language
+	尚未绑定	Not bound yet
+	去绑定	Bind pages

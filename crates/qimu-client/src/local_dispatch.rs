@@ -48,6 +48,7 @@ fn heavy_arm(method: &str, path: &str) -> bool {
             && p.ends_with("/seed-working"))
         || (method == "POST" && p.starts_with("/v1/folders/") && p.ends_with("/delete"))
         || (method == "POST" && p.starts_with("/v1/indexes/") && p.ends_with("/export"))
+        || (method == "POST" && p == "/v1/units/export-pages")
 }
 
 /// Whether an error string is a SQLite contention failure
@@ -197,8 +198,10 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "import"])
             | ("POST", ["v1", "units"])
             | ("POST", ["v1", "units", "move"])
+            | ("POST", ["v1", "units", "export-pages"])
             | ("PATCH", ["v1", "units", _])
             | ("POST", ["v1", "units", _, "merge-page"])
+            | ("POST", ["v1", "units", _, "merge-new-draft"])
             | ("POST", ["v1", "pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
@@ -206,6 +209,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "units", _, "publish"])
             | ("POST", ["v1", "units", _, "page-bindings"])
             | ("POST", ["v1", "units", _, "page-bindings", _, "delete"])
+            | ("POST", ["v1", "units", _, "page-bindings", _, "meta"])
             | ("POST", ["v1", "versions", _, "recall"])
             | ("POST", ["v1", "versions", _, "publish-draft"])
             | ("POST", ["v1", "versions", _, "publish-working"])
@@ -466,6 +470,7 @@ impl LocalStore {
                         "slide_count": outcome.slide_count,
                         "fingerprints_match": outcome.fingerprints_match,
                         "units": outcome.units,
+                        "lang_marks": outcome.lang_marks,
                     }))
                 }
                 // Lazy import (user ruling 2026-11-25): open the
@@ -727,6 +732,7 @@ impl LocalStore {
                         "slide_count": outcome.slide_count,
                         "fingerprints_match": outcome.fingerprints_match,
                         "units": outcome.units,
+                        "lang_marks": outcome.lang_marks,
                     }))
                 }
                 // ---- units ----
@@ -811,6 +817,25 @@ impl LocalStore {
                     // store runs every guard before any write.
                     let store = self.store.lock().unwrap();
                     let ver = store.merge_unit_page_into(
+                        id,
+                        &str_field(&body, "source_id").unwrap_or_default(),
+                        &self.owner.display_name,
+                    )?;
+                    Ok(json!({ "version": serde_json::to_value(&ver).unwrap_or(Value::Null) }))
+                }
+                ("POST", ["v1", "units", id, "merge-new-draft"]) => {
+                    // Card drag onto a card (user ruling
+                    // 2026-12-02): the source unit's pages are
+                    // born as a NEW numbered draft of this
+                    // unit — nothing it already holds is
+                    // touched — and the source dissolves. The
+                    // store runs every guard before any write.
+                    // Local-dispatch only, like the
+                    // move-pages-split arm: the gesture is
+                    // gated on a local identity, so no server
+                    // route carries it.
+                    let store = self.store.lock().unwrap();
+                    let ver = store.merge_unit_into_new_draft(
                         id,
                         &str_field(&body, "source_id").unwrap_or_default(),
                         &self.owner.display_name,
@@ -950,7 +975,7 @@ impl LocalStore {
                     // named slot. Same-unit binds (no page id)
                     // keep the original path untouched.
                     let to_page_id = str_field(&body, "to_page_id").unwrap_or_default();
-                    let b = if to_page_id.is_empty() {
+                    let mut b = if to_page_id.is_empty() {
                         store.add_page_binding(
                             id,
                             &str_field(&body, "from_version_id").unwrap_or_default(),
@@ -971,6 +996,37 @@ impl LocalStore {
                             &self.owner.display_name,
                         )?
                     };
+                    // Language attribution (merge-by-language
+                    // foundation): creation defaults the row to
+                    // the bound page's own language inside the
+                    // core; a body that names a `lang` is a
+                    // restore / re-file asking for that exact
+                    // attribution, applied through the core's
+                    // attribution setter.
+                    let want_lang = str_field(&body, "lang").unwrap_or_default();
+                    let mut b = if !want_lang.is_empty() && lang_code_of(&want_lang) != b.lang {
+                        store.set_page_binding_lang(id, &b.id, &want_lang)?
+                    } else {
+                        b
+                    };
+                    // A body carrying the #105 maintenance
+                    // fields (binding attribution / module
+                    // order, user ruling 2026-12-02) applies
+                    // them onto the row the add landed — the
+                    // undo swap's verbatim restore rides this
+                    // door, so a restored row keeps the group
+                    // and order it was snapshotted with.
+                    let meta_lang = str_field(&body, "lang");
+                    let meta_sort = body.get("sort").and_then(|v| v.as_i64());
+                    if meta_lang.is_some() || meta_sort.is_some() {
+                        let landed_id = b.id.clone();
+                        b = store.update_page_binding_meta(
+                            id,
+                            &landed_id,
+                            meta_lang.as_deref(),
+                            meta_sort,
+                        )?;
+                    }
                     Ok(serde_json::to_value(&b).unwrap_or(Value::Null))
                 }
                 ("POST", ["v1", "units", id, "page-bindings", bid, "delete"]) => {
@@ -978,6 +1034,22 @@ impl LocalStore {
                     store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
                     store.delete_page_binding(id, bid)?;
                     Ok(json!({ "ok": true }))
+                }
+                ("POST", ["v1", "units", id, "page-bindings", bid, "meta"]) => {
+                    // #105 binding maintenance (user ruling
+                    // 2026-12-02): re-bind （换绑 — rewrite the
+                    // row's language group) and module-internal
+                    // re-order, in place; absent fields keep
+                    // their stored values.
+                    let store = self.store.lock().unwrap();
+                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
+                    let b = store.update_page_binding_meta(
+                        id,
+                        bid,
+                        str_field(&body, "lang").as_deref(),
+                        body.get("sort").and_then(|v| v.as_i64()),
+                    )?;
+                    Ok(serde_json::to_value(&b).unwrap_or(Value::Null))
                 }
                 // ---- versions (working-data reads/writes) ----
                 ("GET", ["v1", "versions", id, "fragment"]) => {
@@ -1877,7 +1949,22 @@ impl LocalStore {
                             codes.push(code);
                         }
                     }
-                    Ok(json!({ "languages": names, "codes": codes }))
+                    // The languages with content in this
+                    // library (language priority, user ruling
+                    // 2026-12-02): the settings language
+                    // manager refuses to delete these.
+                    let mut used_codes: Vec<String> = Vec::new();
+                    for raw in store.languages_in_use()? {
+                        let code = lang_code_of(&raw);
+                        if !code.is_empty() && !used_codes.contains(&code) {
+                            used_codes.push(code);
+                        }
+                    }
+                    Ok(json!({
+                        "languages": names,
+                        "codes": codes,
+                        "used_codes": used_codes,
+                    }))
                 }
                 ("PUT", ["v1", "settings", "languages"]) => {
                     let names: Vec<String> = body
@@ -2428,6 +2515,49 @@ impl LocalStore {
                         "page_count": page_count,
                         "manifest": serde_json::to_value(&manifest)
                             .unwrap_or(Value::Null),
+                        "data_base64": crate::b64e(&deck),
+                    }))
+                }
+                ("POST", ["v1", "units", "export-pages"]) => {
+                    // Selection export (#30 / #31 / #105, user
+                    // ruling 2026-12-02): the faces' resolved
+                    // page selections (unit_pages_entries'
+                    // locked + excerpt entries) assembled by
+                    // the very build_deck_local_asof the index
+                    // export above runs — same derivative /
+                    // pruning / personalization gates, same
+                    // exportable verdict. No export record: the
+                    // registry is per-index (its rows key on an
+                    // index and a commit) and a page selection
+                    // has neither. A first target outside this
+                    // library falls through like the other P4
+                    // arms.
+                    let store = self.lock_timed("POST /v1/units/export-pages");
+                    let specs = unit_pages_specs_of(&body);
+                    if specs.is_empty() {
+                        return Err("没有可导出的页面".into());
+                    }
+                    if store.get_unit(&specs[0].unit_id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let kind = str_field(&body, "kind").unwrap_or_else(|| "personal".to_string());
+                    let include_notes = body
+                        .get("include_notes")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let entries = unit_pages_entries(&store, &specs)?;
+                    let (deck, _manifest, page_count) = build_deck_local_asof(
+                        &store,
+                        &self.owner,
+                        &entries,
+                        None,
+                        &kind,
+                        include_notes,
+                        None,
+                    )?;
+                    qimu_core::pptx::check_exportable(&deck)?;
+                    Ok(json!({
+                        "page_count": page_count,
                         "data_base64": crate::b64e(&deck),
                     }))
                 }
@@ -3173,6 +3303,85 @@ pub(crate) fn entries_deck_spec(
     }))
 }
 
+/// One version's page selection for a selection export
+/// (#30 / #31 / #105, user ruling 2026-12-02): the version
+/// pinned whole (`slots: None`) or the given page slots of
+/// it, in ascending order. The deck bar resolves these from
+/// the three faces' selections; the producers
+/// (LocalStore::assemble_unit_pages_deck and the
+/// /v1/units/export-pages dispatch arm) turn them into deck
+/// bytes through the standing export funnel — never a
+/// second assembler.
+#[derive(Clone)]
+pub(crate) struct UnitPagesSpec {
+    pub unit_id: String,
+    pub rendition_id: String,
+    pub version_id: String,
+    pub slots: Option<Vec<usize>>,
+}
+
+/// The export entries behind a page selection: one locked
+/// entry per spec, pinned to its exact version (the version
+/// the face displays — a working draft or a non-latest
+/// numbered version included, which only the locked arm
+/// resolves verbatim), carrying the selected slots as
+/// excerpt tokens in ascending order (the excerpt
+/// resolution preserves token order, so the deck's page
+/// order is the version's own order, never the click
+/// order). A slot whose page carries no entity id (a
+/// pre-migration row) falls back to its numeric token, the
+/// excerpt resolution's compat read.
+pub(crate) fn unit_pages_entries(
+    store: &Store,
+    specs: &[UnitPagesSpec],
+) -> Result<Vec<qimu_core::model::IndexEntry>, String> {
+    let mut entries = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let version = store.get_version(&spec.version_id)?;
+        let excerpt_slots = spec.slots.as_ref().map(|slots| {
+            slots
+                .iter()
+                .map(|&slot| match version.pages.get(slot) {
+                    Some(p) if !p.id.is_empty() => p.id.clone(),
+                    _ => slot.to_string(),
+                })
+                .collect::<Vec<String>>()
+        });
+        entries.push(qimu_core::model::IndexEntry {
+            unit_id: qimu_core::model::Id(spec.unit_id.clone()),
+            rendition_id: qimu_core::model::Id(spec.rendition_id.clone()),
+            policy: qimu_core::model::EntryPolicy::Locked {
+                version_id: qimu_core::model::Id(spec.version_id.clone()),
+            },
+            locked_semver: None,
+            excerpt_slots,
+        });
+    }
+    Ok(entries)
+}
+
+/// The export-pages route body's targets as page-selection
+/// specs (the deck bar's serialization of UnitPagesSpec).
+pub(crate) fn unit_pages_specs_of(body: &Value) -> Vec<UnitPagesSpec> {
+    body.get("targets")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|t| UnitPagesSpec {
+                    unit_id: s(t, "unit_id"),
+                    rendition_id: s(t, "rendition_id"),
+                    version_id: s(t, "version_id"),
+                    slots: t.get("slots").and_then(|v| v.as_array()).map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().map(|n| n as usize))
+                            .collect()
+                    }),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn build_deck_local(
     store: &Store,
     exporter: &UserRec,
@@ -3346,6 +3555,23 @@ pub(crate) fn unit_json(store: &Store, unit: &qimu_core::store::UnitRec) -> Valu
         serde_json::to_value(unit).unwrap_or(Value::Null),
     );
     obj.insert("renditions".into(), Value::Array(rends));
+    // Bound-language digest (user ruling 2026-12-02): the
+    // #30 wall card's language labels read their bound set
+    // from here — the wall never fetches per-unit bindings,
+    // and this is the same set the #31 faces compute from
+    // the unit's binding rows (see Store::bound_langs_by_version).
+    let bound_langs: serde_json::Map<String, Value> = store
+        .bound_langs_by_version(&unit.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(vid, langs)| {
+            (
+                vid,
+                Value::Array(langs.into_iter().map(Value::String).collect()),
+            )
+        })
+        .collect();
+    obj.insert("bound_langs".into(), Value::Object(bound_langs));
     Value::Object(obj)
 }
 

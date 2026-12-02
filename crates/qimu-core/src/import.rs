@@ -60,6 +60,14 @@ pub struct ImportOutcome {
     /// proceeds regardless; the interactive gate lives on
     /// the lazy path.
     pub duplicate_of: Option<crate::store::IndexSeqMatch>,
+    /// Import language auto-detection (user ruling
+    /// 2026-12-02): the non-default language marks this
+    /// import actually applied, as (display name, page
+    /// count) pairs — the import summary's material. Empty
+    /// when nothing was auto-marked (an explicit import
+    /// language, an all-Chinese deck, every page already
+    /// known to the library).
+    pub lang_marks: Vec<(String, usize)>,
 }
 
 /// One page of an opened deck (staged import, stage 1): the page
@@ -86,6 +94,23 @@ pub struct OpenedPage {
     pub rendition_id: String,
     pub version_id: String,
     pub semver: String,
+    /// The page entity was NEWLY registered by this open
+    /// (import language auto-detection, user ruling
+    /// 2026-12-02). Serde-defaulted: an opened state written
+    /// before this field existed reads false — no detection
+    /// partitioning, the standing behavior.
+    #[serde(default)]
+    pub fresh: bool,
+    /// The language auto-detection assigned to this page at
+    /// open (a rendition language code), when it assigned
+    /// one: the page was fresh, under no explicit language
+    /// choice, confidently detected, and the language is on
+    /// the configured list. The group stage partitions by
+    /// this very field, so the mark the open stage reports
+    /// and the line the group stage lands the page on can
+    /// never disagree.
+    #[serde(default)]
+    pub detected_lang: Option<String>,
 }
 
 /// The result of import stage 1 ("open"): every page registered
@@ -199,6 +224,13 @@ pub struct LazySplitOutcome {
     pub done: bool,
     pub failed: bool,
     pub error: String,
+    /// Import language auto-detection (user ruling
+    /// 2026-12-02): on the completing step only, the
+    /// non-default language marks the deck's import
+    /// applied, as (display name, page count) pairs — the
+    /// completion summary's material. Empty on every
+    /// non-terminal step.
+    pub lang_marks: Vec<(String, usize)>,
 }
 
 fn lazy_page_of(p: &PendingPage) -> LazyPage {
@@ -243,6 +275,23 @@ fn lang_code_of(raw: &str) -> String {
         "日语" | "日文" => "ja".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Aggregate applied auto-detection marks into the outcome
+/// summary shape: (display name, page count) per language,
+/// in first-appearance (deck) order.
+fn lang_marks_of<'a>(codes: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
+    let mut counts: Vec<(&'a str, usize)> = Vec::new();
+    for c in codes {
+        match counts.iter_mut().find(|(k, _)| *k == c) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((c, 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(c, n)| (crate::store::badge_lang_name(c), n))
+        .collect()
 }
 
 impl Store {
@@ -409,6 +458,242 @@ impl Store {
         None
     }
 
+    /// Import language auto-detection (user ruling
+    /// 2026-12-02): the language a page's text earns it at
+    /// import, or None to keep the standing resolution.
+    /// Every gate must pass:
+    /// - the page is NEW to the library — a fingerprint-known
+    ///   page's existing marks are never re-decided by an
+    ///   import (the ruling's stock boundary);
+    /// - no explicit language governs the page — a plan
+    ///   spec's language or the deck's 导入为{语言} choice;
+    ///   a human choice always outranks the detector;
+    /// - detection is confident (langdetect's conservative
+    ///   thresholds — a text-less or genuinely mixed page
+    ///   earns nothing and keeps the default);
+    /// - the verdict is not Chinese (the standing default;
+    ///   marking it would be noise) and IS on the configured
+    ///   content-language list — the marking caliber's own
+    ///   rule (`set_rendition_language` /
+    ///   `move_pages_to_language` refuse unlisted targets),
+    ///   so an unlisted verdict (Korean under the default
+    ///   [中文，英语，日语] list) leaves the default in place
+    ///   until the language joins the list; this gate is the
+    ///   one place that decision would change.
+    fn auto_lang_for(&self, text: &str, fresh: bool, explicit: bool) -> Option<String> {
+        if !fresh || explicit {
+            return None;
+        }
+        let code = crate::langdetect::detect_page_language(text)?;
+        if code == "zh" {
+            return None;
+        }
+        if !self.configured_lang_codes().iter().any(|c| c == code) {
+            return None;
+        }
+        Some(code.to_string())
+    }
+
+    /// Partition one block spec's pages by landing language
+    /// (import auto-detection): each page's key is its
+    /// OpenedPage auto-mark when it carries one, else the
+    /// spec's base language. Groups keep first-appearance
+    /// (deck) order, pages keep deck order inside a group.
+    /// A single group means the block lands exactly as it
+    /// did before detection existed, on that group's
+    /// language — a uniformly detected deck's block is built
+    /// by the standing code path with its language swapped.
+    fn spec_lang_groups(
+        &self,
+        opened: &ImportOpened,
+        spec: &ImportBlockSpec,
+        base_lang: &str,
+    ) -> Vec<(String, Vec<usize>)> {
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for &i in &spec.pages {
+            let key = opened
+                .pages
+                .get(i)
+                .and_then(|p| p.detected_lang.clone())
+                .unwrap_or_else(|| base_lang.to_string());
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, pages)) => pages.push(i),
+                None => groups.push((key, vec![i])),
+            }
+        }
+        groups
+    }
+
+    /// A block already living in ONE named unit: its 1.0.0
+    /// version's page-reference sequence is exactly
+    /// `page_ids`, under the unit's (form, lang) rendition —
+    /// `find_block_unit` scoped to a unit the caller already
+    /// named. Returns (rendition_id, version_id, semver,
+    /// page_count).
+    fn find_block_in_unit(
+        &self,
+        unit_id: &str,
+        form: &str,
+        lang: &str,
+        page_ids: &[String],
+    ) -> Option<(String, String, String, i64)> {
+        let rends = self.list_renditions(unit_id).ok()?;
+        for r in rends {
+            if r.form != form || r.lang != lang {
+                continue;
+            }
+            let vers = self.list_versions(&r.id).ok()?;
+            for v in vers {
+                if v.semver == "1.0.0"
+                    && v.pages.len() == page_ids.len()
+                    && v.pages.iter().zip(page_ids).all(|(p, id)| &p.id == id)
+                {
+                    return Some((r.id.clone(), v.id.clone(), v.semver.clone(), v.page_count));
+                }
+            }
+        }
+        None
+    }
+
+    /// Build (or adopt) a block whose pages split across
+    /// languages: ONE unit, one rendition line per language
+    /// group, each line's 1.0.0 version holding exactly its
+    /// group's pages in deck order — the import-time form of
+    /// the subset language split (#31's
+    /// `move_pages_to_language` lands pages the same way:
+    /// one block, one line per language; here every line is
+    /// born published, like every import block). Each group's
+    /// fragment is assembled once from its pages' stored
+    /// single-page packages. Returns the created unit's id
+    /// (None when adopted — the caller's rollback list only
+    /// ever holds units THIS call created) and one
+    /// ImportedUnit per group.
+    ///
+    /// Adoption: a unit already holding EVERY group (an
+    /// earlier call with the same plan) is adopted whole —
+    /// the first group locates the unit, the rest are
+    /// verified under it. A unit holding only SOME groups is
+    /// not adopted: that state is unreachable outside a
+    /// crash between this call's own unit creation and its
+    /// caller's commit, and completing it silently would
+    /// guess at a half-built block; a fresh unit is built
+    /// instead, the same posture `find_block_unit`'s
+    /// exact-sequence match takes toward near-misses.
+    /// A build failing midway removes the unit it created
+    /// (the fold path's per-block rollback discipline).
+    fn build_multi_lang_block(
+        &self,
+        opened: &ImportOpened,
+        spec: &ImportBlockSpec,
+        groups: &[(String, Vec<usize>)],
+        folder_id: Option<&str>,
+        group_id: &str,
+        author: &str,
+        form: &str,
+    ) -> Result<(Option<String>, Vec<ImportedUnit>), String> {
+        let group_ids: Vec<Vec<String>> = groups
+            .iter()
+            .map(|(_, pages)| {
+                pages
+                    .iter()
+                    .map(|i| opened.pages[*i].page_id.clone())
+                    .collect()
+            })
+            .collect();
+        if let Some((uid, _, _, _, _)) = self.find_block_unit(
+            folder_id,
+            group_id,
+            Some(&spec.name),
+            form,
+            &groups[0].0,
+            &group_ids[0],
+        ) {
+            let mut units = Vec::with_capacity(groups.len());
+            let mut whole = true;
+            for (gi, (glang, _)) in groups.iter().enumerate() {
+                match self.find_block_in_unit(&uid, form, glang, &group_ids[gi]) {
+                    Some((rid, vid, semver, count)) => units.push(ImportedUnit {
+                        unit_id: uid.clone(),
+                        rendition_id: rid,
+                        version_id: vid,
+                        semver,
+                        pages: count,
+                    }),
+                    None => {
+                        whole = false;
+                        break;
+                    }
+                }
+            }
+            if whole {
+                return Ok((None, units));
+            }
+        }
+        let unit = self.create_unit(&spec.name, folder_id, group_id, author, &groups[0].0, "")?;
+        let made = unit.id.clone();
+        let built = (|| -> Result<Vec<ImportedUnit>, String> {
+            let mut units = Vec::with_capacity(groups.len());
+            for (glang, gpages) in groups {
+                let frag_pkgs: Vec<Package> = gpages
+                    .iter()
+                    .map(|i| {
+                        let rec = self
+                            .get_page(&opened.pages[*i].page_id)?
+                            .ok_or_else(|| "页实体不存在".to_string())?;
+                        let bytes = self.file_get(&rec.hash)?;
+                        Package::load(&bytes).map_err(|e| e.to_string())
+                    })
+                    .collect::<Result<_, String>>()?;
+                let frag = crate::assemble::assemble(&frag_pkgs)?;
+                let frag_bytes = frag.to_bytes()?;
+                let rend = self.get_or_create_rendition(&unit.id, form, glang)?;
+                let infos: Vec<crate::store::PageInfo> = gpages
+                    .iter()
+                    .map(|i| {
+                        let p = &opened.pages[*i];
+                        crate::store::PageInfo {
+                            id: p.page_id.clone(),
+                            fp: p.fp.clone(),
+                            title: p.title.clone(),
+                            desc: p.desc.clone(),
+                        }
+                    })
+                    .collect();
+                let texts: Vec<String> =
+                    gpages.iter().map(|i| opened.pages[*i].text.clone()).collect();
+                let scripts: Vec<String> =
+                    gpages.iter().map(|i| opened.pages[*i].script.clone()).collect();
+                let ver = self.insert_version_from_pages(
+                    &rend.id,
+                    SemVer::new(1, 0, 0),
+                    unit.current_revision,
+                    author,
+                    "导入",
+                    "normal",
+                    &infos,
+                    &texts,
+                    &scripts,
+                    Some(&frag_bytes),
+                )?;
+                units.push(ImportedUnit {
+                    unit_id: unit.id.clone(),
+                    rendition_id: rend.id,
+                    version_id: ver.id,
+                    semver: ver.semver,
+                    pages: ver.page_count,
+                });
+            }
+            Ok(units)
+        })();
+        match built {
+            Ok(units) => Ok((Some(made), units)),
+            Err(e) => {
+                let _ = self.delete_unit_permanent(&made);
+                Err(e)
+            }
+        }
+    }
+
     pub fn import_open(
         &self,
         filename: &str,
@@ -541,16 +826,29 @@ impl Store {
         let mut attempt = || -> Result<Vec<OpenedPage>, String> {
             let mut pages = Vec::with_capacity(slide_refs.len());
             for (i, s) in slide_refs.iter().enumerate() {
-            let (name, form, lang) = match blocks
-                .and_then(|bs| bs.iter().find(|b| b.pages.contains(&i)))
-            {
+            let page_spec = blocks.and_then(|bs| bs.iter().find(|b| b.pages.contains(&i)));
+            let (name, form, lang) = match page_spec {
                 Some(spec) if spec.pages.len() == 1 => {
                     (spec.name.clone(), spec.form.clone(), spec.lang.clone())
                 }
                 _ => (slide_name(i), None, None),
             };
-            let lang = lang.as_deref().or(deck_lang).unwrap_or("zh");
+            let base_lang = lang.as_deref().or(deck_lang).unwrap_or("zh");
             let form = form.as_deref().unwrap_or("标准");
+            // Import language auto-detection (user ruling
+            // 2026-12-02): a page new to the library, under
+            // no explicit language choice, takes its detected
+            // language for its wrapper — and the verdict
+            // rides the OpenedPage so the group stage
+            // partitions by the very same mark. Detection is
+            // a pure function of the text read in this pass;
+            // nothing is re-parsed.
+            let detected_lang = self.auto_lang_for(
+                &texts[i],
+                known[i].is_none(),
+                page_spec.and_then(|s| s.lang.as_ref()).is_some() || deck_lang.is_some(),
+            );
+            let lang = detected_lang.as_deref().unwrap_or(base_lang);
             // Adopt a wrapper an earlier open of this deck
             // already landed for this page (audit N4). The
             // per-page plan (paste / drop gesture, user ruling
@@ -559,11 +857,31 @@ impl Store {
             // page already sits in a same-home block — the
             // page ENTITY is still shared (register_page below
             // is content-addressed), only the block is new.
+            // The lookup keys on the wrapper's language: this
+            // open's effective language first (a previous
+            // detecting open landed there), then the base
+            // language (a wrapper an older or explicit import
+            // of this deck landed keeps its own mark — the
+            // stock boundary — and is adopted as it stands).
             let page_id = crate::store::page_id_for_fp(&s.fingerprint);
             let adopted = if per_page {
                 None
             } else {
                 self.find_page_wrapper(folder_id, group_id, &name, form, lang, &page_id)
+                    .or_else(|| {
+                        if lang != base_lang {
+                            self.find_page_wrapper(
+                                folder_id,
+                                group_id,
+                                &name,
+                                form,
+                                base_lang,
+                                &page_id,
+                            )
+                        } else {
+                            None
+                        }
+                    })
             };
             if let Some((uid, rid, vid, semver)) = adopted {
                 pages.push(OpenedPage {
@@ -578,6 +896,8 @@ impl Store {
                     rendition_id: rid,
                     version_id: vid,
                     semver,
+                    fresh: false,
+                    detected_lang: None,
                 });
                 continue;
             }
@@ -625,6 +945,8 @@ impl Store {
                 rendition_id: rend.id,
                 version_id: ver.id,
                 semver: ver.semver,
+                fresh: known[i].is_none(),
+                detected_lang: detected_lang.clone(),
             });
             }
             Ok(pages)
@@ -818,6 +1140,12 @@ impl Store {
                         units,
                         index_id,
                         duplicate_of: opened.duplicate.clone(),
+                        lang_marks: lang_marks_of(
+                            opened
+                                .pages
+                                .iter()
+                                .filter_map(|p| p.detected_lang.as_deref()),
+                        ),
                     });
                 }
             },
@@ -928,6 +1256,29 @@ impl Store {
                     }
                     continue;
                 }
+                // Import language auto-detection (user
+                // ruling 2026-12-02): partition the block's
+                // pages by the marks the open stage assigned.
+                // More than one language group makes this a
+                // multi-language block — one unit, one
+                // rendition line per language. A single group
+                // falls through to the standing build below
+                // with its language swapped in (a uniformly
+                // detected block is an ordinary block on its
+                // detected line; an undetected one is
+                // byte-identical to the pre-detection build).
+                let groups = self.spec_lang_groups(opened, spec, lang);
+                if groups.len() > 1 {
+                    let (made, mut units) = self.build_multi_lang_block(
+                        opened, spec, &groups, folder_id, group_id, author, form,
+                    )?;
+                    if let Some(uid) = made {
+                        made_units.push(uid);
+                    }
+                    created.append(&mut units);
+                    continue;
+                }
+                let lang = groups[0].0.as_str();
                 // Idempotency: adopt the block an earlier call
                 // with the same plan already created.
                 let want_ids: Vec<String> = spec
@@ -1065,12 +1416,26 @@ impl Store {
             )
             .ok()
             .flatten();
+        // The auto-detection marks this grouping applied:
+        // every covered page carrying an open-stage mark
+        // landed on its detected line by construction (its
+        // wrapper already stood there, or its block's
+        // partition put it there). Uncovered pages landed
+        // nowhere — their wrappers were removed above — so
+        // they are not counted.
+        let lang_marks = lang_marks_of(
+            specs
+                .iter()
+                .flat_map(|s| s.pages.iter())
+                .filter_map(|&i| opened.pages[i].detected_lang.as_deref()),
+        );
         Ok(ImportOutcome {
             slide_count: opened.slide_count,
             fingerprints_match: opened.fingerprints_match,
             units: created,
             index_id,
             duplicate_of: opened.duplicate.clone(),
+            lang_marks,
         })
     }
 
@@ -1090,8 +1455,10 @@ impl Store {
     /// crash between the fold and the pending record's update)
     /// adopts the block an earlier fold created instead of
     /// duplicating it, and a fold that fails after creating its
-    /// unit removes that unit again. `Ok(None)` for an empty
-    /// spec.
+    /// unit removes that unit again. An empty vec for an
+    /// empty spec; a multi-language spec (auto-detection)
+    /// yields one unit entry per language group, all naming
+    /// the same block unit.
     fn fold_block(
         &self,
         opened: &ImportOpened,
@@ -1099,10 +1466,10 @@ impl Store {
         folder_id: Option<&str>,
         group_id: &str,
         author: &str,
-    ) -> Result<Option<ImportedUnit>, String> {
+    ) -> Result<Vec<ImportedUnit>, String> {
         let total = opened.pages.len();
         if spec.pages.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if spec.pages.iter().any(|p| *p >= total) {
             return Err("块包含越界页码，导入未执行".to_string());
@@ -1122,13 +1489,13 @@ impl Store {
                     if unit.name != spec.name {
                         self.update_unit(&p.unit_id, Some(&spec.name), None, None, None)?;
                     }
-                    return Ok(Some(ImportedUnit {
+                    return Ok(vec![ImportedUnit {
                         unit_id: p.unit_id.clone(),
                         rendition_id: p.rendition_id.clone(),
                         version_id: p.version_id.clone(),
                         semver: p.semver.clone(),
                         pages: 1,
-                    }));
+                    }]);
                 }
                 Err(_) => {
                     let found = self.find_block_unit(
@@ -1140,18 +1507,34 @@ impl Store {
                         &[p.page_id.clone()],
                     );
                     return match found {
-                        Some((uid, rid, vid, semver, count)) => Ok(Some(ImportedUnit {
+                        Some((uid, rid, vid, semver, count)) => Ok(vec![ImportedUnit {
                             unit_id: uid,
                             rendition_id: rid,
                             version_id: vid,
                             semver,
                             pages: count,
-                        })),
+                        }]),
                         None => Err("页实体包装块不存在".into()),
                     };
                 }
             }
         }
+        // Import language auto-detection (user ruling
+        // 2026-12-02): the same partition the staged group
+        // stage applies — more than one language group makes
+        // a multi-language block (one unit, one line per
+        // language); a single group falls through to the
+        // standing build with its language swapped in.
+        let groups = self.spec_lang_groups(opened, spec, lang);
+        if groups.len() > 1 {
+            let (_, units) =
+                self.build_multi_lang_block(opened, spec, &groups, folder_id, group_id, author, form)?;
+            for i in &spec.pages {
+                self.delete_unit_permanent(&opened.pages[*i].unit_id)?;
+            }
+            return Ok(units);
+        }
+        let lang = groups[0].0.as_str();
         // Idempotency (audit N4): adopt the block an earlier
         // fold with the same plan already created, and make
         // sure its wrappers are absorbed.
@@ -1169,13 +1552,13 @@ impl Store {
                     self.delete_unit_permanent(&p.unit_id)?;
                 }
             }
-            return Ok(Some(ImportedUnit {
+            return Ok(vec![ImportedUnit {
                 unit_id: uid,
                 rendition_id: rid,
                 version_id: vid,
                 semver,
                 pages: count,
-            }));
+            }]);
         }
         let frag_pkgs: Vec<Package> = spec
             .pages
@@ -1252,7 +1635,7 @@ impl Store {
         for i in &spec.pages {
             self.delete_unit_permanent(&opened.pages[*i].unit_id)?;
         }
-        Ok(Some(created))
+        Ok(vec![created])
     }
 
     /// Import a deck (§5.8 + §3.1) — the one-shot composition of
@@ -1413,15 +1796,15 @@ impl Store {
         let mut attempt = || -> Result<Vec<PendingPage>, String> {
             let mut pages = Vec::with_capacity(slide_refs.len());
             for (i, s) in slide_refs.iter().enumerate() {
-                let (name, form, lang) = match blocks
-                    .and_then(|bs| bs.iter().find(|b| b.pages.contains(&i)))
-                {
+                let page_spec =
+                    blocks.and_then(|bs| bs.iter().find(|b| b.pages.contains(&i)));
+                let (name, form, lang) = match page_spec {
                     Some(spec) if spec.pages.len() == 1 => {
                         (spec.name.clone(), spec.form.clone(), spec.lang.clone())
                     }
                     _ => (slide_name(i), None, None),
                 };
-                let lang = lang.as_deref().or(deck_lang).unwrap_or("zh");
+                let base_lang = lang.as_deref().or(deck_lang).unwrap_or("zh");
                 let form = form.as_deref().unwrap_or("标准");
                 let page_id = crate::store::page_id_for_fp(&s.fingerprint);
                 let info = crate::store::PageInfo {
@@ -1431,6 +1814,25 @@ impl Store {
                     desc: descs[i].clone(),
                 };
                 let known = self.get_page(&page_id)?;
+                // Import language auto-detection (user ruling
+                // 2026-12-02), the staged open's twin: a fresh
+                // page under no explicit language choice takes
+                // its detected language for its wrapper, and
+                // the record's `fresh` flag lets the fold stage
+                // re-derive the same mark from the persisted
+                // text (detection is a pure function of it).
+                // The wrapper lookups below key on language:
+                // the effective language first (where a
+                // previous detecting open landed), then the
+                // base (where an older or explicit import
+                // landed — adopted as it stands).
+                let detected_lang = self.auto_lang_for(
+                    &texts[i],
+                    known.is_none(),
+                    page_spec.and_then(|s| s.lang.as_ref()).is_some()
+                        || deck_lang.is_some(),
+                );
+                let lang = detected_lang.as_deref().unwrap_or(base_lang);
                 // Adopt a wrapper an earlier open of this deck
                 // already landed for this page (audit N4): a
                 // completed wrapper (its version carries the
@@ -1448,6 +1850,20 @@ impl Store {
                     None
                 } else {
                     self.find_page_wrapper(folder_id, group_id, &name, form, lang, &page_id)
+                        .or_else(|| {
+                            if lang != base_lang {
+                                self.find_page_wrapper(
+                                    folder_id,
+                                    group_id,
+                                    &name,
+                                    form,
+                                    base_lang,
+                                    &page_id,
+                                )
+                            } else {
+                                None
+                            }
+                        })
                 };
                 if let Some((uid, rid, vid, semver)) = adopted {
                     let ver = self.get_version(&vid)?;
@@ -1464,6 +1880,7 @@ impl Store {
                         semver,
                         split: !ver.fragment_hash.is_empty(),
                         gone: false,
+                        fresh: false,
                     });
                     continue;
                 }
@@ -1476,13 +1893,22 @@ impl Store {
                 // version is born on them below, so re-importing
                 // the same deck heals the residue instead of
                 // piling a duplicate wrapper beside it.
-                let (unit, rend) = match self.find_versionless_wrapper(
-                    folder_id,
-                    group_id,
-                    &name,
-                    form,
-                    lang,
-                ) {
+                let versionless = self
+                    .find_versionless_wrapper(folder_id, group_id, &name, form, lang)
+                    .or_else(|| {
+                        if lang != base_lang {
+                            self.find_versionless_wrapper(
+                                folder_id,
+                                group_id,
+                                &name,
+                                form,
+                                base_lang,
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                let (unit, rend) = match versionless {
                     Some((uid, rid)) => {
                         (self.get_unit(&uid)?, self.get_rendition(&rid)?)
                     }
@@ -1550,6 +1976,7 @@ impl Store {
                     semver: ver.semver.clone(),
                     split,
                     gone: false,
+                    fresh: known.is_none(),
                 });
             }
             Ok(pages)
@@ -1669,8 +2096,12 @@ impl Store {
     /// An `ImportOpened` view of a pending import's current
     /// state, so grouping reuses the staged import's fold
     /// verbatim (`fold_block` reads page info / texts / scripts
-    /// and the wrapper ids from it).
-    fn lazy_opened_view(rec: &PendingImportRec) -> ImportOpened {
+    /// and the wrapper ids from it). The auto-detection marks
+    /// are re-derived here from each page's persisted text and
+    /// `fresh` flag — detection is a pure function of the
+    /// text, so the fold partitions by exactly the marks the
+    /// open stage landed, with no second stored copy to drift.
+    fn lazy_opened_view(&self, rec: &PendingImportRec) -> ImportOpened {
         ImportOpened {
             slide_count: rec.slide_count,
             fingerprints_match: rec.verified.unwrap_or(false),
@@ -1680,18 +2111,27 @@ impl Store {
             pages: rec
                 .pages
                 .iter()
-                .map(|p| OpenedPage {
-                    index: p.index,
-                    page_id: crate::store::page_id_for_fp(&p.fp),
-                    fp: p.fp.clone(),
-                    title: p.title.clone(),
-                    desc: p.desc.clone(),
-                    text: p.text.clone(),
-                    script: p.script.clone(),
-                    unit_id: p.unit_id.clone(),
-                    rendition_id: p.rendition_id.clone(),
-                    version_id: p.version_id.clone(),
-                    semver: p.semver.clone(),
+                .map(|p| {
+                    let explicit = rec.lang.is_some()
+                        || rec.blocks.as_ref().is_some_and(|bs| {
+                            bs.iter()
+                                .any(|b| b.lang.is_some() && b.pages.contains(&p.index))
+                        });
+                    OpenedPage {
+                        index: p.index,
+                        page_id: crate::store::page_id_for_fp(&p.fp),
+                        fp: p.fp.clone(),
+                        title: p.title.clone(),
+                        desc: p.desc.clone(),
+                        text: p.text.clone(),
+                        script: p.script.clone(),
+                        unit_id: p.unit_id.clone(),
+                        rendition_id: p.rendition_id.clone(),
+                        version_id: p.version_id.clone(),
+                        semver: p.semver.clone(),
+                        fresh: p.fresh,
+                        detected_lang: self.auto_lang_for(&p.text, p.fresh, explicit),
+                    }
                 })
                 .collect(),
         }
@@ -1717,7 +2157,7 @@ impl Store {
     ) -> Result<(Vec<ImportedUnit>, bool), String> {
         let mut grouped_units = Vec::new();
         if let Some(specs) = Self::lazy_specs(rec) {
-            let opened = Self::lazy_opened_view(rec);
+            let opened = self.lazy_opened_view(rec);
             for (pos, spec) in specs.iter().enumerate() {
                 if rec.grouped.contains(&pos) {
                     continue;
@@ -1746,11 +2186,9 @@ impl Store {
                     &rec.group_id,
                     &rec.author,
                 ) {
-                    Ok(unit) => {
+                    Ok(units) => {
                         rec.grouped.push(pos);
-                        if let Some(unit) = unit {
-                            grouped_units.push(unit);
-                        }
+                        grouped_units.extend(units);
                     }
                     Err(e) => {
                         if !has_gone {
@@ -1843,20 +2281,20 @@ impl Store {
                 }
             }
             Some(specs) => {
-                let opened = Self::lazy_opened_view(rec);
+                let opened = self.lazy_opened_view(rec);
                 for (pos, spec) in specs.iter().enumerate() {
                     if spec.pages.is_empty() {
                         continue;
                     }
                     if rec.grouped.contains(&pos) {
-                        if let Ok(Some(unit)) = self.fold_block(
+                        if let Ok(found) = self.fold_block(
                             &opened,
                             spec,
                             rec.folder_id.as_deref(),
                             &rec.group_id,
                             &rec.author,
                         ) {
-                            units.push(unit);
+                            units.extend(found);
                         }
                     } else {
                         for i in &spec.pages {
@@ -1877,6 +2315,40 @@ impl Store {
             }
         }
         Ok(units)
+    }
+
+    /// The auto-detection marks a finished lazy import
+    /// applied, recomputed from its record at completion:
+    /// detection is a pure function of each fresh page's
+    /// persisted text, so the counts the completion summary
+    /// reports are the marks the open and fold stages
+    /// landed. An explicit deck language (rec.lang) empties
+    /// the whole deck's marks; a plan spec's own language
+    /// gates its pages — `auto_lang_for`'s gates, restated
+    /// per page. Pages whose wrapper was deleted before
+    /// their split (gone) landed nowhere and are not
+    /// counted.
+    fn lazy_lang_marks(&self, rec: &PendingImportRec) -> Vec<(String, usize)> {
+        if rec.lang.is_some() {
+            return Vec::new();
+        }
+        let mut codes: Vec<String> = Vec::new();
+        for p in &rec.pages {
+            if !p.fresh || p.gone {
+                continue;
+            }
+            let explicit = rec.blocks.as_ref().is_some_and(|bs| {
+                bs.iter()
+                    .any(|b| b.lang.is_some() && b.pages.contains(&p.index))
+            });
+            if explicit {
+                continue;
+            }
+            if let Some(code) = self.auto_lang_for(&p.text, true, false) {
+                codes.push(code);
+            }
+        }
+        lang_marks_of(codes.iter().map(|c| c.as_str()))
     }
 
     /// Split ONE page of a pending import (the background
@@ -1913,6 +2385,7 @@ impl Store {
                 done: false,
                 failed: true,
                 error: rec.error.clone(),
+                lang_marks: Vec::new(),
             });
         }
         if rec.state == "dup_hold" {
@@ -1929,6 +2402,7 @@ impl Store {
                 done: false,
                 failed: false,
                 error: String::new(),
+                lang_marks: Vec::new(),
             });
         }
         let resolved = rec
@@ -1973,6 +2447,11 @@ impl Store {
         let error = rec.error.clone();
         let split_count = rec.pages.iter().filter(|p| p.split || p.gone).count();
         let slide_count = rec.slide_count;
+        let lang_marks = if done {
+            self.lazy_lang_marks(&rec)
+        } else {
+            Vec::new()
+        };
         if done {
             self.delete_pending_import(&rec.id)?;
         } else {
@@ -1987,6 +2466,7 @@ impl Store {
             done,
             failed,
             error,
+            lang_marks,
         })
     }
 
