@@ -216,6 +216,18 @@ impl App {
         if self.local.is_some() {
             self.refresh_local();
             self.refresh_org();
+        } else if self.conns.is_empty() {
+            // No local library AND no server ever configured:
+            // the fallback's REST would aim at the login form's
+            // seed address (127.0.0.1:8730), which nobody ever
+            // asked this client to patrol — a pure-local user
+            // must not poll the built-in default forever
+            // (dead-server freeze fix, 2026-12-02). A configured
+            // server (conns non-empty) keeps the fallback
+            // exactly as before — including a server genuinely
+            // running on this machine at that address, which is
+            // a patrol target precisely because it was
+            // configured.
         } else {
             self.refresh_all_rest();
         }
@@ -503,6 +515,25 @@ impl App {
         // cache floor under the showroom wall, the cache index,
         // the import-group default, the message mirror re-read).
         if self.conns.is_empty() {
+            self.backfill_showroom_from_cache();
+            self.reread_cache_index();
+            self.default_import_group();
+            self.refresh_messages();
+            return;
+        }
+        // Dead-server backoff (2026-12-02 freeze fix): a
+        // transport failure armed the cooldown, or a liveness
+        // probe is in flight / was just fired on its worker
+        // thread — hold the sweep's REST this cycle and run
+        // only the local fallbacks, exactly as the
+        // no-connections path above does. A frame then pays
+        // nothing for a dead server beyond the single failure
+        // that armed the backoff; when the probe lands
+        // reachable, its drain re-marks the org slices and the
+        // sweep runs whole again. (The local language leg at
+        // the top of this function is ahead of this gate too
+        // and keeps loading either way.)
+        if self.org_patrol_blocked() {
             self.backfill_showroom_from_cache();
             self.reread_cache_index();
             self.default_import_group();
@@ -1215,7 +1246,22 @@ impl App {
             (D_SESSION_PROFILE, "O11", App::reread_session_profile),
             (D_CACHE_INDEX, "C1", App::reread_cache_index),
         ];
+        // Dead-server backoff (2026-12-02 freeze fix): while
+        // the cooldown runs (or a probe is in flight / just
+        // fired), the REST slices hold their fire AND keep
+        // their dirty bits — a reachable probe verdict
+        // re-marks OrgAll, and an answered user call clears
+        // the cooldown, after which the kept bits drain as
+        // usual. The cache-index slice is a local disk read
+        // and still runs. (Before this gate the org group
+        // consulted neither the latch nor any backoff: every
+        // marked slice paid a full dead-server knock inside
+        // the frame, ~2s apiece against a dead loopback.)
+        let org_blocked = self.org_patrol_blocked();
         for (bit, label, reread) in org_order {
+            if org_blocked && bit != D_CACHE_INDEX {
+                continue;
+            }
             if self.dirty.has(bit) {
                 let t = std::time::Instant::now();
                 reread(self);

@@ -19,7 +19,6 @@ mod content_light;
 mod deck_bar;
 mod direct_show;
 mod drag;
-mod drop_import;
 mod ext_open;
 mod folders;
 mod fonts;
@@ -460,6 +459,24 @@ struct App {
     /// a transient outage must not discard a still-valid
     /// session, and nothing revalidates one periodically.
     org_unreachable: std::cell::Cell<bool>,
+    /// Transport backoff for the org patrol (dead-server freeze
+    /// fix, 2026-12-02): armed by the REST call layer beside the
+    /// latch above whenever a call to the active server fails at
+    /// transport level; the strike count doubles the cooldown
+    /// (60s → 120s → 240s → 300s cap). While it runs, the patrol
+    /// paths (refresh_org / refresh_guest / apply_dirty's org
+    /// group) fire no REST at all; when it expires, liveness is
+    /// re-probed on a worker thread (org_probe_rx), never inside
+    /// a frame. User-initiated calls are never gated, and any
+    /// answered call clears both fields at once. The latch's own
+    /// semantics are untouched — this is purely a knock-rate
+    /// limiter layered under it.
+    org_cooldown_until: std::cell::Cell<Option<std::time::Instant>>,
+    org_cooldown_strikes: std::cell::Cell<u32>,
+    /// In-flight liveness probe (worker thread → frame drain;
+    /// the update-check / LAN-discovery channel shape): carries
+    /// the probed URL and whether the server answered at all.
+    org_probe_rx: Option<std::sync::mpsc::Receiver<(String, bool)>>,
     add_url: String,
     add_name: String,
     add_user: String,
@@ -878,19 +895,6 @@ struct App {
     /// drained one at a time by `paste_import_drain` whenever
     /// the pipeline is idle.
     paste_import_queue: Vec<(std::path::PathBuf, Option<String>)>,
-    /// Drag-and-drop import (user ruling 2026-12-02): decks
-    /// queued behind the running import, each with both
-    /// scopes' landings resolved at drop time; drained one at
-    /// a time by `drop_import_drain`. `os_drop_claimed` is the
-    /// per-frame mark the sidebar's folder tree sets when it
-    /// takes an OS drop on a folder row, so the wall catch
-    /// after the workspace draws does not file the same drop
-    /// twice; `os_drop_hint` is the tree's hover label for the
-    /// pointer hint (the row's folder name), reset every frame
-    /// before the workspace draws.
-    drop_import_queue: Vec<drop_import::DropImportJob>,
-    os_drop_claimed: bool,
-    os_drop_hint: Option<String>,
     /// Lazy import (2026-11-25): decks still splitting, by
     /// pending id; wrapper unit id -> (pending id, page index)
     /// for every page not yet split (the map IS the "unusable"
@@ -1178,6 +1182,9 @@ impl App {
             conns: vec![],
             active: None,
             org_unreachable: std::cell::Cell::new(false),
+            org_cooldown_until: std::cell::Cell::new(None),
+            org_cooldown_strikes: std::cell::Cell::new(0),
+            org_probe_rx: None,
             add_url: String::new(),
             add_name: String::new(),
             add_user: String::new(),
@@ -1337,9 +1344,6 @@ impl App {
             export_batch: None,
             edit_lock_cache: None,
             paste_import_queue: Vec::new(),
-            drop_import_queue: Vec::new(),
-            os_drop_claimed: false,
-            os_drop_hint: None,
             lazy_pendings: std::collections::HashMap::new(),
             lazy_unit_page: std::collections::HashMap::new(),
             lazy_cmd_tx: None,
@@ -2356,9 +2360,6 @@ impl eframe::App for App {
         // next queued CF_HDROP file whenever the import
         // pipeline is idle.
         self.paste_import_drain();
-        // Drag-and-drop import queue: same one-at-a-time
-        // discipline, drained beside the paste queue.
-        self.drop_import_drain();
         // 106 async open (2026-12-02): collect the editor-open
         // worker beside the other channel drains, before
         // drawing, so a landed job starts the editor in this
@@ -2384,7 +2385,21 @@ impl eframe::App for App {
         if self.local.is_some() {
             ctx.request_repaint_after(EXT_POLL_INTERVAL);
         }
+        // Dead-server backoff (2026-12-02 freeze fix): fire a
+        // due liveness re-probe and drain a landed verdict
+        // BEFORE this frame's drain, so a reachable verdict's
+        // OrgAll re-mark is consumed by the same frame's
+        // apply_dirty. The probe itself runs on a worker
+        // thread; this call never waits on the network.
+        self.poll_org_probe();
         self.apply_dirty();
+        if self.org_probe_rx.is_some() {
+            // A verdict is on its way back from the probe
+            // worker; keep frames coming so it lands (and
+            // re-fires the sweep) promptly instead of waiting
+            // for the next input event.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         if self.open_refresh_pending {
             // The grouping stage still holds the store lock;
             // retry on a short tick rather than ever blocking a
@@ -2523,15 +2538,8 @@ impl eframe::App for App {
         // draws.
         self.deckbar_back_key(ui.ctx());
 
-        // OS drag-and-drop import (drop_import.rs): the claim
-        // mark and the hover hint are per-frame — the sidebar's
-        // folder tree sets them while the workspace draws, and
-        // the wall catch below reads them.
-        self.os_drop_claimed = false;
-        self.os_drop_hint = None;
         let screen = ui.max_rect();
         self.workspace_ui(ui);
-        self.os_drop_wall_catch(ui);
         self.toast(ui, screen);
         self.login_window(ui);
         self.about_window(ui);

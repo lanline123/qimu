@@ -119,9 +119,20 @@ impl App {
             false,
         );
         match &r {
-            Ok(_) => self.org_unreachable.set(false),
-            Err(CallFail::Http(_)) => self.org_unreachable.set(false),
-            Err(CallFail::Transport(_)) => self.org_unreachable.set(true),
+            Ok(_) | Err(CallFail::Http(_)) => {
+                self.org_unreachable.set(false);
+                // An answered call also ends any transport
+                // backoff (dead-server freeze fix, 2026-12-02):
+                // the server demonstrably answers, so the
+                // patrol knocks at its normal cadence again
+                // from the next refresh on.
+                self.org_cooldown_until.set(None);
+                self.org_cooldown_strikes.set(0);
+            }
+            Err(CallFail::Transport(_)) => {
+                self.org_unreachable.set(true);
+                self.note_org_transport_failure();
+            }
         }
         r
     }
@@ -254,6 +265,14 @@ impl App {
         // restore / server switch): the reachability latch
         // starts clean for the new context (audit issue 4).
         self.org_unreachable.set(false);
+        // The transport backoff and any in-flight liveness
+        // probe belong to the old context too (dead-server
+        // freeze fix, 2026-12-02): the new server starts with
+        // a clean knock budget, and a stale probe verdict for
+        // the old address dies with its dropped channel.
+        self.org_cooldown_until.set(None);
+        self.org_cooldown_strikes.set(0);
+        self.org_probe_rx = None;
         if let Some(i) = self.active {
             if let Some(c) = self.conns.get(i) {
                 self.server = c.url.clone();
@@ -869,8 +888,11 @@ impl App {
         // With no server configured there is no guest surface
         // to read (local-first gate, 2026-11-30): skip the probe
         // at the seed address and floor the wall with the local
-        // cache index directly.
-        let live_fetched = if self.conns.is_empty() {
+        // cache index directly. The same floor applies while
+        // the transport backoff runs (dead-server freeze fix,
+        // 2026-12-02): the live fetch would only pay a dead
+        // server's refusal latency inside this frame.
+        let live_fetched = if self.conns.is_empty() || self.org_patrol_blocked() {
             false
         } else if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
             self.showroom_live = self.org_unshadowed(
@@ -1198,6 +1220,134 @@ impl App {
                 .is_some_and(|c| {
                     matches!(c.status, ConnStatus::Connected | ConnStatus::Anonymous)
                 })
+    }
+
+    /// One transport failure against the active server, fed by
+    /// the call layer beside the reachability latch (and by the
+    /// probe drain for the probe's own failures): arm the
+    /// patrol backoff. The ladder doubles per consecutive
+    /// failure — 60s, 120s, 240s, then a 300s cap — so a server
+    /// that comes back is re-probed within a minute at first,
+    /// while a permanently dead address costs at most one
+    /// off-frame probe per five minutes once the ladder tops
+    /// out. Pure bookkeeping beside the latch: the latch's own
+    /// set/clear rules are unchanged.
+    pub(super) fn note_org_transport_failure(&self) {
+        let strikes = self.org_cooldown_strikes.get().saturating_add(1).min(8);
+        self.org_cooldown_strikes.set(strikes);
+        let secs = (60u64 << (strikes - 1).min(3)).min(300);
+        self.org_cooldown_until
+            .set(Some(std::time::Instant::now() + std::time::Duration::from_secs(secs)));
+    }
+
+    /// Whether the org patrol (refresh_org's sweep,
+    /// refresh_guest's live fetch, apply_dirty's org group)
+    /// must hold its REST fire this cycle: a backoff is
+    /// running, a liveness probe is already in flight, or the
+    /// backoff just expired — in which case the re-probe is
+    /// fired on a worker thread NOW and the patrol still holds
+    /// this cycle; the verdict re-marks the org slices when it
+    /// lands (see poll_org_probe). With no active connection
+    /// there is no patrol target at all: hold, and never fire
+    /// a probe at whatever address `server` happens to hold.
+    /// User-initiated calls never pass through here: they
+    /// knock immediately, and their outcome re-feeds the
+    /// backoff through the call layer.
+    pub(super) fn org_patrol_blocked(&mut self) -> bool {
+        if self.org_probe_rx.is_some() {
+            return true;
+        }
+        match self.org_cooldown_until.get() {
+            None => false,
+            Some(until) if std::time::Instant::now() < until => true,
+            Some(_) => {
+                if self.active.is_some() {
+                    self.spawn_org_probe();
+                }
+                true
+            }
+        }
+    }
+
+    /// The liveness re-probe, on a worker thread (the
+    /// update-check / LAN-discovery channel precedent): a
+    /// short-timeout GET of the sweep's own first slice.
+    /// Answered-or-not is the whole verdict — an HTTP error
+    /// proves reachability exactly as it does for the latch;
+    /// only a transport failure says dead. The frame never
+    /// waits on this: against a dead loopback the OS alone
+    /// takes ~2s to surface a refusal (SYN retransmissions),
+    /// which is precisely the cost this moves off the frame.
+    pub(super) fn spawn_org_probe(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url = self.server.clone();
+        let token = self.token.clone();
+        self.org_probe_rx = Some(rx);
+        std::thread::spawn(move || {
+            let alive = !matches!(
+                raw_call_k(&url, token.as_deref(), "GET", "/v1/org", None, true),
+                Err(CallFail::Transport(_))
+            );
+            let _ = tx.send((url, alive));
+        });
+    }
+
+    /// Frame-point liveness-probe service (called beside
+    /// poll_external_changes, ahead of apply_dirty): fire the
+    /// re-probe when a backoff expires — so a returning server
+    /// is picked up even in an idle window — and drain a
+    /// landed verdict, so a reachable one re-fires the sweep
+    /// in the same frame's apply_dirty. A verdict for an
+    /// address that is no longer the active one is dropped:
+    /// the context that asked for it is gone (a context
+    /// switch also drops the channel itself, in
+    /// sync_from_active).
+    pub(super) fn poll_org_probe(&mut self) {
+        if self.org_probe_rx.is_none() {
+            if self.active.is_some() {
+                if let Some(until) = self.org_cooldown_until.get() {
+                    if std::time::Instant::now() >= until {
+                        self.spawn_org_probe();
+                    }
+                }
+            }
+            return;
+        }
+        let verdict = self
+            .org_probe_rx
+            .as_ref()
+            .map(|rx| rx.try_recv())
+            .unwrap_or(Err(std::sync::mpsc::TryRecvError::Disconnected));
+        match verdict {
+            Ok((url, alive)) => {
+                self.org_probe_rx = None;
+                if url != self.server {
+                    return;
+                }
+                if alive {
+                    // The probe was an answered call: apply
+                    // the latch's own answered-call update,
+                    // end the backoff, and re-mark the sweep
+                    // for this frame's drain.
+                    self.org_unreachable.set(false);
+                    self.org_cooldown_until.set(None);
+                    self.org_cooldown_strikes.set(0);
+                    self.changed(Change::OrgAll);
+                } else {
+                    self.org_unreachable.set(true);
+                    self.note_org_transport_failure();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The probe thread died without a verdict:
+                // count it as a failed probe so the backoff
+                // re-arms instead of wedging on a channel that
+                // will never speak again.
+                self.org_probe_rx = None;
+                self.note_org_transport_failure();
+            }
+        }
     }
 
     pub(super) fn require_org_online(&mut self, action: &str) -> bool {
