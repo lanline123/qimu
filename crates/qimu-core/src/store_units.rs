@@ -1424,7 +1424,7 @@ impl Store {
         let mut used = vec![false; cur.len()];
         let mut picked: Vec<usize> = Vec::with_capacity(legs.len());
         for (_, page_id) in legs {
-            match cur.iter().enumerate().find(|(i, c)| !used[*i] && c == page_id) {
+            match cur.iter().enumerate().find(|(i, c)| !used[*i] && *c == page_id) {
                 Some((i, _)) => {
                     used[i] = true;
                     picked.push(i);
