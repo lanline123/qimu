@@ -736,7 +736,9 @@ impl App {
                 // capture.
                 match self.clip_take_in_app() {
                     Some(ClipTake::Failed) => ClipTake::Failed,
-                    Some(ClipTake::Bytes(_)) => {
+                    Some(ClipTake::Bytes(_))
+                    | Some(ClipTake::Empty(_))
+                    | Some(ClipTake::Pending) => {
                         self.say(craft_i18n::fmt(
                             tr("没有从 {host} 取到页面（请确认已在 {host} 中复制页面）"),
                             &[("host", qimu_bridge::host_display_name(&host))],
