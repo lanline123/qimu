@@ -447,6 +447,27 @@ pub(super) struct PendingCut {
     pub binding_snapshot: Vec<String>,
 }
 
+/// Where the standing in-app fragment's pages were
+/// copied from (copy provenance, user ruling 2026-12-02
+/// 23:28): per fragment page, in fragment order, the
+/// (page entity id, source unit, source version) it was
+/// copied out of. Registered by the copy entries whose
+/// provenance is exact by construction (clip_copy_pages —
+/// one version's picked pages; clip_copy_units — whole
+/// blocks, each contributing its resolved version), and
+/// by nothing else: deck copies, index-entry copies and
+/// the host channel's captures register none, so their
+/// pastes carry no provenance and never split. Session
+/// state only, the pending cut's discipline verbatim:
+/// every clip_store retires the record (a registering
+/// copy assigns its own only after its store landed),
+/// and a paste consults it only when the fragment's page
+/// sequence still equals the record's.
+#[derive(Clone)]
+pub(super) struct ClipCopySource {
+    pub pages: Vec<(String, String, String)>,
+}
+
 /// The sorted id set of binding rows that name any of
 /// `slots` of `version_id` on either side (the
 /// deferred-cut binding fingerprint, phase 2). A
@@ -684,6 +705,13 @@ impl App {
         // first and assigns its record afterwards, so a
         // cut never retires itself.
         self.pending_cut = None;
+        // Copy provenance (user ruling 2026-12-02 23:28):
+        // the same retirement — this store replaced the
+        // fragment the standing record described. A
+        // registering copy assigns its own record only
+        // after this store landed, so a copy never retires
+        // itself.
+        self.clip_copy_source = None;
         // Paste log P7: the store's verdict, success side.
         paste_log("clip_store", &format!("ok: {pages} pages stored"));
         if !offer_to_powerpoint {
@@ -3175,6 +3203,46 @@ impl App {
                     return false;
                 }
                 if !cut {
+                    // Copy provenance (user ruling
+                    // 2026-12-02 23:28): each block
+                    // contributes its resolved version's
+                    // pages, in the fragment's order (the
+                    // same resolution clip_bytes_from_units
+                    // assembled from). The record stands
+                    // only when the rebuilt sequence equals
+                    // the stored fragment's own — any
+                    // mismatch registers nothing and the
+                    // fragment pastes unsplit, as before.
+                    let mut pages: Vec<(String, String, String)> = Vec::new();
+                    let mut exact = true;
+                    for uid in unit_ids {
+                        let Some(vid) = self.resolve_published_version(uid) else {
+                            exact = false;
+                            break;
+                        };
+                        let ids = self
+                            .version_fragment_bytes(&vid)
+                            .ok()
+                            .and_then(|b| fragment_page_ids(&b));
+                        match ids {
+                            Some(ids) => {
+                                pages.extend(ids.into_iter().map(|id| {
+                                    (id, uid.clone(), vid.clone())
+                                }));
+                            }
+                            None => {
+                                exact = false;
+                                break;
+                            }
+                        }
+                    }
+                    if exact {
+                        let want: Vec<String> =
+                            pages.iter().map(|(id, _, _)| id.clone()).collect();
+                        if fragment_page_ids(&bytes).as_deref() == Some(&want[..]) {
+                            self.clip_copy_source = Some(ClipCopySource { pages });
+                        }
+                    }
                     return true;
                 }
                 // Per-unit trash outcomes are counted, not
@@ -3249,16 +3317,77 @@ impl App {
     }
 
     /// Copy selected pages of one version (unit-detail page picking).
-    pub(super) fn clip_copy_pages(&mut self, version_id: &str, pages: &[usize], source: &str) {
+    pub(super) fn clip_copy_pages(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+        pages: &[usize],
+        source: &str,
+    ) {
         match self.version_fragment_bytes(version_id) {
             Ok(frag) => match self.clip_pick_pages(&frag, pages) {
                 Ok(picked) => {
-                    self.clip_store(&picked, source, false, "in_app");
+                    if self.clip_store(&picked, source, false, "in_app") {
+                        // Copy provenance (user ruling
+                        // 2026-12-02 23:28): assigned only
+                        // after the store landed (the store
+                        // retired any previous record), the
+                        // pending cut's registration
+                        // discipline verbatim. A fragment
+                        // whose page ids cannot be read
+                        // registers nothing — its pastes
+                        // fall through unsplit, as before.
+                        if let Some(ids) = fragment_page_ids(&picked) {
+                            if ids.len() == pages.len() {
+                                self.clip_copy_source = Some(ClipCopySource {
+                                    pages: ids
+                                        .into_iter()
+                                        .map(|id| {
+                                            (
+                                                id,
+                                                unit_id.to_string(),
+                                                version_id.to_string(),
+                                            )
+                                        })
+                                        .collect(),
+                                });
+                            }
+                        }
+                    }
                 }
                 Err(e) => self.msg = format!("复制失败：{e}"),
             },
             Err(e) => self.msg = format!("复制失败：{e}"),
         }
+    }
+
+    /// The standing copy provenance for the CURRENT
+    /// fragment, if it still describes it: the record and
+    /// the fragment are a consistent pair by construction
+    /// (every clip_store retires the record; a registering
+    /// copy assigns its own only after its store landed),
+    /// and this check is the pair's seal — the fragment's
+    /// page sequence must equal the record's, in order.
+    /// Nothing is consumed: a copy pastes again and again,
+    /// and the record serves every paste until the next
+    /// store retires it.
+    pub(super) fn clip_copy_source_validate(
+        &self,
+        bytes: &[u8],
+    ) -> Option<ClipCopySource> {
+        let record = self.clip_copy_source.as_ref()?;
+        let ids = fragment_page_ids(bytes)?;
+        if ids.len() != record.pages.len() {
+            return None;
+        }
+        if ids
+            .iter()
+            .zip(record.pages.iter())
+            .any(|(a, (b, _, _))| a != b)
+        {
+            return None;
+        }
+        Some(record.clone())
     }
 
     /// Register a deferred cut over the selected pages

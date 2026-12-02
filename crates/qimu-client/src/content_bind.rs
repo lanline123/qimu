@@ -1187,7 +1187,7 @@ impl App {
                             );
                         }
                     }
-                    self.msg = format!("{label}失败：{error}");
+                    self.msg = craft_i18n::fmt(tr("{label}失败：{error}"), &[("label", &tr(label)), ("error", &error)]);
                     return false;
                 }
             }

@@ -3038,22 +3038,22 @@ impl App {
                                     .color(palette_color(TEXT_MAIN)),
                             );
                             if idx == 0 {
-                                badge(ui, "主要语言", BadgeTone::Ok);
+                                badge(ui, tr("主要语言"), BadgeTone::Ok);
                             }
                             if in_use {
-                                badge(ui, "已有内容", BadgeTone::Info);
+                                badge(ui, tr("已有内容"), BadgeTone::Info);
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("删除").clicked() {
+                                    if ui.button(tr("删除")).clicked() {
                                         if in_use {
                                             refuse_idx = Some(idx);
                                         } else {
                                             remove_idx = Some(idx);
                                         }
                                     }
-                                    if idx > 0 && ui.button("设为主要").clicked() {
+                                    if idx > 0 && ui.button(tr("设为主要")).clicked() {
                                         main_idx = Some(idx);
                                     }
                                 },
@@ -3084,7 +3084,7 @@ impl App {
                 ui.add_sized(
                     [220.0, 28.0],
                     egui::TextEdit::singleline(&mut self.settings.lang_mgmt_input)
-                        .hint_text("输入语言名称，如：越南语"),
+                        .hint_text(tr("输入语言名称，如：越南语")),
                 );
                 if ui.button(tr("添加到清单")).clicked() {
                     add_name = Some(self.settings.lang_mgmt_input.trim().to_string());
@@ -3109,16 +3109,16 @@ impl App {
             }
         }
         if let Some(idx) = refuse_idx {
-            self.say(format!(
-                "「{}」已有内容，不能删除",
-                names.get(idx).cloned().unwrap_or_default()
+            self.say(craft_i18n::fmt(
+                tr("「{name}」已有内容，不能删除"),
+                &[("name", &names.get(idx).cloned().unwrap_or_default())],
             ));
         }
         if let Some(idx) = remove_idx {
             if idx < names.len() {
                 let removed = names.remove(idx);
                 self.lang_mgmt_save(names.clone());
-                self.say(format!("已从清单移除「{removed}」"));
+                self.say(craft_i18n::fmt(tr("已从清单移除「{name}」"), &[("name", &removed)]));
             }
         }
         if let Some(idx) = main_idx {
@@ -3126,22 +3126,22 @@ impl App {
                 let n = names.remove(idx);
                 names.insert(0, n);
                 self.lang_mgmt_save(names.clone());
-                self.say("已设为主要语言");
+                self.say(tr("已设为主要语言"));
             }
         }
         if let Some(nm) = add_name {
             if nm.is_empty() {
-                self.say("先输入要添加的语言名称");
+                self.say(tr("先输入要添加的语言名称"));
             } else if names
                 .iter()
                 .any(|x| x == &nm || lang_code_of(x) == lang_code_of(&nm))
             {
-                self.say(format!("「{nm}」已在清单中"));
+                self.say(craft_i18n::fmt(tr("「{name}」已在清单中"), &[("name", &nm)]));
             } else {
                 names.push(nm.clone());
                 self.settings.lang_mgmt_input.clear();
                 self.lang_mgmt_save(names);
-                self.say(format!("已加入「{nm}」"));
+                self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &nm)]));
             }
         }
     }
@@ -3206,7 +3206,7 @@ impl App {
                 let removed = langs.remove(idx);
                 self.settings.languages_text = langs.join(", ");
                 save_langs = true;
-                self.say(format!("已从清单移除「{removed}」"));
+                self.say(craft_i18n::fmt(tr("已从清单移除「{name}」"), &[("name", &removed)]));
             }
 
             if is_super {
@@ -3215,20 +3215,20 @@ impl App {
                     ui.add_sized(
                         [220.0, 28.0],
                         egui::TextEdit::singleline(&mut self.settings.lang_input)
-                            .hint_text("输入语言名称，如：越南语"),
+                            .hint_text(tr("输入语言名称，如：越南语")),
                     );
                     if btn_primary(ui, tr("添加到清单")).clicked() {
                         let nm = self.settings.lang_input.trim().to_string();
                         if nm.is_empty() {
-                            self.say("先输入要添加的语言名称");
+                            self.say(tr("先输入要添加的语言名称"));
                         } else if langs.iter().any(|x| x == &nm) {
-                            self.say(format!("「{nm}」已在清单中"));
+                            self.say(craft_i18n::fmt(tr("「{name}」已在清单中"), &[("name", &nm)]));
                         } else {
                             langs.push(nm.clone());
                             self.settings.languages_text = langs.join(", ");
                             self.settings.lang_input.clear();
                             save_langs = true;
-                            self.say(format!("已加入「{nm}」"));
+                            self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &nm)]));
                         }
                     }
                 });
@@ -3244,7 +3244,7 @@ impl App {
                                 langs.push(p.to_string());
                                 self.settings.languages_text = langs.join(", ");
                                 save_langs = true;
-                                self.say(format!("已加入「{p}」"));
+                                self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &p.to_string())]));
                             }
                         }
                     });

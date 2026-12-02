@@ -4026,7 +4026,7 @@ impl App {
                                             &changes,
                                             "绑定排序",
                                         ) {
-                                            self.msg = "已调整绑定顺序".into();
+                                            self.msg = tr("已调整绑定顺序").to_string();
                                             self.refresh_light_bindings(&mut light);
                                         }
                                     }
@@ -4057,9 +4057,9 @@ impl App {
                                     &changes,
                                     "换绑",
                                 ) {
-                                    self.msg = format!(
-                                        "已换绑到{}。",
-                                        lang_display_name(&group)
+                                    self.msg = craft_i18n::fmt(
+                                        tr("已换绑到{lang}。"),
+                                        &[("lang", &lang_display_name(&group))],
                                     );
                                     self.refresh_light_bindings(&mut light);
                                 }
@@ -4176,11 +4176,11 @@ impl App {
                                     );
                                 }
                             }
-                            "松开：调整顺序".to_string()
+                            tr("松开：调整顺序").to_string()
                         } else {
-                            format!(
-                                "松开：换绑到{}",
-                                lang_display_name(group)
+                            craft_i18n::fmt(
+                                tr("松开：换绑到{lang}"),
+                                &[("lang", &lang_display_name(group))],
                             )
                         };
                         let galley = painter.layout_no_wrap(
@@ -4224,9 +4224,9 @@ impl App {
                             egui::Stroke::new(1.5, ACCENT),
                             egui::StrokeKind::Inside,
                         );
-                        let chip_text = format!(
-                            "松开：换绑到{}",
-                            lang_display_name(code)
+                        let chip_text = craft_i18n::fmt(
+                            tr("松开：换绑到{lang}"),
+                            &[("lang", &lang_display_name(code))],
                         );
                         let galley = painter.layout_no_wrap(
                             chip_text,
@@ -4598,7 +4598,7 @@ impl App {
                 from_slot: i(&row, "from_slot"),
                 group,
             });
-            self.msg = "已剪切绑定卡：在目标语言组点「粘贴到此组」完成换绑".into();
+            self.msg = tr("已剪切绑定卡：在目标语言组点「粘贴到此组」完成换绑").to_string();
         }
         if let Some(target_group) = cross_acts.paste_to {
             if let Some(cut) = light.bind_cut.take() {
@@ -4606,7 +4606,7 @@ impl App {
                     // Pasted back onto its home group: a
                     // return, not a re-bind — the row never
                     // moved.
-                    self.msg = "绑定卡已回原位".into();
+                    self.msg = tr("绑定卡已回原位").to_string();
                 } else {
                     let anchor_vid = s(&light.version, "id");
                     let max_sort = light
@@ -4635,9 +4635,9 @@ impl App {
                         Some(max_sort + 1024),
                     )];
                     if self.apply_binding_meta(&light.unit_id, &changes, "换绑") {
-                        self.msg = format!(
-                            "已换绑到{}。",
-                            lang_display_name(&target_group)
+                        self.msg = craft_i18n::fmt(
+                            tr("已换绑到{lang}。"),
+                            &[("lang", &lang_display_name(&target_group))],
                         );
                         self.refresh_light_bindings(&mut light);
                     } else {

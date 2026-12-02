@@ -957,15 +957,23 @@ impl App {
             // how many pages — no new dialog, the summary
             // line itself carries it.
             self.msg = if info.lang_marks.is_empty() {
-                format!("「{stem}」分割完成")
+                craft_i18n::fmt(tr("「{stem}」分割完成"), &[("stem", &stem)])
             } else {
                 let marks = info
                     .lang_marks
                     .iter()
-                    .map(|(name, n)| format!("{name} {n} 页"))
+                    .map(|(name, n)| {
+                        craft_i18n::fmt(
+                            tr("{name} {n} 页"),
+                            &[("name", name.as_str()), ("n", &n.to_string())],
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("、");
-                format!("「{stem}」分割完成（自动标注：{marks}）")
+                craft_i18n::fmt(
+                    tr("「{stem}」分割完成（自动标注：{marks}）"),
+                    &[("stem", &stem), ("marks", &marks)],
+                )
             };
             // Phase-1 (design §3.1 point 2): the terminal beat —
             // full local snapshot + index meta, consumed at once;
@@ -1510,9 +1518,15 @@ impl App {
                 );
                 let done = match r {
                     Ok(v) => {
-                        let mut msg = format!(
-                            "导入完成：{} 页，校验通过",
-                            v.get("slide_count").and_then(|x| x.as_i64()).unwrap_or(0)
+                        let mut msg = craft_i18n::fmt(
+                            tr("导入完成：{n} 页，校验通过"),
+                            &[(
+                                "n",
+                                &v.get("slide_count")
+                                    .and_then(|x| x.as_i64())
+                                    .unwrap_or(0)
+                                    .to_string(),
+                            )],
                         );
                         // The auto-detection sentence (user
                         // ruling 2026-12-02), in the standing
@@ -1526,11 +1540,17 @@ impl App {
                                     let a = pair.as_array()?;
                                     let name = a.first().and_then(|x| x.as_str())?;
                                     let n = a.get(1).and_then(|x| x.as_i64())?;
-                                    Some(format!("{name} {n} 页"))
+                                    Some(craft_i18n::fmt(
+                                        tr("{name} {n} 页"),
+                                        &[("name", name), ("n", &n.to_string())],
+                                    ))
                                 })
                                 .collect();
                             if !parts.is_empty() {
-                                msg = format!("{msg}（自动标注：{}）", parts.join("、"));
+                                msg = craft_i18n::fmt(
+                                    tr("{msg}（自动标注：{marks}）"),
+                                    &[("msg", &msg), ("marks", &parts.join("、"))],
+                                );
                             }
                         }
                         Ok(msg)

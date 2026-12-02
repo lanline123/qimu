@@ -1025,7 +1025,7 @@ impl LocalStore {
                 });
             }
             if pkgs.is_empty() {
-                return Err("没有可导出的页面".into());
+                return Err(tr("没有可导出的页面").into());
             }
             let page_count = pkgs.len() as i64;
             let mut assembled = qimu_core::assemble::assemble(&pkgs)?;

@@ -815,3 +815,48 @@
 	切换到此语言显示	Switch the stage to this language
 	尚未绑定	Not bound yet
 	去绑定	Bind pages
+	内容语言管理	Content language management
+	清单顺序即显示优先级：第 1 位是主要语言，#30、#31、#105 按顺序取内容块拥有的第一种语言显示。拖动排序，有内容的语言不能删除。	List order is display priority: position 1 is the primary language. #30, #31 and #105 show the first language in this order that a block has. Drag to reorder; languages with content cannot be deleted.
+	主要语言	Primary language
+	已有内容	Has content
+	设为主要	Set as primary
+	输入语言名称，如：越南语	Enter a language name, e.g. Vietnamese
+	「{name}」已有内容，不能删除	“{name}” already has content and cannot be deleted
+	已从清单移除「{name}」	Removed “{name}” from the list
+	已设为主要语言	Set as the primary language
+	先输入要添加的语言名称	Enter a language name to add first
+	「{name}」已在清单中	“{name}” is already in the list
+	已加入「{name}」	Added “{name}”
+	粘贴到此组	Paste into this group
+	回原位	Return to its group
+	取消剪切	Cancel cut
+	剪切	Cut
+	换绑	Rebind
+	绑定排序	Reorder bindings
+	松开：换绑到{lang}	Release to rebind to {lang}
+	已换绑到{lang}。	Rebound to {lang}.
+	松开：调整顺序	Release to reorder
+	已调整绑定顺序	Binding order updated
+	已剪切绑定卡：在目标语言组点「粘贴到此组」完成换绑	Binding card cut: tap “Paste into this group” in the target language group to finish rebinding
+	绑定卡已回原位	Binding card returned to its group
+	{label}失败：{error}	{label} failed: {error}
+	导出 PDF	Export PDF
+	纯图片导出	Raster-only export
+	已保存	Saved
+	所选 {n} 个内容块	{n} selected blocks
+	这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。	This deck has {count} characters with no covering font (first: {sample}); a text-layer export would lose those characters in the PDF. A raster-only export can continue instead: the layout stays the same, but the text will not be searchable or copyable.
+	「{stem}」分割完成	“{stem}” split complete
+	「{stem}」分割完成（自动标注：{marks}）	“{stem}” split complete (auto-detected: {marks})
+	{name} {n} 页	{name} {n} pages
+	导入完成：{n} 页，校验通过	Import complete: {n} pages, verified
+	{msg}（自动标注：{marks}）	{msg} (auto-detected: {marks})
+	已并入《{target}》，并生成新草稿	Merged into “{target}” and created a new draft
+	没有可导出的页面	No pages to export
+	绑定失败：目标版本没有页面可配对（源页未动，待剪切保留）	Binding failed: the target version has no pages to pair with (source pages untouched, cut kept)
+	绑定失败：绑定未能写入（源页未动，待剪切保留）	Binding failed: the binding could not be written (source pages untouched, cut kept)
+	已绑定 {landed}/{total} 页（语言不同，按绑定处理）· 剪切未完成：待剪切保留	Bound {landed}/{total} pages (different language, handled as bindings) · cut not finished: pending cut kept
+	已将 {total} 页按序绑定（{lang}，语言不同未并入页面）· 源页保留，剪切完成	Bound {total} pages in order ({lang}; different language, not merged into pages) · source pages kept, cut done
+	绑定失败：目标版本没有页面可配对（源页未动）	Binding failed: the target version has no pages to pair with (source pages untouched)
+	绑定失败：绑定未能写入（源页未动）	Binding failed: the binding could not be written (source pages untouched)
+	已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（语言不同，未并入页面）	Bound: page {from} · {lang} ↔ page {to} (different language, not merged into pages)
+	绑定失败：目标版本线没有页面可配对（源页未动）	Binding failed: the target version line has no pages to pair with (source pages untouched)

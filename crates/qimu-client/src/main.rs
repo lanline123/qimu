@@ -760,6 +760,11 @@ struct App {
     pending_cut: Option<crate::clipboard::PendingCut>,
     /// Monotone generation source for pending-cut tokens.
     pending_cut_seq: u64,
+    /// Copy provenance for the standing in-app fragment
+    /// (clipboard.rs): the copy language split's authority.
+    /// Session state only — every clipboard store retires
+    /// it, exactly like the pending cut above.
+    clip_copy_source: Option<crate::clipboard::ClipCopySource>,
     // Bridge capture off the UI thread (paste hardening
     // 2026-12-02, clipboard.rs): a capture runs on a worker
     // thread because a host COM call can block indefinitely,
@@ -1303,6 +1308,7 @@ impl App {
             clip_probe_cache: None,
             pending_cut: None,
             pending_cut_seq: 0,
+            clip_copy_source: None,
             clip_cap_rx: None,
             clip_cap_started: None,
             clip_cap_resume: None,

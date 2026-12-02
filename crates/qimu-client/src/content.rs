@@ -2801,7 +2801,7 @@ impl App {
                         );
                     }
                 }
-                self.msg = format!("已并入《{target_name}》，并生成新草稿");
+                self.msg = craft_i18n::fmt(tr("已并入《{target}》，并生成新草稿"), &[("target", &target_name)]);
                 // The source unit is gone: prune it from the
                 // selection so the deck bar never counts a
                 // dissolved card.

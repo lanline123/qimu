@@ -285,6 +285,21 @@ pub(super) enum CutBindAnchor {
     Version { version_id: String },
 }
 
+/// What a copy gesture's language split leaves for the
+/// standing paste landing (user ruling 2026-12-02
+/// 23:28): the fragment indices that still land through
+/// the standing path (the anchor language's own pages),
+/// and the spoken line for the pages that bound instead.
+/// `halt` marks a spoken total failure (no binding could
+/// be written): the gesture stops there, exactly like a
+/// refused cut split — nothing pastes, and nothing merges
+/// into the page wall in silence either.
+pub(super) struct CopySplitRest {
+    same_indices: Vec<usize>,
+    note: String,
+    halt: bool,
+}
+
 /// Resolve which rendition version is active for the bottom-bar play /
 /// view actions when #101 is open:
 /// - selected working card -> `row.working.or(row.latest)`
@@ -1271,7 +1286,7 @@ impl App {
             }
             DetailAct::CopyPages { version_id, slots } => {
                 let source = self.unit_name(unit_id);
-                self.clip_copy_pages(&version_id, &slots, &source);
+                self.clip_copy_pages(unit_id, &version_id, &slots, &source);
             }
             DetailAct::DeletePages { version_id, slots } => {
                 // The bottom-bar page delete, verbatim: a
@@ -1877,6 +1892,50 @@ impl App {
             Some((st.unit_id.clone(), rid, seat))
         })();
         if let Some((unit_id, rid, seat)) = vh_seam {
+            // Copy language split (user ruling 2026-12-02
+            // 23:28): different-language pages of an in-app
+            // copy bind to the seam base version's pages
+            // instead of birthing in this line; the rest
+            // birth as they always did. None = not a split
+            // case — the birth below is untouched.
+            if let Some(rest) = self.copy_bind_split(
+                bytes,
+                &unit_id,
+                &CutBindAnchor::Seam {
+                    rendition_id: rid.clone(),
+                    seat,
+                },
+            ) {
+                if rest.halt {
+                    return;
+                }
+                if rest.same_indices.is_empty() {
+                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                        st.vh_pinned_seam = None;
+                        st.vh_seam_press = None;
+                        st.pinned_seam = None;
+                        st.seam_press = None;
+                        st.page_anchor = None;
+                        st.page_sel.clear();
+                    }
+                    self.msg = rest.note;
+                    self.reload_unit_detail(&unit_id);
+                    self.changed(Change::Units);
+                    return;
+                }
+                let sub = match self.clip_pick_pages(bytes, &rest.same_indices) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.msg = format!("粘贴失败：{e}");
+                        return;
+                    }
+                };
+                self.paste_birth_at_seam(&sub, unit_id, rid, seat, per_page);
+                if !rest.note.is_empty() {
+                    self.msg = format!("{} · {}", self.msg, rest.note);
+                }
+                return;
+            }
             self.paste_birth_at_seam(bytes, unit_id, rid, seat, per_page);
             return;
         }
@@ -1907,6 +1966,50 @@ impl App {
         })() else {
             return;
         };
+        // Copy language split (user ruling 2026-12-02
+        // 23:28): different-language pages of an in-app
+        // copy bind to the shown version's pages instead
+        // of joining its sequence; the anchor-language
+        // pages insert as they always did, through the
+        // duplicate guard below on the surviving
+        // sub-fragment alone. None = not a split case —
+        // the landing below is untouched.
+        let mut split_sub: Option<Vec<u8>> = None;
+        let mut split_note = String::new();
+        if let Some(rest) = self.copy_bind_split(
+            bytes,
+            &unit_id,
+            &CutBindAnchor::Version {
+                version_id: version_id.clone(),
+            },
+        ) {
+            if rest.halt {
+                return;
+            }
+            if rest.same_indices.is_empty() {
+                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                    st.pinned_seam = None;
+                    st.seam_press = None;
+                    st.page_anchor = None;
+                    st.page_sel.clear();
+                }
+                self.msg = rest.note;
+                self.reload_unit_detail(&unit_id);
+                self.changed(Change::Units);
+                return;
+            }
+            match self.clip_pick_pages(bytes, &rest.same_indices) {
+                Ok(b) => {
+                    split_note = rest.note;
+                    split_sub = Some(b);
+                }
+                Err(e) => {
+                    self.msg = format!("粘贴失败：{e}");
+                    return;
+                }
+            }
+        }
+        let bytes: &[u8] = split_sub.as_deref().unwrap_or(bytes);
         // Duplicate guard (paste phase 2 item 3): the
         // whole segment already sits in the shown version's
         // page sequence, in order — the insert channel
@@ -1966,6 +2069,15 @@ impl App {
             Err(e) => {
                 self.msg = format!("插入页面失败：{e}");
             }
+        }
+        // The copy split's binding line rides the insert's
+        // own line (user ruling 2026-12-02 23:28): the two
+        // streams are one gesture, so its outcome is spoken
+        // whole — on an insert failure the bindings that
+        // landed are still reported, never hidden behind
+        // the failure.
+        if !split_note.is_empty() {
+            self.msg = format!("{} · {}", self.msg, split_note);
         }
     }
 
@@ -2193,14 +2305,23 @@ impl App {
     /// apply_page_binding, whose occupation replacement is
     /// #105 / bind-panel semantics: a merge-split binds
     /// additionally, it never steals a page another binding
-    /// holds. Returns (landed, added_ids): pairs standing at
-    /// the end (pre-existing rows count as landed, never as
-    /// added) and the ids this call minted.
+    /// holds. `pair_offset` is the batch position this
+    /// call's first page holds in a wider incoming batch
+    /// (a copy split binds per source group; the pairing
+    /// counts the whole different-language batch, so a
+    /// later group continues where the earlier one left
+    /// off); a drag split passes the drop slot so the
+    /// binding lands on the page the drop — and its toast —
+    /// names, not the first page. Returns (landed,
+    /// added_ids): pairs standing at the end (pre-existing
+    /// rows count as landed, never as added) and the ids
+    /// this call minted.
     fn bind_split_batch(
         &mut self,
         owner_unit_id: &str,
         anchor_version_id: &str,
         anchor_len: usize,
+        pair_offset: usize,
         source_unit_id: &str,
         source_version_id: &str,
         source_pages: &[(String, i64)],
@@ -2221,7 +2342,7 @@ impl App {
         };
         let mut landed = 0usize;
         for (k, (page_id, src_slot)) in source_pages.iter().enumerate() {
-            let anchor_slot = k.min(anchor_len - 1) as i64;
+            let anchor_slot = (pair_offset + k).min(anchor_len - 1) as i64;
             if stands(&before, anchor_slot, *src_slot) {
                 landed += 1;
                 continue;
@@ -2252,7 +2373,7 @@ impl App {
         let after = self.fetch_page_bindings(owner_unit_id).unwrap_or_default();
         let mut added_ids: Vec<String> = Vec::new();
         for (k, (_, src_slot)) in source_pages.iter().enumerate() {
-            let anchor_slot = k.min(anchor_len - 1) as i64;
+            let anchor_slot = (pair_offset + k).min(anchor_len - 1) as i64;
             if let Some(row) = after.iter().find(|b| {
                 !before_ids.contains(&s(b, "id"))
                     && s(b, "from_version_id") == anchor_version_id
@@ -2336,7 +2457,7 @@ impl App {
             return None;
         }
         if anchor_ids.is_empty() {
-            self.say("绑定失败：目标版本没有页面可配对（源页未动，待剪切保留）");
+            self.say(tr("绑定失败：目标版本没有页面可配对（源页未动，待剪切保留）"));
             return Some(());
         }
         let total = source_pages.len();
@@ -2344,18 +2465,23 @@ impl App {
             open_unit_id,
             &anchor_vid,
             anchor_ids.len(),
+            0,
             &cut.unit_id,
             &cut.version_id,
             &source_pages,
         );
         if landed == 0 {
-            self.say("绑定失败：绑定未能写入（源页未动，待剪切保留）");
+            self.say(tr("绑定失败：绑定未能写入（源页未动，待剪切保留）"));
             return Some(());
         }
         self.push_bind_split_undo(open_unit_id, added);
         if landed < total {
-            self.msg = format!(
-                "已绑定 {landed}/{total} 页（语言不同，按绑定处理）· 剪切未完成：待剪切保留"
+            self.msg = craft_i18n::fmt(
+                tr("已绑定 {landed}/{total} 页（语言不同，按绑定处理）· 剪切未完成：待剪切保留"),
+                &[
+                    ("landed", &landed.to_string()),
+                    ("total", &total.to_string()),
+                ],
             );
             self.reload_unit_detail(open_unit_id);
             self.changed(Change::Units);
@@ -2372,11 +2498,152 @@ impl App {
         }
         self.reload_unit_detail(open_unit_id);
         self.changed(Change::Units);
-        self.say(format!(
-            "已将 {total} 页按序绑定（{}，语言不同未并入页面）· 源页保留，剪切完成",
-            lang_display_name(&src_lang)
+        self.say(craft_i18n::fmt(
+            tr("已将 {total} 页按序绑定（{lang}，语言不同未并入页面）· 源页保留，剪切完成"),
+            &[
+                ("total", &total.to_string()),
+                ("lang", &lang_display_name(&src_lang)),
+            ],
         ));
         Some(())
+    }
+
+    /// A copy gesture's language split at one #31 landing
+    /// (user ruling 2026-12-02 23:28, extending the merge
+    /// split to copy-paste). None = not a split case — no
+    /// standing copy provenance for this fragment, a
+    /// language that could not be positively resolved, an
+    /// anchor with no pages to pair with, or every page
+    /// already the anchor's language — and the caller runs
+    /// the standing paste path on the whole fragment,
+    /// untouched. Some(rest) = the split spoke: the
+    /// different-language pages are bound (one undo step
+    /// for the whole batch, the cut split's shape), and
+    /// the caller lands only rest.same_indices through the
+    /// standing path — or finishes on the note alone when
+    /// none remain. The provenance record is never
+    /// consumed (a copy pastes again; the source pages
+    /// never move), and a partial bind is reported as it
+    /// stands while the anchor-language pages still land.
+    fn copy_bind_split(
+        &mut self,
+        bytes: &[u8],
+        open_unit_id: &str,
+        anchor: &CutBindAnchor,
+    ) -> Option<CopySplitRest> {
+        let record = self.clip_copy_source_validate(bytes)?;
+        let open_detail = self.unit_detail_snapshot(open_unit_id)?;
+        let (anchor_vid, anchor_ids, anchor_lang) = match anchor {
+            CutBindAnchor::Seam {
+                rendition_id,
+                seat,
+            } => {
+                let (vid, ids) = seam_anchor_version(&open_detail, rendition_id, *seat)?;
+                let lang = detail_version_lang(&open_detail, &vid)?;
+                (vid, ids, lang)
+            }
+            CutBindAnchor::Version { version_id } => {
+                let ids = detail_version_page_ids(&open_detail, version_id)?;
+                let lang = detail_version_lang(&open_detail, version_id)?;
+                (version_id.clone(), ids, lang)
+            }
+        };
+        if anchor_ids.is_empty() {
+            return None;
+        }
+        // Every page's source language and slot resolved
+        // up front: the split is only ever decided on
+        // positively-known languages (the merge split's
+        // standing discipline), so any miss retires the
+        // whole split, never half of it.
+        let mut src_details: Vec<(String, Value)> = Vec::new();
+        let mut resolved: Vec<(String, i64)> = Vec::with_capacity(record.pages.len());
+        for (page_id, src_unit, src_version) in &record.pages {
+            let pos = match src_details.iter().position(|(u, _)| u == src_unit) {
+                Some(p) => p,
+                None => {
+                    let detail = self.unit_detail_snapshot(src_unit)?;
+                    src_details.push((src_unit.clone(), detail));
+                    src_details.len() - 1
+                }
+            };
+            let detail = &src_details[pos].1;
+            let lang = detail_version_lang(detail, src_version)?;
+            let ids = detail_version_page_ids(detail, src_version)?;
+            let slot = ids.iter().position(|p| p == page_id)? as i64;
+            resolved.push((lang, slot));
+        }
+        let mut same_indices: Vec<usize> = Vec::new();
+        // The different-language pages, grouped by source
+        // (unit, version) with fragment order kept; the
+        // pair offset walks the whole different-language
+        // batch, so pairing runs by the batch's sequence
+        // order exactly as the cut split pairs its batch.
+        let mut groups: Vec<((String, String), Vec<(String, i64)>)> = Vec::new();
+        let mut diff_langs: Vec<String> = Vec::new();
+        for (idx, ((page_id, src_unit, src_version), (lang, slot))) in
+            record.pages.iter().zip(resolved.iter()).enumerate()
+        {
+            if *lang == anchor_lang {
+                same_indices.push(idx);
+            } else {
+                if !diff_langs.contains(lang) {
+                    diff_langs.push(lang.clone());
+                }
+                let key = (src_unit.clone(), src_version.clone());
+                match groups.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, pages)) => pages.push((page_id.clone(), *slot)),
+                    None => groups.push((key, vec![(page_id.clone(), *slot)])),
+                }
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let diff_total: usize = groups.iter().map(|(_, p)| p.len()).sum();
+        let mut landed = 0usize;
+        let mut added_all: Vec<String> = Vec::new();
+        let mut pair_offset = 0usize;
+        for ((src_unit, src_version), pages) in &groups {
+            let (n, added) = self.bind_split_batch(
+                open_unit_id,
+                &anchor_vid,
+                anchor_ids.len(),
+                pair_offset,
+                src_unit,
+                src_version,
+                pages,
+            );
+            landed += n;
+            added_all.extend(added);
+            pair_offset += pages.len();
+        }
+        if landed == 0 {
+            self.say("绑定失败：绑定未能写入（未粘贴）");
+            return Some(CopySplitRest {
+                same_indices: Vec::new(),
+                note: String::new(),
+                halt: true,
+            });
+        }
+        self.push_bind_split_undo(open_unit_id, added_all);
+        let names = diff_langs
+            .iter()
+            .map(|l| lang_display_name(l))
+            .collect::<Vec<_>>()
+            .join("、");
+        let note = if landed < diff_total {
+            format!(
+                "已绑定 {landed}/{diff_total} 页（{names}，语言不同未并入页面）· 源页保留"
+            )
+        } else {
+            format!("已将 {landed} 页按序绑定（{names}，语言不同未并入页面）· 源页保留")
+        };
+        Some(CopySplitRest {
+            same_indices,
+            note,
+            halt: false,
+        })
     }
 
     /// #31 landing of a deferred cut (stage 3): the cut
@@ -2847,7 +3114,7 @@ impl App {
                         detail_version_page_ids(&detail, target_version_id)
                             .unwrap_or_default();
                     if anchor_ids.is_empty() {
-                        self.say("绑定失败：目标版本没有页面可配对（源页未动）");
+                        self.say(tr("绑定失败：目标版本没有页面可配对（源页未动）"));
                         return;
                     }
                     let anchor_slot = slot.min(anchor_ids.len() - 1);
@@ -2855,22 +3122,25 @@ impl App {
                         unit_id,
                         target_version_id,
                         anchor_ids.len(),
+                        anchor_slot,
                         unit_id,
                         src_version_id,
                         &[(page_id.to_string(), slot as i64)],
                     );
                     if landed == 0 {
-                        self.say("绑定失败：绑定未能写入（源页未动）");
+                        self.say(tr("绑定失败：绑定未能写入（源页未动）"));
                         return;
                     }
                     self.push_bind_split_undo(unit_id, added);
                     self.reload_unit_detail(unit_id);
                     self.changed(Change::Units);
-                    self.say(format!(
-                        "已绑定：第 {} 页 · {} ↔ 第 {} 页（语言不同，未并入页面）",
-                        anchor_slot + 1,
-                        lang_display_name(&src_lang),
-                        slot + 1
+                    self.say(craft_i18n::fmt(
+                        tr("已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（语言不同，未并入页面）"),
+                        &[
+                            ("from", &(anchor_slot + 1).to_string()),
+                            ("lang", &lang_display_name(&src_lang)),
+                            ("to", &(slot + 1).to_string()),
+                        ],
                     ));
                     return;
                 }
@@ -2993,11 +3263,11 @@ impl App {
                 if src_lang != line_lang {
                     let anchor = seam_anchor_version(&detail, rendition_id, seat);
                     let Some((anchor_vid, anchor_ids)) = anchor else {
-                        self.say("绑定失败：目标版本线没有页面可配对（源页未动）");
+                        self.say(tr("绑定失败：目标版本线没有页面可配对（源页未动）"));
                         return;
                     };
                     if anchor_ids.is_empty() {
-                        self.say("绑定失败：目标版本没有页面可配对（源页未动）");
+                        self.say(tr("绑定失败：目标版本没有页面可配对（源页未动）"));
                         return;
                     }
                     let anchor_slot = slot.min(anchor_ids.len() - 1);
@@ -3005,22 +3275,25 @@ impl App {
                         unit_id,
                         &anchor_vid,
                         anchor_ids.len(),
+                        anchor_slot,
                         unit_id,
                         src_version_id,
                         &[(page_id.to_string(), slot as i64)],
                     );
                     if landed == 0 {
-                        self.say("绑定失败：绑定未能写入（源页未动）");
+                        self.say(tr("绑定失败：绑定未能写入（源页未动）"));
                         return;
                     }
                     self.push_bind_split_undo(unit_id, added);
                     self.reload_unit_detail(unit_id);
                     self.changed(Change::Units);
-                    self.say(format!(
-                        "已绑定：第 {} 页 · {} ↔ 第 {} 页（语言不同，未并入页面）",
-                        anchor_slot + 1,
-                        lang_display_name(&src_lang),
-                        slot + 1
+                    self.say(craft_i18n::fmt(
+                        tr("已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（语言不同，未并入页面）"),
+                        &[
+                            ("from", &(anchor_slot + 1).to_string()),
+                            ("lang", &lang_display_name(&src_lang)),
+                            ("to", &(slot + 1).to_string()),
+                        ],
                     ));
                     return;
                 }

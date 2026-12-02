@@ -2535,7 +2535,7 @@ impl LocalStore {
                     let store = self.lock_timed("POST /v1/units/export-pages");
                     let specs = unit_pages_specs_of(&body);
                     if specs.is_empty() {
-                        return Err("没有可导出的页面".into());
+                        return Err(tr("没有可导出的页面").into());
                     }
                     if store.get_unit(&specs[0].unit_id).is_err() {
                         return Err(UNHANDLED.to_string());
@@ -3286,7 +3286,7 @@ pub(crate) fn entries_deck_spec(
         }
     }
     if pages.is_empty() {
-        return Err("没有可导出的页面".into());
+        return Err(tr("没有可导出的页面").into());
     }
     let values = personal_values(store, owner)?;
     let missing = missing_placeholders(&pkgs, &values);
@@ -3440,7 +3440,7 @@ pub(crate) fn build_deck_local_asof(
         });
     }
     if pkgs.is_empty() {
-        return Err("没有可导出的页面".into());
+        return Err(tr("没有可导出的页面").into());
     }
     let page_count = pkgs.len() as i64;
     let mut assembled = qimu_core::assemble::assemble(&pkgs)?;

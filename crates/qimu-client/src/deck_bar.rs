@@ -1016,7 +1016,7 @@ impl App {
         let stem = if specs.len() == 1 {
             names.into_iter().next().unwrap_or_default()
         } else {
-            format!("所选 {} 个内容块", specs.len())
+            craft_i18n::fmt(tr("所选 {n} 个内容块"), &[("n", &specs.len().to_string())])
         };
         Some((specs, stem))
     }
@@ -1119,18 +1119,19 @@ impl App {
                     .save_file()
                 {
                     self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => "已保存".into(),
+                        Ok(()) => tr("已保存").to_string(),
                         Err(e) => format!("保存 PDF 失败：{e}"),
                     };
                 }
             }
             Err(local_render::PdfFail::TextLoss { count, sample }) => {
                 self.overlays.push(Overlay::Confirm(ConfirmState {
-                    title: "导出 PDF".into(),
-                    body: format!(
-                        "这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"
+                    title: tr("导出 PDF").into(),
+                    body: craft_i18n::fmt(
+                        tr("这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
+                        &[("count", &count.to_string()), ("sample", &sample)],
                     ),
-                    confirm_label: "纯图片导出".into(),
+                    confirm_label: tr("纯图片导出").into(),
                     danger: false,
                     action: ConfirmAction::PdfRasterFallback {
                         deck,
@@ -1193,7 +1194,7 @@ impl App {
                     .save_file()
                 {
                     self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => "已保存".into(),
+                        Ok(()) => tr("已保存").to_string(),
                         Err(e) => format!("保存 PDF 失败：{e}"),
                     };
                 }
@@ -2509,11 +2510,13 @@ impl App {
                 // untouched.
                 if let Some(shown) = &unit_page_shown {
                     let vid = s(shown, "id");
-                    let source = match self.content.stack.top() {
-                        ContentFrame::Unit(st) => self.unit_name(&st.unit_id),
-                        _ => String::new(),
+                    let (uid, source) = match self.content.stack.top() {
+                        ContentFrame::Unit(st) => {
+                            (st.unit_id.clone(), self.unit_name(&st.unit_id))
+                        }
+                        _ => (String::new(), String::new()),
                     };
-                    self.clip_copy_pages(&vid, &unit_page_targets, &source);
+                    self.clip_copy_pages(&uid, &vid, &unit_page_targets, &source);
                 }
             } else if !wall_targets.is_empty() {
                 self.clip_copy_units(&wall_targets, false);
@@ -4125,13 +4128,15 @@ impl App {
         }
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
         let prep = match (self.content.stack.top(), &shown) {
-            (ContentFrame::Unit(st), Some(shown)) => {
-                Some((s(shown, "id"), self.unit_name(&st.unit_id)))
-            }
+            (ContentFrame::Unit(st), Some(shown)) => Some((
+                st.unit_id.clone(),
+                s(shown, "id"),
+                self.unit_name(&st.unit_id),
+            )),
             _ => None,
         };
-        if let Some((vid, source)) = prep {
-            self.clip_copy_pages(&vid, &targets, &source);
+        if let Some((uid, vid, source)) = prep {
+            self.clip_copy_pages(&uid, &vid, &targets, &source);
         }
     }
 
