@@ -298,8 +298,15 @@ impl App {
                         // selection — a standing page
                         // multi-selection (page_sel non-empty)
                         // is exempt, per the ruling's premise.
+                        // Both seam pins retire with the
+                        // click in the same gate
+                        // (seam/selection mutual exclusion).
                         if st.page_sel.is_empty() {
                             st.page_anchor = None;
+                            st.pinned_seam = None;
+                            st.seam_press = None;
+                            st.vh_pinned_seam = None;
+                            st.vh_seam_press = None;
                         }
                         st.visual_sel = if key == "working" {
                             Some(UnitVisualSel::WorkingCard)
@@ -1348,6 +1355,19 @@ impl App {
                             if !mods.shift {
                                 st.selected_page = Some(p);
                             }
+                            // Seam/selection mutual
+                            // exclusion (user ruling
+                            // 2026-12-02): this click's
+                            // selection retires both seam
+                            // pins, unless a page
+                            // multi-selection stands
+                            // (exempt).
+                            if st.page_sel.is_empty() {
+                                st.pinned_seam = None;
+                                st.seam_press = None;
+                                st.vh_pinned_seam = None;
+                                st.vh_seam_press = None;
+                            }
                         } else {
                             st.selected_page = None;
                             // Cross-face single activation
@@ -1355,9 +1375,16 @@ impl App {
                             // page face's single selection
                             // retires with this card's — a
                             // standing page multi-selection
-                            // is exempt.
+                            // is exempt. Both seam pins
+                            // retire with the click in the
+                            // same gate (seam/selection
+                            // mutual exclusion).
                             if st.page_sel.is_empty() {
                                 st.page_anchor = None;
+                                st.pinned_seam = None;
+                                st.seam_press = None;
+                                st.vh_pinned_seam = None;
+                                st.vh_seam_press = None;
                             }
                         }
                         st.visual_sel = if working_card {
@@ -1392,9 +1419,16 @@ impl App {
                             // page face's single selection
                             // retires with this card's — a
                             // standing page multi-selection
-                            // is exempt.
+                            // is exempt. Both seam pins
+                            // retire with the click in the
+                            // same gate (seam/selection
+                            // mutual exclusion).
                             if st.page_sel.is_empty() {
                                 st.page_anchor = None;
+                                st.pinned_seam = None;
+                                st.seam_press = None;
+                                st.vh_pinned_seam = None;
+                                st.vh_seam_press = None;
                             }
                             st.visual_sel = select_version_id
                                 .clone()
@@ -1427,6 +1461,16 @@ impl App {
                             unit_page_note_click(st, p, false, false);
                             st.selected_page = Some(p);
                             st.visual_sel = Some(UnitVisualSel::WorkingCard);
+                            // Seam/selection mutual
+                            // exclusion (user ruling
+                            // 2026-12-02): the converge is
+                            // a plain single select, so
+                            // both seam pins retire with
+                            // it.
+                            st.pinned_seam = None;
+                            st.seam_press = None;
+                            st.vh_pinned_seam = None;
+                            st.vh_seam_press = None;
                         }
                         let mark_options = self.mark_lang_options();
                         let mark_targets = unit_page_targets(st, page_count);
@@ -1835,6 +1879,15 @@ impl App {
                             // clears with the commit.
                             st.page_anchor = None;
                             st.page_sel.clear();
+                            // Seam/selection mutual
+                            // exclusion (user ruling
+                            // 2026-12-02): the commit's
+                            // fresh single selection
+                            // retires both seam pins.
+                            st.pinned_seam = None;
+                            st.seam_press = None;
+                            st.vh_pinned_seam = None;
+                            st.vh_seam_press = None;
                             acts.push(DetailAct::ReorderPages {
                                 version_id: working_id.clone(),
                                 page_ids,
@@ -1872,11 +1925,13 @@ impl App {
     /// esc_interaction_active), a clean blank click inside
     /// the card row's extent releases it, an arming card
     /// drag retires it (the drag's own seam takes over the
-    /// gesture), and a paste consumes it. A card-body click
-    /// does NOT release it — selection and the pin coexist,
-    /// exactly as on the page wall. Pinning here releases
-    /// the page wall's pin (one paste pin per detail page,
-    /// last pin wins).
+    /// gesture), and a paste consumes it. A card click that
+    /// produces a selection also releases it — seam and
+    /// selection are mutually exclusive on both faces (user
+    /// ruling 2026-12-02, the #30 discipline; the earlier
+    /// coexistence note here is superseded). Pinning here
+    /// releases the page wall's pin (one paste pin per
+    /// detail page, last pin wins).
     fn hist_seam_resolve(
         &mut self,
         ui: &mut egui::Ui,
@@ -1998,11 +2053,16 @@ impl App {
                     // ruling 2026-12-02): the pin is a
                     // version-face activation — it also
                     // retires the page face's single
-                    // selection, unless a page
+                    // selection AND the version face's
+                    // own selection (seam/selection
+                    // mutual exclusion: a pin clears
+                    // every selection), unless a page
                     // multi-selection stands (exempt).
                     if st.page_sel.is_empty() {
                         st.selected_page = None;
                         st.page_anchor = None;
+                        st.selected_version = None;
+                        st.selected_working_card = false;
                     }
                 }
             }
@@ -2379,8 +2439,16 @@ impl App {
                             // standing page multi-selection
                             // (page_sel non-empty) is exempt,
                             // per the ruling's premise.
+                            // Both seam pins retire with
+                            // the click in the same gate
+                            // (seam/selection mutual
+                            // exclusion).
                             if st.page_sel.is_empty() {
                                 st.page_anchor = None;
+                                st.pinned_seam = None;
+                                st.seam_press = None;
+                                st.vh_pinned_seam = None;
+                                st.vh_seam_press = None;
                             }
                             st.bind_pick = None;
                             st.visual_sel = Some(if key == "working" {

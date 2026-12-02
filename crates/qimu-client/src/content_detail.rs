@@ -2362,10 +2362,19 @@ impl App {
                                         // multi-selection standing
                                         // (page_sel empty after the
                                         // click) retires the
-                                        // version face's selection.
+                                        // version face's selection
+                                        // and both seam pins
+                                        // (seam/selection mutual
+                                        // exclusion: a card click
+                                        // releases the seams, the
+                                        // #30 discipline).
                                         if st.page_sel.is_empty() {
                                             st.selected_version = None;
                                             st.selected_working_card = false;
+                                            st.pinned_seam = None;
+                                            st.seam_press = None;
+                                            st.vh_pinned_seam = None;
+                                            st.vh_seam_press = None;
                                         }
                                     }
                                     if response.double_clicked() && st.page_drag.is_none() {
@@ -2398,9 +2407,16 @@ impl App {
                                         // above cleared the set),
                                         // so the version face's
                                         // selection retires with
-                                        // it.
+                                        // it, and both seam pins
+                                        // retire with the click
+                                        // (seam/selection mutual
+                                        // exclusion).
                                         st.selected_version = None;
                                         st.selected_working_card = false;
+                                        st.pinned_seam = None;
+                                        st.seam_press = None;
+                                        st.vh_pinned_seam = None;
+                                        st.vh_seam_press = None;
                                     }
                                     let mark_options = self.mark_lang_options();
                                     let mark_targets =
@@ -2708,6 +2724,14 @@ impl App {
                                 // face's selection retires.
                                 st.selected_version = None;
                                 st.selected_working_card = false;
+                                // Seam/selection mutual
+                                // exclusion: the version seam
+                                // pin retires with the commit
+                                // (the page pin already
+                                // retired when the drag
+                                // armed).
+                                st.vh_pinned_seam = None;
+                                st.vh_seam_press = None;
                                 // The panel addresses pages of
                                 // the pre-reorder sequence; it
                                 // closes with the drop.
@@ -2818,11 +2842,16 @@ impl App {
                         // ruling 2026-12-02): the pin is a
                         // page-face activation — it also
                         // retires the version face's
-                        // selection, unless a page
+                        // selection AND the page face's
+                        // own selection (seam/selection
+                        // mutual exclusion: a pin clears
+                        // every selection), unless a page
                         // multi-selection stands (exempt).
                         if st.page_sel.is_empty() {
                             st.selected_version = None;
                             st.selected_working_card = false;
+                            st.selected_page = None;
+                            st.page_anchor = None;
                         }
                     }
                 }
