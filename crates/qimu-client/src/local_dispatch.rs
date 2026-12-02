@@ -6,6 +6,7 @@
 
 use crate::content_detail::lang_code_of;
 use crate::local_store::{values_of, LocalStore};
+use crate::tr;
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{EditLockRec, FolderDeleteMode, Store, TrashRec, UserRec};

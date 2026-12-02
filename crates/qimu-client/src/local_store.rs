@@ -43,6 +43,7 @@ use crate::local_dispatch::{
     resolved_entries_pinned, spec_pages_for, unit_json, unit_pages_entries,
     UnitPagesSpec,
 };
+use crate::tr;
 
 /// Serialize a record list into the `Vec<Value>` shape the UI consumes
 /// (the REST list endpoints serialize the same core records).
