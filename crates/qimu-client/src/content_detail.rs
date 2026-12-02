@@ -2619,7 +2619,7 @@ impl App {
             pair_offset += pages.len();
         }
         if landed == 0 {
-            self.say("绑定失败：绑定未能写入（未粘贴）");
+            self.say(tr("绑定失败：绑定未能写入（未粘贴）"));
             return Some(CopySplitRest {
                 same_indices: Vec::new(),
                 note: String::new(),
@@ -2633,11 +2633,19 @@ impl App {
             .collect::<Vec<_>>()
             .join("、");
         let note = if landed < diff_total {
-            format!(
-                "已绑定 {landed}/{diff_total} 页（{names}，语言不同未并入页面）· 源页保留"
+            craft_i18n::fmt(
+                tr("已绑定 {landed}/{total} 页（{names}，语言不同未并入页面）· 源页保留"),
+                &[
+                    ("landed", &landed.to_string()),
+                    ("total", &diff_total.to_string()),
+                    ("names", &names),
+                ],
             )
         } else {
-            format!("已将 {landed} 页按序绑定（{names}，语言不同未并入页面）· 源页保留")
+            craft_i18n::fmt(
+                tr("已将 {landed} 页按序绑定（{names}，语言不同未并入页面）· 源页保留"),
+                &[("landed", &landed.to_string()), ("names", &names)],
+            )
         };
         Some(CopySplitRest {
             same_indices,
@@ -4637,19 +4645,28 @@ impl App {
     }
 
     /// The per-page bind bar (SPEC §4, bindBarHtml @2744): one
-    /// chip per language of the full content-language set, in
-    /// the .lang-chip form enlarged for the thumb bar (min-width
-    /// 32, height 24), then the panel-open pill (.bind-open
-    /// @683 — its CSS and handler exist in the prototype build
-    /// but no element emits it there; the pill is restored here
-    /// to its CSS spec so the panel is reachable, and the user
-    /// ruled it kept). Chip click is the prototype's DIRECT
-    /// TOGGLE (@5026): bound → unbind, missing → unmark, unbound
-    /// → bind to the same-index page (an occupied target goes
-    /// through the move-confirm overlay). When the same-index
-    /// bind is impossible (no version in that language, or the
-    /// page has no counterpart), the click opens the panel
-    /// instead. While a pick runs the bar renders but is inert.
+    /// chip per language this page stands in a binding
+    /// relation with, in the .lang-chip form enlarged for the
+    /// thumb bar (min-width 32, height 24), then the
+    /// panel-open pill (.bind-open @683 — its CSS and handler
+    /// exist in the prototype build but no element emits it
+    /// there; the pill is restored here to its CSS spec so
+    /// the panel is reachable, and the user ruled it kept).
+    /// The chip set was the full content-language set until
+    /// the user ruling of 2026-12-03 took the unbound
+    /// languages off the card: Bound and Missing are both
+    /// rows of the binding table itself, so those chips stay;
+    /// Unbound and no-version languages render no chip, and
+    /// the full set now lives only in the bind panel. Chip
+    /// click is the prototype's DIRECT TOGGLE (@5026): bound
+    /// → unbind, missing → unmark, unbound → bind to the
+    /// same-index page (an occupied target goes through the
+    /// move-confirm overlay); when the same-index bind is
+    /// impossible (no version in that language, or the page
+    /// has no counterpart), the click opens the panel
+    /// instead — the unbound arms stand in the handler but
+    /// no longer have a chip to be clicked from this bar.
+    /// While a pick runs the bar renders but is inert.
     #[allow(clippy::too_many_arguments)]
     fn bind_bar_ui(
         &mut self,
@@ -4668,6 +4685,24 @@ impl App {
             let state = target.map(|t| {
                 page_bind_state(&st.bindings, &version_id, slot, &s(&t.version, "id"))
             });
+            // Only languages this page stands in a binding
+            // relation with keep a chip on the card (user
+            // ruling 2026-12-03: the unbound language buttons
+            // leave the card — the full bindable set lives in
+            // the bind panel alone). Bound and Missing are
+            // both rows of the binding table itself (a
+            // missing-translation mark is a kind="missing"
+            // binding row, read by the same page_bind_state),
+            // so both stay, with their toggle clicks below
+            // untouched; Unbound and no-version languages
+            // render nothing here, and their one-click
+            // direct-bind shortcut goes with them.
+            if !matches!(
+                &state,
+                Some(PageBindState::Bound(_)) | Some(PageBindState::Missing(_))
+            ) {
+                continue;
+            }
             let (fill, stroke, fg) = match &state {
                 Some(PageBindState::Bound(_)) => {
                     (ACCENT, egui::Stroke::new(1.0, ACCENT), egui::Color32::WHITE)

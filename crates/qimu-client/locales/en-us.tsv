@@ -860,3 +860,6 @@
 	绑定失败：绑定未能写入（源页未动）	Binding failed: the binding could not be written (source pages untouched)
 	已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（语言不同，未并入页面）	Bound: page {from} · {lang} ↔ page {to} (different language, not merged into pages)
 	绑定失败：目标版本线没有页面可配对（源页未动）	Binding failed: the target version line has no pages to pair with (source pages untouched)
+	绑定失败：绑定未能写入（未粘贴）	Binding failed: the binding could not be written (nothing pasted)
+	已绑定 {landed}/{total} 页（{names}，语言不同未并入页面）· 源页保留	Bound {landed}/{total} pages ({names}; different language, not merged into pages) · source pages kept
+	已将 {landed} 页按序绑定（{names}，语言不同未并入页面）· 源页保留	Bound {landed} pages in order ({names}; different language, not merged into pages) · source pages kept
