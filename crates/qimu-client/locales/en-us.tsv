@@ -798,7 +798,7 @@
 	压缩原件 · 确认	Compress Originals · Confirm
 	正在核查受影响范围…	Checking the impact scope…
 	将直接替换库内原图 {n} 张，不是生成副本。	This will replace {n} original images in the library in place — it does not create copies.
-	受影响范围：{pages} 个页面 · {units} 个内容块 · {versions} 个版本（其中已发布 {published} 个） · {indexes} 处索引引用。	Impact scope: {pages} pages · {units} content blocks · {versions} versions ({published} of them published) · {indexes} index references.
+	受影响范围：{pages} 个页面 · {versions} 个版本（其中已发布 {published} 个，永不改写） · 将新建 {seeded} 个工作草稿承载压缩页。	Impact scope: {pages} pages · {versions} versions ({published} of them published, never rewritten) · {seeded} new working drafts will be created to carry the compressed pages.
 	原图将被替换、不可恢复：压缩后的图片成为新的原件，引用它的页面指纹与标识随之更新；此操作不能撤销。	The originals will be replaced and cannot be recovered: the compressed images become the new originals, and referencing pages' fingerprints and identities are updated accordingly. This cannot be undone.
 	另有 {n} 张图无法核查影响范围，已排除在本次之外。	{n} more images could not be impact-checked and are excluded from this run.
 	替换原件并压缩	Replace Originals and Compress
@@ -811,3 +811,4 @@
 	PNG	PNG
 	JPEG	JPEG
 另有 {n} 处无法建立工作草稿，其引用页将跳过本次原件压缩：{reasons}	{n} further spots cannot take a working draft; their referencing pages will be skipped in this original compression: {reasons}
+	另有 {n} 处无法建立工作草稿，其引用页将跳过本次原件压缩：{reasons}	{n} further spots cannot take a working draft; their referencing pages will be skipped in this original compression: {reasons}
