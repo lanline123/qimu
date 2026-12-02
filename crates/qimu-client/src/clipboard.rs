@@ -488,20 +488,14 @@ impl App {
     }
 
 
-    /// Take the fragment source: the in-app clipboard first,
-    /// adopting whatever the running host (PowerPoint or WPS) last
-    /// put on the system clipboard when the in-app clipboard is
-    /// empty (the same capture path 粘贴新建 uses; a capture is
-    /// stored into the in-app clipboard the moment it lands).
+    /// Take the fragment source. The running host's current system
+    /// clipboard (PowerPoint / WPS) is authoritative; the persisted
+    /// in-app fragment is only a fallback when no host is running or
+    /// the host has no slide payload. This prevents an old in-app
+    /// copy from masking a newer page copied directly in PowerPoint.
     pub(super) fn clip_take(&mut self) -> ClipTake {
-        // The resume this gesture armed (set by its entry
-        // just before the take chain): taken here at entry,
-        // so it is consumed by — and only by — this take,
-        // whether or not the bridge leg ends up needing it.
+        // Consume only the resume armed by this paste gesture.
         let armed = self.clip_cap_armed.take();
-        // Paste log (pastefix2b): the take's entry state —
-        // which source leg it will walk and whether a resume
-        // was armed — read against the outcome lines below.
         paste_log(
             "clip_take",
             &format!(
@@ -510,31 +504,9 @@ impl App {
                 armed.is_some()
             ),
         );
-        if self.ppt_clip.is_some() {
-            // The badge says the clipboard holds pages; if the
-            // fragment behind it cannot be read, say exactly that
-            // (audit L1) instead of falling through to the
-            // bridge capture and ending at "剪贴板是空的" —
-            // a message that contradicts the badge.
-            match std::fs::read(clip_fragment_path()) {
-                Ok(bytes) => {
-                    paste_log(
-                        "clip_take",
-                        &format!("in-app fragment hit, {} bytes", bytes.len()),
-                    );
-                    return ClipTake::Bytes(bytes);
-                }
-                Err(e) => {
-                    paste_log("clip_take", &format!("in-app fragment read err: {e}"));
-                    self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
-                    return ClipTake::Failed;
-                }
-            }
-        }
-        // The bridge leg runs OFF the UI thread (paste
-        // hardening 2026-12-02): the gate either hands over a
-        // landed capture's outcome or starts / reports the
-        // worker and stops this gesture at Pending.
+
+        // Always ask the host first. A persisted in-app copy must
+        // never mask a newer page copied directly in PowerPoint.
         let outcome = match self.capture_gate(armed) {
             CaptureGate::Outcome(o) => o,
             CaptureGate::Pending => return ClipTake::Pending,
@@ -577,12 +549,17 @@ impl App {
                 }
             }
             Ok(qimu_bridge::CaptureOutcome::NoHost) => {
-                paste_log("clip_take", "capture outcome NoHost");
-                ClipTake::Empty(ClipMiss::NoHost)
+                paste_log("clip_take", "capture outcome NoHost; trying in-app fallback");
+                self.clip_take_in_app()
+                    .unwrap_or(ClipTake::Empty(ClipMiss::NoHost))
             }
             Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
-                paste_log("clip_take", &format!("capture outcome NoSlides host={host}"));
-                ClipTake::Empty(ClipMiss::NoSlides(host))
+                paste_log(
+                    "clip_take",
+                    &format!("capture outcome NoSlides host={host}; trying in-app fallback"),
+                );
+                self.clip_take_in_app()
+                    .unwrap_or(ClipTake::Empty(ClipMiss::NoSlides(host)))
             }
             Err(e) => {
                 paste_log("clip_take", &format!("capture outcome Err: {e}"));
@@ -591,6 +568,29 @@ impl App {
                     &[("e", &e)],
                 ));
                 ClipTake::Failed
+            }
+        }
+    }
+
+    /// Read the persisted in-app clipboard as a fallback only.
+    /// None means there is no in-app clipboard; Some(Failed)
+    /// means its badge exists but its fragment file is unreadable.
+    fn clip_take_in_app(&mut self) -> Option<ClipTake> {
+        if self.ppt_clip.is_none() {
+            return None;
+        }
+        match std::fs::read(clip_fragment_path()) {
+            Ok(bytes) => {
+                paste_log(
+                    "clip_take",
+                    &format!("in-app fallback hit, {} bytes", bytes.len()),
+                );
+                Some(ClipTake::Bytes(bytes))
+            }
+            Err(e) => {
+                paste_log("clip_take", &format!("in-app fallback read err: {e}"));
+                self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
+                Some(ClipTake::Failed)
             }
         }
     }
