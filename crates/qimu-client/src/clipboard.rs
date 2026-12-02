@@ -1126,6 +1126,47 @@ impl App {
                 return;
             }
         }
+        // On the content wall (#30) the buttons take the
+        // keyboard route's landing (user ruling 2026-12-02):
+        // wall_paste_seat decides the home folder and the
+        // seat-before card for both shapes — the per-page
+        // form through paste_into_content_wall itself, the
+        // whole form through its group twin — instead of the
+        // generic path below, which homes every block in the
+        // wall's folder FILTER and appends it at the wall's
+        // very end (in the 全部 view: the 未分类 tail group,
+        // invisible from where the user stands). After the
+        // landing the fresh blocks take the selection and
+        // scroll into view (focus_pasted_units), the button
+        // route's own visibility step.
+        if self.page == Page::Content
+            && matches!(self.content.stack.top(), ContentFrame::Wall(_))
+        {
+            let Some(bytes) = self.clip_source_bytes() else {
+                return;
+            };
+            let created = if split_into_blocks {
+                self.paste_into_content_wall(&bytes)
+            } else {
+                let source = self
+                    .ppt_clip
+                    .as_ref()
+                    .map(|m| s(m, "source"))
+                    .unwrap_or_default();
+                let name = if source.is_empty() {
+                    "剪贴板内容块".to_string()
+                } else {
+                    source
+                };
+                self.paste_group_into_content_wall(&bytes, &name)
+                    .map(|uid| vec![uid])
+                    .unwrap_or_default()
+            };
+            if !created.is_empty() {
+                self.focus_pasted_units(&created);
+            }
+            return;
+        }
         let Some(bytes) = self.clip_source_bytes() else {
             return;
         };

@@ -218,6 +218,43 @@ impl Store {
         self.version_page_packages_legacy(version)
     }
 
+    /// The version row and its page packages under ONE
+    /// deferred read transaction (106 freeze fix, 2026-12-02):
+    /// the snapshot the client's locked assembly used to
+    /// inherit from the process Mutex, taken from SQLite
+    /// itself so the pair can run on an independent read-only
+    /// connection (`Store::open_readonly`). A concurrent
+    /// commit — this process's lazy-split worker adopting a
+    /// wrapper version's fragment hash, another client's
+    /// edit — lands wholly before or wholly after the pair,
+    /// never between the row read and the package reads; the
+    /// package reads consume the fetched row's own reference
+    /// sequence, page entities are immutable, and their files
+    /// are content-addressed on disk (written before any
+    /// referencing row commits), so the snapshot pair is the
+    /// whole consistency story.
+    ///
+    /// The `get_version` error -> `Ok(None)` mapping is the
+    /// assembly callers' standing convention ("not in this
+    /// library" — the caller falls back to the REST fragment);
+    /// a package-read error stays an error.
+    pub fn version_snapshot(
+        &self,
+        version_id: &str,
+    ) -> SResult<Option<(VersionRec, Vec<Package>)>> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let version = match self.get_version(version_id) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let packages = self.version_page_packages(&version)?;
+        // Pure read: dropping the transaction ends the
+        // snapshot (a read transaction's rollback writes
+        // nothing).
+        drop(tx);
+        Ok(Some((version, packages)))
+    }
+
     fn version_page_packages_legacy(&self, version: &VersionRec) -> SResult<Vec<Package>> {
         // A lazy-import wrapper whose page has not been split
         // yet carries no fragment (see

@@ -126,7 +126,12 @@ impl App {
     /// behind that notice.
     pub(super) fn call_work(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         if let Some(local) = &self.local {
-            if let Some(r) = local.dispatch(method, path, body.as_ref()) {
+            // call_work is App's seat, i.e. the UI thread: the
+            // no-retry dispatch seat — a busy verdict surfaces
+            // at once instead of re-running the whole call
+            // behind backoff sleeps on the frame thread (106
+            // freeze fix, 2026-12-02).
+            if let Some(r) = local.dispatch_ui(method, path, body.as_ref()) {
                 return r;
             }
         } else if crate::local_dispatch::claimed_write(method, path) {

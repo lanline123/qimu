@@ -938,8 +938,19 @@ impl App {
                 if list.is_empty() {
                     return;
                 }
+                // Scrollbar hidden, scrolling kept (user
+                // ruling 2026-12-02, same treatment as the
+                // #105 language rail): the floating bar
+                // overlays the message cards' right edge.
+                // AlwaysHidden drops the bar entirely;
+                // wheel / drag scrolling is untouched, and
+                // the width the bar floated over returns
+                // to the content.
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for message in &list {

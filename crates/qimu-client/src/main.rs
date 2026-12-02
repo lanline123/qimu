@@ -716,6 +716,11 @@ struct App {
     import_tx: std::sync::mpsc::Sender<ImportEvent>,
     import_rx: std::sync::mpsc::Receiver<ImportEvent>,
     importing: Option<String>,
+    /// 106 async open (2026-12-02): the in-flight editor-open
+    /// job (full_editor.rs) whose deck bytes load on a worker
+    /// thread; the «正在打开» face in overlay_stack_ui stands
+    /// while this is Some, and poll_editor_open collects it.
+    editor_opening: Option<EditorOpening>,
     /// Whole-file paste queue (paste plan §4.1): CF_HDROP
     /// files beyond the one the import pipeline is currently
     /// running, each with the folder context of its paste,
@@ -1144,6 +1149,7 @@ impl App {
             import_tx,
             import_rx,
             importing: None,
+            editor_opening: None,
             paste_import_queue: Vec::new(),
             lazy_pendings: std::collections::HashMap::new(),
             lazy_unit_page: std::collections::HashMap::new(),
@@ -2158,6 +2164,11 @@ impl eframe::App for App {
         // next queued CF_HDROP file whenever the import
         // pipeline is idle.
         self.paste_import_drain();
+        // 106 async open (2026-12-02): collect the editor-open
+        // worker beside the other channel drains, before
+        // drawing, so a landed job starts the editor in this
+        // very frame's overlay pass.
+        self.poll_editor_open();
         // Phase-1 consumption point (design §2.3/§2.5): every
         // frame, after all channel drains and before drawing,
         // consume the dirty set once. The open_refresh_pending
@@ -2190,6 +2201,12 @@ impl eframe::App for App {
             // its completion is collected promptly (and the window
             // visibly stays alive) even with no user input.
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if self.editor_opening.is_some() {
+            // Same ticking for the editor-open worker: its
+            // completion is collected by poll_editor_open at the
+            // next frame, so keep frames coming while it loads.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         // Lazy import viewport feed: the unsplit pages the wall
         // rendered LAST frame are queued ahead of the background
@@ -2426,6 +2443,30 @@ impl App {
                 }
                 None => {}
             }
+        }
+        // 106 async open (2026-12-02): while the editor's deck
+        // bytes load on the worker thread, a small centered
+        // status face stands over the page the Light was closed
+        // from — the user clicked «编辑这一页», and the editor
+        // itself lands the moment poll_editor_open collects
+        // the job, replacing this face with the PageEdit
+        // overlay. Drawn last so nothing covers it.
+        if self.editor_opening.is_some() {
+            egui::Window::new("editor_opening")
+                .title_bar(false)
+                .frame(dlg_frame())
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr("正在打开编辑器…"))
+                                .size(13.5)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                    });
+                });
         }
     }
 

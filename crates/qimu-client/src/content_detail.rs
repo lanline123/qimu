@@ -2355,6 +2355,18 @@ impl App {
                                         unit_page_note_click(st, slot, mods.ctrl, mods.shift);
                                         st.selected_page = Some(slot);
                                         st.visual_sel = Some(UnitVisualSel::Page(slot));
+                                        // Cross-face single
+                                        // activation (user ruling
+                                        // 2026-12-02): a page-face
+                                        // selection that leaves no
+                                        // multi-selection standing
+                                        // (page_sel empty after the
+                                        // click) retires the
+                                        // version face's selection.
+                                        if st.page_sel.is_empty() {
+                                            st.selected_version = None;
+                                            st.selected_working_card = false;
+                                        }
                                     }
                                     if response.double_clicked() && st.page_drag.is_none() {
                                         self.open_light(st, &shown.version, slot);
@@ -2378,6 +2390,17 @@ impl App {
                                         st.selected_page = Some(slot);
                                         st.visual_sel =
                                             Some(UnitVisualSel::Page(slot));
+                                        // Cross-face single
+                                        // activation (user ruling
+                                        // 2026-12-02): the
+                                        // converge is a plain
+                                        // single select (the note
+                                        // above cleared the set),
+                                        // so the version face's
+                                        // selection retires with
+                                        // it.
+                                        st.selected_version = None;
+                                        st.selected_working_card = false;
                                     }
                                     let mark_options = self.mark_lang_options();
                                     let mark_targets =
@@ -2678,6 +2701,13 @@ impl App {
                                 // discipline).
                                 st.page_anchor = None;
                                 st.page_sel.clear();
+                                // Cross-face single activation
+                                // (user ruling 2026-12-02): the
+                                // drop commits a fresh single
+                                // page selection, so the version
+                                // face's selection retires.
+                                st.selected_version = None;
+                                st.selected_working_card = false;
                                 // The panel addresses pages of
                                 // the pre-reorder sequence; it
                                 // closes with the drop.
@@ -2784,6 +2814,16 @@ impl App {
                         // version wall's seam pin.
                         st.vh_pinned_seam = None;
                         st.vh_seam_press = None;
+                        // Cross-face single activation (user
+                        // ruling 2026-12-02): the pin is a
+                        // page-face activation — it also
+                        // retires the version face's
+                        // selection, unless a page
+                        // multi-selection stands (exempt).
+                        if st.page_sel.is_empty() {
+                            st.selected_version = None;
+                            st.selected_working_card = false;
+                        }
                     }
                 }
             }

@@ -952,14 +952,40 @@ impl LocalStore {
         &self,
         version_id: &str,
     ) -> Option<Result<(Vec<u8>, i64), String>> {
-        let store = self.store.lock().unwrap();
-        let version = match store.get_version(version_id) {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
+        // 106 freeze fix (2026-12-02; diagnosis qimu-106hang2):
+        // this read used to open with the store Mutex's
+        // unbounded lock(). The wait was never this function's
+        // own work — it was the lock HOLDER's step, and batch12
+        // stretched a holder step's worst case (30s busy
+        // timeout x the dispatch whole-call retry, with new
+        // background writers) to minutes, freezing the UI
+        // thread that opens the editor. A version's data is
+        // frozen, so the read now runs on an independent
+        // read-only connection under one SQLite read snapshot
+        // (Store::version_snapshot) and never queues behind
+        // in-process writers; WAL keeps the read itself
+        // wait-free against other processes' writers too. If
+        // the read-only open itself fails, the original locked
+        // read runs instead (the fallback arm below), so the
+        // outcome — including the not-in-this-library None —
+        // surfaces identically.
         let t0 = std::time::Instant::now();
+        let snap = match Store::open_readonly(&self.root) {
+            Ok(reader) => reader.version_snapshot(version_id),
+            Err(_) => {
+                let store = self.store.lock().unwrap();
+                match store.get_version(version_id) {
+                    Ok(v) => store.version_page_packages(&v).map(|pkgs| Some((v, pkgs))),
+                    Err(_) => Ok(None),
+                }
+            }
+        };
+        let (version, singles) = match snap {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
         let run = || -> Result<(Vec<u8>, i64), String> {
-            let singles = store.version_page_packages(&version)?;
             if singles.is_empty() {
                 return Err("没有可打开的页面".into());
             }

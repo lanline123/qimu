@@ -78,6 +78,89 @@ impl PageEditState {
     }
 }
 
+/// An in-flight 106 open (106 freeze fix, 2026-12-02): the
+/// worker thread loads the version's deck bytes; the frame
+/// loop's poll collects them into `start_page_editor`. The
+/// unit / version payloads ride along because the Light
+/// overlay that supplied them is already closed by the time
+/// the bytes land.
+pub(super) struct EditorOpening {
+    rx: std::sync::mpsc::Receiver<Result<(Vec<u8>, i64), String>>,
+    unit: Value,
+    version: Value,
+    page: usize,
+}
+
+/// The worker thread's deck load for the editor open: the
+/// semantic twin of present.rs's `load_unit_version_deck`,
+/// rebuilt on thread-owned context (the Arc local store, the
+/// cloned server / token) so it can run off the UI thread.
+/// The local leg is the same assemble; the REST leg goes
+/// through work_call_thread — call_work's own thread twin,
+/// with the same dispatch-then-REST routing and the same
+/// idxguard refusal — and the fragment decode + speaker-
+/// script notes injection below mirrors present.rs line for
+/// line. One documented deviation: this leg does not feed
+/// the org_unreachable reachability latch (a Cell on App,
+/// UI-thread-only by construction); every other call still
+/// does, and a transport failure here surfaces as the open's
+/// error all the same.
+fn load_editor_deck(
+    local: &Option<std::sync::Arc<local_store::LocalStore>>,
+    version: &Value,
+    server: &str,
+    token: Option<&str>,
+) -> Result<(Vec<u8>, i64), String> {
+    let version_id = s(version, "id");
+    let local_outcome = local
+        .as_ref()
+        .and_then(|l| l.assemble_version_deck(&version_id));
+    match local_outcome {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(e)) => Err(e),
+        None => {
+            let resp = work_call_thread(
+                local,
+                server,
+                token,
+                "GET",
+                &format!("/v1/versions/{version_id}/fragment"),
+                None,
+            )?;
+            let data = resp
+                .get("data_base64")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| "片段响应缺少数据".to_string())?;
+            let raw = b64d(data).map_err(|_| "片段数据损坏".to_string())?;
+            let scripts: Vec<String> = version
+                .get("scripts")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|t| t.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let bytes = if scripts.iter().any(|t| !t.is_empty()) {
+                match qimu_core::pptx::Package::load(&raw) {
+                    Ok(mut pkg) => {
+                        for (slot, script) in scripts.iter().enumerate() {
+                            if !script.is_empty() {
+                                qimu_core::pptx::set_notes_text(&mut pkg, slot, script);
+                            }
+                        }
+                        pkg.to_bytes().unwrap_or(raw)
+                    }
+                    Err(_) => raw,
+                }
+            } else {
+                raw
+            };
+            Ok((bytes, i(version, "page_count")))
+        }
+    }
+}
+
 /// The rendition row (form / lang / working draft) for a
 /// rendition id, from the unit detail payload — the read both
 /// save paths resolve through (the retired unit view's
@@ -100,19 +183,88 @@ impl App {
     /// the Light's page. A failed load or start reports and
     /// opens nothing.
     pub(super) fn open_page_editor(&mut self, unit: &Value, v: &Value, page: usize) {
+        // 106 freeze fix (2026-12-02; diagnosis qimu-106hang2):
+        // the byte load used to run inline here — the assemble
+        // on the store Mutex plus, in the degraded state, a
+        // REST read with a 120s timeout — all on the UI thread,
+        // so a contended library froze the frame loop for
+        // minutes. The load now runs on a worker thread (the
+        // owned-context shape of http.rs's work_call_thread);
+        // this click only registers the job, the frame loop's
+        // poll_editor_open collects it, and the «正在打开»
+        // face in overlay_stack_ui stands meanwhile. The
+        // editor's own start stays on the UI thread — see
+        // start_page_editor.
+        if self.editor_opening.is_some() {
+            self.say("编辑器正在打开，请稍候");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The worker's owned context, bundled so the spawn
+        // closure captures exactly one value (the
+        // work_call_thread shape: Arc store, payload clones,
+        // server, credential).
+        let job_ctx = (
+            self.local.clone(),
+            v.clone(),
+            self.server.clone(),
+            self.token.clone(),
+        );
+        std::thread::spawn(move || {
+            let (local, version, server, cred) = job_ctx;
+            let out = load_editor_deck(&local, &version, &server, cred.as_deref());
+            let _ = tx.send(out);
+        });
+        self.editor_opening = Some(EditorOpening {
+            rx,
+            unit: unit.clone(),
+            version: v.clone(),
+            page,
+        });
+    }
+
+    /// Collect a finished editor-open job (frame loop, beside
+    /// the other channel drains): success starts the editor on
+    /// this thread; failure reports through say() and opens
+    /// nothing — the outcome the synchronous open produced,
+    /// minus the freeze.
+    pub(super) fn poll_editor_open(&mut self) {
+        let Some(job) = &self.editor_opening else {
+            return;
+        };
+        match job.rx.try_recv() {
+            Ok(Ok((bytes, _))) => {
+                let job = self.editor_opening.take().unwrap();
+                self.start_page_editor(&job.unit, &job.version, job.page, bytes);
+            }
+            Ok(Err(e)) => {
+                self.editor_opening = None;
+                self.say(format!("打开编辑器失败：{e}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.editor_opening = None;
+                self.say("打开编辑器失败：后台打开线程意外结束，请重试");
+            }
+        }
+    }
+
+    /// The UI-thread half of the open: build the hosted editor
+    /// on the loaded bytes and push its overlay. This half
+    /// cannot move to the worker — EmbeddedFullEditor carries
+    /// an Rc save queue, so the started editor is !Send and
+    /// must be constructed on the thread that will own it. Its
+    /// cost is the fork's own parse of one version's bytes
+    /// (plus the once-per-process font scan), which the
+    /// diagnosis measured at seconds — not the minutes the
+    /// lock wait produced.
+    fn start_page_editor(&mut self, unit: &Value, v: &Value, page: usize, bytes: Vec<u8>) {
         let unit_id = s(unit, "id");
         let unit_name = s(unit, "name");
-        let bytes = match self.load_unit_version_deck(v) {
-            Ok((bytes, _)) => bytes,
-            Err(e) => {
-                self.msg = format!("打开编辑器失败：{e}");
-                return;
-            }
-        };
         let core = match hosted_show::EmbeddedFullEditor::start(&unit_name, &bytes, page) {
             Ok(core) => core,
             Err(e) => {
-                self.msg = format!("打开编辑器失败：{e}");
+                self.say(format!("打开编辑器失败：{e}"));
                 return;
             }
         };

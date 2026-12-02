@@ -292,6 +292,15 @@ impl App {
                         st.selected_version = Some(s(&version, "id"));
                         st.bind_pick = None;
                         st.selected_page = None;
+                        // Cross-face single activation (user
+                        // ruling 2026-12-02): this selection
+                        // also retires the page face's single
+                        // selection — a standing page
+                        // multi-selection (page_sel non-empty)
+                        // is exempt, per the ruling's premise.
+                        if st.page_sel.is_empty() {
+                            st.page_anchor = None;
+                        }
                         st.visual_sel = if key == "working" {
                             Some(UnitVisualSel::WorkingCard)
                         } else {
@@ -1341,6 +1350,15 @@ impl App {
                             }
                         } else {
                             st.selected_page = None;
+                            // Cross-face single activation
+                            // (user ruling 2026-12-02): the
+                            // page face's single selection
+                            // retires with this card's — a
+                            // standing page multi-selection
+                            // is exempt.
+                            if st.page_sel.is_empty() {
+                                st.page_anchor = None;
+                            }
                         }
                         st.visual_sel = if working_card {
                             Some(UnitVisualSel::WorkingCard)
@@ -1369,6 +1387,15 @@ impl App {
                             st.selected_version = select_version_id.clone();
                             st.bind_pick = None;
                             st.selected_page = None;
+                            // Cross-face single activation
+                            // (user ruling 2026-12-02): the
+                            // page face's single selection
+                            // retires with this card's — a
+                            // standing page multi-selection
+                            // is exempt.
+                            if st.page_sel.is_empty() {
+                                st.page_anchor = None;
+                            }
                             st.visual_sel = select_version_id
                                 .clone()
                                 .map(UnitVisualSel::VersionCard);
@@ -1967,6 +1994,16 @@ impl App {
                     // pin releases the page wall's.
                     st.pinned_seam = None;
                     st.seam_press = None;
+                    // Cross-face single activation (user
+                    // ruling 2026-12-02): the pin is a
+                    // version-face activation — it also
+                    // retires the page face's single
+                    // selection, unless a page
+                    // multi-selection stands (exempt).
+                    if st.page_sel.is_empty() {
+                        st.selected_page = None;
+                        st.page_anchor = None;
+                    }
                 }
             }
             if let Some(origin) = st.vh_blank_press.take() {
@@ -2335,6 +2372,16 @@ impl App {
                                 st.selected_version = Some(key.clone());
                             }
                             st.selected_page = None;
+                            // Cross-face single activation
+                            // (user ruling 2026-12-02): the
+                            // page face's single selection
+                            // retires with this card's — a
+                            // standing page multi-selection
+                            // (page_sel non-empty) is exempt,
+                            // per the ruling's premise.
+                            if st.page_sel.is_empty() {
+                                st.page_anchor = None;
+                            }
                             st.bind_pick = None;
                             st.visual_sel = Some(if key == "working" {
                                 UnitVisualSel::WorkingCard

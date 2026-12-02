@@ -231,6 +231,38 @@ impl LocalStore {
         path: &str,
         body: Option<&Value>,
     ) -> Option<Result<Value, String>> {
+        self.dispatch_throttled(method, path, body, true)
+    }
+
+    /// The UI thread's seat at the same throat (session.rs's
+    /// call_work — App lives on the frame thread, so every
+    /// call_work dispatch runs there): identical routing, but
+    /// a busy verdict returns on the FIRST attempt. The
+    /// whole-dispatch retry in `dispatch_throttled` exists for
+    /// the worker threads (work_call_thread, the import
+    /// workers), which can afford to sleep and re-run; on the
+    /// UI thread the backoffs plus three more 30s-class
+    /// attempts froze the frame loop for minutes behind a
+    /// contended writer (106 freeze fix, 2026-12-02; diagnosis
+    /// qimu-106hang2 §3). The busy error itself — core's
+    /// DB_BUSY_MESSAGE wording — reaches the caller unchanged,
+    /// exactly as a retry-exhausted worker call returns it.
+    pub fn dispatch_ui(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Option<Result<Value, String>> {
+        self.dispatch_throttled(method, path, body, false)
+    }
+
+    fn dispatch_throttled(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        retry_busy: bool,
+    ) -> Option<Result<Value, String>> {
         // Multi-open §4.1 throat retry: this entry is the single
         // throat both working-data callers pass through
         // (call_work on the UI thread, work_call_thread on the
@@ -244,12 +276,16 @@ impl LocalStore {
         // a re-run starts from the pre-call state. Any other
         // outcome (success, an unclaimed path's fallthrough, a
         // real error) returns on the first attempt, unchanged.
+        // The retry is worker-only since the 106 freeze fix:
+        // `retry_busy` is false for the UI thread's seat
+        // (dispatch_ui), which takes the first attempt's
+        // outcome — busy error included — as final.
         const BACKOFF_MS: [u64; 3] = [200, 500, 1200];
         let mut attempt = 0usize;
         loop {
             let r = self.dispatch_once(method, path, body);
             let busy = matches!(&r, Some(Err(e)) if is_busy_error(e));
-            if !busy || attempt >= BACKOFF_MS.len() {
+            if !busy || !retry_busy || attempt >= BACKOFF_MS.len() {
                 return r;
             }
             std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));

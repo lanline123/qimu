@@ -1873,6 +1873,44 @@ impl Store {
         Ok(store)
     }
 
+    /// Open the same library on an independent READ-ONLY
+    /// connection (106 freeze fix, 2026-12-02; diagnosis
+    /// qimu-106hang2): the seat for pure-read assembly that must
+    /// not queue behind the process's serializing store Mutex —
+    /// under WAL a reader never waits for a writer, so an
+    /// editor open stops inheriting the lock holder's worst
+    /// step (a contended lazy-split step can hold the main
+    /// connection's transaction for the full busy window).
+    ///
+    /// Deliberately NOT `Store::open`: no schema batch and no
+    /// migrations run here (both write), and no journal_mode
+    /// pragma is issued — WAL is a persistent property of the
+    /// database file, already set by the main open. The busy
+    /// timeout matches the main connection's 30s, so a read
+    /// that does meet a checkpoint waits on the same terms as
+    /// every other call. Read-only also means exactly that:
+    /// SQLite refuses any write on this connection, so an
+    /// assembly path can never mutate through it.
+    ///
+    /// Standing assumption: the main connection in the same
+    /// process holds the database open (a LocalStore exists
+    /// before any reader is opened), so the WAL shared-memory
+    /// file is present and current for this connection to
+    /// attach to.
+    pub fn open_readonly(root: &Path) -> SResult<Store> {
+        let conn = Connection::open_with_flags(
+            root.join("qimu.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(db_err)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))
+            .map_err(db_err)?;
+        Ok(Store {
+            conn,
+            root: root.to_path_buf(),
+        })
+    }
+
     /// One-time scope assignment for folder rows that predate
     /// sidebar isolation (scope = ''). Evidence first, over the
     /// folder's whole subtree: a subtree homing indexes belongs

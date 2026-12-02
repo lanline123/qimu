@@ -178,6 +178,18 @@ pub(super) struct WallState {
     /// the seam; any other release consumes it silently.
     pub(super) seam_press:
         Option<(egui::Pos2, Option<String>, Option<String>)>,
+    /// One-shot scroll target left by a button-route wall
+    /// paste: the first fresh block's unit id (see
+    /// focus_pasted_units). The wall render consumes it the
+    /// first time the block's row is built — a real card
+    /// scrolls its own rect into view (flow_unit_card), a
+    /// virtualized spacer row scrolls the row's rect
+    /// (flow_grid_virtual) — and content_wall retires it
+    /// when the id is no longer among the wall's units.
+    /// Event-driven like the sidebar's scroll_intent: a
+    /// paste is a gesture on this wall, so it may scroll;
+    /// no scroll is ever derived from a selection change.
+    pub(super) scroll_to_unit: Option<String>,
 }
 
 /// Card count at which the content wall's folder flow switches
@@ -1466,6 +1478,21 @@ impl App {
                         }
                     }
                     let all_units = self.units.clone();
+                    // A paste scroll target whose block has
+                    // left the wall before its row ever
+                    // rendered (the paste undone, the block
+                    // deleted) retires here; a live target
+                    // survives until its row builds below.
+                    let scroll_target_alive =
+                        w.scroll_to_unit.as_ref().map(|target| {
+                            all_units.iter().any(|it| {
+                                s(&it.get("unit").cloned().unwrap_or(json!({})), "id")
+                                    == *target
+                            })
+                        });
+                    if scroll_target_alive == Some(false) {
+                        w.scroll_to_unit = None;
+                    }
                     let unit_folder = |it: &Value| -> String {
                         s(&it.get("unit").cloned().unwrap_or(json!({})), "folder_id")
                     };
@@ -2410,8 +2437,12 @@ impl App {
     /// seat's folder; a seat in front of an existing card then
     /// lands through the drag's own move channel, so a pasted
     /// batch orders exactly like a dragged one. The summary
-    /// keeps clip_paste's {made}/{total} accounting.
-    pub(super) fn paste_into_content_wall(&mut self, bytes: &[u8]) {
+    /// keeps clip_paste's {made}/{total} accounting. Returns
+    /// the created unit ids in page order — the deck-bar
+    /// button route lands here too (clip_paste's wall divert)
+    /// and reads them for its visibility step; the keyboard
+    /// caller ignores them.
+    pub(super) fn paste_into_content_wall(&mut self, bytes: &[u8]) -> Vec<String> {
         let (folder, before) = self.wall_paste_seat();
         let (created, total, failed) =
             self.paste_pages_as_blocks(bytes, folder.clone());
@@ -2436,29 +2467,16 @@ impl App {
                 // speaks now, like every other failure.
                 self.say("粘贴失败：片段没能解析出页面".to_string());
             }
-            return;
+            return Vec::new();
         }
-        let mut move_failed = false;
-        if before.is_some() {
-            move_failed = self
-                .call_work(
-                    "POST",
-                    "/v1/units/move",
-                    Some(json!({
-                        "ids": created.clone(),
-                        "folder_id": folder,
-                        "before_id": before,
-                    })),
-                )
-                .is_err();
-        }
+        let move_failed = self.seat_created_units(&created, &folder, &before);
         let made = created.len();
         let label = if made == 1 {
             "粘贴成块".to_string()
         } else {
             format!("粘贴成块（{made} 个）")
         };
-        self.push_undo(label, UndoAction::CreatedUnits { ids: created });
+        self.push_undo(label, UndoAction::CreatedUnits { ids: created.clone() });
         self.changed(Change::Units);
         if move_failed {
             self.say(format!(
@@ -2471,6 +2489,109 @@ impl App {
                 "逐页成块未全部完成：新建 {made}/{total} 个内容块，{failed} 页失败"
             ));
         }
+        created
+    }
+
+    /// Seat freshly created units in front of `before`
+    /// inside `folder` through the drag's own move channel —
+    /// the landing step the wall paste seat's contract ends
+    /// with. An end seat (before = None) needs no move: a
+    /// fresh unit already orders last inside its home
+    /// folder's group. Returns true when a move was needed
+    /// and failed; the batch then stays at the folder's end,
+    /// which the caller's summary names. Shared by both wall
+    /// paste forms so a pasted batch orders exactly like a
+    /// dragged one, whichever gesture created it.
+    pub(super) fn seat_created_units(
+        &mut self,
+        ids: &[String],
+        folder: &Option<String>,
+        before: &Option<String>,
+    ) -> bool {
+        if before.is_none() {
+            return false;
+        }
+        self.call_work(
+            "POST",
+            "/v1/units/move",
+            Some(json!({
+                "ids": ids,
+                "folder_id": folder,
+                "before_id": before,
+            })),
+        )
+        .is_err()
+    }
+
+    /// The whole-form landing on the content wall (the deck
+    /// bar's PasteGroup button): the whole fragment becomes
+    /// ONE block, seated by the same wall_paste_seat the
+    /// per-page form and Ctrl+V share — creation homes it in
+    /// the seat's folder, a seat in front of an existing
+    /// card lands through seat_created_units — so all three
+    /// gestures order a pasted block identically. The
+    /// summary keeps the button route's own wording,
+    /// extended with the per-page form's move-failure
+    /// qualifier. Returns the created unit id (the publish
+    /// step itself speaks its failures and yields None).
+    pub(super) fn paste_group_into_content_wall(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+    ) -> Option<String> {
+        let (folder, before) = self.wall_paste_seat();
+        let uid = self.publish_bytes_as_unit_to(
+            bytes,
+            name,
+            "剪贴板整组成块",
+            folder.clone(),
+        )?;
+        let created = vec![uid.clone()];
+        let move_failed = self.seat_created_units(&created, &folder, &before);
+        // Paste log: the group landing's exit, read against
+        // paste_into_content_wall's own exit line.
+        paste_log(
+            "paste_group_into_content_wall",
+            &format!("exit created=1 move_failed={move_failed}"),
+        );
+        self.push_undo(
+            "粘贴成块".to_string(),
+            UndoAction::CreatedUnits { ids: created },
+        );
+        self.changed(Change::Units);
+        if move_failed {
+            self.say("已整组成块：新建 1 个内容块（落座失败，已留在文件夹末尾）");
+        } else {
+            self.say("已整组成块：新建 1 个内容块");
+        }
+        Some(uid)
+    }
+
+    /// The button paste's visibility step (user ruling
+    /// 2026-12-02): the blocks a wall paste just created
+    /// take the wall's selection — the first as the anchor,
+    /// the whole batch as the multi set when there are
+    /// several (the effective-set rule the cards render
+    /// by) — and the first is left as the render's one-shot
+    /// scroll target, so the paste is seen where it lands
+    /// instead of announced from the wall's far end. The
+    /// keyboard landing does not take this step; its own
+    /// caliber is unchanged.
+    pub(super) fn focus_pasted_units(&mut self, created: &[String]) {
+        let Some(first) = created.first() else {
+            return;
+        };
+        let ContentFrame::Wall(w) = self.content.stack.top_mut() else {
+            return;
+        };
+        w.selected = Some(first.clone());
+        w.multi = if created.len() > 1 {
+            created.to_vec()
+        } else {
+            Vec::new()
+        };
+        w.empty_selected = None;
+        w.scroll_to_unit = Some(first.clone());
     }
 
     /// Perform a card drag's move: rehome the batch into
@@ -2765,6 +2886,27 @@ impl App {
                 _ => None,
             };
             if let Some(h) = spacer {
+                // The paste scroll target can sit in a spacer
+                // row: the row's rect is exact even though its
+                // cards are not built, so scroll to the row
+                // and retire the target — the next frame
+                // builds the row for real inside the band.
+                if let Some(target) = w.scroll_to_unit.clone() {
+                    let hit = row.iter().any(|it| {
+                        s(&it.get("unit").cloned().unwrap_or(json!({})), "id")
+                            == target
+                    });
+                    if hit {
+                        w.scroll_to_unit = None;
+                        ui.scroll_to_rect(
+                            egui::Rect::from_min_size(
+                                egui::pos2(band.min.x, top),
+                                egui::vec2(band.width(), h),
+                            ),
+                            Some(egui::Align::TOP),
+                        );
+                    }
+                }
                 ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), h),
                     egui::Sense::hover(),
@@ -3313,6 +3455,16 @@ impl App {
             folder.map(|f| f.to_string()),
             outer.response.rect,
         ));
+        // The paste scroll target (button route, one-shot):
+        // the first render that builds this card after its
+        // paste landed scrolls it into view and retires the
+        // target. A row the virtualization spacers never
+        // builds the card — flow_grid_virtual answers for
+        // those rows itself.
+        if w.scroll_to_unit.as_deref() == Some(uid.as_str()) {
+            w.scroll_to_unit = None;
+            ui.scroll_to_rect(outer.response.rect, Some(egui::Align::TOP));
+        }
         let drag_armed = matches!(&self.card_press, Some(p) if p.gate.armed);
         if drag_armed
             && self
