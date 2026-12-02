@@ -1222,7 +1222,6 @@ impl App {
         // request (architecture guard — see the doc above).
         Err(tr("本地库未打开，无法保存到索引（请重启启幕或检查本地库状态）").to_string())
     }
-    }
 
     /// file picker's selection lands in, shared with the
     /// showroom sidebar's merged 粘贴链接 / 分享码 dialog
