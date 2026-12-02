@@ -83,6 +83,9 @@ impl App {
                     // one-button pages.
                     Page::Messages => 52.0,
                     Page::Settings => 0.0,
+                    // Media tool page: its sidebar is filters
+                    // and totals only — no bottom action slot.
+                    Page::Media => 0.0,
                 };
                 if action_height > 0.0 {
                     egui::Panel::bottom("sidebar_actions")
@@ -116,6 +119,7 @@ impl App {
                                 Page::Trash => self.trash_nav_body(ui),
                                 Page::Settings => self.st_nav_body(ui),
                                 Page::Messages => self.msg_nav_body(ui),
+                                Page::Media => self.media_nav_body(ui),
                             }
                         });
                 });
