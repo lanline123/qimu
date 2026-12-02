@@ -1912,7 +1912,7 @@ impl Store {
     /// refused, so "the latest" and every resolution over the
     /// rendition stay deterministic. A best-effort unique index
     /// (Store::open) backs this on databases that can take it.
-    fn check_semver_free(
+    pub(crate) fn check_semver_free(
         &self,
         rendition_id: &str,
         semver: SemVer,
