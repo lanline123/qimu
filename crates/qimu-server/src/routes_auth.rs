@@ -3,9 +3,19 @@ use super::*;
 // ---------------- auth & profile ----------------
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct LoginReq {
     username: String,
     password: String,
+    /// Install-statistics carry (contract §4.2, carry point 1):
+    /// optional — clients that omit the fields log in exactly
+    /// as before and are simply not recorded.
+    #[serde(default)]
+    install_id: Option<String>,
+    #[serde(default)]
+    app_version: Option<String>,
+    #[serde(default)]
+    os: Option<String>,
 }
 
 pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): Json<LoginReq>) -> Api<Value> {
@@ -29,12 +39,22 @@ pub(crate) async fn login(State(st): State<St>, headers: HeaderMap, Json(req): J
             }
         }
     }
+    let carry = req
+        .install_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|id| InstallCarry {
+            install_id: id,
+            app_version: req.app_version.as_deref().unwrap_or(""),
+            os: req.os.as_deref().unwrap_or(""),
+        });
     let result = {
         let store = st.store.lock().unwrap();
-        store.login_with_ip(
+        store.login_with_ip_carry(
             &req.username,
             &req.password,
             peer_ip_str(&headers).as_deref(),
+            carry,
         )
     };
     match result {

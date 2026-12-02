@@ -185,10 +185,11 @@ impl App {
         let r = self.call(
             "POST",
             "/v1/auth/login",
-            Some(json!({ "username": self.username, "password": self.password })),
+            Some(json!({ "username": self.username, "password": self.password, "installId": install_id(), "appVersion": app_version(), "os": os_name() })),
         );
         match r {
             Ok(v) => {
+                note_server_instance(&v);
                 self.token = v
                     .get("token")
                     .and_then(|t| t.as_str())
@@ -452,6 +453,7 @@ impl App {
             if self.conns[i].status == ConnStatus::Connected {
                 let (url, token) = (self.conns[i].url.clone(), self.conns[i].token.clone());
                 if let Ok(v) = raw_call(&url, token.as_deref(), "GET", "/v1/me", None, true) {
+                    note_server_instance(&v);
                     self.user = v.get("user").cloned();
                     self.note_must_change(&v);
                 }
@@ -525,10 +527,11 @@ impl App {
             None,
             "POST",
             "/v1/auth/login",
-            Some(json!({ "username": username, "password": self.add_pass })),
+            Some(json!({ "username": username, "password": self.add_pass, "installId": install_id(), "appVersion": app_version(), "os": os_name() })),
             false,
         ) {
             Ok(v) => {
+                note_server_instance(&v);
                 self.note_must_change(&v);
                 let token = v
                     .get("token")

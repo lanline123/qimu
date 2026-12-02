@@ -839,6 +839,47 @@ impl App {
                 );
             }
         });
+
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "安装统计",
+                "用于统计启幕的安装量与活跃度：开启后，客户端在启动时向授权中心发送一次握手，只包含本机安装编号、客户端版本与操作系统，不包含任何内容、账号或组织数据。握手是纯统计旁路，失败或关闭都不影响任何功能。",
+            );
+            let mut on = stats_hello_enabled();
+            if ui.checkbox(&mut on, tr("安装统计握手")).changed() {
+                save_client_settings(json!({ "stats_hello_enabled": on }));
+                self.say(if on {
+                    tr("安装统计握手已开启")
+                } else {
+                    tr("安装统计握手已关闭")
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr("授权中心地址"))
+                        .size(13.0)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_sized(
+                    [320.0, 28.0],
+                    egui::TextEdit::singleline(&mut self.settings.stats_center_input)
+                        .hint_text(tr("未设置时握手通道保持静默")),
+                );
+                if ui.button(tr("保存")).clicked() {
+                    let url = self.settings.stats_center_input.trim().to_string();
+                    save_client_settings(json!({ "stats_center_url": url }));
+                    self.say(tr("授权中心地址已保存"));
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(note_rt(
+                tr("组织服务器的连接统计不受此开关影响；关闭握手或地址为空时，客户端功能没有任何区别。"),
+                11.5,
+            ));
+        });
     }
 
     fn settings_present_prefs(&mut self, ui: &mut egui::Ui) {
@@ -4685,6 +4726,10 @@ pub(super) struct SettingsState {
     pub(super) pw_new2: String,
     pub(super) pw_status: String,
     pub(super) contact_input: String,
+    /// Settings 「安装统计」 card: the staged license-center
+    /// URL text (stats line C); saving writes the
+    /// stats_center_url client-settings key.
+    pub(super) stats_center_input: String,
     pub(super) contact_picker_open: bool,
     pub(super) org_contacts: Vec<Value>,
     pub(super) org_contacts_loaded: bool,

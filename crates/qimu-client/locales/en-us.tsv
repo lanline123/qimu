@@ -863,3 +863,12 @@
 	绑定失败：绑定未能写入（未粘贴）	Binding failed: the binding could not be written (nothing pasted)
 	已绑定 {landed}/{total} 页（{names}，语言不同未并入页面）· 源页保留	Bound {landed}/{total} pages ({names}; different language, not merged into pages) · source pages kept
 	已将 {landed} 页按序绑定（{names}，语言不同未并入页面）· 源页保留	Bound {landed} pages in order ({names}; different language, not merged into pages) · source pages kept
+	安装统计	Installation statistics
+	用于统计启幕的安装量与活跃度：开启后，客户端在启动时向授权中心发送一次握手，只包含本机安装编号、客户端版本与操作系统，不包含任何内容、账号或组织数据。握手是纯统计旁路，失败或关闭都不影响任何功能。	Used to count Qimu installations and activity: when on, the client sends one handshake to the license center at startup containing only this machine's installation id, the client version and the operating system — no content, account or organization data. The handshake is a pure statistics side channel; failing or disabling it changes no functionality.
+	安装统计握手	Installation statistics handshake
+	安装统计握手已开启	Installation statistics handshake enabled
+	安装统计握手已关闭	Installation statistics handshake disabled
+	授权中心地址	License center address
+	未设置时握手通道保持静默	When unset, the handshake channel stays silent
+	授权中心地址已保存	License center address saved
+	组织服务器的连接统计不受此开关影响；关闭握手或地址为空时，客户端功能没有任何区别。	Connection statistics on organization servers are not affected by this switch; with the handshake off or the address empty, the client behaves exactly the same.

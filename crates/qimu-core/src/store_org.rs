@@ -114,6 +114,32 @@ impl Store {
         password: &str,
         client_ip: Option<&str>,
     ) -> SResult<(String, UserRec)> {
+        self.login_carry(username, password, client_ip, None)
+    }
+
+    /// Named login carrying the client's install fields
+    /// (contract §4.2, carry point 1): on success the session
+    /// row remembers the install id and the install ledger is
+    /// noted in passing. Statistics ride the login; a ledger
+    /// failure is swallowed here so it can never fail the login
+    /// itself (contract ★).
+    pub fn login_with_ip_carry(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: Option<&str>,
+        carry: Option<InstallCarry>,
+    ) -> SResult<(String, UserRec)> {
+        self.login_carry(username, password, client_ip, carry)
+    }
+
+    fn login_carry(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: Option<&str>,
+        carry: Option<InstallCarry>,
+    ) -> SResult<(String, UserRec)> {
         let found = self
             .conn
             .query_row(
@@ -163,10 +189,27 @@ impl Store {
         let now = now_ms();
         self.conn
             .execute(
-                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms) VALUES(?1,?2,?3,'user',?4,?3)",
-                params![token, user.id, now, client_ip],
+                "INSERT INTO sessions(token, user_id, created_ms, kind, client_ip, last_seen_ms, install_id) VALUES(?1,?2,?3,'user',?4,?3,?5)",
+                params![
+                    token,
+                    user.id,
+                    now,
+                    client_ip,
+                    carry.map(|c| c.install_id),
+                ],
             )
             .map_err(db_err)?;
+        if let Some(c) = carry {
+            if !c.install_id.is_empty() {
+                let _ = self.note_client_install(
+                    c.install_id,
+                    client_ip,
+                    c.app_version,
+                    c.os,
+                    Some(&user.username),
+                );
+            }
+        }
         Ok((token, user))
     }
 
@@ -177,20 +220,23 @@ impl Store {
     /// the touch is throttled so plain reads stay reads, mostly.
     pub fn session_by_token(&self, token: &str) -> SResult<Option<SessionRec>> {
         let row = self.conn.query_row(
-            "SELECT kind, user_id, client_ip, created_ms, last_seen_ms FROM sessions WHERE token=?1",
+            "SELECT kind, user_id, client_ip, created_ms, last_seen_ms, install_id FROM sessions WHERE token=?1",
             params![token],
             |r| {
-                Ok(SessionRec {
-                    kind: r.get(0)?,
-                    user_id: r.get(1)?,
-                    client_ip: r.get(2)?,
-                    created_ms: r.get(3)?,
-                    last_seen_ms: r.get(4)?,
-                })
+                Ok((
+                    SessionRec {
+                        kind: r.get(0)?,
+                        user_id: r.get(1)?,
+                        client_ip: r.get(2)?,
+                        created_ms: r.get(3)?,
+                        last_seen_ms: r.get(4)?,
+                    },
+                    r.get::<_, Option<String>>(5)?,
+                ))
             },
         );
-        let s = match row {
-            Ok(s) => s,
+        let (s, session_install_id) = match row {
+            Ok(pair) => pair,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(db_err(e)),
         };
@@ -211,6 +257,12 @@ impl Store {
                 "UPDATE sessions SET last_seen_ms=?2 WHERE token=?1",
                 params![token, now],
             );
+            // Same action chain (contract §6.3): a session this
+            // installation carried in with slides its ledger row
+            // too (throttled inside, best-effort).
+            if let Some(install_id) = &session_install_id {
+                self.slide_client_install(install_id);
+            }
         }
         Ok(Some(s))
     }

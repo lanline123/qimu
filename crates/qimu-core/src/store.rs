@@ -1798,11 +1798,66 @@ pub struct SessionRec {
     pub last_seen_ms: i64,
 }
 
+/// One row of client_installs (install statistics, contract §6.1):
+/// one row per client installation this server has seen over a
+/// named connection. Statistics only — no authorization meaning
+/// attaches to a row here (contract ★: authorization never gates
+/// function, and licenses exist only at the license center).
+#[derive(Debug, Clone)]
+pub struct ClientInstallRec {
+    pub install_id: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub last_ip: String,
+    pub app_version: String,
+    pub os: String,
+    pub last_username: String,
+}
+
+/// One row of client_install_ips (contract §6.2): the full IP
+/// history of one installation on this server — every distinct
+/// peer IP it was ever seen from, with first/last sighting and a
+/// sighting count.
+#[derive(Debug, Clone)]
+pub struct ClientInstallIpRec {
+    pub install_id: String,
+    pub ip: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub seen_count: i64,
+}
+
+/// The local-face summary of client_installs (contract §6.4,
+/// this-server scope): cumulative total, 180-day stock, 30-day
+/// new arrivals, the three activity tiers and the version
+/// distribution.
+#[derive(Debug, Clone, Default)]
+pub struct ClientStatsSummary {
+    pub total: i64,
+    pub stock180: i64,
+    pub new30: i64,
+    pub active30: i64,
+    pub dormant31_90: i64,
+    pub inactive90: i64,
+    pub by_version: Vec<(String, i64)>,
+}
+
+/// The install fields a named-connection request carries
+/// (contract §4.2): the client's install identity, riding an
+/// existing login or hello request — never a connection of its
+/// own, and never an authorization claim of any kind (§2).
+#[derive(Debug, Clone, Copy)]
+pub struct InstallCarry<'a> {
+    pub install_id: &'a str,
+    pub app_version: &'a str,
+    pub os: &'a str,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS departments(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT);
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, dept_id TEXT, role TEXT NOT NULL DEFAULT 'member', disabled INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS user_depts(user_id TEXT NOT NULL, dept_id TEXT NOT NULL, PRIMARY KEY(user_id, dept_id));
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT);
 CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS groups_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, capability TEXT NOT NULL);
@@ -1848,6 +1903,9 @@ CREATE TABLE IF NOT EXISTS fragment_media(fragment_hash TEXT NOT NULL, media_has
 CREATE TABLE IF NOT EXISTS media_derivatives(orig_hash TEXT NOT NULL, tier TEXT NOT NULL, derived_hash TEXT NOT NULL, format TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, derived_bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY(orig_hash, tier));
 CREATE TABLE IF NOT EXISTS media_inplace_log(orig_hash TEXT NOT NULL, new_hash TEXT NOT NULL, tier TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, new_bytes INTEGER NOT NULL, created_ms INTEGER NOT NULL, author TEXT NOT NULL DEFAULT '', PRIMARY KEY(orig_hash, new_hash));
 CREATE INDEX IF NOT EXISTS idx_media_inplace_new ON media_inplace_log(new_hash);
+CREATE TABLE IF NOT EXISTS client_installs(install_id TEXT PRIMARY KEY, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, last_ip TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '', last_username TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_client_installs_last_seen ON client_installs(last_seen_ms);
+CREATE TABLE IF NOT EXISTS client_install_ips(install_id TEXT NOT NULL, ip TEXT NOT NULL, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (install_id, ip));
 ";
 
 pub struct Store {
@@ -1939,6 +1997,7 @@ impl Store {
             ("sessions", "kind", "TEXT NOT NULL DEFAULT 'user'"),
             ("sessions", "client_ip", "TEXT"),
             ("sessions", "last_seen_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("sessions", "install_id", "TEXT"),
             ("showroom", "review_note", "TEXT NOT NULL DEFAULT ''"),
             ("showroom", "reviewed_by", "TEXT NOT NULL DEFAULT ''"),
             ("showroom", "reviewed_ms", "INTEGER NOT NULL DEFAULT 0"),

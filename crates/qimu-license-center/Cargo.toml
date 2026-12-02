@@ -1,0 +1,26 @@
+[package]
+name = "qimu-license-center"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qimu-license-center"
+path = "src/main.rs"
+
+# Standalone authorization & install-statistics center for Qimu
+# (contract: ~/workspace/qimu-stats/CONTRACT.md, line A). Same web
+# stack as qimu-server (axum 0.7 + tokio 1) and the same storage /
+# hashing parts qimu-core already carries (rusqlite bundled, argon2,
+# sha2, rand) — no new dependency families enter the tree. The crate
+# deliberately does NOT depend on qimu-core: the center must stay
+# independent of the product crates it observes.
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+argon2 = "0.5"
+rand = "0.8"

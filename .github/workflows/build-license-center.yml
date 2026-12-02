@@ -1,0 +1,43 @@
+# 启幕授权中心（qimu-license-center）独立构建 —— 出 Linux x86_64
+# 二进制 artifact，供部署到服务器主机。它是服务端程序，不进
+# build-windows 的 Windows 客户端安装包。
+#
+# 落仓须知：本文件须经 PAT Contents API 写入（GitHub App 无
+# workflows 写权限），与 check-rust.yml 同规矩。
+#
+# 注意：check-rust.yml 的 -p 清单是显式枚举（core/client/server/
+# cli），本 crate 暂不在其中；如需把它加进编译门，另行经 PAT
+# 修改 check-rust.yml（见线 A 报告）。
+
+name: build-license-center
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-license-center
+
+      - name: Cargo build (license center, staging profile)
+        run: cargo build --profile staging -p qimu-license-center
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qimu-license-center
+          path: target/staging/qimu-license-center
+          if-no-files-found: error

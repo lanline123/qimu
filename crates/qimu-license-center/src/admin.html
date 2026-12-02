@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>启幕授权中心</title>
+<style>
+  :root {
+    --ink: #1c2430; --muted: #68707c; --line: #dde2e9; --bg: #f5f6f8;
+    --card: #ffffff; --accent: #2563eb; --accent-ink: #ffffff;
+    --ok: #15803d; --warn: #b45309; --bad: #b91c1c; --idle: #6b7280;
+    --chip: #eef1f5;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         color: var(--ink); background: var(--bg); }
+  header { background: var(--card); border-bottom: 1px solid var(--line);
+           padding: 10px 20px; display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  header .brand { font-size: 17px; font-weight: 700; }
+  header nav { display: flex; gap: 4px; flex-wrap: wrap; }
+  header nav a { color: var(--ink); text-decoration: none; padding: 5px 11px; border-radius: 6px; }
+  header nav a.on { background: var(--accent); color: var(--accent-ink); }
+  header .spacer { flex: 1; }
+  header button.link { background: none; border: none; color: var(--accent); cursor: pointer; font-size: 13px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 60px; }
+  h2 { font-size: 18px; margin: 6px 0 12px; }
+  h3 { font-size: 15px; margin: 20px 0 8px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .card .num { font-size: 24px; font-weight: 700; }
+  .card .lbl { color: var(--muted); font-size: 12.5px; }
+  table { width: 100%; border-collapse: collapse; background: var(--card);
+          border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line);
+           font-size: 13px; vertical-align: top; }
+  th { background: #fafbfc; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: #f2f6ff; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+         background: var(--chip); white-space: nowrap; }
+  .tag.official { background: #dcfce7; color: var(--ok); }
+  .tag.trial { background: #fef3c7; color: var(--warn); }
+  .tag.gift { background: #e0e7ff; color: #3730a3; }
+  .tag.unauthorized, .tag.expired { background: #fee2e2; color: var(--bad); }
+  .tag.active { background: #dcfce7; color: var(--ok); }
+  .tag.dormant, .tag.lost { background: #fef3c7; color: var(--warn); }
+  .tag.inactive, .tag.long_lost { background: #fee2e2; color: var(--bad); }
+  .tag.org { background: #dcfce7; color: var(--ok); }
+  .tag.isp { background: #fef3c7; color: var(--warn); }
+  .tag.private { background: #e0e7ff; color: #3730a3; }
+  .tag.unknown { background: var(--chip); color: var(--muted); }
+  .muted { color: var(--muted); }
+  .small { font-size: 12.5px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .grow { flex: 1; }
+  input, select, textarea { font: inherit; padding: 6px 9px; border: 1px solid var(--line);
+                            border-radius: 6px; background: #fff; }
+  textarea { width: 100%; }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--card); cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  button.danger { color: var(--bad); }
+  button.mini { padding: 2px 9px; font-size: 12.5px; }
+  .form { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .form .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 16px; }
+  .form label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 3px; }
+  .form input, .form select { width: 100%; }
+  .err { color: var(--bad); }
+  .note { background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 10px 14px; }
+  .tokenbox { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 12px 14px; word-break: break-all; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .footer { margin-top: 28px; color: var(--muted); font-size: 12.5px; }
+  #login { max-width: 360px; margin: 12vh auto; background: var(--card); border: 1px solid var(--line);
+           border-radius: 10px; padding: 26px 28px; }
+  #login input { width: 100%; margin: 8px 0 14px; }
+  .chartbox { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .legend { display: flex; gap: 16px; font-size: 12.5px; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
+  dialog { border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px; max-width: 440px; width: 92vw; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+const $ = (sel, el) => (el || document).querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+}[c]));
+const fmtTime = (ms) => {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+const fmtDay = (ms) => {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const fmtMoney = (cents) => {
+  if (cents === null || cents === undefined) return "—";
+  const yuan = cents / 100;
+  return "¥" + (Number.isInteger(yuan) ? String(yuan) : yuan.toFixed(2));
+};
+const DEAL = { official: "正式（付费）", trial: "试用", gift: "赠送",
+               unauthorized: "未授权", expired: "已过期", disabled: "已停用" };
+const ACT = { active: "活跃", dormant: "沉睡", inactive: "不活跃",
+              lost: "失联", long_lost: "长期失联" };
+const CRED = { org: "组织归属", isp: "运营商归属", private: "内网地址", unknown: "归属未知" };
+const tag = (cls, text) => `<span class="tag ${esc(cls)}">${esc(text)}</span>`;
+const dealTag = (v) => tag(v, DEAL[v] || v);
+const actTag = (v) => tag(v, ACT[v] || v);
+const credTag = (v) => tag(v, CRED[v] || v);
+
+async function api(path, opts) {
+  const res = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
+  if (res.status === 401 && !path.endsWith("/login")) {
+    location.hash = "#/login";
+    throw new Error("unauthorized");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// shell
+// ---------------------------------------------------------------------------
+const NAV = [
+  ["#/overview", "统计总览"], ["#/licenses", "授权管理"], ["#/servers", "服务器"],
+  ["#/companies", "按公司看"], ["#/billing", "付费对照"]
+];
+function shell(active, bodyHtml) {
+  const nav = NAV.map(([href, name]) =>
+    `<a href="${href}" class="${href === active ? "on" : ""}">${name}</a>`).join("");
+  $("#app").innerHTML = `
+    <header>
+      <div class="brand">启幕授权中心</div>
+      <nav>${nav}</nav>
+      <div class="spacer"></div>
+      <button class="link" id="btn-pw">修改密码</button>
+      <button class="link" id="btn-out">退出登录</button>
+    </header>
+    <main>${bodyHtml}<div class="footer" id="geo-footer"></div></main>`;
+  $("#btn-out").onclick = async () => { await api("/api/admin/logout", { method: "POST" }); location.hash = "#/login"; };
+  $("#btn-pw").onclick = showChangePassword;
+  api("/api/admin/meta").then((m) => {
+    const g = m.geo || {};
+    const part = (label, f) => f && f.present
+      ? `${label}：${esc(f.name)}（${esc(f.version || "")}，更新于 ${fmtTime(f.mtimeMs)}）`
+      : `${label}：未装库`;
+    $("#geo-footer").textContent =
+      `授权中心 v${m.version} · 归属库 — ${part("归属地/运营商", g.xdb)}；${part("ASN/组织", g.asn)}` +
+      (g.loaded ? "" : " · 未装归属库，归属列为空（把 ip2region.xdb / geo_asn.mmdb 放进数据目录 geo/ 后自动加载）");
+  }).catch(() => {});
+}
+
+function showChangePassword() {
+  const dlg = document.createElement("dialog");
+  dlg.innerHTML = `
+    <h3 style="margin-top:0">修改密码</h3>
+    <div><label class="small muted">现密码</label><br><input type="password" id="pw-cur" style="width:100%"></div>
+    <div style="margin-top:8px"><label class="small muted">新密码（至少 8 位）</label><br><input type="password" id="pw-new" style="width:100%"></div>
+    <div class="err small" id="pw-err"></div>
+    <div class="row" style="margin-top:14px; justify-content:flex-end">
+      <button id="pw-cancel">取消</button><button class="primary" id="pw-ok">保存</button>
+    </div>`;
+  document.body.appendChild(dlg);
+  dlg.showModal();
+  $("#pw-cancel", dlg).onclick = () => { dlg.close(); dlg.remove(); };
+  $("#pw-ok", dlg).onclick = async () => {
+    try {
+      await api("/api/admin/change-password", { method: "POST", body: JSON.stringify({
+        currentPassword: $("#pw-cur", dlg).value, newPassword: $("#pw-new", dlg).value }) });
+      dlg.close(); dlg.remove();
+      alert("密码已修改");
+    } catch (e) { $("#pw-err", dlg).textContent = e.message; }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// login
+// ---------------------------------------------------------------------------
+function viewLogin() {
+  $("#app").innerHTML = `
+    <div id="login">
+      <div style="font-size:19px; font-weight:700; margin-bottom:4px">启幕授权中心</div>
+      <div class="muted small">授权与安装统计 · 管理员登录</div>
+      <input type="password" id="pw" placeholder="管理员密码" autocomplete="current-password">
+      <div class="err small" id="login-err"></div>
+      <button class="primary" id="btn-login" style="width:100%">登录</button>
+    </div>`;
+  const submit = async () => {
+    try {
+      await api("/api/admin/login", { method: "POST", body: JSON.stringify({ password: $("#pw").value }) });
+      location.hash = "#/overview";
+    } catch (e) { $("#login-err").textContent = "密码不正确"; }
+  };
+  $("#btn-login").onclick = submit;
+  $("#pw").onkeydown = (e) => { if (e.key === "Enter") submit(); };
+  $("#pw").focus();
+}
+
+// ---------------------------------------------------------------------------
+// overview
+// ---------------------------------------------------------------------------
+function lineChart(series) {
+  const W = 1080, H = 190, PAD = 8;
+  const defs = [
+    ["newInstalls", "#2563eb", "新增安装"],
+    ["newServers", "#16a34a", "新增服务器"],
+    ["activeInstalls", "#d97706", "活跃安装（30 天内）"]
+  ];
+  const max = Math.max(1, ...series.flatMap((d) => defs.map(([k]) => d[k] || 0)));
+  const x = (i) => PAD + (W - 2 * PAD) * (series.length <= 1 ? 0 : i / (series.length - 1));
+  const y = (v) => H - PAD - (H - 2 * PAD) * (v / max);
+  const lines = defs.map(([k, color]) => {
+    const pts = series.map((d, i) => `${x(i).toFixed(1)},${y(d[k] || 0).toFixed(1)}`).join(" ");
+    return `<polyline fill="none" stroke="${color}" stroke-width="1.6" points="${pts}"/>`;
+  }).join("");
+  const legend = defs.map(([, color, name]) =>
+    `<span><i style="background:${color}"></i>${name}</span>`).join("");
+  const first = series.length ? series[0].date : "";
+  const last = series.length ? series[series.length - 1].date : "";
+  return `<div class="chartbox"><div class="legend">${legend}
+    <span class="grow"></span><span>${esc(first)} ～ ${esc(last)}</span></div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; margin-top:6px">${lines}</svg></div>`;
+}
+
+async function viewOverview() {
+  shell("#/overview", `<div id="view"><h2>统计总览</h2><div class="muted">加载中…</div></div>`);
+  const d = await api("/api/admin/overview");
+  const card = (num, lbl) => `<div class="card"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
+  const L = d.licenses, S = d.servers, I = d.installs;
+  const anomalyRows = (items, render) => items.length
+    ? items.map(render).join("") : `<div class="muted small">无</div>`;
+  $("#view").innerHTML = `
+    <h2>统计总览</h2>
+    <h3>授权</h3>
+    <div class="cards">
+      ${card(L.paid, "付费（正式·未过期）")}${card(L.trial, "试用")}${card(L.gift, "赠送")}
+      ${card(L.expired, "已过期授权")}${card(L.unauthorizedServers, "未授权服务器")}
+    </div>
+    <h3>服务器 <span class="muted small">（累计 / 存量 / 活跃口径见卡片标注）</span></h3>
+    <div class="cards">
+      ${card(S.total, "累计服务器总数")}${card(S.stock, "当前服务器（近 180 天有上报）")}
+      ${card(S.active, "活跃（7 天内有上报）")}${card(S.lost, "失联（8–30 天）")}
+      ${card(S.longLost, "长期失联（>30 天）")}
+    </div>
+    <h3>客户端安装 <span class="muted small">（全局去重：同一安装跨服务器、跨通道只计一次）</span></h3>
+    <div class="cards">
+      ${card(I.total, "累计装机总数")}${card(I.stock, "当前装机（近 180 天出现过）")}
+      ${card(I.active, "活跃（30 天内）")}${card(I.dormant, "沉睡（31–90 天）")}
+      ${card(I.inactive, "不活跃（>90 天）")}
+    </div>
+    <h3>近 90 天趋势</h3>
+    ${lineChart(d.series)}
+    <h3>客户端版本分布（全局去重）</h3>
+    <table><tr><th>版本</th><th>安装数</th></tr>
+      ${d.versions.map((v) => `<tr><td>${esc(v.version)}</td><td>${v.count}</td></tr>`).join("") || `<tr><td colspan="2" class="muted">暂无数据</td></tr>`}
+    </table>
+    <div class="row" style="align-items:flex-start; gap:18px">
+      <div class="grow"><h3>已过期授权（前 5）</h3>
+        ${anomalyRows(d.anomalies.expiredLicenses, (x) =>
+          `<div class="small">#${x.id} ${esc(x.customerName)} · 到期 ${fmtDay(x.expiresAt)}</div>`)}
+      </div>
+      <div class="grow"><h3>长期失联服务器（前 5）</h3>
+        ${anomalyRows(d.anomalies.longLostServers, (x) =>
+          `<div class="small"><a href="#/servers/${encodeURIComponent(x.instanceId)}">${esc(x.shortId)}</a> ${esc(x.orgName || "")} · 最近上报 ${fmtTime(x.lastReportAt)}</div>`)}
+      </div>
+      <div class="grow"><h3>未授权服务器（前 5）</h3>
+        ${anomalyRows(d.anomalies.unauthorizedServers, (x) =>
+          `<div class="small"><a href="#/servers/${encodeURIComponent(x.instanceId)}">${esc(x.shortId)}</a> ${esc(x.orgName || "")} · 最近上报 ${fmtTime(x.lastReportAt)}</div>`)}
+      </div>
+    </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// licenses
+// ---------------------------------------------------------------------------
+let licenseCache = [];
+
+async function viewLicenses(editId) {
+  shell("#/licenses", `<div id="view"><h2>授权管理</h2><div class="muted">加载中…</div></div>`);
+  const d = await api("/api/admin/licenses");
+  licenseCache = d.items;
+  const editing = editId ? licenseCache.find((x) => x.id === editId) : null;
+  const rows = licenseCache.map((x) => `
+    <tr>
+      <td>#${x.id}</td>
+      <td>${esc(x.customerName)}${x.note ? `<div class="muted small">${esc(x.note)}</div>` : ""}</td>
+      <td>${dealTag(x.tier)} ${x.status === "disabled" ? tag("unknown", "已停用") : ""}</td>
+      <td>${x.expiresAt ? fmtDay(x.expiresAt) : "永不过期"}</td>
+      <td>${fmtMoney(x.amountCents)}${x.paidAt ? `<div class="muted small">付于 ${fmtDay(x.paidAt)}</div>` : ""}</td>
+      <td>${x.serverInstanceId ? `<a href="#/servers/${encodeURIComponent(x.serverInstanceId)}">${esc(x.serverShortId)}</a>` : '<span class="muted">未绑定</span>'}</td>
+      <td>${x.clientCount}</td>
+      <td style="white-space:nowrap">
+        <button class="mini" data-act="edit" data-id="${x.id}">编辑</button>
+        <button class="mini" data-act="token" data-id="${x.id}">重置口令</button>
+        ${x.serverInstanceId ? `<button class="mini" data-act="unbind" data-id="${x.id}">解绑</button>` : ""}
+        <button class="mini" data-act="toggle" data-id="${x.id}">${x.status === "active" ? "停用" : "启用"}</button>
+        <button class="mini danger" data-act="del" data-id="${x.id}">删除</button>
+      </td>
+    </tr>`).join("");
+  const f = editing || { customerName: "", note: "", dealType: "official", status: "active",
+                         expiresAt: 0, paidAt: null, amountCents: null };
+  $("#view").innerHTML = `
+    <h2>授权管理</h2>
+    <div id="token-slot"></div>
+    <table>
+      <tr><th>编号</th><th>客户</th><th>类型</th><th>到期</th><th>金额</th><th>绑定服务器</th><th>名下客户端</th><th>操作</th></tr>
+      ${rows || `<tr><td colspan="8" class="muted">暂无授权，点下方新建。</td></tr>`}
+    </table>
+    <h3>${editing ? `编辑授权 #${editing.id}` : "新建授权"}</h3>
+    <div class="form">
+      <div class="grid">
+        <div><label>客户 / 单位名（必填）</label><input id="f-name" value="${esc(f.customerName)}"></div>
+        <div><label>类型</label><select id="f-deal">
+          ${["official", "trial", "gift"].map((v) => `<option value="${v}" ${f.dealType === v ? "selected" : ""}>${DEAL[v]}</option>`).join("")}
+        </select></div>
+        <div><label>状态</label><select id="f-status">
+          <option value="active" ${f.status === "active" ? "selected" : ""}>有效</option>
+          <option value="disabled" ${f.status === "disabled" ? "selected" : ""}>停用</option>
+        </select></div>
+        <div><label>到期日（空 = 永不过期）</label><input type="date" id="f-exp" value="${f.expiresAt ? fmtDay(f.expiresAt) : ""}"></div>
+        <div><label>付款日期</label><input type="date" id="f-paid" value="${f.paidAt ? fmtDay(f.paidAt) : ""}"></div>
+        <div><label>金额（元）</label><input type="number" step="0.01" min="0" id="f-amount" value="${f.amountCents === null || f.amountCents === undefined ? "" : f.amountCents / 100}"></div>
+      </div>
+      <div style="margin-top:10px"><label>备注</label><textarea id="f-note" rows="2">${esc(f.note)}</textarea></div>
+      <div class="err small" id="f-err"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="f-save">${editing ? "保存修改" : "新建授权"}</button>
+        ${editing ? `<button id="f-cancel">取消编辑</button>` : ""}
+      </div>
+      <div class="muted small" style="margin-top:8px">新建后会生成上报口令（只显示一次）：把口令填进对应启幕服务端的统计设置，该服务器首次上报即自动绑定到本授权，无需誊抄实例 ID。</div>
+    </div>`;
+  const collect = () => ({
+    customerName: $("#f-name").value.trim(),
+    note: $("#f-note").value,
+    dealType: $("#f-deal").value,
+    status: $("#f-status").value,
+    expiresAt: $("#f-exp").value ? Date.parse($("#f-exp").value) : 0,
+    paidAt: $("#f-paid").value ? Date.parse($("#f-paid").value) : null,
+    amountCents: $("#f-amount").value === "" ? null : Math.round(parseFloat($("#f-amount").value) * 100)
+  });
+  $("#f-save").onclick = async () => {
+    try {
+      if (editing) {
+        await api(`/api/admin/licenses/${editing.id}`, { method: "PUT", body: JSON.stringify(collect()) });
+        viewLicenses(null);
+      } else {
+        const r = await api("/api/admin/licenses", { method: "POST", body: JSON.stringify(collect()) });
+        await viewLicenses(null);
+        showToken(r.reportToken, "授权已新建，上报口令（只显示这一次，请复制并填到服务端统计设置）：");
+      }
+    } catch (e) { $("#f-err").textContent = e.message; }
+  };
+  const cancel = $("#f-cancel");
+  if (cancel) cancel.onclick = () => viewLicenses(null);
+  $("#view").querySelectorAll("button[data-act]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = Number(btn.dataset.id);
+      const item = licenseCache.find((x) => x.id === id);
+      try {
+        if (btn.dataset.act === "edit") viewLicenses(id);
+        if (btn.dataset.act === "token") {
+          if (!confirm("重置后旧口令立即失效，对应服务器需同步改口令。继续？")) return;
+          const r = await api(`/api/admin/licenses/${id}/regenerate-token`, { method: "POST" });
+          showToken(r.reportToken, "新上报口令（只显示这一次）：");
+        }
+        if (btn.dataset.act === "unbind") {
+          if (!confirm("解绑后该服务器的历史数据保留，授权可重新绑定。继续？")) return;
+          await api(`/api/admin/licenses/${id}/unbind`, { method: "POST" });
+          viewLicenses(null);
+        }
+        if (btn.dataset.act === "toggle") {
+          await api(`/api/admin/licenses/${id}`, { method: "PUT", body: JSON.stringify({
+            customerName: item.customerName, note: item.note, dealType: item.dealType,
+            status: item.status === "active" ? "disabled" : "active",
+            expiresAt: item.expiresAt, paidAt: item.paidAt, amountCents: item.amountCents }) });
+          viewLicenses(null);
+        }
+        if (btn.dataset.act === "del") {
+          if (!confirm("删除授权？已绑定或有关联上报的授权不能删除。")) return;
+          await api(`/api/admin/licenses/${id}`, { method: "DELETE" });
+          viewLicenses(null);
+        }
+      } catch (e) { alert(e.message); }
+    };
+  });
+}
+
+function showToken(token, lead) {
+  const slot = $("#token-slot");
+  if (!slot) return;
+  slot.innerHTML = `<div class="tokenbox"><div>${esc(lead)}</div>
+    <code>${esc(token)}</code>
+    <div style="margin-top:8px"><button class="mini" id="tok-copy">复制口令</button>
+    <button class="mini" id="tok-close">关闭</button></div></div>`;
+  $("#tok-copy").onclick = () => navigator.clipboard && navigator.clipboard.writeText(token);
+  $("#tok-close").onclick = () => { slot.innerHTML = ""; };
+}
+
+// ---------------------------------------------------------------------------
+// servers + detail
+// ---------------------------------------------------------------------------
+async function viewServers() {
+  shell("#/servers", `<div id="view"><h2>服务器</h2><div class="muted">加载中…</div></div>`);
+  const render = async () => {
+    const auth = $("#flt-auth").value, activity = $("#flt-act").value;
+    const d = await api(`/api/admin/servers?auth=${encodeURIComponent(auth)}&activity=${encodeURIComponent(activity)}`);
+    $("#srv-body").innerHTML = d.items.map((s) => `
+      <tr class="clickable" data-id="${esc(s.instanceId)}">
+        <td>${esc(s.customerName || s.orgName || "—")}${s.customerName && s.orgName ? `<div class="muted small">自报：${esc(s.orgName)}</div>` : ""}</td>
+        <td><code>${esc(s.shortId)}</code></td>
+        <td>${dealTag(s.authStatus)}</td>
+        <td>${esc(s.serverVersion || "—")}</td>
+        <td>${esc(s.lastIp || "—")}${s.ipRecentlyChanged ? ` <span class="tag trial">近期变更</span>` : ""}</td>
+        <td>${esc(s.adminUsername || "—")}${s.adminDisplayName ? `<div class="muted small">${esc(s.adminDisplayName)}</div>` : ""}</td>
+        <td>${s.clientsTotal} / ${s.clientsActive}</td>
+        <td>${fmtTime(s.firstReportAt)}</td>
+        <td>${fmtTime(s.lastReportAt)}</td>
+        <td>${actTag(s.activity)}</td>
+      </tr>`).join("") || `<tr><td colspan="10" class="muted">无符合条件的服务器。</td></tr>`;
+    $("#srv-body").querySelectorAll("tr.clickable").forEach((tr) => {
+      tr.onclick = () => { location.hash = "#/servers/" + encodeURIComponent(tr.dataset.id); };
+    });
+  };
+  $("#view").innerHTML = `
+    <h2>服务器列表 <span class="muted small">（名下客户端为本机口径；未授权与已过期、失联只标色，不影响任何功能）</span></h2>
+    <div class="row" style="margin-bottom:10px">
+      <label class="small muted">授权状态</label>
+      <select id="flt-auth">
+        <option value="">全部</option><option value="official">正式</option>
+        <option value="trial">试用</option><option value="gift">赠送</option>
+        <option value="unauthorized">未授权</option><option value="expired">已过期</option>
+      </select>
+      <label class="small muted">活跃状态</label>
+      <select id="flt-act">
+        <option value="">全部</option><option value="active">活跃</option>
+        <option value="lost">失联</option><option value="long_lost">长期失联</option>
+      </select>
+    </div>
+    <table>
+      <tr><th>客户 / 组织</th><th>实例</th><th>授权</th><th>版本</th><th>公网 IP</th><th>管理员</th><th>客户端 总/活跃</th><th>首次上报</th><th>最近上报</th><th>状态</th></tr>
+      <tbody id="srv-body"></tbody>
+    </table>`;
+  $("#flt-auth").onchange = render;
+  $("#flt-act").onchange = render;
+  await render();
+}
+
+async function viewServerDetail(instanceId) {
+  shell("#/servers", `<div id="view"><h2>服务器详情</h2><div class="muted">加载中…</div></div>`);
+  const d = await api(`/api/admin/servers/${encodeURIComponent(instanceId)}`);
+  const s = d.server, lic = d.license, m = d.localMetrics;
+  const card = (num, lbl) => `<div class="card"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
+  $("#view").innerHTML = `
+    <h2>服务器 <code>${esc(s.shortId)}</code> ${dealTag(s.authStatus)} ${actTag(s.activity)}</h2>
+    <div class="row small" style="gap:22px">
+      <span>实例全号：<code>${esc(s.instanceId)}</code></span>
+      <span>版本：${esc(s.serverVersion || "—")}</span>
+      <span>公网 IP：${esc(s.lastIp || "—")}（变更于 ${fmtTime(s.lastIpChangedAt)}）</span>
+      <span>内网地址：${(d.lanHosts || []).map(esc).join("、") || "—"}</span>
+    </div>
+    <h3>授权信息</h3>
+    ${lic ? `<table>
+      <tr><th>客户（运营录入）</th><td>${esc(lic.customerName)}</td><th>类型</th><td>${dealTag(lic.tier)}</td></tr>
+      <tr><th>到期</th><td>${lic.expiresAt ? fmtDay(lic.expiresAt) : "永不过期"}</td><th>金额</th><td>${fmtMoney(lic.amountCents)}</td></tr>
+      <tr><th>付款日期</th><td>${lic.paidAt ? fmtDay(lic.paidAt) : "—"}</td><th>状态</th><td>${lic.status === "active" ? "有效" : "已停用"}</td></tr>
+      <tr><th>备注</th><td colspan="3">${esc(lic.note || "—")}</td></tr>
+    </table>` : `<div class="note">该服务器未绑定授权（未授权只影响统计标色，不影响其任何功能）。</div>`}
+    <h3>管理员归属（双写并列）</h3>
+    <table>
+      <tr><th>来源</th><th>名称</th></tr>
+      <tr><td>运营录入（授权）</td><td>${lic ? esc(lic.customerName) : "—"}</td></tr>
+      <tr><td>服务器自报组织名</td><td>${esc(s.orgName || "—")}</td></tr>
+      <tr><td>服务器自报管理员</td><td>${esc(s.adminUsername || "—")}${s.adminDisplayName ? `（${esc(s.adminDisplayName)}）` : ""}</td></tr>
+    </table>
+    <h3>名下客户端（本机口径）</h3>
+    <div class="cards">
+      ${card(m.total, "累计客户端")}${card(m.stock, "存量（近 180 天）")}
+      ${card(m.new30, "近 30 天新增")}${card(m.active, "活跃")}
+      ${card(m.dormant, "沉睡")}${card(m.inactive, "不活跃")}
+    </div>
+    <table style="margin-top:10px">
+      <tr><th>安装</th><th>版本</th><th>系统</th><th>最近 IP</th><th>最近账号</th><th>首现</th><th>末现</th><th>活跃档</th></tr>
+      ${d.clients.map((c) => `
+        <tr class="clickable" data-install="${esc(c.installId)}">
+          <td><code>${esc(c.shortId)}</code></td><td>${esc(c.appVersion || "—")}</td>
+          <td>${esc(c.os || "—")}</td><td>${esc(c.lastIp || "—")}</td>
+          <td>${esc(c.lastUsername || "—")}</td><td>${fmtTime(c.firstSeen)}</td>
+          <td>${fmtTime(c.lastSeen)}</td><td>${actTag(c.activity)}</td>
+        </tr>`).join("") || `<tr><td colspan="8" class="muted">暂无明细（可能只有聚合快照）。</td></tr>`}
+    </table>
+    <h3>公网 IP 变更记录</h3>
+    ${d.ipChanges.length ? d.ipChanges.map((c) => `<div class="small">${esc(c.ip)} · 自 ${fmtTime(c.since)}</div>`).join("") : `<div class="muted small">无</div>`}
+    <h3>上报流水（最近 50 条）</h3>
+    <table>
+      <tr><th>收到时间</th><th>鉴权</th><th>来源 IP</th><th>客户端总数</th><th>明细条数</th><th>版本</th></tr>
+      ${d.reportLog.map((r) => `<tr><td>${fmtTime(r.receivedAt)}</td><td>${esc(r.authStatus)}</td><td>${esc(r.sourceIp)}</td><td>${r.clientsTotal}</td><td>${r.detailCount}</td><td>${esc(r.serverVersion || "—")}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">暂无</td></tr>`}
+    </table>`;
+  $("#view").querySelectorAll("tr.clickable").forEach((tr) => {
+    tr.onclick = () => { location.hash = "#/clients/" + encodeURIComponent(tr.dataset.install); };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// client detail
+// ---------------------------------------------------------------------------
+async function viewClientDetail(installId) {
+  shell("", `<div id="view"><h2>客户端明细</h2><div class="muted">加载中…</div></div>`);
+  const d = await api(`/api/admin/clients/${encodeURIComponent(installId)}`);
+  const i = d.install;
+  $("#view").innerHTML = `
+    <h2>客户端明细</h2>
+    <div class="row small" style="gap:22px">
+      <span>安装号：<code>${esc(i.installId)}</code></span>
+      <span>版本：${esc(i.appVersion || "—")}</span><span>系统：${esc(i.os || "—")}</span>
+      <span>首现：${fmtTime(i.firstSeen)}</span><span>末现：${fmtTime(i.lastSeen)}</span>
+      <span>最近 IP：${esc(i.lastIp || "—")}</span>
+    </div>
+    <h3>出现过的服务器</h3>
+    <table>
+      <tr><th>服务器</th><th>客户 / 组织</th><th>首现</th><th>末现</th><th>最近 IP</th><th>最近账号</th></tr>
+      ${d.servers.map((s) => `<tr>
+        <td><a href="#/servers/${encodeURIComponent(s.instanceId)}">${esc(s.shortId)}</a></td>
+        <td>${esc(s.customerName || s.orgName || "—")}</td>
+        <td>${fmtTime(s.firstSeen)}</td><td>${fmtTime(s.lastSeen)}</td>
+        <td>${esc(s.lastIp || "—")}</td><td>${esc(s.lastUsername || "—")}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">只有直连握手记录，未连过任何服务器。</td></tr>`}
+    </table>
+    <h3>全部 IP 历史（公网直连 + 内网中继合并）</h3>
+    <table>
+      <tr><th>IP</th><th>来源</th><th>服务器</th><th>归属</th><th>ASN</th><th>运营商</th><th>地区</th><th>首现</th><th>末现</th><th>次数</th></tr>
+      ${d.ips.map((r) => `<tr>
+        <td>${esc(r.ip)}</td>
+        <td>${r.source === "direct" ? "直连（公网）" : "中继（内网）"}</td>
+        <td>${r.serverInstanceId ? `<a href="#/servers/${encodeURIComponent(r.serverInstanceId)}">${esc(r.serverShortId)}</a>` : "—"}</td>
+        <td>${r.credibility === "org" ? esc(r.org) + " " : ""}${credTag(r.credibility)}</td>
+        <td>${esc(r.asn || "—")}</td><td>${esc(r.isp || "—")}</td><td>${esc(r.region || "—")}</td>
+        <td>${fmtTime(r.firstSeen)}</td><td>${fmtTime(r.lastSeen)}</td><td>${r.seenCount}</td></tr>`).join("") || `<tr><td colspan="10" class="muted">暂无</td></tr>`}
+    </table>`;
+}
+
+// ---------------------------------------------------------------------------
+// companies
+// ---------------------------------------------------------------------------
+async function viewCompanies() {
+  shell("#/companies", `<div id="view"><h2>按公司看</h2><div class="muted">加载中…</div></div>`);
+  const d = await api("/api/admin/companies");
+  $("#view").innerHTML = `
+    <h2>按公司看</h2>
+    <div class="note small">${esc(d.note)}</div>
+    <table style="margin-top:12px">
+      <tr><th>公司 / 归属</th><th>归属类型</th><th>安装数（累计）</th><th>安装数（活跃）</th><th>IP 数</th><th>关联服务器</th></tr>
+      ${d.items.map((c) => `<tr>
+        <td>${esc(c.name)}</td><td>${credTag(c.kind)}</td>
+        <td>${c.installsTotal}</td><td>${c.installsActive}</td><td>${c.ipCount}</td>
+        <td>${c.servers.map((s) => `<a href="#/servers/${encodeURIComponent(s.instanceId)}">${esc(s.shortId)}</a>`).join("、") || "—"}</td>
+      </tr>`).join("") || `<tr><td colspan="6" class="muted">暂无数据。</td></tr>`}
+    </table>`;
+}
+
+// ---------------------------------------------------------------------------
+// billing
+// ---------------------------------------------------------------------------
+async function viewBilling() {
+  shell("#/billing", `<div id="view"><h2>付费对照</h2><div class="muted">加载中…</div></div>`);
+  const d = await api("/api/admin/billing");
+  $("#view").innerHTML = `
+    <h2>付费对照</h2>
+    <table>
+      <tr><th>编号</th><th>客户</th><th>档位</th><th>到期</th><th>金额</th><th>绑定服务器</th><th>最近上报</th><th>名下客户端</th></tr>
+      ${d.rows.map((x) => `<tr>
+        <td>#${x.id}</td><td>${esc(x.customerName)}</td><td>${dealTag(x.tier)}</td>
+        <td>${x.expiresAt ? fmtDay(x.expiresAt) : "永不过期"}</td><td>${fmtMoney(x.amountCents)}</td>
+        <td>${x.boundServer ? `<a href="#/servers/${encodeURIComponent(x.boundServer.instanceId)}">${esc(x.boundServer.shortId)}</a>` : '<span class="muted">未绑定</span>'}</td>
+        <td>${x.boundServer ? fmtTime(x.boundServer.lastReportAt) : "—"}</td>
+        <td>${x.clientCount}</td></tr>`).join("") || `<tr><td colspan="8" class="muted">暂无授权。</td></tr>`}
+    </table>
+    <h3>有授权未绑定（卖了没装机）</h3>
+    <table>
+      <tr><th>编号</th><th>客户</th><th>档位</th><th>到期</th><th>金额</th></tr>
+      ${d.unboundLicenses.map((x) => `<tr><td>#${x.id}</td><td>${esc(x.customerName)}</td><td>${dealTag(x.tier)}</td><td>${x.expiresAt ? fmtDay(x.expiresAt) : "永不过期"}</td><td>${fmtMoney(x.amountCents)}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">无</td></tr>`}
+    </table>
+    <h3>未授权的服务器（装了没授权）</h3>
+    <table>
+      <tr><th>实例</th><th>组织</th><th>公网 IP</th><th>客户端 总/活跃</th><th>最近上报</th><th>状态</th></tr>
+      ${d.unauthorizedServers.map((s) => `<tr>
+        <td><a href="#/servers/${encodeURIComponent(s.instanceId)}">${esc(s.shortId)}</a></td>
+        <td>${esc(s.orgName || "—")}</td><td>${esc(s.lastIp || "—")}</td>
+        <td>${s.clientsTotal} / ${s.clientsActive}</td><td>${fmtTime(s.lastReportAt)}</td>
+        <td>${actTag(s.activity)}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">无</td></tr>`}
+    </table>`;
+}
+
+// ---------------------------------------------------------------------------
+// router
+// ---------------------------------------------------------------------------
+async function route() {
+  const hash = location.hash || "#/overview";
+  try {
+    if (hash === "#/login") return viewLogin();
+    if (hash === "#/overview") return await viewOverview();
+    if (hash === "#/licenses") return await viewLicenses(null);
+    if (hash === "#/servers") return await viewServers();
+    if (hash === "#/companies") return await viewCompanies();
+    if (hash === "#/billing") return await viewBilling();
+    let m = hash.match(/^#\/servers\/(.+)$/);
+    if (m) return await viewServerDetail(decodeURIComponent(m[1]));
+    m = hash.match(/^#\/clients\/(.+)$/);
+    if (m) return await viewClientDetail(decodeURIComponent(m[1]));
+    location.hash = "#/overview";
+  } catch (e) {
+    if (e.message !== "unauthorized") {
+      const v = $("#view") || $("#app");
+      v.innerHTML = `<main><div class="err">加载失败：${esc(e.message)}</div></main>`;
+    }
+  }
+}
+window.addEventListener("hashchange", route);
+route();
+</script>
+</body>
+</html>

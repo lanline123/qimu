@@ -50,6 +50,13 @@ struct AppState {
     /// registry + rendezvous windows, all in memory by design —
     /// payload bytes are never written to disk on the server.
     migration: MigHub,
+    /// Install-statistics reporter (contract §4.3): the most
+    /// recent report outcome, read by the settings face. Memory
+    /// only — a restart simply shows "no report yet".
+    stats_last: Mutex<Option<LastReport>>,
+    /// The HTTP port this server bound, filled in once main has
+    /// it; the reporter names it in the payload's lanHosts.
+    http_port: std::sync::atomic::AtomicU16,
 }
 
 type St = Arc<AppState>;
@@ -362,6 +369,7 @@ mod routes_library;
 mod routes_products;
 mod routes_showroom;
 mod routes_social;
+mod routes_stats;
 
 pub(crate) use routes_ai::*;
 pub(crate) use routes_auth::*;
@@ -371,6 +379,7 @@ pub(crate) use routes_library::*;
 pub(crate) use routes_products::*;
 pub(crate) use routes_showroom::*;
 pub(crate) use routes_social::*;
+pub(crate) use routes_stats::*;
 
 // ---------------- main ----------------
 
@@ -665,6 +674,8 @@ async fn main() {
             sessions: Mutex::new(HashMap::new()),
             notify: tokio::sync::Notify::new(),
         },
+        stats_last: Mutex::new(None),
+        http_port: std::sync::atomic::AtomicU16::new(8730),
     });
     let app = Router::new()
         .route(
@@ -681,6 +692,7 @@ async fn main() {
         .route("/update/releases.json", get(update_releases))
         .route("/update/:tag/:name", get(update_asset))
         .route("/v1/auth/login", post(login))
+        .route("/v1/client/hello", post(client_hello))
         .route("/v1/auth/guest", post(guest_auth))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me))
@@ -718,6 +730,19 @@ async fn main() {
         .route(
             "/v1/settings/enterprise",
             get(get_enterprise_settings).put(put_enterprise_settings),
+        )
+        .route(
+            "/v1/settings/stats",
+            get(get_stats_settings).put(put_stats_settings),
+        )
+        .route("/v1/settings/stats/report-now", post(stats_report_now))
+        .route(
+            "/v1/settings/stats/reset-instance",
+            post(stats_reset_instance),
+        )
+        .route(
+            "/v1/settings/stats/clients/:install_id/ips",
+            get(stats_client_ips),
         )
         .route("/v1/units/:id/translate", post(translate_unit))
         .route("/v1/units/:id/translate-jobs", post(start_translate_job))
@@ -967,6 +992,9 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8730);
+    state
+        .http_port
+        .store(port, std::sync::atomic::Ordering::Relaxed);
     let addr = format!("0.0.0.0:{port}");
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -1008,6 +1036,7 @@ async fn main() {
         }
     }
     tokio::spawn(submission_ttl_task(state.clone()));
+    tokio::spawn(stats_report_task(state.clone()));
     tokio::spawn(discovery_task(port));
     // Graceful shutdown has two triggers: the controlled admin
     // shutdown endpoint (watch flag in AppState) and Ctrl-C on the

@@ -23,6 +23,7 @@ pub mod store_notify;
 pub mod store_org;
 pub mod store_pages;
 pub mod store_show;
+pub mod store_stats;
 pub mod store_units;
 #[cfg(test)]
 mod test_fixtures;

@@ -55,6 +55,7 @@ mod showroom;
 mod showroom_cache;
 mod showroom_walls;
 mod sidebar;
+mod stats_hello;
 mod temp_cache;
 mod thumbs;
 mod toolbar;
@@ -128,6 +129,7 @@ use review::*;
 use select::*;
 use seq_thumbs::*;
 use session::*;
+use stats_hello::*;
 use showroom::*;
 use sidebar::*;
 use thumbs::*;
@@ -864,6 +866,11 @@ struct App {
     upd_note: Option<String>,
     upd_tx: std::sync::mpsc::Sender<(bool, UpdateChannel, Result<Option<String>, String>)>,
     upd_rx: std::sync::mpsc::Receiver<(bool, UpdateChannel, Result<Option<String>, String>)>,
+    /// Statistics handshake driver throttle (stats line C): the
+    /// last time the frame loop evaluated the direct-hello
+    /// schedule; the schedule itself (last ok / try / failure
+    /// streak) lives in client-settings.json, never in memory.
+    stats_drive_last: Option<std::time::Instant>,
     /// AI translation: worker channel plus, while a job is in flight,
     /// (unit id, runs done, runs total) for the progress readout next
     /// to the translate button.
@@ -1334,6 +1341,7 @@ impl App {
                 pub_default_mode: "review".into(),
                 pub_minor_mode: "follow".into(),
                 user_role_pick: "member".into(),
+                stats_center_input: stats_center_override(),
                 ..Default::default()
             },
             media: MediaState::new(),
@@ -1354,6 +1362,7 @@ impl App {
             upd_note: None,
             upd_tx,
             upd_rx,
+            stats_drive_last: None,
             translate_tx,
             translate_rx,
             translating: None,
@@ -1738,6 +1747,11 @@ impl App {
                 }
             }
         }
+        // Startup statistics contact (contract §4.1/§4.2), once,
+        // on the common tail of both start paths: a direct-center
+        // hello if due, plus the org startup hello when a named
+        // session was restored. Both are silent side channels.
+        app.kick_stats_hellos();
         app
     }
 
@@ -2085,6 +2099,7 @@ impl eframe::App for App {
             }
             ctx.request_repaint();
         }
+        self.drive_stats_hello();
         // Collect a finished update check (prompt only). An
         // automatic check stays silent unless a release is
         // offered; a manual check always answers — up-to-date
