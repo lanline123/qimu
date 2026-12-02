@@ -51,8 +51,25 @@ jobs:
       # 任何字体, 渲染走系统字体目录 (中文 Windows 自带雅黑/宋体)。
       # 原 craft-fonts checkout 步骤与 CRAFT_FONTS_* 环境变量已撤下。
 
+      # apt deb 下载缓存 (用户 2026-12-02 定, 与 check-rust 同法治
+      # 同病): Install mingw + NSIS 的慢全在从 Ubuntu 归档现下载
+      # deb, 由 runner 落点网络决定 (实测曾达 6:36)。把 apt 的
+      # deb 下载目录指到 ~/apt-debs 并滚动缓存: apt 按当前清单选
+      # 版本、按清单哈希校验 deb, 缓存里版本对不上的自动重下,
+      # 不会装到半旧工具链 —— 缓存只省下载。与 check-rust 用不
+      # 同 key 前缀 (本文件多装 nsis, deb 集合不同)。
+      - name: Cache apt debs (mingw + nsis)
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-debs
+          key: qimu-apt-build-v1-${{ github.run_id }}
+          restore-keys: |
+            qimu-apt-build-v1-
+
       - name: Install mingw + NSIS
         run: |
+          mkdir -p "$HOME/apt-debs/partial"
+          sudo chown -R _apt "$HOME/apt-debs" 2>/dev/null || true
           # The security pocket's default host (security.ubuntu.com)
           # is unreachable from some runner placements (AWS EC2,
           # 2026-12-01: two build failures at this step); point it at
@@ -62,7 +79,9 @@ jobs:
             sudo sed -i "s|https\?://security\.ubuntu\.com|$MAIN_MIRROR|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
           fi
           sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-x86-64 nsis
+          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-debs" g++-mingw-w64-x86-64 nsis
+          sudo rm -f "$HOME/apt-debs/lock"
+          sudo rm -rf "$HOME/apt-debs/partial"
 
       # Toolchain pinned to 1.95: DeckCraft declares rust-version
       # 1.95 (edition 2024 / resolver 3); qimu's own crates stay on
