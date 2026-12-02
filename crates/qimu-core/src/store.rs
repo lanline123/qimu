@@ -1796,6 +1796,10 @@ CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, d
 CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, name TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', cover_ref TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', owner_id TEXT NOT NULL DEFAULT '', folder_id TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'on');
 CREATE TABLE IF NOT EXISTS product_folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS product_materials(id TEXT PRIMARY KEY, product_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', sort INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fragment_media(fragment_hash TEXT NOT NULL, media_hash TEXT NOT NULL, part_name TEXT NOT NULL, format TEXT NOT NULL, bytes INTEGER NOT NULL, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, max_disp_w_emu INTEGER NOT NULL DEFAULT 0, max_disp_h_emu INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(fragment_hash, media_hash, part_name));
+CREATE TABLE IF NOT EXISTS media_derivatives(orig_hash TEXT NOT NULL, tier TEXT NOT NULL, derived_hash TEXT NOT NULL, format TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, derived_bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY(orig_hash, tier));
+CREATE TABLE IF NOT EXISTS media_inplace_log(orig_hash TEXT NOT NULL, new_hash TEXT NOT NULL, tier TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 0, orig_bytes INTEGER NOT NULL, new_bytes INTEGER NOT NULL, created_ms INTEGER NOT NULL, author TEXT NOT NULL DEFAULT '', PRIMARY KEY(orig_hash, new_hash));
+CREATE INDEX IF NOT EXISTS idx_media_inplace_new ON media_inplace_log(new_hash);
 ";
 
 pub struct Store {

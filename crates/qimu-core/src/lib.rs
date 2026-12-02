@@ -16,6 +16,7 @@ pub mod propose;
 pub mod section_link;
 pub mod semver;
 pub mod store;
+pub mod store_media;
 pub mod store_misc;
 pub mod store_notify;
 pub mod store_org;

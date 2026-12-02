@@ -33,6 +33,7 @@ mod index_lineage;
 mod index_merge;
 mod index_snapshot;
 mod local_env;
+mod media_ui;
 mod menu_bar;
 mod messages;
 mod migration;
@@ -137,6 +138,7 @@ use workspace_controls::{
     palette_color, query_component, WorkspaceControls, ENGLISH_UI, LIGHT_THEME,
 };
 use products_ui::{ProductDetailState, ProductsFrame, ProductsState};
+use media_ui::MediaState;
 use settings_ui::SettingsState;
 
 use base64::Engine;
@@ -255,6 +257,9 @@ enum Page {
     Trash,
     Settings,
     Messages,
+    /// 媒体压缩（#107）：由设置 92.10 的入口按钮跳入的独立
+    /// 工具页，不进工具栏模块列（同 Messages 的挂法）。
+    Media,
 }
 
 /// === Drill-down navigation stack (PageHost, prototype A9) =======
@@ -777,6 +782,8 @@ struct App {
     pending_unit_reload: Option<String>,
     index: IndexState,
     settings: SettingsState,
+    /// 媒体压缩页（#107）的全部状态（media_ui.rs）。
+    media: MediaState,
     frames: u64,
     screenshot_path: Option<String>,
     screenshot_done: bool,
@@ -1260,6 +1267,7 @@ impl App {
                 user_role_pick: "member".into(),
                 ..Default::default()
             },
+            media: MediaState::new(),
             frames: 0,
             screenshot_path: std::env::var("QIMU_SCREENSHOT").ok(),
             screenshot_done: false,

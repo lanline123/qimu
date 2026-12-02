@@ -738,3 +738,76 @@
 读取服务器演示稿失败：{e}	Failed to read the server's decks: {e}
 已同步 {n} 份演示稿到本地	Synced {n} deck(s) to this device
 {m} 份演示稿未能同步：{list}	{m} deck(s) could not be synced: {list}
+	原件未处理	Original untouched
+	无损原件	Lossless original
+	JPEG 原件	JPEG original
+	矢量图，不压缩	Vector image, not compressed
+	WDP 格式，不压缩	WDP format, not compressed
+	动图，不压缩	Animated image, not compressed
+	此格式不压缩	This format is not compressed
+	媒体压缩完成：成功 {ok} 张，失败 {failed} 张	Media compression done: {ok} succeeded, {failed} failed
+	原件压缩完成：成功 {ok} 张，失败 {failed} 张	Original compression done: {ok} succeeded, {failed} failed
+	衍生删除完成：成功 {ok} 张，失败 {failed} 张	Derivative deletion done: {ok} succeeded, {failed} failed
+	合计 {n} 张 · {size}	{n} images in total · {size}
+	已压衍生可省导出体积 {size}	Derivatives already save {size} of export size
+	未含未拆分整稿 {n} 份	Excludes {n} unsplit decks
+	状态	Status
+	全部图片	All images
+	已压衍生	Derivative compressed
+	已压原件	Original compressed
+	格式	Format
+	不可压缩	Not compressible
+	媒体压缩	Media Compression
+	重新扫描	Rescan
+	默认压衍生：生成压缩副本供导出使用，库内原件不变；压原件会直接替换原图，执行前先核查受影响范围并再次确认。引用页数含经版式 / 母版的间接引用。	By default compression creates a derivative for export use and leaves the library original untouched; compressing the original replaces the image in place, after an impact check and a second confirmation. Reference counts include indirect references via layouts / masters.
+	当前没有打开的本地库	No local library is currently open
+	媒体压缩作用于本机库内的图片；打开一个本地库后即可扫描。	Media compression works on the images in the local library; open a local library to scan it.
+	正在扫描本库图片…	Scanning this library's images…
+	首次扫描要解包每个页片段，可能需要一点时间。	The first scan unpacks every page fragment and may take a little while.
+	扫描失败：{error}	Scan failed: {error}
+	本库暂无图片	This library has no images yet
+	已拆分的页面片段里没有图片媒体。	No image media was found in the split page fragments.
+	体积	Size
+	冗余	Redundancy
+	引用	Refs
+	档位	Tier
+	排序	Sort
+	删除所选衍生	Delete Selected Derivatives
+	压缩所选	Compress Selected
+	已选 {n} 张	{n} selected
+	正在重新扫描…	Rescanning…
+	正在压衍生	Compressing derivatives
+	正在压原件	Compressing originals
+	正在删除衍生	Deleting derivatives
+	{verb}… {done}/{total}	{verb}… {done}/{total}
+	标识	ID
+	像素	Pixels
+	品质	Quality
+	压缩后	After compression
+	当前过滤下没有图片	No images match the current filters
+	压缩图片	Compress Images
+	已选 {n} 张图片 · 合计 {size}	{n} images selected · {size} in total
+	压缩档位	Compression tier
+	压缩方式	Compression mode
+	压衍生（推荐）	Compress a derivative (recommended)
+	生成压缩副本供导出使用；库内原件、页面指纹与已发布版本不变，随时可删除衍生回退。	Creates a compressed copy for export use; the library original, page fingerprints and published versions stay unchanged, and deleting the derivative rolls back at any time.
+	压原件	Compress the original
+	直接替换库内原图，库体积随之变小；原图不可恢复，受影响页面的指纹与标识会更新。下一步先核查受影响范围。	Replaces the image in the library in place, shrinking the library; the original cannot be recovered, and affected pages' fingerprints and identities are updated. The next step checks the impact scope first.
+	核查受影响范围	Check Impact Scope
+	开始压缩	Start Compression
+	压缩原件 · 确认	Compress Originals · Confirm
+	正在核查受影响范围…	Checking the impact scope…
+	将直接替换库内原图 {n} 张，不是生成副本。	This will replace {n} original images in the library in place — it does not create copies.
+	受影响范围：{pages} 个页面 · {units} 个内容块 · {versions} 个版本（其中已发布 {published} 个） · {indexes} 处索引引用。	Impact scope: {pages} pages · {units} content blocks · {versions} versions ({published} of them published) · {indexes} index references.
+	原图将被替换、不可恢复：压缩后的图片成为新的原件，引用它的页面指纹与标识随之更新；此操作不能撤销。	The originals will be replaced and cannot be recovered: the compressed images become the new originals, and referencing pages' fingerprints and identities are updated accordingly. This cannot be undone.
+	另有 {n} 张图无法核查影响范围，已排除在本次之外。	{n} more images could not be impact-checked and are excluded from this run.
+	替换原件并压缩	Replace Originals and Compress
+	220 高清	220 HD
+	150 标准	150 Standard
+	96 小文件	96 Small file
+	查看本机库内全部图片的体积、引用与压缩状态，逐图选择压衍生（供导出使用，原件不变）或压原件。	See every image in the local library with its size, references and compression state, and choose per image between a derivative (for export use, original unchanged) and compressing the original.
+	打开媒体压缩	Open Media Compression
+	在独立页中管理，不离开本机库。	Managed on its own page, without leaving the local library.
+	PNG	PNG
+	JPEG	JPEG
+另有 {n} 处无法建立工作草稿，其引用页将跳过本次原件压缩：{reasons}	{n} further spots cannot take a working draft; their referencing pages will be skipped in this original compression: {reasons}

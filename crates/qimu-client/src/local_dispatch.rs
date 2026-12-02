@@ -3157,6 +3157,11 @@ pub(crate) fn build_deck_local_asof(
     }
     let page_count = pkgs.len() as i64;
     let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
+    // Media compression (derivative line): registered
+    // derivatives replace their originals in the assembled
+    // copy — the library itself is never touched, and the
+    // export gate below still runs on the result.
+    store.apply_media_derivatives(&mut assembled)?;
     if include_notes {
         let mut cursor = 0usize;
         for scripts in &binding_scripts {

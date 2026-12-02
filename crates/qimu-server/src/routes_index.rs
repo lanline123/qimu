@@ -769,6 +769,11 @@ pub(crate) fn build_export_asof(
     }
     let page_count = pkgs.len() as i64;
     let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
+    // Media compression (derivative line): registered
+    // derivatives replace their originals in the assembled
+    // copy only; the library is untouched, and the export
+    // gate below still runs on the result.
+    store.apply_media_derivatives(&mut assembled).map_err(bad)?;
     // Speaker scripts (§3.16): optionally write each version's per-page
     // 讲稿 back into the deck's notes pages.
     if include_notes {

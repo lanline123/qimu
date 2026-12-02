@@ -2584,6 +2584,26 @@ impl App {
                 }
             }
         });
+
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "媒体压缩",
+                "查看本机库内全部图片的体积、引用与压缩状态，逐图选择压衍生（供导出使用，原件不变）或压原件。",
+            );
+            ui.horizontal(|ui| {
+                if btn_primary(ui, tr("打开媒体压缩")).clicked() {
+                    self.open_media_page();
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr("在独立页中管理，不离开本机库。"))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            });
+        });
     }
 
     fn settings_company_profile(&mut self, ui: &mut egui::Ui) {

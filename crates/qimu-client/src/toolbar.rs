@@ -186,7 +186,7 @@ impl App {
                                 self.products.create_open = true;
                             }
                         }
-                        Page::Home | Page::Trash | Page::Messages => {}
+                        Page::Home | Page::Trash | Page::Messages | Page::Media => {}
                         Page::Settings => {}
                     }
                     self.index_toolbar(ui);

@@ -2953,6 +2953,11 @@ impl App {
             // own, in the same family as the other first-
             // level pages: the chain stops here too.
             Page::Messages => None,
+            // The media tool page is a drill-in from the
+            // settings page (its only entry): back returns
+            // there, worded by its destination like the
+            // other drill returns.
+            Page::Media => Some("返回设置"),
         }
     }
 
@@ -3144,6 +3149,13 @@ impl App {
             // chain stops here, as on the other first-level
             // pages.
             Page::Messages => {}
+            // The media tool page's one back path: return
+            // to the settings page it was entered from (the
+            // settings state keeps its section, so the user
+            // lands back on 高级功能与备份).
+            Page::Media => {
+                self.navigate_to(Page::Settings);
+            }
         }
     }
 
@@ -3800,6 +3812,7 @@ impl App {
             || self.about_open
             || self.folder_sync_open
             || self.msg_clear_open
+            || self.media.dialog_open()
             || self.must_change_pw
             || self.folder_delete_confirm.is_some()
             || self.share_dialog.is_some()

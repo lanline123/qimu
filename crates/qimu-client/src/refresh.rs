@@ -387,6 +387,13 @@ impl App {
         // mirroring the REST loop in refresh_all_rest (which skips
         // indexes whose tags are already remembered).
         self.reread_index_meta_local(None);
+        // The content-language list follows the library: its
+        // local copy lives in this library's own settings, so a
+        // library switch must re-read it here — the org sweep
+        // that used to carry the load cannot be relied on (its
+        // tail is starved on a standalone install; see
+        // load_content_languages_local).
+        self.load_content_languages_local();
     }
 
     /// The L5 slice (design §1.1): per-index cover + search-tag
@@ -460,6 +467,21 @@ impl App {
     /// for refresh_all, while `apply_dirty` calls only the slices
     /// a mutation actually dirtied.
     pub(super) fn refresh_org(&mut self) {
+        // The content-language list loads FIRST, from the local
+        // library, ahead of every gate below (language-load fix,
+        // 2026-12-02): it used to ride the sweep's last slice,
+        // which the no-connections early return just below and
+        // the reachability breaker both starve — lang_options
+        // then stayed empty, every language surface silently
+        // fell back to the built-in zh/en/ja, and user-added
+        // languages (e.g. a Chinese-Japanese bilingual entry)
+        // vanished from #105 and the marking menus while their
+        // stored record and bindings were intact. The local leg
+        // is an in-process dispatch, never a network probe, so
+        // neither gate's purpose is compromised; when a session
+        // is attached and the sweep runs whole, the profile
+        // tail still applies the server's copy over this one.
+        self.load_content_languages_local();
         // Local-first gate (user ruling 2026-11-30: the client
         // is a local application with organization features, not
         // a server client — everything outside the organization
@@ -678,6 +700,27 @@ impl App {
         self.cache_entries = load_cache_index();
     }
 
+    /// The local leg of the content-language load: the open
+    /// library's own copy of the `languages` setting, read
+    /// through `call_work` — the local dispatcher claims the
+    /// route, so the read is served in-process and never
+    /// becomes a network probe. Guarded on a library being
+    /// open: with none, `call_work` would fall through to
+    /// REST. A failed read leaves the current options (or the
+    /// surfaces' built-in fallback) untouched and stays
+    /// silent. Callers: `refresh_local` (the list follows the
+    /// library) and `refresh_org` ahead of its gates (the
+    /// list must survive the no-connections early return and
+    /// the reachability breaker).
+    pub(super) fn load_content_languages_local(&mut self) {
+        if self.local.is_none() {
+            return;
+        }
+        if let Ok(v) = self.call_work("GET", "/v1/settings/languages", None) {
+            self.apply_languages_payload(&v);
+        }
+    }
+
     /// O11 part 2: /v1/me + company profile + languages + AI
     /// status (their original position at the sweep's tail).
     /// The content-language list (the `languages` setting):
@@ -699,34 +742,37 @@ impl App {
 
     /// Fold one languages payload ({languages: [names],
     /// codes: [codes]}) into the settings text and the
-    /// (code, name) options the bind surfaces consume.
+    /// (code, name) options the bind surfaces consume. The
+    /// pairs are built by deriving each name's code locally
+    /// (`lang_code_of`, the same table the serving routes
+    /// use): the payload's `codes` array is deduplicated
+    /// while `names` is not, so zipping the two by index
+    /// mislabels or drops entries whenever two stored names
+    /// share one code (e.g. two Chinese name variants). A
+    /// name whose code was already claimed by an earlier
+    /// name is skipped — `lang_options` is keyed by code,
+    /// so the alias could only duplicate its sibling's
+    /// entry — while the settings text above still lists
+    /// every stored name verbatim.
     pub(super) fn apply_languages_payload(&mut self, v: &Value) {
         if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
-            self.settings.languages_text = l
+            let names: Vec<String> = l
                 .iter()
-                .filter_map(|x| x.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let codes: Vec<String> = v
-                .get("codes")
-                .and_then(|p| p.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !codes.is_empty() {
-                self.lang_options = codes
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+            self.settings.languages_text = names.join(", ");
+            if !names.is_empty() {
+                let mut seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                self.lang_options = names
                     .iter()
-                    .enumerate()
-                    .map(|(idx, code)| {
-                        let label = l
-                            .get(idx)
-                            .and_then(|x| x.as_str())
-                            .unwrap_or(code.as_str())
-                            .to_string();
-                        (code.clone(), label)
+                    .filter_map(|name| {
+                        let code = lang_code_of(name);
+                        if seen.insert(code.clone()) {
+                            Some((code, name.clone()))
+                        } else {
+                            None
+                        }
                     })
                     .collect();
             }

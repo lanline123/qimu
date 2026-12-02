@@ -36,6 +36,14 @@ craft-atomic = { git = "https://github.com/lanline123/craft-libs", rev = "b9c7b6
 # redirect the source to the lanline123 fork at this same rev.
 craft-opc = { git = "https://github.com/lanline123/craft-libs", rev = "b9c7b6970382acb1da090d83eb21e51f7006763a" }
 craft-xml = { git = "https://github.com/lanline123/craft-libs", rev = "b9c7b6970382acb1da090d83eb21e51f7006763a" }
+# Media compression engine (media compression line, user ruling
+# 2026-12-02): PNG/JPEG decode, downscale and re-encode for the
+# derivative registry and the explicit in-place line in
+# `store_media`. 0.25.10 is already in the workspace dependency
+# tree (DeckCraft side), so this adds only the direct edge,
+# restricted to the two formats the engine handles — no new
+# crates enter the tree and no external binary is bundled.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # DeckCraft (lanline123/deckcraft, MIT OR Apache-2.0) enters as a git
 # submodule at vendor/deckcraft (PLAN §4 form 1). P0 wires ONLY the

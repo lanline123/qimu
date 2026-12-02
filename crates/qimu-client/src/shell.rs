@@ -23,6 +23,7 @@ impl Page {
             Self::Trash => "回收站",
             Self::Settings => "设置",
             Self::Messages => "消息中心",
+            Self::Media => "媒体压缩",
         }
     }
 
@@ -36,6 +37,7 @@ impl Page {
             Self::Trash => ChromeIcon::Trash,
             Self::Settings => ChromeIcon::Settings,
             Self::Messages => ChromeIcon::Bell,
+            Self::Media => ChromeIcon::Thumbs,
         }
     }
 }
@@ -121,6 +123,7 @@ impl App {
                         Page::Trash => self.page_trash(ui),
                         Page::Settings => self.st_main_body(ui),
                         Page::Messages => self.page_messages(ui),
+                        Page::Media => self.media_body(ui),
                     }
                 });
                 // Toolbar divider, central segment (plan B,
@@ -154,6 +157,7 @@ impl App {
         self.workspace_control_windows(ui.ctx());
         self.prototype_dialogs_ui(ui.ctx());
         self.create_index_dialog_ui(ui.ctx());
+        self.media_dialogs_ui(ui.ctx());
     }
 
     pub(super) fn navigate_to(&mut self, page: Page) {
@@ -324,8 +328,10 @@ impl App {
     /// is the thumbnails view, and its dotted 10.1
     /// number was abolished the same day) / 备注 101 /
     /// 放映 102 / 演示者 103 / 普通 104 / 大图预览 105 /
-    /// 编辑这一页 106 （内嵌编辑预览 reserved at 107, not
-    /// currently assigned an identity). Pages outside the
+    /// 编辑这一页 106 / 媒体压缩 107 (assigned by the user
+    /// ruling of 2026-12-02; 107 was previously only a
+    /// reservation note for an embedded edit preview that
+    /// never took an identity). Pages outside the
     /// four module families take the 90 segment: 主页 90 /
     /// 回收站 91 / 设置 92 (its sections 92.1–92.16 by
     /// sidebar navigation order) / 消息中心 93. Dialogs
@@ -810,6 +816,20 @@ impl App {
                 // 消息中心 93 (renumber 2026-12-01): a full
                 // page in the 90 segment, not a dialog.
                 PageIdentity::new(Some("93"), "消息中心".into(), vec!["消息中心".into()])
+            }
+            Page::Media => {
+                // 媒体压缩 107 (user ruling 2026-12-02): the
+                // settings-entered media tool page takes the
+                // next free slot in the standalone-view 100
+                // segment (the segment's earlier note reserved
+                // 107 for an embedded edit preview that was
+                // never assigned an identity; the user's media
+                // page ruling assigns it here).
+                PageIdentity::new(
+                    Some("107"),
+                    "媒体压缩".into(),
+                    vec!["设置".into(), "媒体压缩".into()],
+                )
             }
         }
     }
