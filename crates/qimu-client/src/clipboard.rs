@@ -669,10 +669,15 @@ impl App {
                 "clip_take",
                 &format!("clipboard changed during capture: started={capture_sequence:?} now={after_sequence:?}; discard capture"),
             );
-            return self.clip_take_in_app().unwrap_or_else(|| {
-                self.say("系统剪贴板在读取期间发生变化，请重试粘贴");
-                ClipTake::Failed
-            });
+            // The clipboard moved on mid-capture, so the user
+            // demonstrably has newer content than the in-app
+            // fragment: handing the fragment back would silently
+            // paste stale pages (freshfix 2026-12-02). Fail
+            // honestly with the same line the no-fragment case
+            // already used; the baseline stays untouched, so a
+            // plain retry re-captures the new generation.
+            self.say("系统剪贴板在读取期间发生变化，请重试粘贴");
+            return ClipTake::Failed;
         }
 
         match outcome {
@@ -700,28 +705,66 @@ impl App {
                 }
             }
             Ok(qimu_bridge::CaptureOutcome::NoHost) => {
-                paste_log("clip_take", "capture outcome NoHost; adopting sequence and using in-app fallback");
-                self.clip_sequence = after_sequence;
-                self.persist_clip_sequence();
-                self.clip_take_in_app().unwrap_or(ClipTake::Empty(ClipMiss::NoHost))
+                // No presentation host is running, so whatever
+                // changed the clipboard did not come from a slide
+                // host and the in-app fragment stays a legitimate
+                // paste source here. But the new sequence is NOT
+                // adopted (freshfix 2026-12-02): adopting would
+                // flatten the baseline onto content that was never
+                // captured, and if a host later comes up holding
+                // those very slides, every subsequent paste would
+                // keep serving the fragment without ever probing
+                // again. With the baseline left stale, the next
+                // paste re-probes and retries the capture.
+                paste_log("clip_take", "capture outcome NoHost; using in-app fallback via NoHost path, sequence NOT adopted (next paste re-probes)");
+                self.clip_take_in_app()
+                    .unwrap_or(ClipTake::Empty(ClipMiss::NoHost))
             }
             Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
-                paste_log("clip_take", &format!("capture outcome NoSlides host={host}; adopting sequence and using in-app fallback"));
-                self.clip_sequence = after_sequence;
-                self.persist_clip_sequence();
-                self.clip_take_in_app().unwrap_or(ClipTake::Empty(ClipMiss::NoSlides(host)))
+                paste_log("clip_take", &format!("capture outcome NoSlides host={host}; NOT serving in-app fragment, sequence not adopted"));
+                // A host ran but yielded no slides for content
+                // the user demonstrably copied (the sequence
+                // moved). Serving the in-app fragment here would
+                // silently paste stale pages (freshfix
+                // 2026-12-02), so with a readable fragment on
+                // hand this fails honestly with the same
+                // no-slides line the Empty miss produces at the
+                // caller; an unreadable fragment keeps its own
+                // failure line; with no fragment at all the
+                // Empty miss is preserved verbatim. The sequence
+                // is not adopted, so the next paste retries the
+                // capture.
+                match self.clip_take_in_app() {
+                    Some(ClipTake::Failed) => ClipTake::Failed,
+                    Some(ClipTake::Bytes(_)) => {
+                        self.say(craft_i18n::fmt(
+                            tr("没有从 {host} 取到页面（请确认已在 {host} 中复制页面）"),
+                            &[("host", qimu_bridge::host_display_name(&host))],
+                        ));
+                        ClipTake::Failed
+                    }
+                    None => ClipTake::Empty(ClipMiss::NoSlides(host)),
+                }
             }
             Err(e) => {
-                paste_log("clip_take", &format!("capture outcome Err: {e}; keeping sequence baseline and trying in-app fragment"));
+                paste_log("clip_take", &format!("capture outcome Err: {e}; keeping sequence baseline, NOT serving in-app fragment"));
                 // Do not adopt the changed sequence on a COM error: the next
                 // paste retries host capture instead of masking a copied page.
-                self.clip_take_in_app().unwrap_or_else(|| {
-                    self.say(craft_i18n::fmt(
-                        tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
-                        &[("e", &e)],
-                    ));
-                    ClipTake::Failed
-                })
+                // And do not serve the in-app fragment either (freshfix
+                // 2026-12-02): the user copied new pages and the capture
+                // failed — silently pasting the old fragment made that
+                // failure invisible. Fail with the capture error itself;
+                // an unreadable fragment keeps its own failure line.
+                match self.clip_take_in_app() {
+                    Some(ClipTake::Failed) => ClipTake::Failed,
+                    _ => {
+                        self.say(craft_i18n::fmt(
+                            tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
+                            &[("e", &e)],
+                        ));
+                        ClipTake::Failed
+                    }
+                }
             }
         }
     }
