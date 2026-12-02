@@ -619,6 +619,8 @@ struct App {
     /// PPT clipboard sidecar meta (see `load_clip_meta`); None while
     /// the clipboard is empty. The fragment bytes stay on disk.
     ppt_clip: Option<Value>,
+    /// System clipboard generation last adopted by the in-app fragment.
+    clip_sequence: Option<u32>,
     // Bridge capture off the UI thread (paste hardening
     // 2026-12-02, clipboard.rs): a capture runs on a worker
     // thread because a host COM call can block indefinitely,
@@ -639,6 +641,8 @@ struct App {
     clip_cap_resume: Option<crate::clipboard::ClipResume>,
     clip_cap_outcome: Option<Result<qimu_bridge::CaptureOutcome, String>>,
     clip_cap_armed: Option<crate::clipboard::ClipResume>,
+    /// Clipboard generation observed when the current COM capture started.
+    clip_cap_sequence: Option<u32>,
     cache_policy: Value,
     // 企业订阅信号缓存：GET /v1/enterprise/status 的生效布尔，默认全关。
     enterprise_status: Value,
@@ -1100,11 +1104,28 @@ impl App {
             cache_auto: load_cache_auto(),
             my_contacts: load_my_contacts(),
             ppt_clip: load_clip_meta(),
+            // Restart baseline (graft onto PR #4, main chat):
+            // the sidecar's persisted `os_seq` wins, so a copy
+            // made in PowerPoint while Qimu was closed still
+            // registers as a change on the first paste. Only a
+            // stamp-less meta falls back to the PR's rule —
+            // treat the persisted fragment as current until
+            // the system clipboard changes during this process
+            // lifetime (probe the current counter).
+            clip_sequence: load_clip_meta()
+                .as_ref()
+                .and_then(|m| m.get("os_seq"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| {
+                    qimu_bridge::platform_bridge().clipboard_sequence_number()
+                }),
             clip_cap_rx: None,
             clip_cap_started: None,
             clip_cap_resume: None,
             clip_cap_outcome: None,
             clip_cap_armed: None,
+            clip_cap_sequence: None,
             cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
