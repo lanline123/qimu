@@ -1046,7 +1046,11 @@ fn bind_pick_page_state(
     lang: &str,
     page: &DrawerPageRef,
 ) -> BindPickPageState {
-    if page.lang != lang {
+    // Compare normalized language codes, matching the #31
+    // target-line resolver. Renditions may carry regional
+    // variants (for example zh-CN / zh) while still being the
+    // same language for page binding.
+    if lang_code_of(&page.lang) != lang_code_of(lang) {
         return BindPickPageState::WrongLang;
     }
     if page.unit_id == light.unit_id {
