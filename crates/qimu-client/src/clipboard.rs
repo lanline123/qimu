@@ -695,30 +695,55 @@ impl App {
                         ClipTake::Bytes(bytes)
                     }
                     Err(e) => {
-                        paste_log("clip_take", &format!("captured fragment read err: {e}; keeping in-app fragment"));
+                        paste_log("clip_take", &format!("captured fragment read err: {e}; NOT serving in-app fragment"));
                         self.say(craft_i18n::fmt(
                             tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
                             &[("e", &e.to_string())],
                         ));
-                        self.clip_take_in_app().unwrap_or(ClipTake::Failed)
+                        // The capture landed but its bytes are
+                        // unreadable, so no host pages were
+                        // obtained for a clipboard that
+                        // demonstrably changed: serving the
+                        // in-app fragment here would paste stale
+                        // pages under the user's ruling (pasterule
+                        // 2026-12-02). Fail with the read error
+                        // said above instead.
+                        ClipTake::Failed
                     }
                 }
             }
             Ok(qimu_bridge::CaptureOutcome::NoHost) => {
-                // No presentation host is running, so whatever
-                // changed the clipboard did not come from a slide
-                // host and the in-app fragment stays a legitimate
-                // paste source here. But the new sequence is NOT
-                // adopted (freshfix 2026-12-02): adopting would
-                // flatten the baseline onto content that was never
-                // captured, and if a host later comes up holding
-                // those very slides, every subsequent paste would
-                // keep serving the fragment without ever probing
-                // again. With the baseline left stale, the next
-                // paste re-probes and retries the capture.
-                paste_log("clip_take", "capture outcome NoHost; using in-app fallback via NoHost path, sequence NOT adopted (next paste re-probes)");
-                self.clip_take_in_app()
-                    .unwrap_or(ClipTake::Empty(ClipMiss::NoHost))
+                paste_log("clip_take", "capture outcome NoHost; NOT serving in-app fragment, sequence not adopted (next paste re-probes)");
+                // The clipboard demonstrably changed since the
+                // in-app fragment was stored, and no presentation
+                // host is running to read the new content from.
+                // Under the user's ruling (pasterule 2026-12-02)
+                // a paste after a verdict of "changed" may only
+                // ever serve pages captured from PowerPoint/WPS —
+                // never the stale fragment — so with a readable
+                // fragment on hand this fails honestly with the
+                // same host-not-running line the Empty miss
+                // produces at the caller; an unreadable fragment
+                // keeps its own failure line; with no fragment at
+                // all the Empty miss is preserved verbatim. The
+                // sequence is NOT adopted either (freshfix
+                // 2026-12-02): adopting would flatten the baseline
+                // onto content that was never captured, and if a
+                // host later comes up holding those very slides,
+                // every subsequent paste would keep serving the
+                // fragment without ever probing again. With the
+                // baseline left stale, the next paste re-probes
+                // and retries the capture.
+                match self.clip_take_in_app() {
+                    Some(ClipTake::Failed) => ClipTake::Failed,
+                    Some(ClipTake::Bytes(_))
+                    | Some(ClipTake::Empty(_))
+                    | Some(ClipTake::Pending) => {
+                        self.say_clip_miss(&ClipMiss::NoHost);
+                        ClipTake::Failed
+                    }
+                    None => ClipTake::Empty(ClipMiss::NoHost),
+                }
             }
             Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
                 paste_log("clip_take", &format!("capture outcome NoSlides host={host}; NOT serving in-app fragment, sequence not adopted"));
