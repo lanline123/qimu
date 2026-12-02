@@ -884,7 +884,11 @@ impl App {
         side_width: f32,
         anchor_lang: &str,
     ) {
-        let same_lang = page.lang == anchor_lang;
+        // Normalized (PR #5 follow-up, main chat): a regional
+        // variant of the anchor language is the SAME language
+        // here too — the drag verdict must match the pick
+        // gate's, never its opposite.
+        let same_lang = lang_code_of(&page.lang) == lang_code_of(anchor_lang);
         let bound = bound_to_anchor(&light.bindings, drawer, &page.page_id);
         let inert = same_lang || bound;
         let selected = drawer.selected.contains(&page.page_id);
