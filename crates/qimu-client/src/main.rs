@@ -621,6 +621,13 @@ struct App {
     ppt_clip: Option<Value>,
     /// System clipboard generation last adopted by the in-app fragment.
     clip_sequence: Option<u32>,
+    /// Deferred cut (phase 2, clipboard.rs): the standing
+    /// pending-cut registration, if any. Session state
+    /// only — the fragment it describes is the clipboard's
+    /// own, and any fresh store retires the record.
+    pending_cut: Option<crate::clipboard::PendingCut>,
+    /// Monotone generation source for pending-cut tokens.
+    pending_cut_seq: u64,
     // Bridge capture off the UI thread (paste hardening
     // 2026-12-02, clipboard.rs): a capture runs on a worker
     // thread because a host COM call can block indefinitely,
@@ -1120,6 +1127,8 @@ impl App {
                 .or_else(|| {
                     qimu_bridge::platform_bridge().clipboard_sequence_number()
                 }),
+            pending_cut: None,
+            pending_cut_seq: 0,
             clip_cap_rx: None,
             clip_cap_started: None,
             clip_cap_resume: None,
@@ -2325,6 +2334,13 @@ impl eframe::App for App {
         // clipboard.rs::paste_dispatch). Same placement as the
         // other app-level keys, for the same reasons.
         self.paste_key(ui.ctx());
+
+        // Keyboard Ctrl+X / Ctrl+C → the deferred-cut
+        // registration and the page copy (deck_bar.rs::
+        // cut_key / copy_key). Page selections only; the
+        // chords did not exist before phase 2.
+        self.cut_key(ui.ctx());
+        self.copy_key(ui.ctx());
 
         // Bridge capture poll (paste hardening 2026-12-02):
         // collect a landed capture and replay its gesture, or

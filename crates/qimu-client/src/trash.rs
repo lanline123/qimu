@@ -92,6 +92,25 @@ pub(super) struct RemovedPageSnap {
     pub(super) frag_b64: String,
 }
 
+/// One destination leg of a deferred-cut move (stage 3):
+/// the pages named by `page_ids` left the move's source
+/// version and landed in `dst_version_id` at `dst_pos`.
+/// `dst_before_ids` / `dst_after_ids` are the leg's guard
+/// images (the destination's page list before / after the
+/// leg); the wall landing creates its destination blocks
+/// for the move (`dst_created_unit`), the #31 landing
+/// moves into an existing block's version.
+#[derive(Debug, Clone)]
+pub(super) struct MovedPageLeg {
+    pub(super) dst_version_id: String,
+    pub(super) dst_unit_id: String,
+    pub(super) dst_before_ids: Vec<String>,
+    pub(super) dst_after_ids: Vec<String>,
+    pub(super) dst_pos: usize,
+    pub(super) page_ids: Vec<String>,
+    pub(super) dst_created_unit: bool,
+}
+
 pub(super) enum UndoAction {
     /// Card drag (move_units): restore every unit's recorded
     /// home + seat (the move renumbers the whole library).
@@ -187,6 +206,27 @@ pub(super) enum UndoAction {
         unit_id: String,
         before_ids: Vec<String>,
         removed: Vec<RemovedPageSnap>,
+    },
+    /// Deferred-cut move (stage 3): pages moved out of one
+    /// source version into one or more destination versions
+    /// through the core's atomic move (the #31 page landing
+    /// is a single leg; the #30 wall landing creates one
+    /// blank block per leg). The inverse takes every leg's
+    /// pages back out of its destination (guarded on each
+    /// destination still holding its post-move list, and
+    /// the source its own) and re-inserts them into the
+    /// source at their recorded slots through the governed
+    /// insert channel — the RemoveVersionPages discipline,
+    /// fanned out over legs. An in-place leg (destination
+    /// == source, the whole list moved) inverts by
+    /// reordering back to `src_before_ids` instead, since
+    /// the removal step may never empty a version.
+    MovedVersionPages {
+        src_version_id: String,
+        src_unit_id: String,
+        src_before_ids: Vec<String>,
+        moved: Vec<RemovedPageSnap>,
+        legs: Vec<MovedPageLeg>,
     },
     /// Folder creation: delete the folder again — guarded on it
     /// still being empty at undo time.
@@ -317,6 +357,24 @@ pub(super) enum RedoAction {
         unit_id: String,
         before_ids: Vec<String>,
         removed: Vec<RemovedPageSnap>,
+    },
+    /// Deferred-cut move: re-apply it — every leg runs
+    /// through the core's atomic move again, out of the
+    /// source the undo restored. The payload is the undo's
+    /// own snapshot (the pair is its own inverse, like
+    /// RemoveVersionPages): the redo runs only while the
+    /// source still holds its pre-move list and every
+    /// destination its own pre-move list, checked wherever
+    /// the local library can read them. (The wall landing's
+    /// created blocks stand emptied after the undo — the
+    /// undo deliberately leaves the shells — so their
+    /// versions are still there to receive the pages.)
+    MovedVersionPages {
+        src_version_id: String,
+        src_unit_id: String,
+        src_before_ids: Vec<String>,
+        moved: Vec<RemovedPageSnap>,
+        legs: Vec<MovedPageLeg>,
     },
     /// Folder creation: re-insert the folder row the undo
     /// deleted, verbatim (identity and fields preserved).
@@ -1186,6 +1244,127 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
+            UndoAction::MovedVersionPages {
+                src_version_id,
+                src_unit_id,
+                src_before_ids,
+                moved,
+                legs,
+            } => {
+                // Guard images: every destination must still
+                // hold the list the move left it (its leg's
+                // after-image), and the source its own
+                // post-move list (before minus the moved
+                // pages) — unless a leg targets the source
+                // version itself (an in-place move), whose
+                // post state the leg's own image covers.
+                // Checked wherever the local library can read
+                // them, the RemoveVersionPages discipline.
+                let moved_ids: Vec<String> = moved.iter().map(|r| r.page_id.clone()).collect();
+                let src_post_ids: Vec<String> = src_before_ids
+                    .iter()
+                    .filter(|id| !moved_ids.contains(id))
+                    .cloned()
+                    .collect();
+                let in_place = legs.iter().any(|l| l.dst_version_id == src_version_id);
+                let cur = |vid: &str| {
+                    self.local
+                        .as_ref()
+                        .and_then(|local| local.redo_snapshot_version_page_ids(vid))
+                };
+                let guards_ok = legs.iter().all(|l| {
+                    cur(&l.dst_version_id)
+                        .map(|c| c == l.dst_after_ids)
+                        .unwrap_or(true)
+                }) && (in_place
+                    || cur(&src_version_id)
+                        .map(|c| c == src_post_ids)
+                        .unwrap_or(true));
+                if !guards_ok {
+                    Err("相关版本的页面已变化，无法恢复移动的页面".into())
+                } else {
+                    // The whole-list in-place leg inverts by
+                    // reorder alone: its pages are the
+                    // version's entire list, and the removal
+                    // step may never empty a version (stage-1
+                    // contract). Every other shape inverts
+                    // leg by leg: take the moved pages back
+                    // out of each destination, then re-insert
+                    // them into the source at their recorded
+                    // slots, ascending — once every page below
+                    // a slot is back, the slot is again the
+                    // page's own position. Stop at the first
+                    // failure: a scrambled partial restore
+                    // would be worse than a short one, and the
+                    // page entities persist in the store
+                    // either way. Registrations never mix an
+                    // in-place leg with cross-version legs.
+                    let full_in_place = legs.len() == 1
+                        && legs[0].dst_version_id == src_version_id
+                        && legs[0].page_ids.len() == legs[0].dst_after_ids.len();
+                    let mut failure: Option<String> = None;
+                    if full_in_place {
+                        if let Err(e) = self.call_work(
+                            "POST",
+                            &format!("/v1/versions/{src_version_id}/reorder-pages"),
+                            Some(json!({ "page_ids": src_before_ids })),
+                        ) {
+                            failure = Some(e);
+                        }
+                    } else {
+                        for leg in &legs {
+                            if let Err(e) = self.call_work(
+                                "POST",
+                                &format!("/v1/versions/{}/remove-pages", leg.dst_version_id),
+                                Some(json!({ "page_ids": leg.page_ids })),
+                            ) {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                        if failure.is_none() {
+                            for snap in &moved {
+                                if let Err(e) = self.call_work(
+                                    "POST",
+                                    &format!("/v1/versions/{src_version_id}/insert-pages"),
+                                    Some(json!({
+                                        "at": snap.slot,
+                                        "data_base64": snap.frag_b64.clone(),
+                                    })),
+                                ) {
+                                    failure = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match failure {
+                        None => {
+                            self.reload_unit_detail_if_open(&src_unit_id);
+                            for leg in &legs {
+                                if leg.dst_unit_id != src_unit_id {
+                                    self.reload_unit_detail_if_open(&leg.dst_unit_id);
+                                }
+                            }
+                            Ok((
+                                vec![Change::Units],
+                                Some(RedoEntry {
+                                    label: label.clone(),
+                                    action: RedoAction::MovedVersionPages {
+                                        src_version_id: src_version_id.clone(),
+                                        src_unit_id: src_unit_id.clone(),
+                                        src_before_ids: src_before_ids.clone(),
+                                        moved: moved.clone(),
+                                        legs: legs.clone(),
+                                    },
+                                }),
+                            ))
+                        }
+                        Some(e) => Err(e),
+                    }
+                }
+            }
+
             UndoAction::RemoveVersionPages {
                 version_id,
                 unit_id,
@@ -1666,6 +1845,76 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
+            RedoAction::MovedVersionPages {
+                src_version_id,
+                src_unit_id,
+                src_before_ids,
+                moved,
+                legs,
+            } => {
+                // Guard images, the undo arm's mirror: the
+                // source still holds its pre-move list and
+                // every destination its own pre-move list.
+                let cur = |vid: &str| {
+                    self.local
+                        .as_ref()
+                        .and_then(|local| local.redo_snapshot_version_page_ids(vid))
+                };
+                let src_now = cur(&src_version_id);
+                let guards_ok = src_now
+                    .as_ref()
+                    .map(|c| c == &src_before_ids)
+                    .unwrap_or(true)
+                    && legs.iter().all(|l| {
+                        cur(&l.dst_version_id)
+                            .map(|c| c == l.dst_before_ids)
+                            .unwrap_or(true)
+                    });
+                if !guards_ok {
+                    Err("相关版本的页面已变化，无法重做移动".into())
+                } else {
+                    // Re-apply through the same atomic
+                    // primitive, leg by leg (an in-place leg
+                    // re-runs the primitive's same-version
+                    // form with its recorded position, which
+                    // addresses the post-removal sequence —
+                    // the state the guard just verified).
+                    let mut failure: Option<String> = None;
+                    for leg in &legs {
+                        if let Err(e) = self.call_move_pages(
+                            &src_version_id,
+                            &leg.dst_version_id,
+                            &leg.page_ids,
+                            Some(leg.dst_pos),
+                        ) {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                    match failure {
+                        None => {
+                            self.reload_unit_detail_if_open(&src_unit_id);
+                            for leg in &legs {
+                                if leg.dst_unit_id != src_unit_id {
+                                    self.reload_unit_detail_if_open(&leg.dst_unit_id);
+                                }
+                            }
+                            Ok((
+                                vec![Change::Units],
+                                Some(UndoAction::MovedVersionPages {
+                                    src_version_id: src_version_id.clone(),
+                                    src_unit_id: src_unit_id.clone(),
+                                    src_before_ids: src_before_ids.clone(),
+                                    moved: moved.clone(),
+                                    legs: legs.clone(),
+                                }),
+                            ))
+                        }
+                        Some(e) => Err(e),
+                    }
+                }
+            }
+
             RedoAction::RemoveVersionPages {
                 version_id,
                 unit_id,

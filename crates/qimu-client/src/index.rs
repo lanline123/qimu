@@ -2541,6 +2541,76 @@ impl App {
         self.commit_entries(es, "粘贴条目");
     }
 
+    /// #20 detail landing of a deferred cut (stage 3):
+    /// the open index's insertion seam is a COPY seat by
+    /// the stage-3 ruling — the cut pages publish into the
+    /// index as new blocks through the ordinary body, the
+    /// source pages stay, and the record is NOT consumed
+    /// (it can still be moved into a block afterwards, and
+    /// creating an index must never consume it). The
+    /// fragment the record pairs with is the cut pages
+    /// (stage 2), so the ordinary take supplies the bytes.
+    pub(super) fn copy_cut_into_index_detail(&mut self, cut: &PendingCut, split_into_blocks: bool) {
+        paste_log(
+            "clip_paste",
+            &format!(
+                "deferred cut degrades to copy at index detail: {} pages",
+                cut.page_ids.len()
+            ),
+        );
+        let Some(bytes) = self.clip_source_bytes() else {
+            return;
+        };
+        let at = self.idx_seam_landing();
+        let msg_before = self.msg.clone();
+        self.clip_paste_bytes_into_index(&bytes, split_into_blocks, at);
+        self.note_cut_degraded_copy(&msg_before);
+    }
+
+    /// #20 overview landing of a deferred cut (stage 3):
+    /// pasting here creates a NEW index, which by the
+    /// stage-3 ruling must never consume the record — the
+    /// same degrade as the detail seam: the pages land as
+    /// a copy through the ordinary creation, the source
+    /// pages stay, the record stands.
+    pub(super) fn copy_cut_into_index_overview(
+        &mut self,
+        cut: &PendingCut,
+        split_into_blocks: bool,
+    ) {
+        paste_log(
+            "clip_paste",
+            &format!(
+                "deferred cut degrades to copy at index overview: {} pages",
+                cut.page_ids.len()
+            ),
+        );
+        let Some(bytes) = self.clip_source_bytes() else {
+            return;
+        };
+        let msg_before = self.msg.clone();
+        self.paste_into_index_overview(&bytes, split_into_blocks);
+        self.note_cut_degraded_copy(&msg_before);
+    }
+
+    /// The degrade note for a cut pasted into an index
+    /// (stage 3): the landing bodies speak their failures
+    /// into msg （粘贴失败… / …未重复… / the no-library
+    /// refusal) and their successes through the commit
+    /// summary, which moves msg. When msg moved and names
+    /// no failure, the paste landed — append the part the
+    /// summary cannot know: this was a cut, handled as a
+    /// copy, and the record still stands.
+    fn note_cut_degraded_copy(&mut self, msg_before: &str) {
+        if self.msg != msg_before
+            && !self.msg.starts_with("粘贴失败")
+            && !self.msg.contains("未重复")
+            && !self.msg.contains("无法保存到索引")
+        {
+            self.say("剪切到索引按复制处理：源页保留，待剪切未消费");
+        }
+    }
+
     /// Paste landing on the index overview (#20, paste plan
     /// §3 #7; extended by the user caliber of 2026-12-02 —
     /// 「复制一整个 PPT 文件，或者 PPT 内的某几页，粘贴进来，

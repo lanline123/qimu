@@ -1209,6 +1209,19 @@ impl App {
                                 ),
                             );
                         }
+                        if self.pending_cut_covers(thumb_version_id, p) {
+                            // Deferred cut (phase 2): the
+                            // same ghost wash the page wall
+                            // wears — this face's state
+                            // vocabulary is washes, never
+                            // outlines.
+                            let bg = palette_color(PANEL_BG);
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 150),
+                            );
+                        }
                     }
                     // Bind31 target strip (user ruling
                     // 2026-12-01): this card's pages are the

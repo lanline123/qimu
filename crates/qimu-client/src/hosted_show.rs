@@ -608,9 +608,15 @@ impl EmbeddedFullEditor {
         app.ui.notes = true;
         let slides = app.session.active().map_or(0, |doc| doc.doc.slides.len());
         if slides > 0 && from > 0 {
+            let t_go = std::time::Instant::now();
             app.session
                 .execute("slide.go", &json!({ "index": from.min(slides - 1) }))
                 .map_err(|e| e.to_string())?;
+            crate::perf_log(&format!(
+                "editor.start slide_go_ms={} slides={}",
+                t_go.elapsed().as_millis(),
+                slides
+            ));
         }
         Ok(Self {
             app,
@@ -646,13 +652,45 @@ impl EmbeddedFullEditor {
                 Ok(())
             },
         ));
+        // Segment timings (106 open diagnosis, 2026-12-02):
+        // the editor's UI-thread start splits into app
+        // construction / base64 / the guest's own parse, one
+        // perf-log line at the end of build (and one on the
+        // parse's failure), so client-perf.log shows which
+        // segment a slow open spent itself in. Timing only —
+        // the construction sequence is unchanged.
+        let t_new = std::time::Instant::now();
         let mut app = SlideApp::new(Session::new(), services);
+        let app_new_ms = t_new.elapsed().as_millis();
         app.embedded_full = true;
+        let t_b64 = std::time::Instant::now();
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let opened = app
+        let base64_ms = t_b64.elapsed().as_millis();
+        let t_open = std::time::Instant::now();
+        let opened = match app
             .session
             .execute("file.openBytes", &json!({ "name": name, "data": data }))
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(o) => o,
+            Err(e) => {
+                crate::perf_log(&format!(
+                    "editor.build bytes={} app_new_ms={} base64_ms={} open_bytes FAILED after {}ms: {}",
+                    bytes.len(),
+                    app_new_ms,
+                    base64_ms,
+                    t_open.elapsed().as_millis(),
+                    e
+                ));
+                return Err(e.to_string());
+            }
+        };
+        crate::perf_log(&format!(
+            "editor.build bytes={} app_new_ms={} base64_ms={} open_bytes_ms={}",
+            bytes.len(),
+            app_new_ms,
+            base64_ms,
+            t_open.elapsed().as_millis()
+        ));
         Ok((app, DamageNote::from_open_result(&opened)))
     }
 

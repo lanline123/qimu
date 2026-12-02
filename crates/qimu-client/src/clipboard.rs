@@ -295,6 +295,99 @@ pub(super) struct DupHit {
     pub semver: String,
 }
 
+/// Where a pending cut was registered (deferred cut,
+/// phase 2): the surface the page selection stood on.
+/// `Wall30` names the #30 content wall; at this baseline
+/// the client has no page-level selection there (the
+/// wall selects whole blocks, whose cut stays the
+/// immediate trash path), so the only live registration
+/// site is `Unit31` — the variant exists so phase 3 can
+/// key its move semantics off the recorded source
+/// without re-deriving it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CutSource {
+    Wall30,
+    Unit31,
+}
+
+/// A standing deferred cut (phase 2): Ctrl+X / the cut
+/// button on a page selection REGISTER the cut here and
+/// store the pages' fragment exactly as the old
+/// immediate cut did, but the source pages do NOT move —
+/// the move itself is phase 3's, performed through the
+/// core's atomic move interface when a paste consumes
+/// this record. The record and the fragment are a
+/// consistent pair by construction: every later
+/// clip_store retires the record (see clip_store), so a
+/// standing record always describes the current
+/// clipboard's provenance.
+#[derive(Clone)]
+pub(super) struct PendingCut {
+    pub source: CutSource,
+    pub unit_id: String,
+    /// The source version the pages were cut from, as
+    /// shown at registration. The type contract does
+    /// NOT restrict this to draft / working versions:
+    /// it may name a published version, and validation
+    /// reads it as-is either way. The phase-1 move
+    /// primitive only rewrites draft / working versions
+    /// in place, so when phase 3 consumes a record
+    /// naming a published version it first maps the
+    /// endpoint to its working draft (seeding one if
+    /// needed) and moves out of the draft.
+    pub version_id: String,
+    /// The cut pages' entity ids, in source order.
+    pub page_ids: Vec<String>,
+    /// The pages' slots in the source version at
+    /// registration, ascending — `page_ids[i]` stood at
+    /// `source_order[i]`.
+    pub source_order: Vec<usize>,
+    /// Registration generation (App::pending_cut_seq at
+    /// registration time): a re-cut replaces the record
+    /// wholesale and bumps the token, so phase 3 can tell
+    /// a record it already consumed from a fresh one.
+    pub token: u64,
+    /// Fingerprint of the bindings touching the cut
+    /// pages at registration: the sorted id set of the
+    /// source unit's binding rows naming any cut page
+    /// (either side, by version + slot). Validation
+    /// re-reads the same list and compares sets — any
+    /// bind / unbind / re-slot touching these pages
+    /// since registration changes the set and retires
+    /// the cut.
+    pub binding_snapshot: Vec<String>,
+}
+
+/// The sorted id set of binding rows that name any of
+/// `slots` of `version_id` on either side (the
+/// deferred-cut binding fingerprint, phase 2). A
+/// missing mark (to_slot = -1) names no page and never
+/// matches; bindings whose other end lives in another
+/// unit's list are that unit's rows and stay outside
+/// this fingerprint (validation re-reads the same list,
+/// so the comparison is consistent).
+fn pending_cut_binding_ids(bindings: &[Value], version_id: &str, slots: &[usize]) -> Vec<String> {
+    let mut ids: Vec<String> = bindings
+        .iter()
+        .filter(|b| {
+            let from_slot = i(b, "from_slot");
+            let from_hit = s(b, "from_version_id") == version_id
+                && from_slot >= 0
+                && slots.contains(&(from_slot as usize));
+            let to_slot = i(b, "to_slot");
+            let to_hit = s(b, "to_version_id") == version_id
+                && to_slot >= 0
+                && slots.contains(&(to_slot as usize));
+            from_hit || to_hit
+        })
+        .map(|b| s(b, "id"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// The fingerprint of a single-page package (the inner
 /// step of fragment_page_fps, shared with the per-page
 /// paste loops that already hold the split singles).
@@ -461,6 +554,13 @@ impl App {
             return false;
         }
         self.ppt_clip = Some(meta);
+        // Deferred cut (phase 2): a fresh store retires
+        // any standing pending cut — the record described
+        // the PREVIOUS clipboard's provenance, and this
+        // store just replaced it. Registration stores
+        // first and assigns its record afterwards, so a
+        // cut never retires itself.
+        self.pending_cut = None;
         // Paste log P7: the store's verdict, success side.
         paste_log("clip_store", &format!("ok: {pages} pages stored"));
         if !offer_to_powerpoint {
@@ -1250,6 +1350,45 @@ impl App {
                 self.ppt_clip.is_some()
             ),
         );
+        // Deferred cut (stage 3): a standing PendingCut is
+        // this gesture's real payload — the clipboard
+        // fragment it pairs with would only COPY the pages.
+        // The content landings perform the move through the
+        // core's atomic channel and consume the record only
+        // on success; the index landings degrade to the copy
+        // flow below (record stands, source pages stay),
+        // announced by the degrade helpers. The showroom
+        // landings never consult the record: the stage-3
+        // table gives them no move. With no record standing,
+        // validate() is a silent None and this block is
+        // inert — the ordinary flow below is untouched.
+        match landing {
+            Landing::Wall => {
+                if let Some(cut) = self.pending_cut_validate() {
+                    self.move_cut_into_wall(cut, true);
+                    return;
+                }
+            }
+            Landing::Unit => {
+                if let Some(cut) = self.pending_cut_validate() {
+                    self.move_cut_into_unit_detail(cut);
+                    return;
+                }
+            }
+            Landing::IndexDetail => {
+                if let Some(cut) = self.pending_cut_validate() {
+                    self.copy_cut_into_index_detail(&cut, true);
+                    return;
+                }
+            }
+            Landing::IndexOverview => {
+                if let Some(cut) = self.pending_cut_validate() {
+                    self.copy_cut_into_index_overview(&cut, true);
+                    return;
+                }
+            }
+            _ => {}
+        }
         // Arm this gesture's resume, then take (paste
         // hardening 2026-12-02): if the take starts a bridge
         // capture, the poll replays paste_dispatch when it
@@ -1345,6 +1484,10 @@ impl App {
         if self.page == Page::Index
             && matches!(self.index.stack.top(), IndexFrame::Detail(_))
         {
+            if let Some(cut) = self.pending_cut_validate() {
+                self.copy_cut_into_index_detail(&cut, split_into_blocks);
+                return;
+            }
             self.clip_paste_into_index(split_into_blocks);
             return;
         }
@@ -1361,6 +1504,10 @@ impl App {
         if self.page == Page::Index
             && matches!(self.index.stack.top(), IndexFrame::Overview(_))
         {
+            if let Some(cut) = self.pending_cut_validate() {
+                self.copy_cut_into_index_overview(&cut, split_into_blocks);
+                return;
+            }
             let nonce_before = self.toast_nonce;
             match self.clip_take() {
                 ClipTake::Bytes(bytes) => {
@@ -1383,6 +1530,25 @@ impl App {
                 }
             }
             return;
+        }
+        // Deferred cut (stage 3): on the block detail the
+        // buttons take the same move landing Ctrl+V takes
+        // (move_cut_into_unit_detail resolves the version
+        // seam itself, exactly like paste_into_unit_detail's
+        // head hook does for the copy flow).
+        if self.page == Page::Content {
+            let unit_landing = match self.content.stack.top() {
+                ContentFrame::Unit(st) => {
+                    st.deck_view == crate::content_detail::UnitDeckView::Detail
+                }
+                _ => false,
+            };
+            if unit_landing {
+                if let Some(cut) = self.pending_cut_validate() {
+                    self.move_cut_into_unit_detail(cut);
+                    return;
+                }
+            }
         }
         // On the block detail (#31) with a pinned VERSION
         // seam, the buttons take the seam landing (user
@@ -1438,6 +1604,10 @@ impl App {
         if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
         {
+            if let Some(cut) = self.pending_cut_validate() {
+                self.move_cut_into_wall(cut, split_into_blocks);
+                return;
+            }
             let Some(bytes) = self.clip_source_bytes() else {
                 return;
             };
@@ -1612,6 +1782,300 @@ impl App {
         // Phase-1 (design §3.1 point 9): both paste shapes only
         // ever add units.
         self.changed(Change::Units);
+    }
+
+    // ---------------- 延迟剪切落点 (deferred cut, stage 3) ----------------
+
+    /// The editable endpoint for one side of a page move
+    /// (stage-1 contract): the version itself when it
+    /// already is a draft / working version; for a sealed
+    /// version (published / recalled / rejected), its
+    /// rendition's working draft — fetched or seeded
+    /// through the governed seed-working route, the landing
+    /// reorder / insert take. Sealed rows are never
+    /// rewritten in place (user ruling 2026-11-25) and the
+    /// core's move primitive refuses them, so the
+    /// resolution happens here, before the call. The
+    /// returned id is the version the move — and every
+    /// undo snapshot — must name.
+    pub(super) fn move_editable_endpoint(&mut self, version_id: &str) -> Result<String, String> {
+        let snap = self
+            .local
+            .as_ref()
+            .and_then(|l| l.undo_snapshot_version(version_id))
+            .ok_or_else(|| "版本不在本地库中，无法移动页面".to_string())?;
+        if snap.status == "draft" || snap.status == "working" {
+            return Ok(version_id.to_string());
+        }
+        let resp = self.call_work(
+            "POST",
+            &format!("/v1/renditions/{}/seed-working", snap.rendition_id),
+            Some(json!({})),
+        )?;
+        resp.get("version")
+            .map(|v| s(v, "id"))
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| "建立未定号草稿失败".to_string())
+    }
+
+    /// One call of the core's atomic page move (stage 1):
+    /// POST /v1/versions/move-pages. Both endpoints must
+    /// already be editable (see move_editable_endpoint);
+    /// the core validates membership, language equality
+    /// and the never-empty-source rule in one transaction
+    /// and answers {moved, src_version, dst_version}.
+    /// `dst_pos` addresses the target's current sequence
+    /// (the post-removal sequence when src == dst); None
+    /// appends at the end.
+    pub(super) fn call_move_pages(
+        &mut self,
+        src_version_id: &str,
+        dst_version_id: &str,
+        page_ids: &[String],
+        dst_pos: Option<usize>,
+    ) -> Result<Value, String> {
+        self.call_work(
+            "POST",
+            "/v1/versions/move-pages",
+            Some(json!({
+                "src_version_id": src_version_id,
+                "dst_version_id": dst_version_id,
+                "page_ids": page_ids,
+                "dst_pos": dst_pos,
+            })),
+        )
+    }
+
+    /// The undo snapshot of a move's source side, taken
+    /// against the EFFECTIVE source version (after
+    /// endpoint resolution): its full page-id sequence
+    /// plus one RemovedPageSnap per moved page (its
+    /// current slot + its own single-page fragment), the
+    /// RemoveVersionPages idiom. Err when a page does not
+    /// sit in the effective source — the move could not
+    /// name it there, so the gesture refuses before
+    /// anything is written. (A page entity standing twice
+    /// in one version resolves to its first slot, the
+    /// same first-occurrence read validate() makes.)
+    pub(super) fn cut_move_snapshot(
+        &mut self,
+        eff_src_version_id: &str,
+        page_ids: &[String],
+    ) -> Result<(Vec<String>, Vec<RemovedPageSnap>), String> {
+        let frag = self.version_fragment_bytes(eff_src_version_id)?;
+        let total = qimu_core::pptx::Package::load(&frag)
+            .map_err(|e| e.to_string())
+            .and_then(|pkg| qimu_core::pptx::slides(&pkg).map_err(|e| e.to_string()))
+            .map(|v| v.len())?;
+        let before_ids = match fragment_page_ids(&frag) {
+            Some(ids) if ids.len() == total => ids,
+            _ => return Err("源版本页面标识缺失".into()),
+        };
+        let mut removed = Vec::with_capacity(page_ids.len());
+        for page_id in page_ids {
+            let Some(slot) = before_ids.iter().position(|id| id == page_id) else {
+                return Err("剪切的页面已不在源版本中".into());
+            };
+            let one = self.clip_pick_pages(&frag, &[slot])?;
+            match fragment_page_ids(&one) {
+                Some(ids) if ids.len() == 1 && &ids[0] == page_id => {}
+                _ => return Err("源版本页面标识缺失".into()),
+            }
+            removed.push(RemovedPageSnap {
+                slot,
+                page_id: page_id.clone(),
+                frag_b64: b64e(&one),
+            });
+        }
+        Ok((before_ids, removed))
+    }
+
+    /// create_blank_unit without the navigation: the wall
+    /// move's receiving blocks are born quietly at the
+    /// seat (the gesture stays on the wall). Same payload
+    /// and folder normalization as create_blank_unit.
+    fn create_blank_unit_quiet(&mut self, folder: &Option<String>, name: &str) -> Option<String> {
+        let r = self.call_work(
+            "POST",
+            "/v1/units",
+            Some(json!({
+                "name": name,
+                "group_id": self.content.import_group,
+                "folder_id": folder.clone().filter(|f| !f.is_empty()),
+            })),
+        );
+        match r {
+            Ok(v) => {
+                let id = if !s(&v, "id").is_empty() {
+                    s(&v, "id")
+                } else {
+                    s(&v.get("unit").cloned().unwrap_or(json!({})), "id")
+                };
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
+            Err(e) => {
+                self.say(format!("新建内容块失败：{e}"));
+                None
+            }
+        }
+    }
+
+    /// #30 wall landing of a deferred cut (stage 3): the
+    /// cut pages MOVE onto the wall as new blocks — one
+    /// blank block per page in the per-page form, one
+    /// block for the whole set in the group form — each
+    /// block created empty and filled through the core's
+    /// atomic move, so a page leaves the source inside
+    /// the move's own transaction or not at all (never a
+    /// copy-then-delete by hand, and the batch-15
+    /// duplicate guard is never engaged: no fragment is
+    /// published here). The whole gesture records ONE
+    /// undo entry (MovedVersionPages, one leg per created
+    /// block) and consumes the record only when every leg
+    /// has landed; a leg that fails stops the gesture —
+    /// legs already landed stay landed and are recorded,
+    /// the record stands for the pages still in the
+    /// source, and the summary says exactly that.
+    pub(super) fn move_cut_into_wall(&mut self, cut: PendingCut, split_into_blocks: bool) {
+        // Effective source + its snapshot first: an early
+        // refusal must leave even the wall's seam pin
+        // standing (the seat is only resolved once the
+        // move is known to be attemptable).
+        let eff_src = match self.move_editable_endpoint(&cut.version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        let (src_before_ids, moved_snaps) = match self.cut_move_snapshot(&eff_src, &cut.page_ids) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        // The never-empty-source rule, checked before any
+        // block is created (the core would refuse the last
+        // leg mid-gesture otherwise).
+        if src_before_ids.len() == cut.page_ids.len() {
+            self.say("移动失败：不能把源版本的页面全部移走（至少保留一页）");
+            return;
+        }
+        let (folder, before) = self.wall_paste_seat();
+        let src_name = self.unit_name(&cut.unit_id);
+        let leg_pages: Vec<Vec<String>> = if split_into_blocks {
+            cut.page_ids.iter().map(|id| vec![id.clone()]).collect()
+        } else {
+            vec![cut.page_ids.clone()]
+        };
+        let mut legs: Vec<MovedPageLeg> = Vec::new();
+        let mut created: Vec<String> = Vec::new();
+        let mut landed_pages = 0usize;
+        let mut fail_note: Option<String> = None;
+        for leg in &leg_pages {
+            let Some(unit_id) = self.create_blank_unit_quiet(&folder, &src_name) else {
+                fail_note = Some("新建内容块失败".into());
+                break;
+            };
+            let dst_version = self
+                .local
+                .as_ref()
+                .and_then(|l| l.undo_snapshot_working_version(&unit_id))
+                .map(|snap| snap.id);
+            let Some(dst_version) = dst_version else {
+                // No receiving version: the shell must not
+                // stay behind as an orphan block.
+                self.trash_add("unit", &unit_id);
+                fail_note = Some("新内容块没有可用的工作版本".into());
+                break;
+            };
+            let dst_before_ids = self
+                .local
+                .as_ref()
+                .and_then(|l| l.redo_snapshot_version_page_ids(&dst_version))
+                .unwrap_or_default();
+            match self.call_move_pages(&eff_src, &dst_version, leg, Some(0)) {
+                Ok(_) => {
+                    landed_pages += leg.len();
+                    created.push(unit_id.clone());
+                    legs.push(MovedPageLeg {
+                        dst_version_id: dst_version,
+                        dst_unit_id: unit_id,
+                        dst_after_ids: {
+                            let mut ids = dst_before_ids.clone();
+                            for (i, pid) in leg.iter().enumerate() {
+                                ids.insert(i, pid.clone());
+                            }
+                            ids
+                        },
+                        dst_before_ids,
+                        dst_pos: 0,
+                        page_ids: leg.clone(),
+                        dst_created_unit: true,
+                    });
+                }
+                Err(e) => {
+                    self.trash_add("unit", &unit_id);
+                    fail_note = Some(e);
+                    break;
+                }
+            }
+        }
+        if legs.is_empty() {
+            // Nothing landed (any created shell was
+            // trashed above): the record stands and the
+            // source is untouched.
+            self.changed(Change::Units);
+            let note = fail_note.unwrap_or_else(|| "未知错误".into());
+            self.say(format!("移动失败：{note}（源页未动）"));
+            return;
+        }
+        // The undo payload names only the pages that
+        // actually landed (their snaps ride along).
+        let landed_ids: Vec<String> = legs
+            .iter()
+            .flat_map(|l| l.page_ids.iter().cloned())
+            .collect();
+        let moved_kept: Vec<RemovedPageSnap> = moved_snaps
+            .iter()
+            .filter(|r| landed_ids.contains(&r.page_id))
+            .cloned()
+            .collect();
+        self.push_undo(
+            format!("移动 {landed_pages} 页到页面墙"),
+            UndoAction::MovedVersionPages {
+                src_version_id: eff_src,
+                src_unit_id: cut.unit_id.clone(),
+                src_before_ids,
+                moved: moved_kept,
+                legs,
+            },
+        );
+        let seat_failed = self.seat_created_units(&created, &folder, &before);
+        self.focus_pasted_units(&created);
+        self.changed(Change::Units);
+        let blocks = created.len();
+        if landed_pages == cut.page_ids.len() {
+            self.clear_pending_cut();
+            if seat_failed {
+                self.say(format!(
+                    "已移动 {landed_pages} 页：新建 {blocks} 个内容块（落座失败，已留在文件夹末尾）"
+                ));
+            } else {
+                self.say(format!("已移动 {landed_pages} 页：新建 {blocks} 个内容块"));
+            }
+        } else {
+            let note = fail_note.unwrap_or_else(|| "未知错误".into());
+            self.say(format!(
+                "移动未全部完成（{note}）：已移动 {landed_pages}/{} 页，其余仍在源版本，待剪切保留",
+                cut.page_ids.len()
+            ));
+        }
     }
 
     /// 解除组合：split one multi-page block back into one
@@ -1911,6 +2375,173 @@ impl App {
             },
             Err(e) => self.msg = format!("复制失败：{e}"),
         }
+    }
+
+    /// Register a deferred cut over the selected pages
+    /// of a draft / working version (phase 2): the
+    /// pages' fragment lands on the clipboard exactly as
+    /// the old immediate cut stored it — every paste
+    /// path keeps working off the fragment — but the
+    /// source pages stay where they are; the PendingCut
+    /// record is the move's authority, and phase 3
+    /// performs the move when a paste consumes it.
+    /// Registration replaces any standing record (its
+    /// own clip_store retires the old one first).
+    /// Returns whether the record stands.
+    pub(super) fn clip_register_pending_cut(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+        slots: &[usize],
+    ) -> bool {
+        let mut slots: Vec<usize> = slots.to_vec();
+        slots.sort_unstable();
+        slots.dedup();
+        if slots.is_empty() {
+            return false;
+        }
+        if !self.need_identity_local("剪切页面") {
+            return false;
+        }
+        let frag = match self.version_fragment_bytes(version_id) {
+            Ok(b) => b,
+            Err(e) => {
+                self.msg = format!("剪切失败：{e}");
+                return false;
+            }
+        };
+        let total = qimu_core::pptx::Package::load(&frag)
+            .ok()
+            .and_then(|p| qimu_core::pptx::slides(&p).ok())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        if slots.len() >= total {
+            // The immediate cut's standing rule, kept: a
+            // version never empties — phase 3's move
+            // would face the same wall, so the refusal
+            // stays at registration.
+            self.msg = "不能剪切全部页面（至少保留一页）".into();
+            return false;
+        }
+        let picked = match self.clip_pick_pages(&frag, &slots) {
+            Ok(p) => p,
+            Err(e) => {
+                self.msg = format!("剪切失败：{e}");
+                return false;
+            }
+        };
+        let page_ids = match fragment_page_ids(&picked) {
+            Some(ids) if ids.len() == slots.len() => ids,
+            _ => {
+                self.msg = "剪切失败：页面标识缺失".into();
+                return false;
+            }
+        };
+        // The binding fingerprint is read BEFORE the
+        // store, so a failed read leaves the standing
+        // clipboard (and any standing cut) untouched.
+        let bindings = match self.fetch_page_bindings(unit_id) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.msg = format!("剪切失败：绑定读取失败：{e}");
+                return false;
+            }
+        };
+        let binding_snapshot = pending_cut_binding_ids(&bindings, version_id, &slots);
+        let source = self.unit_name(unit_id);
+        if !self.clip_store(&picked, &source, true) {
+            return false;
+        }
+        self.pending_cut_seq += 1;
+        let token = self.pending_cut_seq;
+        let n = page_ids.len();
+        self.pending_cut = Some(PendingCut {
+            source: CutSource::Unit31,
+            unit_id: unit_id.to_string(),
+            version_id: version_id.to_string(),
+            page_ids,
+            source_order: slots,
+            token,
+            binding_snapshot,
+        });
+        paste_log(
+            "pending_cut",
+            &format!("registered unit={unit_id} version={version_id} pages={n} token={token}"),
+        );
+        self.say(format!("已剪切 {n} 页（粘贴完成时才真正移动）"));
+        true
+    }
+
+    /// Re-verify the standing pending cut against the
+    /// live library (phase 2): every cut page must
+    /// still sit in the source version, and the binding
+    /// fingerprint must be unchanged. Any mismatch — or
+    /// any read the check depends on failing — retires
+    /// the record with an honest line and returns None;
+    /// phase 3 calls this before it may move anything.
+    /// A passing record is returned as a copy and NOT
+    /// consumed: the caller clears it (clear_pending_cut)
+    /// once its move has actually landed, so a failed
+    /// move never loses the record.
+    pub(super) fn pending_cut_validate(&mut self) -> Option<PendingCut> {
+        let pc = self.pending_cut.clone()?;
+        let mut stale: Option<String> = None;
+        let current_ids = self
+            .version_fragment_bytes(&pc.version_id)
+            .ok()
+            .and_then(|b| fragment_page_ids(&b));
+        match &current_ids {
+            None => stale = Some("源版本已无法读取".into()),
+            Some(ids) => {
+                if pc.page_ids.iter().any(|id| !ids.contains(id)) {
+                    stale = Some("源页面已变化".into());
+                }
+            }
+        }
+        if stale.is_none() {
+            let ids = current_ids.as_ref().unwrap();
+            let cur_slots: Vec<usize> = pc
+                .page_ids
+                .iter()
+                .map(|id| ids.iter().position(|x| x == id).unwrap_or(usize::MAX))
+                .collect();
+            match self.fetch_page_bindings(&pc.unit_id) {
+                Ok(rows) => {
+                    let now = pending_cut_binding_ids(&rows, &pc.version_id, &cur_slots);
+                    if now != pc.binding_snapshot {
+                        stale = Some("页面绑定已变化".into());
+                    }
+                }
+                Err(_) => stale = Some("绑定读取失败".into()),
+            }
+        }
+        if let Some(why) = stale {
+            self.pending_cut = None;
+            paste_log(
+                "pending_cut",
+                &format!("validate: stale ({why}); record retired"),
+            );
+            self.say(format!("待剪切已失效：{why}，请重新剪切"));
+            return None;
+        }
+        paste_log("pending_cut", "validate: ok");
+        Some(pc)
+    }
+
+    /// Whether (version, slot) stands in the standing
+    /// pending cut — the page faces' ghost-wash query.
+    pub(super) fn pending_cut_covers(&self, version_id: &str, slot: usize) -> bool {
+        self.pending_cut
+            .as_ref()
+            .is_some_and(|pc| pc.version_id == version_id && pc.source_order.contains(&slot))
+    }
+
+    /// Retire the standing pending cut, if any (phase 3
+    /// calls this once its move has landed; a fresh copy
+    /// retires it implicitly through clip_store, a fresh
+    /// cut by re-registration).
+    pub(super) fn clear_pending_cut(&mut self) {
+        self.pending_cut = None;
     }
 
     /// Cut selected pages of a block: the pages land in the

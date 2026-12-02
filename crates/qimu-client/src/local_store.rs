@@ -219,6 +219,20 @@ pub enum PageHome {
     },
 }
 
+/// How long `assemble_version_deck`'s locked-read fallback
+/// waits for the connection Mutex before giving up (106 open
+/// bounding, 2026-12-02): the fallback used to wait on
+/// `lock()` with no deadline, so a wedged holder pinned the
+/// editor-open worker — and the «正在打开» face — forever.
+/// The wait is now try_lock polling against this deadline;
+/// expiry returns an error naming the read-only open's own
+/// failure, so the rescue path survives (a machine whose
+/// read-only open deterministically fails can still open
+/// the editor) while the wait itself is capped well under
+/// the frame loop's 15s editor-open timeout, letting this
+/// specific error reach the user first.
+const ASSEMBLE_LOCK_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl LocalStore {
     /// Open the local library (P4: unconditional — the local face
     /// is the client's own capability, not a gray rollout). The
@@ -414,6 +428,23 @@ impl LocalStore {
     ) -> Vec<qimu_core::store::PageContainer> {
         let store = self.store.lock().unwrap();
         store.page_containers(page_id).unwrap_or_default()
+    }
+
+    /// Atomic cross-version page move for the deferred-cut
+    /// channels (stage 1): thin wrapper over core's
+    /// `move_version_pages` — draft / working endpoints only,
+    /// same-language lines, bindings follow page entities,
+    /// one transaction, `MoveReport` for the caller's summary
+    /// and undo registration.
+    pub fn move_version_pages(
+        &self,
+        src_version_id: &str,
+        dst_version_id: &str,
+        page_ids: &[String],
+        dst_pos: Option<usize>,
+    ) -> Result<qimu_core::store_units::MoveReport, String> {
+        let store = self.store.lock().unwrap();
+        store.move_version_pages(src_version_id, dst_version_id, page_ids, dst_pos)
     }
 
     /// Duplicate classification for the message center
@@ -1033,15 +1064,72 @@ impl LocalStore {
         // the read-only open itself fails, the original locked
         // read runs instead (the fallback arm below), so the
         // outcome — including the not-in-this-library None —
-        // surfaces identically.
+        // surfaces identically. Two boundings ride along
+        // (2026-12-02): the open's failure is logged verbatim
+        // (it is the one piece of evidence that says WHY this
+        // machine cannot open read-only), and the fallback's
+        // lock wait is deadline-bounded instead of an
+        // unbounded lock() — see ASSEMBLE_LOCK_FALLBACK_TIMEOUT.
         let t0 = std::time::Instant::now();
+        let t_open = std::time::Instant::now();
         let snap = match Store::open_readonly(&self.root) {
-            Ok(reader) => reader.version_snapshot(version_id),
-            Err(_) => {
-                let store = self.store.lock().unwrap();
-                match store.get_version(version_id) {
-                    Ok(v) => store.version_page_packages(&v).map(|pkgs| Some((v, pkgs))),
-                    Err(_) => Ok(None),
+            Ok(reader) => {
+                let t_snap = std::time::Instant::now();
+                let r = reader.version_snapshot(version_id);
+                crate::perf_log(&format!(
+                    "assemble.read version={} readonly_open_ms={} snapshot_ms={} outcome={}",
+                    version_id,
+                    t_open.elapsed().as_millis(),
+                    t_snap.elapsed().as_millis(),
+                    match &r {
+                        Ok(Some(_)) => "hit",
+                        Ok(None) => "miss",
+                        Err(_) => "err",
+                    }
+                ));
+                r
+            }
+            Err(open_err) => {
+                crate::perf_log(&format!(
+                    "assemble.read version={} readonly_open FAILED after {}ms: {}; locked-read fallback (bounded {}s)",
+                    version_id,
+                    t_open.elapsed().as_millis(),
+                    open_err,
+                    ASSEMBLE_LOCK_FALLBACK_TIMEOUT.as_secs()
+                ));
+                let t_wait = std::time::Instant::now();
+                let locked = loop {
+                    match self.store.try_lock() {
+                        Ok(g) => break Ok(g),
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
+                            break Err(format!(
+                                "本地库读取失败：只读打开失败（{open_err}），回落读取时连接锁已损坏"
+                            ));
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if t_wait.elapsed() > ASSEMBLE_LOCK_FALLBACK_TIMEOUT {
+                                break Err(format!(
+                                    "本地库读取超时：只读打开失败（{open_err}），回落读取等待连接锁超过 {} 秒",
+                                    ASSEMBLE_LOCK_FALLBACK_TIMEOUT.as_secs()
+                                ));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                };
+                match locked {
+                    Ok(store) => {
+                        crate::perf_log(&format!(
+                            "assemble.read version={} fallback lock acquired after {}ms",
+                            version_id,
+                            t_wait.elapsed().as_millis()
+                        ));
+                        match store.get_version(version_id) {
+                            Ok(v) => store.version_page_packages(&v).map(|pkgs| Some((v, pkgs))),
+                            Err(_) => Ok(None),
+                        }
+                    }
+                    Err(msg) => Err(msg),
                 }
             }
         };
@@ -1064,7 +1152,14 @@ impl LocalStore {
             let deck = assembled.to_bytes()?;
             Ok((deck, page_count))
         };
+        let t_run = std::time::Instant::now();
         let out = run();
+        crate::perf_log(&format!(
+            "assemble.run version={} ms={} outcome={}",
+            version_id,
+            t_run.elapsed().as_millis(),
+            if out.is_ok() { "ok" } else { "err" }
+        ));
         crate::perf_log(&format!(
             "show.byte assemble_version version={} ms={}",
             version_id,

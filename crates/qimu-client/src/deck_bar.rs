@@ -1458,9 +1458,13 @@ impl App {
                 // history is a snapshot, and its pages leave
                 // only through a draft, so with a published
                 // selection the button explains instead of
-                // falling through to the whole-unit cut. On
-                // success the selection clears: the slots
-                // behind the cut now address other pages.
+                // falling through to the whole-unit cut.
+                // Deferred cut (phase 2): the button
+                // REGISTERS the cut and stores the fragment;
+                // the pages stay in the draft (ghost-washed
+                // on both page faces) and the selection
+                // stands — the move itself lands when a
+                // paste consumes the record (phase 3).
                 if unit_page_cut_ok {
                     let (uid, vid) = match self.content.stack.top() {
                         ContentFrame::Unit(st) => (
@@ -1472,12 +1476,7 @@ impl App {
                         ),
                         _ => (String::new(), String::new()),
                     };
-                    if self.clip_cut_working_pages(&uid, &vid, &unit_page_targets) {
-                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                            st.page_anchor = None;
-                            st.page_sel.clear();
-                        }
-                    }
+                    self.clip_register_pending_cut(&uid, &vid, &unit_page_targets);
                 } else {
                     self.say("已发布版本的页面不能剪切（请在草稿中操作）");
                 }
@@ -2857,6 +2856,149 @@ impl App {
         paste_log("paste_key", "pressed; all guards clear -> paste_dispatch");
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
         self.paste_dispatch();
+    }
+
+    /// Keyboard Ctrl+X → register a deferred cut over
+    /// the #31 page selection (phase 2): the fragment is
+    /// stored and the PendingCut record stands; the
+    /// source pages do not move until a paste consumes
+    /// the record (phase 3). Page selections only — the
+    /// wall's block cut keeps its button (and its
+    /// immediate trash semantics), and without a page
+    /// selection the chord does nothing and is not
+    /// consumed. The gates are paste_key's: first press
+    /// only with repeats ignored, no widget focus (a
+    /// focused TextEdit keeps Ctrl+X for its own text),
+    /// no modal dialog, follow-up prompt or pick in
+    /// flight. On a hit the press is consumed.
+    pub(super) fn cut_key(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|i| {
+            i.events.iter().any(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    *key == egui::Key::X
+                        && *pressed
+                        && !*repeat
+                        && modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.command
+                }
+                _ => false,
+            })
+        });
+        if !pressed {
+            return;
+        }
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        if self.delete_key_dialog_open() {
+            return;
+        }
+        if self.import_dup_prompt.is_some()
+            || self.page_merge.is_some()
+            || self.suspected_prompt.is_some()
+        {
+            return;
+        }
+        if self.pick.is_some() {
+            return;
+        }
+        let (targets, shown, editable) = self.unit_page_bar_ctx();
+        if targets.is_empty() {
+            return;
+        }
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
+        if !editable {
+            // The button's published-version rule, same
+            // words: pages leave a published snapshot
+            // only through a draft.
+            self.say("已发布版本的页面不能剪切（请在草稿中操作）");
+            return;
+        }
+        let prep = match self.content.stack.top() {
+            ContentFrame::Unit(st) => Some((
+                st.unit_id.clone(),
+                shown.as_ref().map(|v| s(v, "id")).unwrap_or_default(),
+            )),
+            _ => None,
+        };
+        if let Some((uid, vid)) = prep {
+            if !uid.is_empty() && !vid.is_empty() {
+                self.clip_register_pending_cut(&uid, &vid, &targets);
+            }
+        }
+    }
+
+    /// Keyboard Ctrl+C → copy the #31 page selection to
+    /// the PPT clipboard (phase 2): the keyboard twin of
+    /// the bar's copy button for page selections — any
+    /// version serves, copying out of a published
+    /// snapshot is a read. The store inside retires any
+    /// standing pending cut (clip_store's rule: a fresh
+    /// copy replaces the clipboard, so the cut record
+    /// describing the old fragment retires with it).
+    /// Gates and consumption are cut_key's; page
+    /// selections only.
+    pub(super) fn copy_key(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|i| {
+            i.events.iter().any(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    *key == egui::Key::C
+                        && *pressed
+                        && !*repeat
+                        && modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.command
+                }
+                _ => false,
+            })
+        });
+        if !pressed {
+            return;
+        }
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        if self.delete_key_dialog_open() {
+            return;
+        }
+        if self.import_dup_prompt.is_some()
+            || self.page_merge.is_some()
+            || self.suspected_prompt.is_some()
+        {
+            return;
+        }
+        if self.pick.is_some() {
+            return;
+        }
+        let (targets, shown, _) = self.unit_page_bar_ctx();
+        if targets.is_empty() {
+            return;
+        }
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
+        let prep = match (self.content.stack.top(), &shown) {
+            (ContentFrame::Unit(st), Some(shown)) => {
+                Some((s(shown, "id"), self.unit_name(&st.unit_id)))
+            }
+            _ => None,
+        };
+        if let Some((vid, source)) = prep {
+            self.clip_copy_pages(&vid, &targets, &source);
+        }
     }
 
     /// Whether an in-progress pointer/keyboard interaction owns

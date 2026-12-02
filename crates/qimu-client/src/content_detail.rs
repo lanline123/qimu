@@ -1874,6 +1874,262 @@ impl App {
         }
     }
 
+    /// #31 landing of a deferred cut (stage 3): the cut
+    /// pages MOVE into the open block through the core's
+    /// atomic move-pages. The landing resolution mirrors
+    /// paste_into_unit_detail exactly — a pinned VERSION
+    /// seam outranks the page landing; the page landing's
+    /// position is the page seam / just after the selected
+    /// page / the end — with move semantics at each seat:
+    ///
+    /// - Version seam: the seam births a NEW version, and
+    ///   a not-yet-existing version cannot be a move
+    ///   target, so the cut degrades to the ordinary seam
+    ///   copy (the fragment the record pairs with, stage
+    ///   2): the source pages stay, the record stands, and
+    ///   the landing's own summary line says so.
+    /// - Page landing: the move runs source -> the shown
+    ///   line's editable endpoint (the shown draft/working
+    ///   version itself, or the working draft a sealed
+    ///   shown version seeds — stage-1 contract), at the
+    ///   resolved position clamped to the target's length.
+    ///   Source and target resolving to the same version
+    ///   collapse into the primitive's same-version form.
+    ///
+    /// The record is consumed only when the move has
+    /// landed; every refusal keeps it and says the source
+    /// pages did not move.
+    pub(super) fn move_cut_into_unit_detail(&mut self, cut: PendingCut) {
+        // Version-seam resolution, the copy path's head
+        // hook verbatim (keep in step with
+        // paste_into_unit_detail): a pin fires only on the
+        // displayed line.
+        let vh_seam = (|| {
+            let ContentFrame::Unit(st) = self.content.stack.top() else {
+                return None;
+            };
+            let (rid, seat) = st.vh_pinned_seam.clone()?;
+            let rows = rendition_rows(&st.detail);
+            let shown_id = st
+                .selected_rendition
+                .clone()
+                .filter(|id| rows.iter().any(|r| &r.rendition_id == id))
+                .or_else(|| rows.first().map(|r| r.rendition_id.clone()))?;
+            if rid != shown_id {
+                return None;
+            }
+            Some((st.unit_id.clone(), rid, seat))
+        })();
+        if vh_seam.is_some() {
+            // Degrade to the ordinary seam copy: the take
+            // supplies the fragment the record pairs with,
+            // and paste_into_unit_detail's own head hook
+            // routes it to the seam birth (consuming the
+            // pin). The degrade note joins the birth's
+            // summary line when the birth landed.
+            if let Some(bytes) = self.clip_source_bytes() {
+                self.paste_into_unit_detail(&bytes);
+                if self.msg.contains("已在缝位新建版本") {
+                    self.msg = format!("{} · 剪切按复制处理：源页保留，待剪切未消费", self.msg);
+                }
+            }
+            return;
+        }
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.vh_pinned_seam.is_some() {
+                st.vh_pinned_seam = None;
+                st.vh_seam_press = None;
+            }
+        }
+        // Page landing position, the copy path's
+        // resolution verbatim: the shown version, the
+        // pinned page seam else just after the selected
+        // page else the end.
+        let Some((unit_id, shown_version_id, at)) = (|| {
+            let ContentFrame::Unit(st) = self.content.stack.top() else {
+                return None;
+            };
+            let shown = unit_wall_shown_version(st)?;
+            let version_id = s(&shown, "id");
+            if version_id.is_empty() {
+                return None;
+            }
+            let page_count = i(&shown, "page_count").max(0) as usize;
+            let at = st
+                .pinned_seam
+                .map(|seat| seat.min(page_count))
+                .or_else(|| st.selected_page.map(|sel| (sel + 1).min(page_count)))
+                .unwrap_or(page_count);
+            Some((st.unit_id.clone(), version_id, at))
+        })() else {
+            return;
+        };
+        // Effective endpoints (stage-1 contract: the
+        // primitive only writes draft / working versions;
+        // a sealed endpoint lands on its rendition's
+        // working draft).
+        let eff_src = match self.move_editable_endpoint(&cut.version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        let eff_dst = match self.move_editable_endpoint(&shown_version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        let (src_before_ids, moved_snaps) = match self.cut_move_snapshot(&eff_src, &cut.page_ids) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+                return;
+            }
+        };
+        let page_count = cut.page_ids.len();
+        if eff_src == eff_dst {
+            // Same-version form: dst_pos addresses the
+            // sequence AFTER the moved pages leave it
+            // (stage-1 contract), so the landing position
+            // shifts left by the moved pages that stood
+            // before it.
+            let moved_before = moved_snaps.iter().filter(|r| r.slot < at).count();
+            let dst_pos = at - moved_before;
+            // Already standing as one block exactly at
+            // the landing: the gesture is satisfied
+            // without a write.
+            let in_place = moved_snaps
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.slot == dst_pos + i);
+            if in_place {
+                self.clear_pending_cut();
+                self.say("所选页面已在此处，未移动");
+                return;
+            }
+            let mut dst_after_ids: Vec<String> = src_before_ids
+                .iter()
+                .filter(|id| !cut.page_ids.contains(id))
+                .cloned()
+                .collect();
+            for (i, pid) in cut.page_ids.iter().enumerate() {
+                dst_after_ids.insert(dst_pos + i, pid.clone());
+            }
+            match self.call_move_pages(&eff_src, &eff_dst, &cut.page_ids, Some(dst_pos)) {
+                Ok(_) => {
+                    self.push_undo(
+                        format!("移动 {page_count} 页"),
+                        UndoAction::MovedVersionPages {
+                            src_version_id: eff_src.clone(),
+                            src_unit_id: cut.unit_id.clone(),
+                            src_before_ids: src_before_ids.clone(),
+                            moved: moved_snaps,
+                            legs: vec![MovedPageLeg {
+                                dst_version_id: eff_dst.clone(),
+                                dst_unit_id: unit_id.clone(),
+                                dst_before_ids: src_before_ids,
+                                dst_after_ids,
+                                dst_pos,
+                                page_ids: cut.page_ids.clone(),
+                                dst_created_unit: false,
+                            }],
+                        },
+                    );
+                    self.clear_pending_cut();
+                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                        st.pinned_seam = None;
+                        st.seam_press = None;
+                        st.page_anchor = None;
+                        st.page_sel.clear();
+                    }
+                    self.reload_unit_detail(&unit_id);
+                    self.changed(Change::Units);
+                    self.say(format!("已移动 {page_count} 页"));
+                }
+                Err(e) => {
+                    self.say(format!("移动失败：{e}（源页未动）"));
+                }
+            }
+            return;
+        }
+        // Cross-version: the never-empty-source rule,
+        // refused before the call.
+        if src_before_ids.len() == page_count {
+            self.say("移动失败：不能把源版本的页面全部移走（至少保留一页）");
+            return;
+        }
+        let Some(dst_before_ids) = self
+            .local
+            .as_ref()
+            .and_then(|l| l.redo_snapshot_version_page_ids(&eff_dst))
+        else {
+            self.say("移动失败：目标版本不在本地库中（源页未动）");
+            return;
+        };
+        let dst_pos = at.min(dst_before_ids.len());
+        let mut dst_after_ids = dst_before_ids.clone();
+        for (i, pid) in cut.page_ids.iter().enumerate() {
+            dst_after_ids.insert(dst_pos + i, pid.clone());
+        }
+        match self.call_move_pages(&eff_src, &eff_dst, &cut.page_ids, Some(dst_pos)) {
+            Ok(resp) => {
+                // Anchor the undo to the versions the
+                // move's report names (the effective
+                // endpoints, echoed back after the write).
+                let src_id = resp
+                    .get("src_version")
+                    .map(|v| s(v, "id"))
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| eff_src.clone());
+                let dst_id = resp
+                    .get("dst_version")
+                    .map(|v| s(v, "id"))
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| eff_dst.clone());
+                self.push_undo(
+                    format!("移动 {page_count} 页"),
+                    UndoAction::MovedVersionPages {
+                        src_version_id: src_id,
+                        src_unit_id: cut.unit_id.clone(),
+                        src_before_ids,
+                        moved: moved_snaps,
+                        legs: vec![MovedPageLeg {
+                            dst_version_id: dst_id,
+                            dst_unit_id: unit_id.clone(),
+                            dst_before_ids,
+                            dst_after_ids,
+                            dst_pos,
+                            page_ids: cut.page_ids.clone(),
+                            dst_created_unit: false,
+                        }],
+                    },
+                );
+                self.clear_pending_cut();
+                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                    st.pinned_seam = None;
+                    st.seam_press = None;
+                    st.page_anchor = None;
+                    st.page_sel.clear();
+                }
+                self.reload_unit_detail(&unit_id);
+                self.changed(Change::Units);
+                if eff_dst != shown_version_id {
+                    self.say(format!(
+                        "已移动 {page_count} 页 · 已存入未定号草稿，发布时定号"
+                    ));
+                } else {
+                    self.say(format!("已移动 {page_count} 页"));
+                }
+            }
+            Err(e) => {
+                self.say(format!("移动失败：{e}（源页未动）"));
+            }
+        }
+    }
+
     pub(super) fn unit_101_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         let rows = rendition_rows(&st.detail);
         let Some(first) = rows.first() else {
@@ -2592,6 +2848,20 @@ impl App {
                             6.0,
                             ACCENT,
                             1.0,
+                        );
+                    }
+                    if self.pending_cut_covers(&version_id, slot) {
+                        // Deferred cut (phase 2): a page
+                        // standing in the pending cut wears
+                        // a ghost wash over the whole cell —
+                        // the version wall's wash vocabulary,
+                        // never a border change (the tile's
+                        // 1.5px frame rule stands untouched).
+                        let bg = palette_color(PANEL_BG);
+                        ui.painter().rect_filled(
+                            frame_resp.response.rect,
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 150),
                         );
                     }
                 }

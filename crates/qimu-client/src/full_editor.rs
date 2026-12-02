@@ -89,7 +89,25 @@ pub(super) struct EditorOpening {
     unit: Value,
     version: Value,
     page: usize,
+    /// When the open was registered (106 open timeout,
+    /// 2026-12-02): the poll's deadline anchor and the
+    /// landed-wait measurement for the perf log.
+    started: std::time::Instant,
 }
+
+/// How long the frame loop waits for the editor-open worker
+/// before calling it: the load's own legs are individually
+/// bounded (SQLite busy timeouts, the REST timeout, the
+/// bounded locked-read fallback), so a load that outlives
+/// this is wedged, not slow — the «正在打开» face retires,
+/// the user is told, and a fresh click retries. The worker
+/// thread is left to its fate (the capture timeout's
+/// posture): its send lands on a dropped receiver and the
+/// thread ends with its load. 15s sits above every healthy
+/// local load the diagnosis measured and below the REST
+/// leg's own 120s, so a local open never times out while
+/// still making progress the logs can show.
+pub(super) const EDITOR_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The worker thread's deck load for the editor open: the
 /// semantic twin of present.rs's `load_unit_version_deck`,
@@ -112,13 +130,42 @@ fn load_editor_deck(
     token: Option<&str>,
 ) -> Result<(Vec<u8>, i64), String> {
     let version_id = s(version, "id");
+    // Segment timings (106 open diagnosis, 2026-12-02):
+    // one perf-log line per leg, so a wedged open names its
+    // segment — local read / REST / decode / notes — in
+    // client-perf.log instead of hanging in the dark.
+    let t_all = std::time::Instant::now();
+    let t_local = std::time::Instant::now();
     let local_outcome = local
         .as_ref()
         .and_then(|l| l.assemble_version_deck(&version_id));
     match local_outcome {
-        Some(Ok(v)) => Ok(v),
-        Some(Err(e)) => Err(e),
+        Some(Ok(v)) => {
+            crate::perf_log(&format!(
+                "editor.load version={} local_ms={} outcome=hit bytes={} total_ms={}",
+                version_id,
+                t_local.elapsed().as_millis(),
+                v.0.len(),
+                t_all.elapsed().as_millis()
+            ));
+            Ok(v)
+        }
+        Some(Err(e)) => {
+            crate::perf_log(&format!(
+                "editor.load version={} local_ms={} outcome=err err={} total_ms={}",
+                version_id,
+                t_local.elapsed().as_millis(),
+                e,
+                t_all.elapsed().as_millis()
+            ));
+            Err(e)
+        }
         None => {
+            crate::perf_log(&format!(
+                "editor.load version={} local outcome=miss; REST fallback",
+                version_id
+            ));
+            let t_rest = std::time::Instant::now();
             let resp = work_call_thread(
                 local,
                 server,
@@ -126,12 +173,39 @@ fn load_editor_deck(
                 "GET",
                 &format!("/v1/versions/{version_id}/fragment"),
                 None,
-            )?;
+            );
+            let resp = match resp {
+                Ok(r) => {
+                    crate::perf_log(&format!(
+                        "editor.load version={} rest_ms={} outcome=ok",
+                        version_id,
+                        t_rest.elapsed().as_millis()
+                    ));
+                    r
+                }
+                Err(e) => {
+                    crate::perf_log(&format!(
+                        "editor.load version={} rest_ms={} outcome=err err={}",
+                        version_id,
+                        t_rest.elapsed().as_millis(),
+                        e
+                    ));
+                    return Err(e);
+                }
+            };
             let data = resp
                 .get("data_base64")
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| "片段响应缺少数据".to_string())?;
+            let t_decode = std::time::Instant::now();
             let raw = b64d(data).map_err(|_| "片段数据损坏".to_string())?;
+            crate::perf_log(&format!(
+                "editor.load version={} decode_ms={} raw_bytes={}",
+                version_id,
+                t_decode.elapsed().as_millis(),
+                raw.len()
+            ));
+            let t_notes = std::time::Instant::now();
             let scripts: Vec<String> = version
                 .get("scripts")
                 .and_then(|x| x.as_array())
@@ -156,6 +230,12 @@ fn load_editor_deck(
             } else {
                 raw
             };
+            crate::perf_log(&format!(
+                "editor.load version={} notes_ms={} total_ms={}",
+                version_id,
+                t_notes.elapsed().as_millis(),
+                t_all.elapsed().as_millis()
+            ));
             Ok((bytes, i(version, "page_count")))
         }
     }
@@ -215,11 +295,17 @@ impl App {
             let out = load_editor_deck(&local, &version, &server, cred.as_deref());
             let _ = tx.send(out);
         });
+        crate::perf_log(&format!(
+            "editor.open begin version={} page={}",
+            s(v, "id"),
+            page
+        ));
         self.editor_opening = Some(EditorOpening {
             rx,
             unit: unit.clone(),
             version: v.clone(),
             page,
+            started: std::time::Instant::now(),
         });
     }
 
@@ -234,16 +320,53 @@ impl App {
         };
         match job.rx.try_recv() {
             Ok(Ok((bytes, _))) => {
+                let waited = job.started.elapsed();
                 let job = self.editor_opening.take().unwrap();
+                crate::perf_log(&format!(
+                    "editor.open landed wait_ms={} bytes={}",
+                    waited.as_millis(),
+                    bytes.len()
+                ));
                 self.start_page_editor(&job.unit, &job.version, job.page, bytes);
             }
             Ok(Err(e)) => {
+                let waited = job.started.elapsed();
                 self.editor_opening = None;
+                crate::perf_log(&format!(
+                    "editor.open load failed after {}ms: {}",
+                    waited.as_millis(),
+                    e
+                ));
                 self.say(format!("打开编辑器失败：{e}"));
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // The bounded wait (106 open timeout,
+                // 2026-12-02): a worker that never lands —
+                // wedged on a store wait its own bounds
+                // failed to cap — must not pin the «正在打开»
+                // face forever. Retire the opening (the
+                // worker's send then lands on a dropped
+                // receiver and the thread ends with its
+                // load; nothing is killed) and say so, so
+                // the click can simply be retried.
+                if job.started.elapsed() > EDITOR_OPEN_TIMEOUT {
+                    let waited = job.started.elapsed();
+                    self.editor_opening = None;
+                    crate::perf_log(&format!(
+                        "editor.open TIMEOUT after {}ms (limit {}s); worker abandoned",
+                        waited.as_millis(),
+                        EDITOR_OPEN_TIMEOUT.as_secs()
+                    ));
+                    self.say("打开编辑器超时：后台加载未返回，请重试");
+                }
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let waited = job.started.elapsed();
                 self.editor_opening = None;
+                crate::perf_log(&format!(
+                    "editor.open worker disconnected after {}ms",
+                    waited.as_millis()
+                ));
                 self.say("打开编辑器失败：后台打开线程意外结束，请重试");
             }
         }
@@ -261,13 +384,24 @@ impl App {
     fn start_page_editor(&mut self, unit: &Value, v: &Value, page: usize, bytes: Vec<u8>) {
         let unit_id = s(unit, "id");
         let unit_name = s(unit, "name");
+        let t_start = std::time::Instant::now();
         let core = match hosted_show::EmbeddedFullEditor::start(&unit_name, &bytes, page) {
             Ok(core) => core,
             Err(e) => {
+                crate::perf_log(&format!(
+                    "editor.start FAILED after {}ms: {}",
+                    t_start.elapsed().as_millis(),
+                    e
+                ));
                 self.say(format!("打开编辑器失败：{e}"));
                 return;
             }
         };
+        crate::perf_log(&format!(
+            "editor.start ok ms={} bytes={}",
+            t_start.elapsed().as_millis(),
+            bytes.len()
+        ));
         let damage = core.damage;
         let status = s(v, "status");
         self.overlays.push(Overlay::PageEdit(PageEditState {

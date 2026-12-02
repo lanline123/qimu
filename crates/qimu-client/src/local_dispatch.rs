@@ -147,6 +147,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "versions", _, "renumber"])
             | ("POST", ["v1", "versions", _, "reject"])
             | ("POST", ["v1", "versions", _, "restore"])
+            | ("POST", ["v1", "versions", "move-pages"])
             | ("POST", ["v1", "renditions", _, "seed-working"])
             | ("POST", ["v1", "renditions", _, "insert-version-at"])
             | ("POST", ["v1", "units", _, "use-sel"])
@@ -1282,6 +1283,53 @@ impl LocalStore {
                     let ver = store.remove_draft_pages(id, &page_ids)?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
+                    }))
+                }
+                ("POST", ["v1", "versions", "move-pages"]) => {
+                    // Deferred cut, stage 1 (core
+                    // `move_version_pages`): atomically move
+                    // pages between two draft / working
+                    // versions of this library — bindings follow
+                    // page entities, one transaction. Like the
+                    // sibling version arms, a source version
+                    // this library does not hold falls through
+                    // to REST.
+                    let store = self.store.lock().unwrap();
+                    let src_version_id = body
+                        .get("src_version_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if store.get_version(src_version_id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let dst_version_id = body
+                        .get("dst_version_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let page_ids: Vec<String> = body
+                        .get("page_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|x| x.as_str().unwrap_or("").to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let dst_pos = body
+                        .get("dst_pos")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    let report = store.move_version_pages(
+                        src_version_id,
+                        dst_version_id,
+                        &page_ids,
+                        dst_pos,
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "moved": report.moved,
+                        "src_version": report.src_version,
+                        "dst_version": report.dst_version,
                     }))
                 }
                 ("POST", ["v1", "versions", id, "delete"]) => {
