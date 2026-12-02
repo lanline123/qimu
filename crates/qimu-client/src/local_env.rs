@@ -401,6 +401,37 @@ pub(super) fn load_org_shadowed() -> std::collections::HashSet<String> {
     out
 }
 
+/// The sidebar folder trees' collapsed folders (folder
+/// collapse, our own addition — the prototype tree renders
+/// fully expanded at all times; user ruling 2026-12-02):
+/// persisted in client-settings.json under
+/// `folder_collapsed_items` as an array of folder ids,
+/// loaded as a set. An id in the set hides that folder's
+/// whole subtree in every scope tree; folder ids are
+/// globally unique across scopes, so one flat set serves
+/// all five trees without per-scope keys.
+pub(super) fn load_folder_collapsed() -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    if let Some(arr) = client_settings()["folder_collapsed_items"].as_array() {
+        for v in arr {
+            if let Some(id) = v.as_str() {
+                if !id.is_empty() {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn save_folder_collapsed(set: &std::collections::HashSet<String>) {
+    let arr: Vec<Value> = set
+        .iter()
+        .map(|id| Value::String(id.clone()))
+        .collect();
+    save_client_settings(json!({ "folder_collapsed_items": arr }));
+}
+
 /// The materialized local copies of server decks (org-copy
 /// line, user ruling 2026-12-02), persisted in
 /// client-settings.json under `org_copies` as

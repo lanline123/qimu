@@ -732,3 +732,9 @@
 	已从本地移除，服务器原件保留	Removed locally — the server original is untouched
 	本地库中没有这份演示，无法移入回收站	This deck is not in the local library, so it cannot be moved to the recycle bin
 	本地库中没有这份演示，无法重命名	This deck is not in the local library, so it cannot be renamed
+本机已删除	Deleted on this device
+演示稿仅同步勾选的，「全量同步」只作用于目录。	Only ticked decks are synced; “Sync all” applies to folders only.
+服务器上的演示稿都已在本机显示。	Every deck on the server is already shown on this device.
+读取服务器演示稿失败：{e}	Failed to read the server's decks: {e}
+已同步 {n} 份演示稿到本地	Synced {n} deck(s) to this device
+{m} 份演示稿未能同步：{list}	{m} deck(s) could not be synced: {list}

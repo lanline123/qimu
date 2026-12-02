@@ -60,6 +60,11 @@ impl App {
     /// lives in the selected folder. `selected` None = 全部. Folder rows
     /// carry a right-click menu （新建子文件夹 / 新建文件夹 / 重命名 / 删除）;
     /// right-clicking the blank area below the tree offers 新建文件夹.
+    /// A folder with children also carries a collapse arrow in the
+    /// indent band left of its icon (folder collapse, our own
+    /// addition — the prototype tree is always fully expanded;
+    /// user ruling 2026-12-02): the arrow folds the subtree away
+    /// and persists in `folder_collapsed`.
     pub(super) fn folder_tree(
         &mut self,
         ui: &mut egui::Ui,
@@ -74,6 +79,7 @@ impl App {
             Rename(String, String),
             Delete(String, String),
             Color(String, Option<String>),
+            ToggleCollapse(String),
         }
         let mut action: Option<Act> = None;
         // Long-press gate (user ruling 2026-11-24): a folder drag
@@ -286,6 +292,25 @@ impl App {
             }
             false
         };
+        // Folder collapse (our own addition — the prototype
+        // tree is always fully expanded; user ruling
+        // 2026-12-02): a row with a collapsed folder anywhere
+        // in its ancestor chain is not rendered at all.
+        // Filtering here, before any geometry is collected,
+        // removes hidden rows from every hit test at once —
+        // the drag resolutions below only ever see row_rects
+        // of rows that were actually painted. The collapsed
+        // folder's own row stays (it carries the arrow that
+        // reopens it); only its descendants go.
+        if !self.folder_collapsed.is_empty() {
+            ordered.retain(|f| {
+                let fid = s(f, "id");
+                !self
+                    .folder_collapsed
+                    .iter()
+                    .any(|c| fid != *c && chain_hits(&folders, &fid, c))
+            });
+        }
         let mut row_rects: Vec<(String, String, egui::Rect)> = Vec::new();
         for f in &ordered {
             let fid = s(f, "id");
@@ -362,6 +387,61 @@ impl App {
                     )
                     .on_hover_text("来自服务器");
                 }
+                // Collapse arrow (folder collapse, our own
+                // addition; user ruling 2026-12-02): a folder
+                // with children carries a small triangle in the
+                // indent band just left of its icon — pointing
+                // right while collapsed, down while expanded.
+                // The ~12px band is the arrow's own hot zone:
+                // a click there toggles the subtree and is
+                // fenced out of the row's select / rename /
+                // drag-press handling below. Leaf rows draw
+                // nothing and leave the band empty.
+                let has_children =
+                    folders.iter().any(|x| s(x, "parent_id") == fid);
+                let mut arrow_zone: Option<egui::Rect> = None;
+                if has_children {
+                    let icon_x = resp.rect.min.x + 10.0 + d as f32 * 15.0;
+                    let zone = egui::Rect::from_min_max(
+                        egui::pos2(
+                            (icon_x - 14.0).max(resp.rect.min.x),
+                            resp.rect.min.y,
+                        ),
+                        egui::pos2(icon_x - 2.0, resp.rect.max.y),
+                    );
+                    arrow_zone = Some(zone);
+                    let collapsed = self.folder_collapsed.contains(&fid);
+                    let glyph = if collapsed {
+                        ChromeIcon::ChevronRight
+                    } else {
+                        ChromeIcon::ChevronDown
+                    };
+                    let tint = if is_sel {
+                        palette_color(ACCENT)
+                    } else {
+                        palette_color(ICON_TINT)
+                    };
+                    let arrow_resp = ui.interact(
+                        zone,
+                        egui::Id::new(("folder_collapse_arrow", fid.as_str())),
+                        egui::Sense::click(),
+                    );
+                    if arrow_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(zone, 4.0, palette_color(HOVER_BG));
+                    }
+                    let gs = zone.width().min(10.0);
+                    glyph.image(gs, tint).paint_at(
+                        ui,
+                        egui::Rect::from_center_size(
+                            zone.center(),
+                            egui::vec2(gs, gs),
+                        ),
+                    );
+                    if arrow_resp.clicked() {
+                        action = Some(Act::ToggleCollapse(fid.clone()));
+                    }
+                }
                 let is_dragged =
                     matches!(&self.folder_press, Some(p) if p.gate.armed && p.id == fid);
                 if is_dragged {
@@ -379,9 +459,10 @@ impl App {
                 if self.folder_press.is_none()
                     && ui.input(|i| {
                         i.pointer.primary_pressed()
-                            && i.pointer
-                                .interact_pos()
-                                .is_some_and(|p| resp.rect.contains(p))
+                            && i.pointer.interact_pos().is_some_and(|p| {
+                                resp.rect.contains(p)
+                                    && !arrow_zone.is_some_and(|z| z.contains(p))
+                            })
                     })
                 {
                     let origin = ui
@@ -395,16 +476,25 @@ impl App {
                         gate: LongPressGate::start(now, origin),
                     });
                 }
-                if resp.clicked() {
+                // A click that lands on the collapse arrow is
+                // the arrow's alone (folder collapse, user
+                // ruling 2026-12-02): it toggles and never
+                // selects; a double-click there toggles twice
+                // and never renames.
+                let ptr_in_arrow = arrow_zone.is_some_and(|z| {
+                    ui.input(|i| i.pointer.interact_pos())
+                        .is_some_and(|p| z.contains(p))
+                });
+                if resp.clicked() && !ptr_in_arrow {
                     *selected = Some(fid.clone());
                 }
-                if resp.double_clicked() {
+                if resp.double_clicked() && !ptr_in_arrow {
                     // Double-click renames (user ruling
                     // 2026-11-24) — the same inline editor as the
-                    // context menu's 重命名. Folder rows have no
-                    // other double-click behaviour (the tree is
-                    // always fully expanded), so nothing is
-                    // displaced; the click half still just selects.
+                    // context menu's 重命名. Collapse lives on
+                    // the arrow's own hot zone, fenced out above,
+                    // so nothing is displaced; the click half
+                    // still just selects.
                     action = Some(Act::Rename(fid.clone(), fname.clone()));
                 }
                 let (a, b, c, dd) = (
@@ -966,7 +1056,35 @@ impl App {
             self.folder_press = None;
         }
         match action {
+            Some(Act::ToggleCollapse(id)) => {
+                if self.folder_collapsed.remove(&id) {
+                    save_folder_collapsed(&self.folder_collapsed);
+                } else {
+                    self.folder_collapsed.insert(id.clone());
+                    save_folder_collapsed(&self.folder_collapsed);
+                    // Selection retreat (folder collapse, user
+                    // ruling 2026-12-02): when the selection
+                    // sits inside the subtree being folded away,
+                    // it steps out to the folder being collapsed
+                    // itself — what the tree shows selected is
+                    // what the wall filters by.
+                    if let Some(sel) = selected.as_deref() {
+                        if sel != id && chain_hits(&folders, sel, &id) {
+                            *selected = Some(id.clone());
+                        }
+                    }
+                }
+            }
             Some(Act::NewChild(parent)) => {
+                // A collapsed parent opens for its new child
+                // (folder collapse, user ruling 2026-12-02):
+                // the editor row renders directly under the
+                // parent, and a folded subtree would leave it
+                // hanging under a closed row with the child's
+                // siblings invisible.
+                if self.folder_collapsed.remove(&parent) {
+                    save_folder_collapsed(&self.folder_collapsed);
+                }
                 self.folder_edit = Some(FolderEdit {
                     target: None,
                     parent: Some(parent.clone()),
@@ -1243,6 +1361,13 @@ impl App {
     /// for empty and non-empty folders alike, and the store
     /// performs the chosen one atomically.
     pub(super) fn folder_try_delete(&mut self, id: &str, name: &str) {
+        // A deleted folder leaves the collapse set (folder
+        // collapse, user ruling 2026-12-02): its id would
+        // otherwise linger as a stale entry — harmless to the
+        // filter, but the set stays honest this way.
+        if self.folder_collapsed.remove(id) {
+            save_folder_collapsed(&self.folder_collapsed);
+        }
         self.folder_delete_confirm = Some((id.to_string(), name.to_string()));
     }
 
@@ -1255,6 +1380,13 @@ impl App {
     /// there is nothing to sync; with no reachable server (or a
     /// guest session, which the server's folder list refuses)
     /// the fetch error is surfaced and no dialog opens.
+    ///
+    /// The dialog also carries a deck section (user ruling
+    /// 2026-12-02): the server decks this machine cannot
+    /// currently see — above all the ones the user deleted
+    /// locally (org_shadowed) — fetched alongside the folders
+    /// by `fetch_folder_sync_decks`. A failed deck fetch does
+    /// not block the dialog; the section reports it honestly.
     pub(super) fn open_folder_sync(&mut self) {
         if self.local.is_none() {
             self.msg = "当前直接使用服务器目录，无需同步".into();
@@ -1277,6 +1409,7 @@ impl App {
                     .cloned()
                     .unwrap_or_default();
                 self.folder_sync_checked.clear();
+                self.fetch_folder_sync_decks();
                 self.folder_sync_open = true;
             }
             Err(e) => {
@@ -1285,17 +1418,71 @@ impl App {
         }
     }
 
+    /// Fetch the sync dialog's deck candidates: the server's
+    /// showroom decks (live and pending, the same list calls
+    /// the wall's refresh slices make) minus the ones this
+    /// machine currently shows. A locally deleted deck is
+    /// shadowed out of the live list, so it qualifies through
+    /// the shadow set even if a stale face still carries it;
+    /// a deck the wall has not picked up yet qualifies by its
+    /// absence from both faces. The full item payloads are
+    /// kept — the pull-down path (`cache_showroom_deck`)
+    /// consumes the same item shape the wall hands it. Any
+    /// fetch failure empties the list and records the error
+    /// for the section to surface; nothing is listed on a
+    /// partial read.
+    fn fetch_folder_sync_decks(&mut self) {
+        self.folder_sync_decks.clear();
+        self.folder_sync_decks_checked.clear();
+        self.folder_sync_decks_err = None;
+        let mut server: Vec<Value> = Vec::new();
+        for state in ["live", "pending"] {
+            match self.call("GET", &format!("/v1/showroom?state={state}"), None) {
+                Ok(v) => {
+                    if let Some(items) = v.get("items").and_then(|f| f.as_array()) {
+                        for it in items {
+                            if !server.iter().any(|x| s(x, "id") == s(it, "id")) {
+                                server.push(it.clone());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.folder_sync_decks.clear();
+                    self.folder_sync_decks_err = Some(e);
+                    return;
+                }
+            }
+        }
+        let visible: std::collections::HashSet<String> = self
+            .showroom_live
+            .iter()
+            .chain(self.showroom_pending.iter())
+            .map(|it| s(it, "id"))
+            .collect();
+        self.folder_sync_decks = server
+            .into_iter()
+            .filter(|it| {
+                let id = s(it, "id");
+                !id.is_empty()
+                    && (self.org_shadowed.contains(&id) || !visible.contains(&id))
+            })
+            .collect();
+    }
+
     /// Carry out a sync pick from the dialog: `all` pulls every
     /// server folder not yet local, otherwise only the ticked
     /// ones. Reconciliation by id lives in the core store —
     /// folders already local are skipped and keep their local
     /// names. Afterwards the working folder list is re-read from
     /// the local library, like every other local mutation.
-    pub(super) fn run_folder_sync(&mut self, all: bool) {
-        let Some(local) = self.local.clone() else {
-            self.folder_sync_open = false;
-            return;
-        };
+    /// Returns how many folders landed and the result sentence;
+    /// the dialog window owns closing and the final message, so
+    /// a combined folder + deck run reports as one summary.
+    /// None when there is no local library to pull into (the
+    /// dialog never opens in that mode; the window just closes).
+    pub(super) fn run_folder_sync(&mut self, all: bool) -> Option<(usize, String)> {
+        let local = self.local.clone()?;
         let local_ids: std::collections::HashSet<String> =
             self.folders.iter().map(|f| s(f, "id")).collect();
         let mut recs: Vec<qimu_core::store::FolderRec> = Vec::new();
@@ -1313,12 +1500,86 @@ impl App {
         }
         let n = local.sync_server_folders(&recs);
         self.folders = local.list_folders();
-        self.folder_sync_open = false;
-        self.msg = if n > 0 {
+        let msg = if n > 0 {
             format!("已同步 {n} 个服务器目录到本地")
         } else {
             "所选目录已全部在本地".into()
         };
+        Some((n, msg))
+    }
+
+    /// Pull down the sync dialog's ticked decks (user ruling
+    /// 2026-12-02: the bring-back path for locally deleted
+    /// server decks). Each ticked deck goes through the one
+    /// existing cache channel — `cache_showroom_deck`, the
+    /// wall's own 缓存到本地 path: the item's pinned export
+    /// plus its index-and-blocks bundle. A shadowed deck's
+    /// shadow is lifted only once its bundle is really on
+    /// this machine again; a deck that fails keeps its shadow
+    /// (it stays deleted locally) and is reported with the
+    /// cache path's own failure wording. Successes are never
+    /// rolled back for a sibling's failure. Afterwards the
+    /// showroom wall re-reads through the standing refresh
+    /// slice, so restored decks rejoin it at once. Returns
+    /// the summary sentence for the dialog's result message.
+    pub(super) fn run_deck_sync(&mut self) -> String {
+        let picks: Vec<Value> = self
+            .folder_sync_decks
+            .iter()
+            .filter(|it| self.folder_sync_decks_checked.contains(&s(it, "id")))
+            .cloned()
+            .collect();
+        let mut synced = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for item in &picks {
+            let id = s(item, "id");
+            let title = {
+                let t = s(item, "title");
+                if t.is_empty() {
+                    tr("演示稿").to_string()
+                } else {
+                    t
+                }
+            };
+            let key = format!("sr_{id}");
+            let had = self.cache_entries.iter().any(|e| s(e, "key") == key);
+            self.cache_showroom_deck(item);
+            let has = self.cache_entries.iter().any(|e| s(e, "key") == key);
+            // The cache path reports through `msg`: success is
+            // the bundle's own 已缓存到本地 sentence (an entry
+            // that merely survived a failed re-cache — the
+            // two-phase publish keeps the old bundle — does not
+            // count as this sync landing).
+            let ok = has && (!had || self.msg.starts_with("已缓存到本地"));
+            if ok {
+                if self.org_shadowed.contains(&id) {
+                    self.org_shadow_remove(&id);
+                }
+                synced += 1;
+            } else {
+                failed.push(format!("《{title}》（{}）", self.msg.clone()));
+            }
+        }
+        if synced > 0 {
+            self.refresh_showroom_live();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if synced > 0 {
+            parts.push(craft_i18n::fmt(
+                tr("已同步 {n} 份演示稿到本地"),
+                &[("n", &synced.to_string())],
+            ));
+        }
+        if !failed.is_empty() {
+            parts.push(craft_i18n::fmt(
+                tr("{m} 份演示稿未能同步：{list}"),
+                &[
+                    ("m", &failed.len().to_string()),
+                    ("list", &failed.join("、")),
+                ],
+            ));
+        }
+        parts.join("；")
     }
 
     /// The sync dialog: the server's folders as per-scope trees
@@ -1326,7 +1587,12 @@ impl App {
     /// shown ticked and marked 已同步 (unticking is not a delete
     /// — removing a local copy is the tree's own delete, and it
     /// can be re-ticked here afterwards). 「全量同步」 pulls
-    /// everything not yet local in one click.
+    /// everything not yet local in one click. Below the folders,
+    /// the deck section lists the server decks this machine
+    /// cannot currently see (locally deleted ones are marked
+    /// as such); decks pull down only when ticked, via
+    /// 「同步所选」 — 「全量同步」 stays folders-only, so no
+    /// deck ever arrives unpicked.
     pub(super) fn folder_sync_window(&mut self, ui: &mut egui::Ui) {
         if !self.folder_sync_open {
             return;
@@ -1335,10 +1601,15 @@ impl App {
         let mut act: Option<bool> = None;
         let mut cancel = false;
         let mut toggles: Vec<(String, bool)> = Vec::new();
+        let mut deck_toggles: Vec<(String, bool)> = Vec::new();
         let local_ids: std::collections::HashSet<String> =
             self.folders.iter().map(|f| s(f, "id")).collect();
         let list = self.folder_sync_list.clone();
         let checked = self.folder_sync_checked.clone();
+        let decks = self.folder_sync_decks.clone();
+        let decks_checked = self.folder_sync_decks_checked.clone();
+        let decks_err = self.folder_sync_decks_err.clone();
+        let shadowed = self.org_shadowed.clone();
         egui::Window::new("同步服务器目录")
             .open(&mut open)
             .title_bar(false)
@@ -1467,6 +1738,73 @@ impl App {
                             }
                             ui.add_space(8.0);
                         }
+                        // The deck section (user ruling
+                        // 2026-12-02): server decks this
+                        // machine cannot currently see. A fetch
+                        // failure is stated, never papered over
+                        // with an empty list.
+                        ui.label(
+                            egui::RichText::new(tr("演示稿"))
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                        ui.add_space(2.0);
+                        if let Some(err) = &decks_err {
+                            ui.label(
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("读取服务器演示稿失败：{e}"),
+                                    &[("e", err.as_str())],
+                                ))
+                                .size(12.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                        } else if decks.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tr("服务器上的演示稿都已在本机显示。"))
+                                    .size(12.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        } else {
+                            for item in &decks {
+                                let did = s(item, "id");
+                                let dtitle = {
+                                    let t = s(item, "title");
+                                    if t.is_empty() {
+                                        tr("演示稿").to_string()
+                                    } else {
+                                        t
+                                    }
+                                };
+                                ui.horizontal(|ui| {
+                                    let mut on = decks_checked.contains(&did);
+                                    if ui.checkbox(&mut on, "").changed() {
+                                        deck_toggles.push((did.clone(), on));
+                                    }
+                                    ui.add(ChromeIcon::Showroom.image(
+                                        15.0,
+                                        palette_color(ICON_TINT),
+                                    ));
+                                    ui.label(
+                                        egui::RichText::new(&dtitle)
+                                            .size(12.5)
+                                            .color(palette_color(TEXT_MAIN)),
+                                    );
+                                    if shadowed.contains(&did) {
+                                        ui.label(
+                                            egui::RichText::new(tr("本机已删除"))
+                                                .size(11.0)
+                                                .color(palette_color(TEXT_WEAK)),
+                                        );
+                                    }
+                                });
+                                ui.add_space(2.0);
+                            }
+                            ui.label(
+                                egui::RichText::new(tr("演示稿仅同步勾选的，「全量同步」只作用于目录。"))
+                                    .size(11.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
                     });
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -1491,8 +1829,29 @@ impl App {
                 self.folder_sync_checked.remove(&id);
             }
         }
+        for (id, on) in deck_toggles {
+            if on {
+                self.folder_sync_decks_checked.insert(id);
+            } else {
+                self.folder_sync_decks_checked.remove(&id);
+            }
+        }
         if let Some(all) = act {
-            self.run_folder_sync(all);
+            self.folder_sync_open = false;
+            let folder_part = self.run_folder_sync(all);
+            if !all && !self.folder_sync_decks_checked.is_empty() {
+                // A combined run reports as one summary; the
+                // folder sentence only leads when folders
+                // actually landed (its nothing-pulled sentence
+                // would just be noise next to the deck result).
+                let deck_msg = self.run_deck_sync();
+                self.msg = match folder_part {
+                    Some((n, m)) if n > 0 => format!("{m}；{deck_msg}"),
+                    _ => deck_msg,
+                };
+            } else if let Some((_, m)) = folder_part {
+                self.msg = m;
+            }
         }
         if cancel || !open {
             self.folder_sync_open = false;

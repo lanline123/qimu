@@ -520,6 +520,14 @@ struct App {
     /// The folder row currently being pressed (long-press drag
     /// gate); see FolderPress.
     folder_press: Option<FolderPress>,
+    /// Sidebar folder-tree collapse state (folder collapse,
+    /// our own addition — the prototype tree has no collapse;
+    /// user ruling 2026-12-02): the ids of folders whose
+    /// subtree is folded away in the sidebar trees. Persisted
+    /// in client-settings (see load_folder_collapsed); one
+    /// flat set serves every scope tree because folder ids
+    /// are globally unique.
+    folder_collapsed: std::collections::HashSet<String>,
     /// The content-wall card currently being pressed (long-press
     /// card drag gate); see CardPress.
     card_press: Option<CardPress>,
@@ -542,6 +550,16 @@ struct App {
     folder_sync_open: bool,
     folder_sync_list: Vec<Value>,
     folder_sync_checked: std::collections::HashSet<String>,
+    /// The sync dialog's deck section (user ruling 2026-12-02):
+    /// the server decks not currently visible on this machine
+    /// (locally deleted / shadowed ones and ones the wall has
+    /// not picked up), fetched with the folder list when the
+    /// dialog opens, the ids ticked for pulling down, and the
+    /// fetch error when the deck list could not be read (the
+    /// section then says so honestly instead of listing).
+    folder_sync_decks: Vec<Value>,
+    folder_sync_decks_checked: std::collections::HashSet<String>,
+    folder_sync_decks_err: Option<String>,
     /// Message center (full version, 2026-11-25): `messages` is
     /// the local mirror list page_messages renders (newest
     /// first, already visibility-filtered by the local face);
@@ -1146,12 +1164,16 @@ impl App {
             trash_org_gen: 0,
             trash_org_inflight: None,
             folder_press: None,
+            folder_collapsed: load_folder_collapsed(),
             card_press: None,
             bind_drawer: None,
             cross_cache: std::collections::HashMap::new(),
             folder_sync_open: false,
             folder_sync_list: vec![],
             folder_sync_checked: std::collections::HashSet::new(),
+            folder_sync_decks: vec![],
+            folder_sync_decks_checked: std::collections::HashSet::new(),
+            folder_sync_decks_err: None,
             messages: vec![],
             msg_filter: None,
             msg_pull_since: 0,
