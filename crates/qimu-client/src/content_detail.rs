@@ -1879,7 +1879,31 @@ impl App {
         let Some(first) = rows.first() else {
             return;
         };
-        if st
+        // Bind31 must render the target-language rendition,
+        // not whichever rendition happened to be selected before
+        // entering the picker. The strip's hit-testing is keyed by
+        // the target version id; showing another language makes
+        // every visible thumbnail inert even though the target
+        // strip exists on a different rendition line.
+        let bind31_target_rendition = match &self.pick {
+            Some(PickState::Bind31 { light, lang, .. })
+                if light.unit_id == st.unit_id =>
+            {
+                rows.iter()
+                    .find(|r| lang_code_of(&r.lang) == lang_code_of(lang))
+                    .map(|r| r.rendition_id.clone())
+            }
+            _ => None,
+        };
+        if let Some(target_rendition) = bind31_target_rendition {
+            if st.selected_rendition.as_deref() != Some(target_rendition.as_str()) {
+                st.selected_rendition = Some(target_rendition);
+                // A version id from the previous rendition must
+                // not be carried into the target-language line.
+                st.selected_version = None;
+                st.selected_working_card = false;
+            }
+        } else if st
             .selected_rendition
             .as_ref()
             .is_none_or(|id| rows.iter().all(|r| &r.rendition_id != id))
