@@ -1920,6 +1920,7 @@ fn folders_cmd(ctx: &LibCtx, out: &Out, cmd: FoldersCmd) -> Result<i32, String> 
                 &name,
                 parent.as_deref(),
                 scope.as_deref().unwrap_or("showroom"),
+                None,
             )?;
             out.data(&val(&rec), format!("已建文件夹 {} · {}", rec.id, rec.name));
         }
