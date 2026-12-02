@@ -120,7 +120,6 @@ pub fn bump_daily(conn: &Connection, date: &str, column: &str) {
 /// since may have slid past that day's end, which only ever makes
 /// the settled figure a slight undercount, never an overcount.
 pub fn settle_daily_aggregates(conn: &Connection, now: i64, tz_offset_minutes: i64) {
-    let today = local_date_string(now, tz_offset_minutes);
     let yesterday = local_date_string(now - DAY_MS, tz_offset_minutes);
     let through = match meta_get(conn, "agg_settled_through") {
         Some(v) => v,

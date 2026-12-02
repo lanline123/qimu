@@ -440,7 +440,7 @@ impl Mmdb {
         }
         let data_off = self.tree_size + (node - self.node_count) as usize;
         let data_base = self.tree_size + 16; // data section start (after the separator)
-        let (value, _) = decode_value_inner(&self.data, data_off, 0, Some(data_base)).ok()?;
+        let (value, _) = decode_value_inner(&self.data, data_off, 0, Some(data_base))?;
         let MValue::Map(fields) = value else {
             return None;
         };
