@@ -855,6 +855,7 @@ fn split_slide_at(
         }
         let defined: BTreeSet<String> = kept_rels.iter().map(|r| r.0.clone()).collect();
         prune_unresolved_refs(&mut frag_pres, &defined);
+        strip_empty_ref_attrs(&mut frag_pres);
         parts.insert(PRESENTATION.to_string(), serialize_xml(&frag_pres));
         parts.insert(
             PRESENTATION_RELS.to_string(),
@@ -943,6 +944,7 @@ pub fn reassemble(fragments: &[Package]) -> PptxResult<Package> {
     if let Some(lst) = pres_root.child_mut(Local("sldIdLst")) {
         lst.children = sld_elements.into_iter().map(Node::El).collect();
     }
+    strip_empty_ref_attrs(&mut pres_root);
     parts.insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
 
     // presentation rels: the union of the fragments' relationships,
@@ -1059,10 +1061,15 @@ pub fn structural_errors(pkg: &Package) -> Vec<String> {
 /// Every relationship id referenced by `r:*` attributes in the
 /// tree (`r:id`, `r:embed`, `r:link`, and the diagram/hyperlink
 /// kin — in OOXML the `r:` namespace carries relationship
-/// references only).
+/// references only). An EMPTY value is not a reference at all:
+/// PowerPoint/WPS leave `r:id=""` behind on shapes whose linked
+/// object or action was deleted, and every reader treats the
+/// empty string as "no reference" — collecting it would demand
+/// a relationship no .rels can ever define and fail validation
+/// on a file PowerPoint itself opens without complaint.
 fn collect_ref_ids(el: &El, out: &mut BTreeSet<String>) {
     for (k, v) in &el.attrs {
-        if k.starts_with("r:") {
+        if k.starts_with("r:") && !v.is_empty() {
             out.insert(v.clone());
         }
     }
@@ -1072,7 +1079,7 @@ fn collect_ref_ids(el: &El, out: &mut BTreeSet<String>) {
 }
 
 /// Drop every element in the tree that carries an `r:id` attribute
-/// whose value is not in `defined`, recursing into the survivors;
+/// whose (non-empty) value is not in `defined`, recursing into the survivors;
 /// a `custDataLst` left with no element child is dropped as well
 /// (the schema requires it to hold at least one tags entry). Used
 /// to keep presentation.xml's bookkeeping lists in lockstep with
@@ -1089,12 +1096,32 @@ pub(crate) fn prune_unresolved_refs(el: &mut El, defined: &BTreeSet<String>) {
             return true;
         };
         if let Some(rid) = child.attr_local("r:id") {
-            if !defined.contains(rid) {
+            // An empty r:id is no reference (see collect_ref_ids):
+            // it never condemns the element carrying it.
+            if !rid.is_empty() && !defined.contains(rid) {
                 return false;
             }
         }
         !(child.is(Local("custDataLst")) && child.elements().next().is_none())
     });
+}
+
+/// Remove empty `r:*` attributes from the tree, keeping every
+/// element: the residue PowerPoint/WPS leave behind when a linked
+/// object or action is deleted (`r:id=""` and kin). An empty
+/// reference names nothing, so the attribute is dead weight in
+/// any file Qimu writes. Applied only to trees a split/assembly
+/// exit already parses and re-serializes (the presentation tree) —
+/// slide/layout/master parts travel byte-for-byte on purpose:
+/// page fingerprints hash the raw slide bytes, so re-serializing
+/// those parts to strip attributes would change page identity,
+/// and the residue left in them is inert for every reader now
+/// that validation and pruning treat empty as no reference.
+pub(crate) fn strip_empty_ref_attrs(el: &mut El) {
+    el.attrs.retain(|(k, v)| !(k.starts_with("r:") && v.is_empty()));
+    for child in el.elements_mut() {
+        strip_empty_ref_attrs(child);
+    }
 }
 
 /// The export gate: the finished deck bytes, exactly as they

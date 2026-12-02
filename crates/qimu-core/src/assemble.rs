@@ -22,7 +22,7 @@
 
 use crate::pptx::{
     described_part, parse_rels, parse_xml, prune_unresolved_refs, rels_xml, resolve_target,
-    serialize_xml, slides, Package,
+    serialize_xml, slides, strip_empty_ref_attrs, Package,
 };
 use craft_xml::{El, Local, Node};
 use std::collections::BTreeMap;
@@ -354,6 +354,7 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     let defined: std::collections::BTreeSet<String> =
         rel_items.iter().map(|r| r.0.clone()).collect();
     prune_unresolved_refs(&mut pres_root, &defined);
+    strip_empty_ref_attrs(&mut pres_root);
 
     out.parts
         .insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
