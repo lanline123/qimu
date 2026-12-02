@@ -52,6 +52,15 @@ pub(crate) fn sanitize_attachment_filename(name: &str) -> String {
     out
 }
 
+/// The generic wording a SQLite busy/locked failure carries
+/// (multi-open §4.1): `db_err` keeps contention distinct from
+/// every other database failure. It names no table, column or
+/// constraint — the F-N8 rule below still holds — but the
+/// client's dispatch throat matches on it to retry with backoff
+/// when two windows write one library at once and the loser's
+/// wait outlasts even the 30s busy timeout.
+pub const DB_BUSY_MESSAGE: &str = "数据库忙，请稍后重试";
+
 pub(crate) fn db_err(e: rusqlite::Error) -> String {
     // Audit2 F-N8: rusqlite's raw messages name tables, columns and
     // constraints — schema internals that API responses used to carry
@@ -59,6 +68,10 @@ pub(crate) fn db_err(e: rusqlite::Error) -> String {
     // database-error message; the original text stays available in
     // the process log (stderr) for diagnosis.
     eprintln!("[qimu] db error: {e}");
+    let text = e.to_string();
+    if text.contains("database is locked") || text.contains("database table is locked") {
+        return DB_BUSY_MESSAGE.to_string();
+    }
     "数据库操作失败".to_string()
 }
 
@@ -520,6 +533,21 @@ pub struct PendingImportRec {
     /// index exists, so a repeated open / resumed split never
     /// builds a second one.
     pub index_id: Option<String>,
+    /// The split lease (multi-open line 2/3): which client
+    /// instance is working this record — its process id and
+    /// per-process boot token — and when it last claimed or
+    /// heartbeated, in ms. Zero / empty = unleased (every row
+    /// written before the lease existed). Written ONLY by the
+    /// lease statements in store_pages.rs; the ordinary state
+    /// rewrite (`update_pending_import`) never touches them,
+    /// so a worker's read–modify–write of the split state
+    /// cannot clobber a fresher lease.
+    #[serde(default)]
+    pub lease_pid: i64,
+    #[serde(default)]
+    pub lease_boot: String,
+    #[serde(default)]
+    pub lease_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1148,6 +1176,20 @@ pub struct VersionRowSnap {
     pub scripts_json: String,
 }
 
+/// One version row of a rendition line plus its display
+/// position (undo support for the seam-born version insert):
+/// the row snapshot above deliberately carries no `line_pos`
+/// — its consumers restore content, not arrangement — but
+/// undoing an insertion into the line must restore BOTH the
+/// numbers the cascade shifted and the arrangement it wrote,
+/// so the line snapshot pairs each row with its position
+/// (None = the line is unarranged).
+#[derive(Debug, Clone)]
+pub struct VersionLineSnap {
+    pub row: VersionRowSnap,
+    pub line_pos: Option<i64>,
+}
+
 /// Everything `delete_unit_rows` would remove for one unit
 /// (undo support): the snapshot a merge-into-draft takes of its
 /// source before the source dissolves, so the undo can
@@ -1636,7 +1678,7 @@ CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT);
+CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT, lease_pid INTEGER NOT NULL DEFAULT 0, lease_boot TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, name TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', cover_ref TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', owner_id TEXT NOT NULL DEFAULT '', folder_id TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'on');
@@ -1658,7 +1700,13 @@ impl Store {
         // CLI, a second Store in-process). Without a busy timeout
         // every write contention failed instantly with "database
         // is locked"; WAL lets readers and one writer coexist.
-        conn.busy_timeout(std::time::Duration::from_secs(5))
+        // Multi-open §4.1: the wait is 30s, not 5 — with two
+        // client windows on one library, a long write transaction
+        // (import grouping, an index merge) on one side must not
+        // fail the other side's ordinary edit; contention that
+        // still outlasts 30s surfaces as DB_BUSY_MESSAGE and the
+        // client throat retries it with backoff.
+        conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(db_err)?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute_batch(SCHEMA).map_err(db_err)?;
@@ -1759,6 +1807,9 @@ impl Store {
             ("submissions", "folder_id", "TEXT"),
             ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
             ("pending_imports", "index_id", "TEXT"),
+            ("pending_imports", "lease_pid", "INTEGER NOT NULL DEFAULT 0"),
+            ("pending_imports", "lease_boot", "TEXT NOT NULL DEFAULT ''"),
+            ("pending_imports", "lease_ms", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let has: bool = conn
                 .prepare(&format!("PRAGMA table_info({table})"))

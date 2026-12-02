@@ -789,6 +789,10 @@ async fn main() {
             "/v1/renditions/:id/seed-working",
             post(seed_working),
         )
+        .route(
+            "/v1/renditions/:id/insert-version-at",
+            post(insert_version_at),
+        )
         .route("/v1/units/:id/use-sel", post(set_use_sel))
         .route(
             "/v1/renditions/:id/language",

@@ -425,6 +425,22 @@ pub(super) fn lazy_worker_thread(
             .unwrap_or_else(|| Err("本地库未接管分割请求".to_string()));
         match r {
             Ok(v) => {
+                // Not our deck (multi-open split lease): the
+                // dispatcher refused the step because another
+                // instance holds this deck's lease and is
+                // working it. Drop every queued page of the
+                // deck and move on — this is not a failure (it
+                // must never touch the failure counts, or one
+                // instance's retry cap could mark another
+                // instance's deck failed), and it earns no
+                // progress event: the holder's own client
+                // reports the deck's progress.
+                if v.get("not_owner").and_then(|x| x.as_bool()) == Some(true) {
+                    boost.retain(|(p, _)| p != &pending_id);
+                    visible.retain(|(p, _)| p != &pending_id);
+                    fail_counts.retain(|(p, _), _| p != &pending_id);
+                    continue;
+                }
                 // A landed step clears the page's failure count:
                 // only CONSECUTIVE failures count toward the cap.
                 fail_counts.remove(&(pending_id.clone(), index));
@@ -564,11 +580,28 @@ pub(super) fn lazy_background_pick(
     let states = local
         .dispatch("POST", "/v1/import/lazy-list", None)
         .and_then(|r| r.ok())?;
+    let (my_pid, my_boot) = crate::local_dispatch::lazy_lease_id();
+    let stale_before =
+        qimu_core::auth::now_ms() - crate::local_dispatch::LAZY_LEASE_TTL_MS;
     for st in states.as_array()? {
         if s(st, "state") == "failed" || s(st, "state") == "dup_hold" {
             // failed: terminal until dismissed. dup_hold:
             // waiting on the duplicate decision — the worker
             // must not advance it underneath the prompt.
+            continue;
+        }
+        // Another live instance holds this deck's split lease
+        // (multi-open line 2/3): its worker is on it. Never
+        // pick work the split step would only refuse — the
+        // pick would land here again every round and spin.
+        // A deck whose lease is ours, unleased, or expired
+        // falls through: the split step's atomic claim
+        // settles which of those it really is.
+        let owner_boot = s(st, "lease_boot");
+        if !owner_boot.is_empty()
+            && (i(st, "lease_pid") != my_pid || owner_boot != my_boot)
+            && i(st, "lease_ms") > stale_before
+        {
             continue;
         }
         let pid = s(st, "pending_id");
@@ -779,12 +812,41 @@ impl App {
             // A client that restarted while the duplicate
             // decision was outstanding re-presents the prompt
             // (the store re-derives the match into the state).
-            if let Some(d) = st.get("duplicate").filter(|d| !d.is_null()) {
-                self.import_dup_prompt = Some(ImportDupPrompt::from_match(
-                    &pid,
-                    &s(st, "filename"),
-                    d,
-                ));
+            // The decision belongs to the deck's split-lease
+            // holder alone (multi-open line 2/3): a deck
+            // another live instance holds is presented — and
+            // answered — only in that instance's window,
+            // never here. A deck nobody holds (its opener is
+            // gone, or the row predates leases) is claimed
+            // first, and only a won claim earns the prompt.
+            let (my_pid, my_boot) = crate::local_dispatch::lazy_lease_id();
+            let owner_boot = s(st, "lease_boot");
+            let mine = i(st, "lease_pid") == my_pid && owner_boot == my_boot;
+            let held_elsewhere = !owner_boot.is_empty()
+                && !mine
+                && i(st, "lease_ms")
+                    > qimu_core::auth::now_ms()
+                        - crate::local_dispatch::LAZY_LEASE_TTL_MS;
+            let mut present = mine;
+            if !mine && !held_elsewhere {
+                present = self
+                    .call_work(
+                        "POST",
+                        "/v1/import/lazy-claim",
+                        Some(json!({ "pending_id": pid })),
+                    )
+                    .ok()
+                    .and_then(|v| v.get("claimed").and_then(|c| c.as_bool()))
+                    .unwrap_or(false);
+            }
+            if present {
+                if let Some(d) = st.get("duplicate").filter(|d| !d.is_null()) {
+                    self.import_dup_prompt = Some(ImportDupPrompt::from_match(
+                        &pid,
+                        &s(st, "filename"),
+                        d,
+                    ));
+                }
             }
         }
     }

@@ -392,10 +392,16 @@ impl App {
             st.wp_drag = None;
             st.hist_add_press = None;
             st.hist_add_drag = None;
+            // The version seam's presses stand down with
+            // them (the pin itself survives the pick — it is
+            // a paste target, not a gesture).
+            st.vh_seam_press = None;
+            st.vh_blank_press = None;
         } else {
             self.hist_drag_resolve(ui, st, &ctx, &versions, &card_rects, &hot_rects, acts);
             self.wp_drag_resolve(ui, st, &ctx, &wp_rects, acts);
             self.hist_add_resolve(ui, st, &ctx, &wp_rects, acts);
+            self.hist_seam_resolve(ui, st, &ctx, &versions, &card_rects);
         }
         // File this frame's card rects for the next frame's
         // whole-card right-click layer (see above).
@@ -1815,6 +1821,181 @@ impl App {
         } else if !primary_down {
             st.wp_press = None;
             st.wp_drag = None;
+        }
+    }
+
+    /// Click-to-pin seam on the VERSION wall (user ruling
+    /// 2026-12-02): the page wall's seam state machine
+    /// (content_detail.rs) carried onto the numbered cards —
+    /// a clean click in a card gap pins the seat, and a paste
+    /// landing while the pin stands births a NEW version at
+    /// that seat (paste_into_unit_version_seam). The seats
+    /// index the DISPLAYED numbered line (display_versions
+    /// order): seat i sits before display card i, and the
+    /// trailing seat sits behind the oldest card. The working
+    /// card takes no seat (it is not part of the numbered
+    /// line) but counts as card ground for the blank rule.
+    /// The bands are the grid's own 12px gaps, built from
+    /// THIS frame's card rects (the cards are not widgets —
+    /// the hist_card_rects precedent, without the one-frame
+    /// lag: this resolver runs after the cards draw).
+    /// Release rules mirror the page wall and the index
+    /// detail seam: Esc releases the seam only (the
+    /// app-level back key stands down for it —
+    /// esc_interaction_active), a clean blank click inside
+    /// the card row's extent releases it, an arming card
+    /// drag retires it (the drag's own seam takes over the
+    /// gesture), and a paste consumes it. A card-body click
+    /// does NOT release it — selection and the pin coexist,
+    /// exactly as on the page wall. Pinning here releases
+    /// the page wall's pin (one paste pin per detail page,
+    /// last pin wins).
+    fn hist_seam_resolve(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut UnitState,
+        ctx: &HistCtx,
+        versions: &[Value],
+        card_rects: &[(String, egui::Rect)],
+    ) {
+        // The numbered cards in display order, this frame's
+        // rects (card_rects also carries the working card).
+        let numbered: Vec<egui::Rect> = versions
+            .iter()
+            .filter_map(|v| {
+                card_rects
+                    .iter()
+                    .find(|(k, _)| k == &s(v, "id"))
+                    .map(|(_, r)| *r)
+            })
+            .collect();
+        // Pin validity: the line it names must be the one on
+        // screen, the seat must still exist, and the line
+        // must be non-empty.
+        if let Some((rid, seat)) = &st.vh_pinned_seam {
+            if *rid != ctx.row.rendition_id
+                || *seat > versions.len()
+                || versions.is_empty()
+            {
+                st.vh_pinned_seam = None;
+                st.vh_seam_press = None;
+            }
+        }
+        if ui.ctx().memory(|m| m.focused().is_none())
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            st.vh_pinned_seam = None;
+            st.vh_seam_press = None;
+            st.vh_blank_press = None;
+        }
+        if st.vh_drag.is_some() {
+            st.vh_pinned_seam = None;
+            st.vh_seam_press = None;
+            st.vh_blank_press = None;
+        }
+        if numbered.is_empty() {
+            return;
+        }
+        let mut bands: Vec<(egui::Rect, usize)> = Vec::new();
+        for (seat, r) in numbered.iter().enumerate() {
+            bands.push((
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() - 12.0, r.top()),
+                    egui::pos2(r.left(), r.bottom()),
+                ),
+                seat,
+            ));
+        }
+        if let Some(r) = numbered.last() {
+            bands.push((
+                egui::Rect::from_min_max(
+                    egui::pos2(r.right(), r.top()),
+                    egui::pos2(r.right() + 12.0, r.bottom()),
+                ),
+                versions.len(),
+            ));
+        }
+        let seam_at = |p: egui::Pos2| {
+            bands
+                .iter()
+                .find(|(r, _)| r.contains(p))
+                .map(|(_, seat)| *seat)
+        };
+        let on_card = |p: egui::Pos2| card_rects.iter().any(|(_, r)| r.contains(p));
+        // Blank ground: inside the card rows' extent (every
+        // card rect padded by the grid's own spacing) but on
+        // no card and in no seam band.
+        let blank_at = |p: egui::Pos2| {
+            !on_card(p)
+                && seam_at(p).is_none()
+                && card_rects
+                    .iter()
+                    .any(|(_, r)| r.expand(12.0).contains(p))
+        };
+        let paint_seat = |ui: &egui::Ui, seat: usize, stroke: egui::Stroke| {
+            let painter = ui.painter();
+            if let Some(r) = numbered.get(seat) {
+                let x = r.left() - 6.0;
+                painter.line_segment(
+                    [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                    stroke,
+                );
+            } else if let Some(r) = numbered.last() {
+                let x = r.right() + 6.0;
+                painter.line_segment(
+                    [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                    stroke,
+                );
+            }
+        };
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            st.vh_seam_press =
+                pointer.and_then(|p| seam_at(p).map(|seat| (p, seat)));
+            st.vh_blank_press = pointer.filter(|p| blank_at(*p));
+        }
+        if ui.input(|i| i.pointer.primary_released()) {
+            if let Some((origin, seat)) = st.vh_seam_press.take() {
+                let still = pointer.is_some_and(|p| {
+                    p.distance(origin) <= BLANK_CLICK_TRAVEL
+                        && seam_at(p) == Some(seat)
+                });
+                if still {
+                    st.vh_pinned_seam =
+                        Some((ctx.row.rendition_id.clone(), seat));
+                    // One paste pin per detail page: this
+                    // pin releases the page wall's.
+                    st.pinned_seam = None;
+                    st.seam_press = None;
+                }
+            }
+            if let Some(origin) = st.vh_blank_press.take() {
+                let still = pointer.is_some_and(|p| {
+                    p.distance(origin) <= BLANK_CLICK_TRAVEL && blank_at(p)
+                });
+                if still {
+                    st.vh_pinned_seam = None;
+                }
+            }
+        }
+        if let Some(p) = pointer {
+            if let Some(seat) = seam_at(p) {
+                let pinned_here = matches!(
+                    &st.vh_pinned_seam,
+                    Some((rid, s)) if *rid == ctx.row.rendition_id && *s == seat
+                );
+                if !pinned_here {
+                    paint_seat(
+                        ui,
+                        seat,
+                        egui::Stroke::new(2.0, palette_color(TEXT_WEAK)),
+                    );
+                }
+            }
+        }
+        if let Some((_, seat)) = &st.vh_pinned_seam {
+            let seat = *seat;
+            paint_seat(ui, seat, egui::Stroke::new(2.5, ACCENT));
         }
     }
 

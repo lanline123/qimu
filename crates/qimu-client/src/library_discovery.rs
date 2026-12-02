@@ -362,9 +362,12 @@ pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
     })
 }
 
-/// Files a relocation never copies: the client advisory lock (a
-/// copied lock would point at a stale pid — and the target must
-/// take its own) and the SQLite shared-memory sidecar (transient
+/// Files a relocation never copies: the client advisory lock
+/// (a copied lock would point at a stale pid — and the target
+/// must take its own), the instance registry directory
+/// (multi-open §4.0: copied registrations would name stale
+/// pids for the same reason; the target registers itself on
+/// open) and the SQLite shared-memory sidecar (transient
 /// index state, rebuilt on open). The write-ahead log and the
 /// rollback journal DO travel (audit P3): `relocate_library`
 /// checkpoints the source first, which normally folds them into
@@ -372,7 +375,7 @@ pub fn probe_library(dir: &std::path::Path) -> Option<LibraryCounts> {
 /// a locked source), the copied sidecars are what let SQLite
 /// recover the last committed state at the target instead of
 /// silently presenting an older database.
-const COPY_SKIP: [&str; 2] = ["qimu-local.lock", "qimu.db-shm"];
+const COPY_SKIP: [&str; 3] = ["qimu-local.lock", "qimu-instances", "qimu.db-shm"];
 
 /// Best-effort fold of a library's write-ahead log (and rollback
 /// of any hot journal) into its `qimu.db`. A plain open performs
@@ -572,21 +575,35 @@ fn registry_install_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// Is a live client holding this library? A candidate whose lock
-/// names a still-running pid is skipped by discovery: copying a
-/// database another process is writing could tear the copy (its
-/// counts check would likely catch it, but there is no reason to
-/// race a live writer when the fallback — leaving it alone — is
-/// always safe).
+/// Is a live client holding this library? A candidate a live
+/// client has open is skipped by discovery: copying a database
+/// another process is writing could tear the copy (its counts
+/// check would likely catch it, but there is no reason to race
+/// a live writer when the fallback — leaving it alone — is
+/// always safe). Two holdings are recognized: the legacy
+/// single-owner lock of a pre-multi-open build still running
+/// against the library, and any live registration in the
+/// instance registry (multi-open §4.0).
 fn library_in_use(dir: &std::path::Path) -> bool {
     let lock = dir.join("qimu-local.lock");
-    if !lock.exists() {
-        return false;
+    if lock.exists() {
+        if let Some(pid) = read_lock_pid(&lock) {
+            if pid_alive(pid) {
+                return true;
+            }
+        }
     }
-    match read_lock_pid(&lock) {
-        Some(pid) => pid_alive(pid),
-        None => false,
+    let registry = dir.join("qimu-instances");
+    if let Ok(entries) = std::fs::read_dir(&registry) {
+        for entry in entries.flatten() {
+            if let Some(pid) = read_lock_pid(&entry.path()) {
+                if pid_alive(pid) {
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 /// How the resolved library dir was arrived at (settings display +

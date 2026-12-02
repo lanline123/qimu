@@ -24,7 +24,7 @@ use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, Store, TrashRec,
-    UnitPosition, UnitSnapshot, UserRec, VersionRowSnap,
+    UnitPosition, UnitSnapshot, UserRec, VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -63,12 +63,17 @@ pub struct LocalStore {
     pub default_group_id: String,
     /// The library root this store was opened at.
     pub root: PathBuf,
-    lock_path: PathBuf,
+    /// This process's own file in the root's instance registry
+    /// (`qimu-instances/`, multi-open §4.0): a pure "who has this
+    /// library open" listing, removed on Drop. It gates nothing —
+    /// any number of clients may register and open the library.
+    registry_path: PathBuf,
 }
 
-/// Read the holder pid from a lock file (line 1). `None` when the
-/// file is missing, unreadable, or carries no parsable pid — e.g. a
-/// lock written by the P0 build, which stored only the pid line.
+/// Read the holder pid from a registry file (line 1). `None` when
+/// the file is missing, unreadable, or carries no parsable pid —
+/// e.g. a registration written by the P0 build, which stored only
+/// the pid line.
 pub(crate) fn read_lock_pid(lock_path: &std::path::Path) -> Option<u32> {
     std::fs::read_to_string(lock_path)
         .ok()?
@@ -79,10 +84,11 @@ pub(crate) fn read_lock_pid(lock_path: &std::path::Path) -> Option<u32> {
         .ok()
 }
 
-/// Is `pid` still a live process on this machine? Conservative `true`
-/// when the check itself cannot run — a lock whose holder cannot be
-/// proven dead is never stolen, so the worst case is the old
-/// manual-delete error, never two live clients on one library.
+/// Is `pid` still a live process on this machine? Conservative
+/// `true` when the check itself cannot run — a registration whose
+/// holder cannot be proven dead is kept rather than pruned, so the
+/// worst case is a stale registry entry, never a wrong verdict
+/// about a live process.
 #[cfg(target_os = "windows")]
 pub(crate) fn pid_alive(pid: u32) -> bool {
     // tasklist ships in System32 on every Windows; /FO CSV /NH keeps
@@ -129,6 +135,74 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
+/// Register this process in the library root's instance
+/// registry (multi-open §4.0) and prune registrations whose
+/// holders are provably gone. The registry is information only —
+/// "who has this library open" — and never gates the open: any
+/// number of clients may hold the library at once (the user
+/// ruling the multi-open work implements), and a registration
+/// failure is logged and swallowed rather than failing an open
+/// the data layer is perfectly able to serve. Returns this
+/// process's own registry file (removed again on Drop); the
+/// fallback name is returned when even that could not be
+/// written, so Drop's cleanup simply finds nothing to remove.
+///
+/// The pre-multi-open advisory lock (`qimu-local.lock`, design
+/// §9 R5) is retired in place: it is no longer created, read or
+/// honoured. A file left behind by an older build is inert
+/// residue — it is deliberately not deleted here, because a
+/// still-running old-build client believes it owns it; that
+/// client's own Drop removes it.
+fn register_instance(root: &std::path::Path) -> PathBuf {
+    let dir = root.join("qimu-instances");
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let own = dir.join(format!("{}-{started}.reg", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return own;
+    }
+    // A leftover file under our own name can only be a crashed
+    // earlier incarnation of this pid in this same second; clear
+    // it so the create_new below cannot fail on it.
+    let _ = std::fs::remove_file(&own);
+    // Prune dead holders' registrations (a crashed client never
+    // runs its Drop). A live holder's entry stays; an entry
+    // whose pid cannot be proven dead also stays (pid_alive is
+    // conservative by contract).
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(pid) = read_lock_pid(&path) {
+                if pid != std::process::id() && !pid_alive(pid) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    // Write our own entry: pid (line 1) + start time (line 2),
+    // the payload shape the P0 lock file established, so
+    // read_lock_pid keeps reading it unchanged.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&own)
+    {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = writeln!(f, "{}\n{started}", std::process::id());
+        }
+        Err(e) => {
+            eprintln!(
+                "[qimu] 本地库实例登记失败（不影响打开）：{}：{e}",
+                own.display()
+            );
+        }
+    }
+    own
+}
+
 impl LocalStore {
     /// Open the local library (P4: unconditional — the local face
     /// is the client's own capability, not a gray rollout). The
@@ -151,73 +225,16 @@ impl LocalStore {
 
     pub fn open(root: &std::path::Path) -> Result<LocalStore, String> {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-        // Advisory lock (design §9 R5, client-side half): one client
-        // process owns a library root at a time. The client never
-        // spawns a server against this root (P4), so the only
-        // possible second opener is another client process — or a
-        // bundled server left running from a pre-P4 install, which
-        // does not know this lock; the open error names the holder
-        // so that case stays visible instead of silent.
-        let lock_path = root.join("qimu-local.lock");
-        //
-        // P0 fix: a lock left behind by a crashed process used to
-        // block every later start until the user deleted it by hand.
-        // The lock now carries the holder pid (line 1) + start time
-        // (line 2); when the file already exists and the recorded
-        // holder is provably dead — or is our own pid, which cannot
-        // be the holder of a pre-existing lock — the stale lock is
-        // removed and acquisition retried (bounded: a live holder
-        // racing us back in still wins, and a stale lock that will
-        // not go away after 3 tries errors out with its path).
-        let mut attempts = 0;
-        loop {
-            attempts += 1;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let started = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let _ = writeln!(f, "{}\n{started}", std::process::id());
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = read_lock_pid(&lock_path);
-                    let stale = matches!(holder, Some(pid) if pid == std::process::id() || !pid_alive(pid));
-                    if stale {
-                        if attempts < 3 {
-                            eprintln!(
-                                "[qimu] 本地库残留锁已清理（持有者 {:?} 已不在运行）：{}",
-                                holder,
-                                lock_path.display()
-                            );
-                            let _ = std::fs::remove_file(&lock_path);
-                            continue;
-                        }
-                        return Err(format!(
-                            "本地库锁文件残留（持有者已不在运行），但重试后仍未能取得锁（锁文件 {}）；请删除该锁文件后重试",
-                            lock_path.display()
-                        ));
-                    }
-                    return Err(match holder {
-                        Some(pid) => format!(
-                            "本地库已被另一个启幕进程占用（持有者 PID {pid} 仍在运行；锁文件 {}）；若该进程已不在运行，删除该锁文件后重试",
-                            lock_path.display()
-                        ),
-                        None => format!(
-                            "本地库已被另一个启幕进程占用（锁文件 {}，持有者信息不可读）；若确认没有其他启幕在运行，删除该锁文件后重试",
-                            lock_path.display()
-                        ),
-                    });
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
+        // Instance registry (multi-open §4.0): the P0 advisory
+        // lock that let only one client process own a library
+        // root is retired — several clients may open and edit
+        // one library at once (user ruling 2026-12-02; the data
+        // layer was always built for it, see Store::open's
+        // concurrency posture). What remains is a registry of
+        // who has the library open, kept for diagnosis and for
+        // the coordination built on top of it (the lazy-split
+        // lease); it never refuses an open.
+        let registry_path = register_instance(root);
         let opened = (|| -> Result<LocalStore, String> {
             let store = Store::open(root)?;
             if store.user_count()? == 0 {
@@ -230,34 +247,25 @@ impl LocalStore {
             }
             let owner = store.seed_owner()?;
             // Default group 「本机」 with the owner holding every
-            // capability on it; idempotent across restarts.
-            let groups = store.list_groups()?;
-            let default_group = match groups.iter().find(|g| g.name == "本机") {
-                Some(g) => g.clone(),
-                None => store.create_group("本机")?,
-            };
-            let grants = store.list_grants()?;
+            // capability on it; idempotent across restarts — and
+            // across simultaneous first opens (multi-open §4.4):
+            // the ensure_* faces check-and-create inside BEGIN
+            // IMMEDIATE, so two clients racing a fresh library
+            // land on ONE group with one grant set.
+            let default_group = store.ensure_group_by_name("本机")?;
             for cap in ["view", "use", "publish", "manage"] {
-                let has = grants.iter().any(|g| {
-                    g.group_id == default_group.id
-                        && g.subject_type == "user"
-                        && g.subject_id == owner.id
-                        && g.capability == cap
-                });
-                if !has {
-                    store.add_grant(&default_group.id, "user", &owner.id, cap)?;
-                }
+                store.ensure_grant(&default_group.id, "user", &owner.id, cap)?;
             }
             Ok(LocalStore {
                 store: Mutex::new(store),
                 owner,
                 default_group_id: default_group.id,
                 root: root.to_path_buf(),
-                lock_path: lock_path.clone(),
+                registry_path: registry_path.clone(),
             })
         })();
         if opened.is_err() {
-            let _ = std::fs::remove_file(&lock_path);
+            let _ = std::fs::remove_file(&registry_path);
         }
         opened
     }
@@ -529,6 +537,22 @@ impl LocalStore {
         store.restore_unit_positions(rows)
     }
 
+    /// Guarded position restore (multi-open §4.5): `expect` is
+    /// the post-operation image the undo entry recorded; core
+    /// compares the library's current positions against it and
+    /// refuses — writing nothing — when another window has
+    /// moved a unit since, instead of blindly overwriting the
+    /// newer order. The refusal Err is shown to the user
+    /// verbatim, like every other restore guard's.
+    pub fn undo_restore_unit_positions_checked(
+        &self,
+        rows: &[UnitPosition],
+        expect: &[UnitPosition],
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.restore_unit_positions_checked(rows, expect)
+    }
+
     pub fn undo_snapshot_unit(&self, unit_id: &str) -> Option<UnitSnapshot> {
         let store = self.store.lock().unwrap();
         store.snapshot_unit(unit_id).ok()
@@ -554,6 +578,47 @@ impl LocalStore {
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.undo_merge(source, pre, post)
+    }
+
+    /// 缝位新建版本 (user ruling 2026-12-02): the whole
+    /// rendition line, verbatim with display positions — the
+    /// insert's undo capture, taken before and after.
+    pub fn undo_snapshot_version_line(
+        &self,
+        rendition_id: &str,
+    ) -> Option<Vec<VersionLineSnap>> {
+        let store = self.store.lock().unwrap();
+        store.snapshot_version_line(rendition_id).ok()
+    }
+
+    pub fn undo_insert_version_at(
+        &self,
+        created_id: &str,
+        pre: &[VersionLineSnap],
+        post: &[VersionLineSnap],
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.undo_insert_version_at(
+            created_id,
+            pre,
+            post,
+            &self.owner.display_name,
+        )
+    }
+
+    pub fn redo_insert_version_at(
+        &self,
+        created_id: &str,
+        pre: &[VersionLineSnap],
+        post: &[VersionLineSnap],
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.redo_insert_version_at(
+            created_id,
+            pre,
+            post,
+            &self.owner.display_name,
+        )
     }
 
     /// Page-entity merge undo (fingerprint phase 2): the
@@ -595,6 +660,17 @@ impl LocalStore {
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.restore_folder_positions(rows)
+    }
+
+    /// Guarded folder-position restore (multi-open §4.5): the
+    /// folder-tree twin of `undo_restore_unit_positions_checked`.
+    pub fn undo_restore_folder_positions_checked(
+        &self,
+        rows: &[FolderPosition],
+        expect: &[FolderPosition],
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.restore_folder_positions_checked(rows, expect)
     }
 
     pub fn undo_snapshot_folder_delete(
@@ -1390,7 +1466,9 @@ impl LocalStore {
 
 impl Drop for LocalStore {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_path);
+        // Remove ONLY this process's registry entry (multi-open
+        // §4.0): other live clients keep theirs.
+        let _ = std::fs::remove_file(&self.registry_path);
     }
 }
 

@@ -1615,6 +1615,43 @@ impl App {
     /// governed reorder's own drop, which records none either
     /// (its undo lives in the version history itself).
     pub(super) fn paste_into_unit_detail(&mut self, bytes: &[u8]) {
+        // Version-seam landing (user ruling 2026-12-02): a
+        // pinned VERSION-wall seam outranks the page landing
+        // — the paste births a new version at the seam
+        // instead of joining the draft sequence. A pin whose
+        // rendition is no longer the displayed line is stale:
+        // it drops here and the paste falls through to the
+        // normal page landing.
+        let vh_seam = (|| {
+            let ContentFrame::Unit(st) = self.content.stack.top() else {
+                return None;
+            };
+            let (rid, seat) = st.vh_pinned_seam.clone()?;
+            let rows = rendition_rows(&st.detail);
+            // The pin fires only on the line it was pinned
+            // on AND that line must be the displayed one
+            // (the unit_101_body resolution: the selected
+            // rendition, else the first).
+            let shown_id = st
+                .selected_rendition
+                .clone()
+                .filter(|id| rows.iter().any(|r| &r.rendition_id == id))
+                .or_else(|| rows.first().map(|r| r.rendition_id.clone()))?;
+            if rid != shown_id {
+                return None;
+            }
+            Some((st.unit_id.clone(), rid, seat))
+        })();
+        if let Some((unit_id, rid, seat)) = vh_seam {
+            self.paste_into_unit_version_seam(bytes, unit_id, rid, seat);
+            return;
+        }
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.vh_pinned_seam.is_some() {
+                st.vh_pinned_seam = None;
+                st.vh_seam_press = None;
+            }
+        }
         let Some((unit_id, version_id, at)) = (|| {
             let ContentFrame::Unit(st) = self.content.stack.top() else {
                 return None;
@@ -1694,6 +1731,145 @@ impl App {
             }
             Err(e) => {
                 self.msg = format!("插入页面失败：{e}");
+            }
+        }
+    }
+
+    /// The version-seam paste landing (user ruling
+    /// 2026-12-02): the pasted pages birth a NEW version at
+    /// the pinned seat of the displayed rendition line — the
+    /// version holds only the pasted pages, born published
+    /// with the number the core's insert-at cascade assigns
+    /// (the base's minor bump, newer numbers shifting up).
+    /// The pin is consumed before the call (the page
+    /// landing's discipline: a failed paste leaves no stale
+    /// pin armed). The whole step is ONE Ctrl+Z entry: the
+    /// pre/post whole-line snapshots ride the undo payload
+    /// and the core restores numbers + positions under its
+    /// own guards. No duplicate guard: versions share pages
+    /// by reference as a matter of course (a seeded draft
+    /// copies the head's pages), so the page wall's
+    /// same-sequence refusal has no meaning here.
+    pub(super) fn paste_into_unit_version_seam(
+        &mut self,
+        bytes: &[u8],
+        unit_id: String,
+        rendition_id: String,
+        seat: usize,
+    ) {
+        let Some(local) = self.local.clone() else {
+            self.msg = "本地库不可用，无法在缝位新建版本".into();
+            return;
+        };
+        // Resolve the seam against the CURRENT line: the
+        // base is the version displayed immediately older
+        // than the seat (None at the tail seat).
+        let base_id = (|| {
+            let ContentFrame::Unit(st) = self.content.stack.top() else {
+                return None;
+            };
+            let rows = rendition_rows(&st.detail);
+            let row = rows.iter().find(|r| r.rendition_id == rendition_id)?;
+            let versions = display_versions(row);
+            if versions.is_empty() {
+                return None;
+            }
+            let seat = seat.min(versions.len());
+            Some(versions.get(seat).map(|v| s(v, "id")))
+        })();
+        let Some(base_id) = base_id else {
+            self.msg = "版本线已变化，缝位新建版本未执行".into();
+            return;
+        };
+        let pre = local.undo_snapshot_version_line(&rendition_id);
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            st.vh_pinned_seam = None;
+            st.vh_seam_press = None;
+        }
+        match self.call_work(
+            "POST",
+            &format!("/v1/renditions/{rendition_id}/insert-version-at"),
+            Some(json!({
+                "base_version_id": base_id,
+                "data_base64": b64e(bytes),
+            })),
+        ) {
+            Ok(resp) => {
+                let ver = resp.get("version").cloned().unwrap_or(Value::Null);
+                let new_id = s(&ver, "id");
+                let semver = s(&ver, "semver");
+                let pages = i(&ver, "page_count").max(0);
+                let shifts: Vec<(String, String)> = resp
+                    .get("shifts")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().map(|sh| (s(sh, "from"), s(sh, "to"))).collect()
+                    })
+                    .unwrap_or_default();
+                self.msg = if shifts.is_empty() {
+                    crate::craft_i18n::fmt(
+                        &tr("已在缝位新建版本 {semver}（粘贴 {pages} 页）"),
+                        &[("semver", &semver), ("pages", &pages.to_string())],
+                    )
+                } else {
+                    let cascade = shifts
+                        .iter()
+                        .map(|(f, t)| format!("{f} → {t}"))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    crate::craft_i18n::fmt(
+                        &tr("已在缝位新建版本 {semver}（粘贴 {pages} 页）· 级联顺移：{shifts}"),
+                        &[
+                            ("semver", &semver),
+                            ("pages", &pages.to_string()),
+                            ("shifts", &cascade),
+                        ],
+                    )
+                };
+                // Undo registration, only with a complete
+                // pre-image: the pre snapshot must cover the
+                // displayed line (it is the guard image the
+                // core checks the post state against).
+                if !new_id.is_empty() {
+                    if let (Some(pre), Some(post)) = (
+                        pre,
+                        local.undo_snapshot_version_line(&rendition_id),
+                    ) {
+                        let covers = (|| {
+                            let ContentFrame::Unit(st) = self.content.stack.top()
+                            else {
+                                return false;
+                            };
+                            let rows = rendition_rows(&st.detail);
+                            let Some(row) = rows
+                                .iter()
+                                .find(|r| r.rendition_id == rendition_id)
+                            else {
+                                return false;
+                            };
+                            display_versions(row).iter().all(|v| {
+                                pre.iter().any(|sn| sn.row.id == s(v, "id"))
+                            })
+                        })();
+                        if covers {
+                            self.push_undo(
+                                format!("缝位新建版本 {semver}"),
+                                UndoAction::InsertedVersionAt {
+                                    unit_id: unit_id.clone(),
+                                    rendition_id: rendition_id.clone(),
+                                    new_version_id: new_id,
+                                    pre,
+                                    post,
+                                },
+                            );
+                        }
+                    }
+                }
+                self.reload_unit_detail(&unit_id);
+                self.changed(Change::Units);
+            }
+            Err(e) => {
+                self.msg = format!("新建版本失败：{e}");
             }
         }
     }
@@ -2603,6 +2779,11 @@ impl App {
                     });
                     if still {
                         st.pinned_seam = Some(seat);
+                        // One paste pin per detail page
+                        // (2026-12-02): this pin releases the
+                        // version wall's seam pin.
+                        st.vh_pinned_seam = None;
+                        st.vh_seam_press = None;
                     }
                 }
             }
@@ -3367,6 +3548,29 @@ pub(super) struct UnitState {
     /// the hist_card_h previous-frame precedent. The line
     /// id rides along so a rendition switch voids them.
     pub(super) hist_card_rects: Option<(String, Vec<(String, egui::Rect)>)>,
+    /// The pinned insertion seam of the VERSION wall (user
+    /// ruling 2026-12-02 — the page wall's click-to-pin state
+    /// machine on the version cards): (rendition id, seat) —
+    /// a clean click in a numbered card's gap band pins the
+    /// seat a paste lands at by birthing a NEW version there.
+    /// The rendition id rides along so a line switch voids
+    /// the pin. One-shot: a paste consumes it; Esc / a blank
+    /// click / an arming card drag / leaving the detail face
+    /// clears it. A detail page holds ONE paste pin at a
+    /// time across its two walls: pinning here releases the
+    /// page wall's pinned_seam, and pinning there releases
+    /// this one (last pin wins).
+    pub(super) vh_pinned_seam: Option<(String, usize)>,
+    /// A primary press that landed in a version-wall seam
+    /// band, remembered until the release (the page wall's
+    /// seam_press pattern): (press origin, seat).
+    pub(super) vh_seam_press: Option<(egui::Pos2, usize)>,
+    /// A primary press that landed on version-wall blank
+    /// (inside the card row's extent but on no card and in
+    /// no seam band), remembered until the release: a clean
+    /// click there releases the pinned seam (the page wall's
+    /// blank-click rule, scoped to the version wall).
+    pub(super) vh_blank_press: Option<egui::Pos2>,
     /// Bind31 pick scratch (user ruling 2026-12-01): the
     /// target strip's resolved state for the current frame
     /// (rebuilt by unit_history_ui whenever the #31 bind
@@ -3468,6 +3672,9 @@ impl UnitState {
             wp_drag: None,
             pinned_seam: None,
             seam_press: None,
+            vh_pinned_seam: None,
+            vh_seam_press: None,
+            vh_blank_press: None,
             bind_pick: None,
             bind_panel: None,
             meta_edit: None,

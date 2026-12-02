@@ -1086,6 +1086,78 @@ impl Store {
         Ok(rows)
     }
 
+    /// The group with this name, created when missing — the
+    /// check AND the create inside one BEGIN IMMEDIATE
+    /// (multi-open §4.4): two clients opening one fresh library
+    /// in the same moment must not mint two same-named groups
+    /// (the client's 「本机」 default group is the caller this
+    /// exists for). The write lock is taken before the re-check,
+    /// so the loser waits (busy_timeout) and then finds the
+    /// winner's group already in place.
+    pub fn ensure_group_by_name(&self, name: &str) -> SResult<GroupRec> {
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        let found = (|| -> SResult<GroupRec> {
+            match self.list_groups()?.into_iter().find(|g| g.name == name) {
+                Some(g) => Ok(g),
+                None => self.create_group(name),
+            }
+        })();
+        match found {
+            Ok(g) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(g),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Grant a capability when the subject does not hold it
+    /// yet (multi-open §4.4): the same BEGIN IMMEDIATE
+    /// check-then-write as `ensure_group_by_name`, so two
+    /// clients seeding one library cannot stack duplicate
+    /// grant rows. Idempotent — an existing grant is left
+    /// exactly as it is.
+    pub fn ensure_grant(
+        &self,
+        group_id: &str,
+        subject_type: &str,
+        subject_id: &str,
+        capability: &str,
+    ) -> SResult<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        let done = (|| -> SResult<()> {
+            let has = self.list_grants()?.iter().any(|g| {
+                g.group_id == group_id
+                    && g.subject_type == subject_type
+                    && g.subject_id == subject_id
+                    && g.capability == capability
+            });
+            if !has {
+                self.add_grant(group_id, subject_type, subject_id, capability)?;
+            }
+            Ok(())
+        })();
+        match done {
+            Ok(()) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     /// Capabilities a user holds on a group (super admin: all).
     pub fn capabilities(&self, user: &UserRec, group_id: &str) -> SResult<HashSet<String>> {
         if user.role == "super" {

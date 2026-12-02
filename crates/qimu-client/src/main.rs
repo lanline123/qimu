@@ -118,7 +118,7 @@ use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
     FolderDeleteSnapshot, FolderPosition, IndexGraph, TrashRec, UnitPosition, UnitSnapshot,
-    VersionRowSnap,
+    VersionLineSnap, VersionRowSnap,
 };
 use refresh::*;
 use review::*;
@@ -619,6 +619,26 @@ struct App {
     /// PPT clipboard sidecar meta (see `load_clip_meta`); None while
     /// the clipboard is empty. The fragment bytes stay on disk.
     ppt_clip: Option<Value>,
+    // Bridge capture off the UI thread (paste hardening
+    // 2026-12-02, clipboard.rs): a capture runs on a worker
+    // thread because a host COM call can block indefinitely,
+    // and a blocked UI thread cannot even draw the toast that
+    // would explain the freeze. `clip_cap_rx` is the running
+    // worker's channel (None = no capture in flight),
+    // `clip_cap_started` its start instant (the poll enforces
+    // the timeout), `clip_cap_resume` the gesture the landed
+    // capture replays, `clip_cap_outcome` a landed outcome
+    // waiting for the replayed gesture's take to consume, and
+    // `clip_cap_armed` the scratch resume each paste entry
+    // sets immediately before its take chain (clip_take takes
+    // it at entry, so a stale arm never outlives one gesture).
+    clip_cap_rx: Option<
+        std::sync::mpsc::Receiver<Result<qimu_bridge::CaptureOutcome, String>>,
+    >,
+    clip_cap_started: Option<std::time::Instant>,
+    clip_cap_resume: Option<crate::clipboard::ClipResume>,
+    clip_cap_outcome: Option<Result<qimu_bridge::CaptureOutcome, String>>,
+    clip_cap_armed: Option<crate::clipboard::ClipResume>,
     cache_policy: Value,
     // 企业订阅信号缓存：GET /v1/enterprise/status 的生效布尔，默认全关。
     enterprise_status: Value,
@@ -747,6 +767,16 @@ struct App {
     /// the lazy-split throttle (design §3.1 point 1) spaces
     /// grouped-beat re-reads from here.
     last_local_reread: Option<std::time::Instant>,
+    /// Cross-process visibility (multi-open line 3): the
+    /// library-file stamp this process has already taken in —
+    /// the baseline `poll_external_changes` (refresh.rs)
+    /// compares the library files against. None until the
+    /// first poll sample; also adopted by the consistent-
+    /// snapshot drain (see apply_dirty_inner).
+    ext_stamp: Option<LibStamp>,
+    /// When the next external-change poll sample is due; the
+    /// frame loop samples at most once per EXT_POLL_INTERVAL.
+    ext_poll_due: Option<std::time::Instant>,
     /// Generation of the current import context (audit N4): same
     /// discipline as `translate_gen` for the REST-fallback import
     /// worker, which captures the connection at spawn.
@@ -1065,6 +1095,11 @@ impl App {
             cache_auto: load_cache_auto(),
             my_contacts: load_my_contacts(),
             ppt_clip: load_clip_meta(),
+            clip_cap_rx: None,
+            clip_cap_started: None,
+            clip_cap_resume: None,
+            clip_cap_outcome: None,
+            clip_cap_armed: None,
             cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
@@ -1121,6 +1156,8 @@ impl App {
             open_refresh_pending: false,
             dirty: DirtySet::default(),
             last_local_reread: None,
+            ext_stamp: None,
+            ext_poll_due: None,
             import_gen: 0,
             import_open_units: vec![],
             pdf_seq: 0,
@@ -1501,7 +1538,18 @@ impl App {
     /// Plain `self.msg = …` assignments keep the old dedupe
     /// behaviour; action handlers route through here.
     fn say(&mut self, text: impl Into<String>) {
-        self.msg = text.into();
+        let text = text.into();
+        // Paste log P8, completed (pastefix2b): EVERY said
+        // line is mirrored to paste-debug.log from this one
+        // seat — pastefix2 mirrored only say_clip_miss's two
+        // lines at their call sites, which left the rest of
+        // the paste chain's say() calls (capture failures,
+        // summaries, store failures) unlogged. From here the
+        // log separates "said but unseen" from "never said"
+        // for any caller, and say_clip_miss's local mirrors
+        // are retired as redundant.
+        paste_log("say", &text);
+        self.msg = text;
         self.toast_nonce += 1;
     }
 
@@ -1630,6 +1678,17 @@ impl App {
             self.toast_msg = self.msg.clone();
             self.toast_seen_nonce = self.toast_nonce;
             self.toast_since = now;
+            // Paste log (pastefix2b): the stamp is the
+            // display-side proof — a stamped line WAS put on
+            // screen for its 3.4s. Read against the say
+            // mirror it separates "said but never stamped"
+            // (the message seat was overwritten before this
+            // seat ran, or held a text this seat had already
+            // stamped) from "stamped but unnoticed".
+            paste_log(
+                "toast",
+                &format!("stamp nonce={} msg={:?}", self.toast_nonce, self.msg),
+            );
             self.workspace_controls
                 .record_message(&self.msg, now, self.page != Page::Messages);
             // Message center (full version): the same feedback
@@ -2107,6 +2166,18 @@ impl eframe::App for App {
         // bits, and the 50ms tick below re-runs apply_dirty
         // until it lands — the old refresh_opened retry, widened
         // to the whole local group.
+        // Cross-process visibility (multi-open line 3): sample
+        // the library files for another process's writes and
+        // mark LocalWork BEFORE this frame's drain, so the
+        // walls converge on the other instance's edits within
+        // one poll interval. The repaint request keeps the
+        // poll cadence alive while the window is otherwise
+        // idle — without it an idle window would only notice
+        // on its next input event.
+        self.poll_external_changes();
+        if self.local.is_some() {
+            ctx.request_repaint_after(EXT_POLL_INTERVAL);
+        }
         self.apply_dirty();
         if self.open_refresh_pending {
             // The grouping stage still holds the store lock;
@@ -2216,6 +2287,14 @@ impl eframe::App for App {
         // clipboard.rs::paste_dispatch). Same placement as the
         // other app-level keys, for the same reasons.
         self.paste_key(ui.ctx());
+
+        // Bridge capture poll (paste hardening 2026-12-02):
+        // collect a landed capture and replay its gesture, or
+        // call the timeout on a worker the host has wedged.
+        // Runs every frame; while a capture is in flight it
+        // keeps frames coming so the landing (or the timeout
+        // line) is prompt even with no user input.
+        self.poll_clip_capture(ui.ctx());
 
         // Keyboard Escape → the deckbar sdClose path (gates and
         // execution live in shell.rs::deckbar_back_key). Same

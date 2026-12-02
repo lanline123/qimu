@@ -169,6 +169,19 @@ pub struct LazyState {
     /// restarted client can present the decision again.
     #[serde(default)]
     pub duplicate: Option<crate::store::IndexSeqMatch>,
+    /// The split lease (multi-open line 2/3): the instance
+    /// working this deck — process id and per-process boot
+    /// token, empty when unleased — and its last claim or
+    /// heartbeat (ms). Consumers compare it against their
+    /// own identity: a deck another live instance holds is
+    /// neither worked nor presented for the duplicate
+    /// decision by anyone else.
+    #[serde(default)]
+    pub lease_pid: i64,
+    #[serde(default)]
+    pub lease_boot: String,
+    #[serde(default)]
+    pub lease_ms: i64,
 }
 
 /// The outcome of one page's split step: the running progress,
@@ -213,6 +226,9 @@ fn lazy_state_of(rec: &PendingImportRec) -> LazyState {
         error: rec.error.clone(),
         pages: rec.pages.iter().map(lazy_page_of).collect(),
         duplicate: None,
+        lease_pid: rec.lease_pid,
+        lease_boot: rec.lease_boot.clone(),
+        lease_ms: rec.lease_ms,
     }
 }
 
@@ -1515,6 +1531,9 @@ impl Store {
             error: String::new(),
             created_ms: now_ms(),
             index_id: None,
+            lease_pid: 0,
+            lease_boot: String::new(),
+            lease_ms: 0,
         };
         let opened = LazyOpened {
             pending_id: pending_id.clone(),

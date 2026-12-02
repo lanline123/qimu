@@ -1073,7 +1073,26 @@ impl App {
                         // it returns false and the bits (plus the
                         // open_refresh_pending retry latch) stay
                         // set: no lost update.
-                        self.refresh_opened()
+                        // Cross-process visibility (multi-open
+                        // line 3): sample the library stamp
+                        // BEFORE the snapshot's reads and adopt
+                        // it as the poll baseline only once the
+                        // snapshot lands. A sample taken before
+                        // a full four-table read can hide no
+                        // write — anything it covers, the read
+                        // has just taken in — and a write that
+                        // lands after the sample moves the
+                        // stamp again, so the next poll fires.
+                        // On lock contention nothing is adopted:
+                        // the retry re-samples.
+                        let pre_stamp = self.local.as_ref().map(|l| sample_lib_stamp(&l.root));
+                        let ok = self.refresh_opened();
+                        if ok {
+                            if let Some(p) = pre_stamp {
+                                self.ext_stamp = Some(p);
+                            }
+                        }
+                        ok
                     } else {
                         if local_bits & D_FOLDERS != 0 {
                             self.reread_folders();
@@ -1168,6 +1187,51 @@ impl App {
         perf_refresh_summary("dirty", perf_t, perf_before, &slices);
     }
 
+    /// Frame-point cross-process change poll (multi-open
+    /// line 3): called once per frame from `ui`, immediately
+    /// before `apply_dirty`, so a detected change is consumed
+    /// by the same frame's drain. Throttled to
+    /// EXT_POLL_INTERVAL by `ext_poll_due`; the first sample
+    /// only establishes the baseline (everything written
+    /// before this process started — including its own
+    /// library-open seeding — is "before", never a change).
+    ///
+    /// Own writes need no attribution logic, because the
+    /// baseline advances at exactly two places: here, and at
+    /// the consistent-snapshot drain (apply_dirty_inner
+    /// samples before its four-table read and adopts the
+    /// sample once the read lands). A partial (single-slice)
+    /// own write therefore leaves the stamp ahead of the
+    /// baseline, and the next poll fires one LocalWork
+    /// snapshot that re-reads all four tables and
+    /// re-baselines — idempotent, at most once per poll
+    /// interval per write episode, and the same snapshot is
+    /// what catches any external write that landed in the
+    /// same window. With no local library (open failed) there
+    /// are no library files to watch: the poll is a no-op and
+    /// the degraded face keeps its current behavior.
+    pub(super) fn poll_external_changes(&mut self) {
+        let Some(local) = self.local.clone() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if let Some(due) = self.ext_poll_due {
+            if now < due {
+                return;
+            }
+        }
+        self.ext_poll_due = Some(now + EXT_POLL_INTERVAL);
+        let stamp = sample_lib_stamp(&local.root);
+        match self.ext_stamp {
+            None => self.ext_stamp = Some(stamp),
+            Some(prev) if prev == stamp => {}
+            Some(_) => {
+                self.ext_stamp = Some(stamp);
+                self.changed(Change::LocalWork);
+            }
+        }
+    }
+
     /// Single-slice local re-reads (design §2.3 step 2): exactly
     /// one list call each — the saving over the four-table sweep
     /// is the point (a Units-only change pays the unit_json
@@ -1199,4 +1263,59 @@ impl App {
         }
     }
 
+}
+
+// ---------- Cross-process visibility (multi-open line 3) ----------
+//
+// The dirty set is process-local: when a SECOND client process
+// edits the same library, nothing in this process marks the
+// slices it touched, so the walls would keep showing the
+// pre-edit lists until some unrelated local event re-read them.
+// The store itself is multi-process by design (WAL + busy
+// timeout, core store.rs's L5 note names a second Store as a
+// legitimate opener); what was missing is a change signal. The
+// signal is the library files' own metadata — no registry or
+// heartbeat format is assumed, so this works against any
+// writer of the same root (a second client, the CLI) without
+// coordination.
+
+/// How often the frame loop samples the library files while a
+/// local library is open. 1.5s bounds the cross-process
+/// visibility latency; the sample itself is two stat calls.
+pub(super) const EXT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// One observation of the library files' metadata. In WAL
+/// mode every committed write appends frames to `qimu.db-wal`
+/// — its mtime and length move on each commit — and
+/// checkpoints (auto-checkpoint, or a peer's clean close)
+/// move `qimu.db` itself, so the (mtime, len) pair of the two
+/// files changes on EVERY committed library write; the
+/// visibility line's REPORT carries the full argument. A
+/// missing file reads as (None, 0): the WAL's appearance or
+/// disappearance is itself a change. `qimu.db-shm` is
+/// deliberately excluded — it is a memory-mapped index whose
+/// on-disk bytes are not a reliable commit signal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct LibStamp {
+    db_modified: Option<std::time::SystemTime>,
+    db_len: u64,
+    wal_modified: Option<std::time::SystemTime>,
+    wal_len: u64,
+}
+
+pub(super) fn sample_lib_stamp(root: &std::path::Path) -> LibStamp {
+    fn one(path: std::path::PathBuf) -> (Option<std::time::SystemTime>, u64) {
+        match std::fs::metadata(path) {
+            Ok(m) => (m.modified().ok(), m.len()),
+            Err(_) => (None, 0),
+        }
+    }
+    let (db_modified, db_len) = one(root.join("qimu.db"));
+    let (wal_modified, wal_len) = one(root.join("qimu.db-wal"));
+    LibStamp {
+        db_modified,
+        db_len,
+        wal_modified,
+        wal_len,
+    }
 }

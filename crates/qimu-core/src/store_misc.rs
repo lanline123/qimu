@@ -129,6 +129,76 @@ impl Store {
         Ok(())
     }
 
+    /// Guarded form of `restore_unit_positions` (multi-open
+    /// §4.5): `expect` is the post-operation image the undo
+    /// entry recorded — the state this restore presumes the
+    /// library is still in. Inside the same transaction, every
+    /// unit `expect` names that still exists must still sit at
+    /// its recorded home and seat; a unit moved since (in
+    /// another window on this library, the case this guard
+    /// exists for) refuses the whole restore and writes
+    /// nothing, instead of silently overwriting the newer
+    /// order. Units created since the snapshot are not in
+    /// `expect` and are never compared (they keep their seats,
+    /// the unchecked restore's doctrine); units deleted since
+    /// are skipped, as the UPDATE itself skips them.
+    pub fn restore_unit_positions_checked(
+        &self,
+        rows: &[UnitPosition],
+        expect: &[UnitPosition],
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let current = Self::unit_positions_on(&tx)?;
+        let cur: std::collections::HashMap<&str, (Option<&str>, i64)> = current
+            .iter()
+            .map(|p| (p.id.as_str(), (p.folder_id.as_deref(), p.sort)))
+            .collect();
+        let mut diverged = 0usize;
+        for e in expect {
+            if let Some(c) = cur.get(e.id.as_str()) {
+                if *c != (e.folder_id.as_deref(), e.sort) {
+                    diverged += 1;
+                }
+            }
+        }
+        if diverged > 0 {
+            return Err(format!(
+                "位置已在其他窗口发生变化（{diverged} 个内容块的位置不同），撤销已取消，以免覆盖新的排序"
+            ));
+        }
+        for row in rows {
+            tx.execute(
+                "UPDATE units SET folder_id=?2, sort=?3 WHERE id=?1",
+                params![row.id, row.folder_id, row.sort],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Every unit's wall position, read through `conn` (the
+    /// transaction-aware twin of `snapshot_unit_positions`, so a
+    /// guarded restore compares against the state inside its
+    /// own transaction).
+    fn unit_positions_on(conn: &Connection) -> SResult<Vec<UnitPosition>> {
+        let mut stmt = conn
+            .prepare("SELECT id, folder_id, sort FROM units")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(UnitPosition {
+                    id: r.get(0)?,
+                    folder_id: r.get(1)?,
+                    sort: r.get(2)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
     /// One version row, verbatim (see VersionRowSnap).
     pub fn snapshot_version_row(&self, version_id: &str) -> SResult<VersionRowSnap> {
         Self::version_snap_on(&self.conn, version_id)?
@@ -450,6 +520,278 @@ impl Store {
             }
         }
         Self::insert_unit_snapshot(&tx, source)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    fn version_line_snap_on(
+        conn: &Connection,
+        id: &str,
+    ) -> SResult<Option<VersionLineSnap>> {
+        conn.query_row(
+            &format!(
+                "SELECT {}, line_pos FROM versions WHERE id=?1",
+                Self::VERSION_SNAP_COLS
+            ),
+            params![id],
+            |r| {
+                Ok(VersionLineSnap {
+                    row: Self::row_to_version_snap(r)?,
+                    line_pos: r.get(16)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Line-snapshot equality: the row payload comparison
+    /// (`version_snap_same`) PLUS the two things an insertion
+    /// into the line writes — the number itself and the
+    /// display position. `version_snap_same` alone treats the
+    /// number as provenance; here the number is the payload
+    /// being restored, so a later renumber or reorder must
+    /// refuse the undo rather than be stomped by it.
+    fn line_snap_same(a: &VersionLineSnap, b: &VersionLineSnap) -> bool {
+        Self::version_snap_same(&a.row, &b.row)
+            && a.row.semver == b.row.semver
+            && a.line_pos == b.line_pos
+    }
+
+    /// Every row of one rendition line, verbatim, with its
+    /// display position (the seam-insert undo's capture):
+    /// read raw like `snapshot_unit`'s version read — a
+    /// trashed row rides along, so a restore/purge of any
+    /// row of the line after the insert refuses the undo
+    /// instead of half-landing.
+    pub fn snapshot_version_line(
+        &self,
+        rendition_id: &str,
+    ) -> SResult<Vec<VersionLineSnap>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {}, line_pos FROM versions WHERE rendition_id=?1 ORDER BY created_ms, rowid",
+                Self::VERSION_SNAP_COLS
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![rendition_id], |r| {
+                Ok(VersionLineSnap {
+                    row: Self::row_to_version_snap(r)?,
+                    line_pos: r.get(16)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Write `target`'s numbers and display positions over
+    /// the line's rows (the shared restore half of the
+    /// seam-insert undo/redo): rows whose number changes are
+    /// parked on temporary high numbers first — the insert
+    /// cascade's own two-phase discipline, so the unique
+    /// index never sees a collision mid-restore — and each
+    /// landed number change leaves a renumber record under
+    /// `reason`. Position-only changes leave no record
+    /// (positions have no ledger).
+    fn restore_line_numbers(
+        tx: &Connection,
+        target: &[VersionLineSnap],
+        current: &[VersionLineSnap],
+        author: &str,
+        reason: &str,
+    ) -> SResult<()> {
+        let changed: Vec<&VersionLineSnap> = target
+            .iter()
+            .filter(|t| {
+                current
+                    .iter()
+                    .find(|c| c.row.id == t.row.id)
+                    .is_some_and(|c| c.row.semver != t.row.semver)
+            })
+            .collect();
+        for (idx, t) in changed.iter().enumerate() {
+            let from = current
+                .iter()
+                .find(|c| c.row.id == t.row.id)
+                .ok_or_else(|| "版本线快照不完整".to_string())?;
+            let tmp_major = from.row.major + 1_000_000 + idx as i64;
+            tx.execute(
+                "UPDATE versions SET semver=?2, major=?3 WHERE id=?1",
+                params![
+                    t.row.id,
+                    format!("{tmp_major}.{}.{}", from.row.minor, from.row.patch),
+                    tmp_major
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for t in target {
+            tx.execute(
+                "UPDATE versions SET line_pos=?2 WHERE id=?1",
+                params![t.row.id, t.line_pos],
+            )
+            .map_err(db_err)?;
+        }
+        let at = now_ms();
+        for t in &changed {
+            let from = current
+                .iter()
+                .find(|c| c.row.id == t.row.id)
+                .ok_or_else(|| "版本线快照不完整".to_string())?;
+            tx.execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
+                params![t.row.id, t.row.semver, t.row.major, t.row.minor, t.row.patch],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    new_id("rnm"),
+                    t.row.id,
+                    from.row.semver,
+                    t.row.semver,
+                    reason,
+                    author,
+                    at
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Undo a seam-born version insert
+    /// (`insert_version_at_seam`): the created row leaves and
+    /// every shifted row takes its pre-insert number and
+    /// position back, as ONE step. `pre` / `post` are the
+    /// whole-line snapshots from before / after the insert
+    /// (`post` includes the created row). Guards, all before
+    /// any write (the undo_merge discipline): the created row
+    /// must still be exactly its birth image and must not
+    /// have gained a binding or a tag; every other row must
+    /// still equal its post-insert image — a line that moved
+    /// on (an edit, a renumber, a reorder, a restore) refuses
+    /// rather than being stomped.
+    pub fn undo_insert_version_at(
+        &self,
+        created_id: &str,
+        pre: &[VersionLineSnap],
+        post: &[VersionLineSnap],
+        author: &str,
+    ) -> SResult<()> {
+        let created = post
+            .iter()
+            .find(|s| s.row.id == created_id)
+            .ok_or_else(|| "撤销数据不完整：缺少新建版本的记录".to_string())?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let cur_created = Self::version_line_snap_on(&tx, created_id)?
+            .ok_or_else(|| "缝位新建的版本已不存在，无法撤回".to_string())?;
+        if !Self::line_snap_same(&cur_created, created) {
+            return Err("缝位新建的版本在粘贴后又被修改，无法撤回".into());
+        }
+        let refs: i64 = tx
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                params![created_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if refs > 0 {
+            return Err("缝位新建的版本已被引用（页面绑定或标签），无法撤回".into());
+        }
+        for snap in post {
+            if snap.row.id == created_id {
+                continue;
+            }
+            let cur = Self::version_line_snap_on(&tx, &snap.row.id)?
+                .ok_or_else(|| "版本线在粘贴后已变化，无法撤回".to_string())?;
+            if !Self::line_snap_same(&cur, snap) {
+                return Err("版本线在粘贴后已变化，无法撤回".into());
+            }
+        }
+        // The created row leaves first: at a tail seam it
+        // holds the very number the restore hands back to
+        // the oldest row.
+        tx.execute("DELETE FROM versions WHERE id=?1", params![created_id])
+            .map_err(db_err)?;
+        Self::restore_line_numbers(&tx, pre, post, author, "撤销缝位新建版本，编号回退")?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a seam-born version insert: the line must still
+    /// stand exactly at its pre-insert image; the shifted
+    /// rows take their post-insert numbers back and the
+    /// created row is re-inserted verbatim (identity,
+    /// content and position — the resurrection rule for its
+    /// publish stamp: created_ms for published states).
+    pub fn redo_insert_version_at(
+        &self,
+        created_id: &str,
+        pre: &[VersionLineSnap],
+        post: &[VersionLineSnap],
+        author: &str,
+    ) -> SResult<()> {
+        let created = post
+            .iter()
+            .find(|s| s.row.id == created_id)
+            .ok_or_else(|| "重做数据不完整：缺少新建版本的记录".to_string())?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        if Self::version_line_snap_on(&tx, created_id)?.is_some() {
+            return Err("缝位新建的版本已重新存在，无法重做".into());
+        }
+        for snap in pre {
+            let cur = Self::version_line_snap_on(&tx, &snap.row.id)?
+                .ok_or_else(|| "版本线在撤回后已变化，无法重做".to_string())?;
+            if !Self::line_snap_same(&cur, snap) {
+                return Err("版本线在撤回后已变化，无法重做".into());
+            }
+        }
+        let post_rows: Vec<VersionLineSnap> = post
+            .iter()
+            .filter(|s| s.row.id != created_id)
+            .cloned()
+            .collect();
+        Self::restore_line_numbers(
+            &tx,
+            &post_rows,
+            pre,
+            author,
+            "重做缝位新建版本，编号顺移",
+        )?;
+        let v = &created.row;
+        tx.execute(
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            params![
+                v.id,
+                v.rendition_id,
+                v.semver,
+                v.major,
+                v.minor,
+                v.patch,
+                v.basis_revision,
+                v.author,
+                v.note,
+                v.created_ms,
+                v.fragment_hash,
+                v.page_count,
+                v.pages_json,
+                v.text_all,
+                v.status,
+                v.scripts_json,
+                created.line_pos,
+                if v.status == "normal" || v.status == "recalled" {
+                    v.created_ms
+                } else {
+                    0
+                }
+            ],
+        )
+        .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -802,6 +1144,63 @@ impl Store {
     /// a subset of it back cannot mint a cycle.
     pub fn restore_folder_positions(&self, rows: &[FolderPosition]) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in rows {
+            tx.execute(
+                "UPDATE folders SET parent_id=?2, sort=?3 WHERE id=?1",
+                params![row.id, row.parent_id, row.sort],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Guarded form of `restore_folder_positions` (multi-open
+    /// §4.5): the same current-value comparison as
+    /// `restore_unit_positions_checked`, over the folder tree —
+    /// `expect` is the scope's post-operation image; a folder
+    /// whose parent or seat moved since (another window on
+    /// this library) refuses the whole restore and writes
+    /// nothing. Folders created or deleted since the snapshot
+    /// are not compared, mirroring the unit guard.
+    pub fn restore_folder_positions_checked(
+        &self,
+        rows: &[FolderPosition],
+        expect: &[FolderPosition],
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let mut stmt = tx
+            .prepare("SELECT id, parent_id, sort FROM folders")
+            .map_err(db_err)?;
+        let current = stmt
+            .query_map([], |r| {
+                Ok(FolderPosition {
+                    id: r.get(0)?,
+                    parent_id: r.get(1)?,
+                    sort: r.get(2)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        let cur: std::collections::HashMap<&str, (Option<&str>, i64)> = current
+            .iter()
+            .map(|p| (p.id.as_str(), (p.parent_id.as_deref(), p.sort)))
+            .collect();
+        let mut diverged = 0usize;
+        for e in expect {
+            if let Some(c) = cur.get(e.id.as_str()) {
+                if *c != (e.parent_id.as_deref(), e.sort) {
+                    diverged += 1;
+                }
+            }
+        }
+        if diverged > 0 {
+            return Err(format!(
+                "文件夹位置已在其他窗口发生变化（{diverged} 个文件夹的位置不同），撤销已取消，以免覆盖新的排序"
+            ));
+        }
         for row in rows {
             tx.execute(
                 "UPDATE folders SET parent_id=?2, sort=?3 WHERE id=?1",
@@ -2477,18 +2876,45 @@ impl Store {
         if self.user_count()? > 0 {
             return Ok(());
         }
-        let admin = self.create_user("admin", "超级管理员", admin_password, None, "super")?;
-        let _ = admin;
-        let g = self.create_group("公司介绍")?;
-        self.create_group("技术")?;
-        self.create_folder("公司介绍", None, "index")?;
-        self.create_folder("公司技术", None, "index")?;
-        self.create_folder("公司案例", None, "index")?;
-        self.set_setting(
-            "languages",
-            &serde_json::json!(["中文", "英语", "日语"]).to_string(),
-        )?;
-        let _ = g;
-        Ok(())
+        // Multi-open §4.4: two clients first-opening one fresh
+        // library in the same moment both pass the check above.
+        // The seed therefore runs under BEGIN IMMEDIATE — the
+        // write lock is taken BEFORE the re-check, so the loser
+        // waits (busy_timeout) and then finds the winner's seed
+        // already in place instead of duplicating it (a second
+        // admin, a second set of groups/folders) or dying on a
+        // constraint halfway through.
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        let seeded = (|| -> SResult<()> {
+            if self.user_count()? > 0 {
+                return Ok(());
+            }
+            let admin = self.create_user("admin", "超级管理员", admin_password, None, "super")?;
+            let _ = admin;
+            let g = self.create_group("公司介绍")?;
+            self.create_group("技术")?;
+            self.create_folder("公司介绍", None, "index")?;
+            self.create_folder("公司技术", None, "index")?;
+            self.create_folder("公司案例", None, "index")?;
+            self.set_setting(
+                "languages",
+                &serde_json::json!(["中文", "英语", "日语"]).to_string(),
+            )?;
+            let _ = g;
+            Ok(())
+        })();
+        match seeded {
+            Ok(()) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 }

@@ -152,7 +152,88 @@ pub(super) enum ClipTake {
     Bytes(Vec<u8>),
     Empty(ClipMiss),
     Failed,
+    /// A bridge capture is running on its worker thread
+    /// (paste hardening 2026-12-02): the gesture that asked
+    /// stops here, and the frame poll replays it when the
+    /// capture lands. Nothing has been said yet — a capture
+    /// that lands speaks through the replayed take, a second
+    /// press during the wait speaks the in-progress line,
+    /// and a capture that never lands speaks the timeout.
+    Pending,
 }
+
+/// The client's half of the paste diagnostics log
+/// (`qimu_home()/paste-debug.log`; the bridge appends its
+/// COM steps to the same file — see `qimu_bridge::paste_log`,
+/// whose path this hands over on first use). One line per
+/// key dispatch in the paste chain: step name, verdict, the
+/// error's own text, never page content. Rotation matches
+/// the bridge's: past ~1 MB the file becomes
+/// `paste-debug.log.1`, success and failure alike.
+pub(super) fn paste_log(step: &str, msg: &str) {
+    static BRIDGE_PATH_SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let path = qimu_home().join("paste-debug.log");
+    let _ = BRIDGE_PATH_SET.get_or_init(|| {
+        qimu_bridge::set_paste_log_path(path.clone());
+    });
+    let dir = qimu_home();
+    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 1_000_000)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, dir.join("paste-debug.log.1"));
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!("[{millis}] client {step}: {msg}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+}
+
+/// A paste gesture a landed bridge capture resumes (paste
+/// hardening 2026-12-02): the capture runs on a worker
+/// thread, so the gesture that needed it returns at once
+/// and the frame poll re-runs the entry named here once the
+/// outcome is stashed for its take chain to consume. Each
+/// variant is one public paste entry, replayed with the
+/// arguments the original press carried.
+pub(super) enum ClipResume {
+    /// Ctrl+V (clipboard.rs::paste_dispatch).
+    Dispatch,
+    /// The deck-bar paste buttons (clipboard.rs::clip_paste).
+    ButtonPaste(bool),
+    /// Paste into the open index at its seam landing
+    /// (index.rs::clip_paste_into_index).
+    IntoIndex(bool),
+    /// Paste into the open index at an explicit entry
+    /// position (index.rs::clip_paste_into_index_at).
+    IntoIndexAt(usize, bool),
+    /// 「粘贴 PPT 页新建」 (content.rs::create_unit_from_paste).
+    PasteNew,
+}
+
+/// What the capture gate hands a paste gesture (paste
+/// hardening 2026-12-02): either a finished worker's outcome
+/// to interpret now, or word that a capture is in flight and
+/// the gesture must stop (the poll resumes the recorded
+/// gesture when it lands).
+pub(super) enum CaptureGate {
+    Outcome(Result<qimu_bridge::CaptureOutcome, String>),
+    Pending,
+}
+
+/// How long a capture may run before the poll calls it: the
+/// host is wedged (a modal dialog, a busy STA) and the paste
+/// is cancelled with the timeout line. The worker thread is
+/// left to its fate — a later paste starts a fresh one.
+pub(super) const CLIP_CAPTURE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(8);
 
 /// Why the bridge capture missed, mirrored from the two miss
 /// arms of `qimu_bridge::CaptureOutcome`.
@@ -248,16 +329,19 @@ impl App {
         let pkg = match qimu_core::pptx::Package::load(bytes) {
             Ok(p) => p,
             Err(e) => {
+                paste_log("clip_store", &format!("fail: not a valid fragment ({e})"));
                 self.say(format!("复制失败：不是有效的 PPTX 片段（{e}）"));
                 return false;
             }
         };
         let pages = qimu_core::pptx::slides(&pkg).map(|v| v.len()).unwrap_or(0);
         if pages == 0 {
+            paste_log("clip_store", "fail: fragment has no pages");
             self.say("复制失败：片段里没有页面");
             return false;
         }
         if craft_atomic::atomic_write(&clip_fragment_path(), bytes).is_err() {
+            paste_log("clip_store", "fail: fragment write failed");
             self.say("复制失败：本地剪贴板写入失败");
             return false;
         }
@@ -278,10 +362,13 @@ impl App {
             // (meta) and content (fragment) disagree.
             let _ = std::fs::remove_file(clip_fragment_path());
             self.ppt_clip = None;
+            paste_log("clip_store", "fail: meta write failed");
             self.say("复制失败：本地剪贴板元信息写入失败");
             return false;
         }
         self.ppt_clip = Some(meta);
+        // Paste log P7: the store's verdict, success side.
+        paste_log("clip_store", &format!("ok: {pages} pages stored"));
         if !offer_to_powerpoint {
             self.say(format!("已复制 {pages} 页到 PPT 剪贴板"));
             return true;
@@ -313,6 +400,22 @@ impl App {
     /// empty (the same capture path 粘贴新建 uses; a capture is
     /// stored into the in-app clipboard the moment it lands).
     pub(super) fn clip_take(&mut self) -> ClipTake {
+        // The resume this gesture armed (set by its entry
+        // just before the take chain): taken here at entry,
+        // so it is consumed by — and only by — this take,
+        // whether or not the bridge leg ends up needing it.
+        let armed = self.clip_cap_armed.take();
+        // Paste log (pastefix2b): the take's entry state —
+        // which source leg it will walk and whether a resume
+        // was armed — read against the outcome lines below.
+        paste_log(
+            "clip_take",
+            &format!(
+                "entry ppt_clip={} armed_resume={}",
+                self.ppt_clip.is_some(),
+                armed.is_some()
+            ),
+        );
         if self.ppt_clip.is_some() {
             // The badge says the clipboard holds pages; if the
             // fragment behind it cannot be read, say exactly that
@@ -320,21 +423,44 @@ impl App {
             // bridge capture and ending at "剪贴板是空的" —
             // a message that contradicts the badge.
             match std::fs::read(clip_fragment_path()) {
-                Ok(bytes) => return ClipTake::Bytes(bytes),
+                Ok(bytes) => {
+                    paste_log(
+                        "clip_take",
+                        &format!("in-app fragment hit, {} bytes", bytes.len()),
+                    );
+                    return ClipTake::Bytes(bytes);
+                }
                 Err(e) => {
+                    paste_log("clip_take", &format!("in-app fragment read err: {e}"));
                     self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
                     return ClipTake::Failed;
                 }
             }
         }
-        match qimu_bridge::platform_bridge().capture_copied_slides_detailed() {
+        // The bridge leg runs OFF the UI thread (paste
+        // hardening 2026-12-02): the gate either hands over a
+        // landed capture's outcome or starts / reports the
+        // worker and stops this gesture at Pending.
+        let outcome = match self.capture_gate(armed) {
+            CaptureGate::Outcome(o) => o,
+            CaptureGate::Pending => return ClipTake::Pending,
+        };
+        match outcome {
             Ok(qimu_bridge::CaptureOutcome::Captured(path, host)) => {
+                paste_log(
+                    "clip_take",
+                    &format!("capture outcome Captured host={host} path={}", path.display()),
+                );
                 let read = std::fs::read(&path);
                 // Audit2 E-L2: the capture file is a one-shot temp
                 // in the OS temp dir; it used to stay there forever.
                 let _ = std::fs::remove_file(&path);
                 match read {
                     Ok(bytes) => {
+                        paste_log(
+                            "clip_take",
+                            &format!("captured fragment read, {} bytes", bytes.len()),
+                        );
                         // The source label names the capturing host
                         // (the bridge reports it): a WPS capture is
                         // labelled WPS, so derived names read
@@ -347,6 +473,7 @@ impl App {
                         ClipTake::Bytes(bytes)
                     }
                     Err(e) => {
+                        paste_log("clip_take", &format!("captured fragment read err: {e}"));
                         self.say(craft_i18n::fmt(
                             tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
                             &[("e", &e.to_string())],
@@ -355,17 +482,151 @@ impl App {
                     }
                 }
             }
-            Ok(qimu_bridge::CaptureOutcome::NoHost) => ClipTake::Empty(ClipMiss::NoHost),
+            Ok(qimu_bridge::CaptureOutcome::NoHost) => {
+                paste_log("clip_take", "capture outcome NoHost");
+                ClipTake::Empty(ClipMiss::NoHost)
+            }
             Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
+                paste_log("clip_take", &format!("capture outcome NoSlides host={host}"));
                 ClipTake::Empty(ClipMiss::NoSlides(host))
             }
             Err(e) => {
+                paste_log("clip_take", &format!("capture outcome Err: {e}"));
                 self.say(craft_i18n::fmt(
                     tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
                     &[("e", &e)],
                 ));
                 ClipTake::Failed
             }
+        }
+    }
+
+    /// The capture gate (paste hardening 2026-12-02): the
+    /// one door between a paste gesture and the bridge
+    /// capture. A landed outcome is handed over at once;
+    /// with no capture in flight a worker thread is started
+    /// (the bridge is constructed inside it — COM initializes
+    /// on that thread, and a wedged host wedges only it) and
+    /// the gesture stops at Pending; with one already in
+    /// flight the gesture is dropped with the in-progress
+    /// line — the FIRST gesture owns the capture and resumes
+    /// when it lands (the re-entry rule; later presses never
+    /// queue a second paste behind the user's back).
+    pub(super) fn capture_gate(&mut self, resume: Option<ClipResume>) -> CaptureGate {
+        if let Some(outcome) = self.clip_cap_outcome.take() {
+            return CaptureGate::Outcome(outcome);
+        }
+        if self.clip_cap_rx.is_some() {
+            paste_log("capture_gate", "press dropped: capture already in flight");
+            self.say(craft_i18n::fmt(
+                tr("正在从 {host} 取页，请稍候"),
+                &[("host", "PowerPoint / WPS")],
+            ));
+            return CaptureGate::Pending;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome =
+                qimu_bridge::platform_bridge().capture_copied_slides_detailed();
+            // A timed-out capture's receiver is gone by the
+            // time a wedged worker returns; the send simply
+            // fails and the thread ends.
+            let _ = tx.send(outcome);
+        });
+        self.clip_cap_rx = Some(rx);
+        self.clip_cap_started = Some(std::time::Instant::now());
+        self.clip_cap_resume = resume;
+        paste_log("capture_gate", "capture worker started");
+        CaptureGate::Pending
+    }
+
+    /// The frame poll for the capture worker (called from
+    /// the app update, next to paste_key): a landed outcome
+    /// is stashed and its gesture replayed in the same call;
+    /// a worker past the timeout is abandoned with the
+    /// timeout line; a worker that died without sending is
+    /// replayed with a synthetic error, so its gesture still
+    /// ends in the honest failure line. While a capture is
+    /// in flight the poll keeps frames coming, so the landing
+    /// is prompt even with no user input.
+    pub(super) fn poll_clip_capture(&mut self, ctx: &egui::Context) {
+        if self.clip_cap_rx.is_none() {
+            return;
+        }
+        // Extract the (owned) receive result first, then
+        // mutate the state fields — the disc_rx pattern.
+        let recv = self.clip_cap_rx.as_ref().map(|rx| rx.try_recv());
+        match recv {
+            Some(Ok(outcome)) => {
+                self.clip_cap_rx = None;
+                self.clip_cap_started = None;
+                let resume = self.clip_cap_resume.take();
+                paste_log("poll", "capture landed; replaying gesture");
+                self.clip_cap_outcome = Some(outcome);
+                self.replay_clip_resume(resume);
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                let overdue = self
+                    .clip_cap_started
+                    .map(|t| t.elapsed() > CLIP_CAPTURE_TIMEOUT)
+                    .unwrap_or(false);
+                if overdue {
+                    self.clip_cap_rx = None;
+                    self.clip_cap_started = None;
+                    self.clip_cap_resume = None;
+                    paste_log("poll", "capture TIMEOUT after 8s; worker abandoned");
+                    self.say(craft_i18n::fmt(
+                        tr("从 {host} 取页超时，粘贴已取消（请确认 {host} 没有弹窗待处理后重试）"),
+                        &[("host", "PowerPoint / WPS")],
+                    ));
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.clip_cap_rx = None;
+                self.clip_cap_started = None;
+                let resume = self.clip_cap_resume.take();
+                paste_log("poll", "capture worker disconnected; replaying with error");
+                self.clip_cap_outcome = Some(Err("捕获线程意外结束".to_string()));
+                self.replay_clip_resume(resume);
+            }
+            None => {}
+        }
+    }
+
+    /// Re-run the paste entry a landed capture belongs to:
+    /// its take chain consumes the stashed outcome at the
+    /// gate and proceeds exactly as a synchronous take would
+    /// have. A missing resume (no entry armed one) drops the
+    /// outcome unconsumed — the next gesture's gate hands it
+    /// over then.
+    fn replay_clip_resume(&mut self, resume: Option<ClipResume>) {
+        match resume {
+            Some(ClipResume::Dispatch) => self.paste_dispatch(),
+            Some(ClipResume::ButtonPaste(split)) => self.clip_paste(split),
+            Some(ClipResume::IntoIndex(split)) => self.clip_paste_into_index(split),
+            Some(ClipResume::IntoIndexAt(at, split)) => {
+                self.clip_paste_into_index_at(at, split)
+            }
+            Some(ClipResume::PasteNew) => self.create_unit_from_paste(),
+            None => {}
+        }
+    }
+
+    /// The Failed arm's own voice (paste hardening
+    /// 2026-12-02): clip_take's Failed sources report
+    /// themselves, which bumps the toast nonce; a Failed
+    /// that arrives with the nonce untouched said nothing,
+    /// and the arm must not stay silent on its behalf (the
+    /// old arms relied on that delegation, and any future
+    /// silent Failed would have become a fully silent
+    /// paste). `nonce_before` is the nonce the caller read
+    /// immediately before its take.
+    pub(super) fn say_take_failed_if_silent(&mut self, nonce_before: u64) {
+        if self.toast_nonce == nonce_before {
+            paste_log("take_failed", "Failed arm fallback say (take had said nothing)");
+            self.say(tr("粘贴失败：未能读取剪贴板内容"));
         }
     }
 
@@ -384,16 +645,25 @@ impl App {
             // No host at all is running: the line names both
             // hosts (the WPS line's neutral style), never just
             // PowerPoint (batch10 merge, paste-fix REPORT §4).
-            ClipMiss::NoHost => self.say(craft_i18n::fmt(
-                tr("{host} 未运行，取不回复制的页（请保持 {host} 打开后重试）"),
-                &[("host", "PowerPoint / WPS")],
-            )),
+            ClipMiss::NoHost => {
+                let line = craft_i18n::fmt(
+                    tr("{host} 未运行，取不回复制的页（请保持 {host} 打开后重试）"),
+                    &[("host", "PowerPoint / WPS")],
+                );
+                // Paste log P8: said lines are mirrored
+                // centrally inside say() (pastefix2b), so no
+                // per-call mirror is kept here.
+                self.say(line);
+            }
             // A host ran but yielded nothing: name THAT host —
             // in a WPS-only session the line says WPS.
-            ClipMiss::NoSlides(host) => self.say(craft_i18n::fmt(
-                tr("没有从 {host} 取到页面（请确认已在 {host} 中复制页面）"),
-                &[("host", qimu_bridge::host_display_name(host))],
-            )),
+            ClipMiss::NoSlides(host) => {
+                let line = craft_i18n::fmt(
+                    tr("没有从 {host} 取到页面（请确认已在 {host} 中复制页面）"),
+                    &[("host", qimu_bridge::host_display_name(host))],
+                );
+                self.say(line);
+            }
         }
     }
 
@@ -401,13 +671,25 @@ impl App {
     /// clip_take): reports its own failures; None means
     /// "nothing usable".
     pub(super) fn clip_source_bytes(&mut self) -> Option<Vec<u8>> {
+        let nonce_before = self.toast_nonce;
         match self.clip_take() {
             ClipTake::Bytes(b) => Some(b),
             ClipTake::Empty(miss) => {
                 self.say_clip_miss(&miss);
                 None
             }
-            ClipTake::Failed => None,
+            // The Failed arm speaks for itself now (paste
+            // hardening 2026-12-02): if the take already
+            // reported, the nonce moved and this stays quiet;
+            // if not, the fallback line goes out here instead
+            // of silence.
+            ClipTake::Failed => {
+                self.say_take_failed_if_silent(nonce_before);
+                None
+            }
+            // A capture is in flight: the gesture resumes
+            // through the poll; nothing to return yet.
+            ClipTake::Pending => None,
         }
     }
 
@@ -428,14 +710,21 @@ impl App {
         let pkg = match qimu_core::pptx::Package::load(bytes) {
             Ok(p) => p,
             Err(e) => {
-                self.msg = format!("粘贴失败：{e}");
+                // Paste log + voice (pastefix2b): this was a
+                // bare msg write — an identical text already
+                // on the toast seat would never re-display.
+                // It goes through say() now, like every other
+                // paste failure.
+                paste_log("paste_pages_as_blocks", &format!("load failed: {e}"));
+                self.say(format!("粘贴失败：{e}"));
                 return (Vec::new(), 0, 1);
             }
         };
         let singles = match qimu_core::pptx::split(&pkg) {
             Ok(v) => v,
             Err(e) => {
-                self.msg = format!("粘贴失败：{e}");
+                paste_log("paste_pages_as_blocks", &format!("split failed: {e}"));
+                self.say(format!("粘贴失败：{e}"));
                 return (Vec::new(), 0, 1);
             }
         };
@@ -458,6 +747,16 @@ impl App {
                 None => failed += 1,
             }
         }
+        // Paste log (pastefix2b): the shared engine's exit
+        // triple, so a landing's silence can be told from
+        // the engine's own accounting.
+        paste_log(
+            "paste_pages_as_blocks",
+            &format!(
+                "exit created={} total={total} failed={failed}",
+                created.len()
+            ),
+        );
         (created, total, failed)
     }
 
@@ -480,14 +779,18 @@ impl App {
         let pkg = match qimu_core::pptx::Package::load(bytes) {
             Ok(p) => p,
             Err(e) => {
-                self.msg = format!("粘贴失败：{e}");
+                // Paste log + voice (pastefix2b): same
+                // bare-msg conversion as paste_pages_as_blocks.
+                paste_log("paste_pages_as_refs", &format!("load failed: {e}"));
+                self.say(format!("粘贴失败：{e}"));
                 return (Vec::new(), 0, 1);
             }
         };
         let singles = match qimu_core::pptx::split(&pkg) {
             Ok(v) => v,
             Err(e) => {
-                self.msg = format!("粘贴失败：{e}");
+                paste_log("paste_pages_as_refs", &format!("split failed: {e}"));
+                self.say(format!("粘贴失败：{e}"));
                 return (Vec::new(), 0, 1);
             }
         };
@@ -639,6 +942,30 @@ impl App {
         if !self.need_identity_local("粘贴") {
             return;
         }
+        // Paste log P5: the dispatch entry — landing and
+        // in-app clipboard presence, the two facts every
+        // later line in this chain is read against.
+        paste_log(
+            "paste_dispatch",
+            &format!(
+                "landing={} ppt_clip={}",
+                match landing {
+                    Landing::Wall => "Wall",
+                    Landing::Unit => "Unit",
+                    Landing::IndexDetail => "IndexDetail",
+                    Landing::IndexOverview => "IndexOverview",
+                    Landing::DeckWall => "DeckWall",
+                    Landing::LocalWall { .. } => "LocalWall",
+                },
+                self.ppt_clip.is_some()
+            ),
+        );
+        // Arm this gesture's resume, then take (paste
+        // hardening 2026-12-02): if the take starts a bridge
+        // capture, the poll replays paste_dispatch when it
+        // lands and this pass ends at the Pending arm.
+        self.clip_cap_armed = Some(ClipResume::Dispatch);
+        let nonce_before = self.toast_nonce;
         match self.clip_take() {
             ClipTake::Bytes(bytes) => match landing {
                 Landing::Wall => self.paste_into_content_wall(&bytes),
@@ -650,7 +977,13 @@ impl App {
                     self.paste_create_local_deck(&bytes, from_all)
                 }
             },
-            ClipTake::Failed => {}
+            // The Failed arm speaks for itself now (paste
+            // hardening 2026-12-02): the nonce guard keeps
+            // it from repeating a line the take already said.
+            ClipTake::Failed => self.say_take_failed_if_silent(nonce_before),
+            // A capture is in flight: the poll replays this
+            // dispatch when it lands.
+            ClipTake::Pending => {}
             ClipTake::Empty(miss) => {
                 let files =
                     qimu_bridge::platform_bridge().read_clipboard_files();
@@ -676,7 +1009,7 @@ impl App {
                         self.clip_insert_pptx_files_into_index(files);
                     }
                     Landing::Unit | Landing::DeckWall | Landing::LocalWall { .. } => {
-                        self.msg = "整份 PPT 请到页面或索引页粘贴".into();
+                        self.say("整份 PPT 请到页面或索引页粘贴");
                     }
                 }
             }
@@ -693,6 +1026,18 @@ impl App {
     /// 粘贴：逐页成块 (each clipboard page becomes its own block) or
     /// 整组成块 (all pages become one multi-page block).
     pub(super) fn clip_paste(&mut self, split_into_blocks: bool) {
+        // Paste log P5 + resume arming (paste hardening
+        // 2026-12-02): every branch below takes through
+        // clip_take / clip_source_bytes, so one arm at the
+        // entry covers all three landings of this button.
+        paste_log(
+            "clip_paste",
+            &format!(
+                "entry split={split_into_blocks} ppt_clip={}",
+                self.ppt_clip.is_some()
+            ),
+        );
+        self.clip_cap_armed = Some(ClipResume::ButtonPaste(split_into_blocks));
         if !self.need_identity_local("粘贴") {
             return;
         }
@@ -720,11 +1065,17 @@ impl App {
         if self.page == Page::Index
             && matches!(self.index.stack.top(), IndexFrame::Overview(_))
         {
+            let nonce_before = self.toast_nonce;
             match self.clip_take() {
                 ClipTake::Bytes(bytes) => {
                     self.paste_into_index_overview(&bytes, split_into_blocks)
                 }
-                ClipTake::Failed => {}
+                // Aligned with paste_dispatch's arm (paste
+                // hardening 2026-12-02): batch11 copied the
+                // silent `Failed => {}` here; it speaks now,
+                // nonce-guarded like the others.
+                ClipTake::Failed => self.say_take_failed_if_silent(nonce_before),
+                ClipTake::Pending => {}
                 ClipTake::Empty(miss) => {
                     let files =
                         qimu_bridge::platform_bridge().read_clipboard_files();
@@ -736,6 +1087,43 @@ impl App {
                 }
             }
             return;
+        }
+        // On the block detail (#31) with a pinned VERSION
+        // seam, the buttons take the seam landing (user
+        // ruling 2026-12-02): the captured pages birth a new
+        // version at the seam — the same landing Ctrl+V
+        // takes through paste_into_unit_detail's head hook,
+        // which resolves and consumes the pin. A file-only
+        // clipboard cannot birth a version (a whole deck is
+        // not a page set): it is refused with the direction
+        // the index seams give for the same case.
+        if self.page == Page::Content {
+            let seam_armed = match self.content.stack.top() {
+                ContentFrame::Unit(st) => {
+                    st.deck_view
+                        == crate::content_detail::UnitDeckView::Detail
+                        && st.vh_pinned_seam.is_some()
+                }
+                _ => false,
+            };
+            if seam_armed {
+                match self.clip_take() {
+                    ClipTake::Bytes(bytes) => {
+                        self.paste_into_unit_detail(&bytes)
+                    }
+                    ClipTake::Failed => {}
+                    ClipTake::Empty(miss) => {
+                        let files = qimu_bridge::platform_bridge()
+                            .read_clipboard_files();
+                        if files.is_empty() {
+                            self.say_clip_miss(&miss);
+                        } else {
+                            self.msg = "整份 PPT 请到页面或索引页粘贴".into();
+                        }
+                    }
+                }
+                return;
+            }
         }
         let Some(bytes) = self.clip_source_bytes() else {
             return;
@@ -752,14 +1140,20 @@ impl App {
             let pkg = match qimu_core::pptx::Package::load(&bytes) {
                 Ok(p) => p,
                 Err(e) => {
-                    self.msg = format!("粘贴失败：{e}");
+                    // Paste log + voice (pastefix2b): bare
+                    // msg write, same conversion as the
+                    // engines above — a repeat of the same
+                    // parse failure would never re-display.
+                    paste_log("clip_paste", &format!("fragment load failed: {e}"));
+                    self.say(format!("粘贴失败：{e}"));
                     return;
                 }
             };
             let singles = match qimu_core::pptx::split(&pkg) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.msg = format!("粘贴失败：{e}");
+                    paste_log("clip_paste", &format!("fragment split failed: {e}"));
+                    self.say(format!("粘贴失败：{e}"));
                     return;
                 }
             };
@@ -802,9 +1196,22 @@ impl App {
                 self.publish_bytes_as_unit(&bytes, &name, "剪贴板整组成块")
             {
                 created.push(nid);
-                self.msg = "已整组成块：新建 1 个内容块".into();
+                // Through say() (pastefix2b): this success
+                // line was the button route's last bare msg
+                // write — a second identical group paste
+                // would have shown nothing at all.
+                self.say("已整组成块：新建 1 个内容块");
             }
         }
+        // Paste log (pastefix2b): the button route's exit —
+        // what it made, and what the message seat holds as
+        // it leaves (a publish failure's detail rides in
+        // msg; this line keeps it attributable to this
+        // gesture).
+        paste_log(
+            "clip_paste",
+            &format!("exit created={} msg={:?}", created.len(), self.msg),
+        );
         if !created.is_empty() {
             let label = if created.len() == 1 {
                 "粘贴成块".to_string()

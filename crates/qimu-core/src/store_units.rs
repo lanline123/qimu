@@ -1829,6 +1829,240 @@ impl Store {
         ))
     }
 
+    /// 缝位新建版本 (user ruling 2026-12-02): birth a version
+    /// whose ONLY pages are `fragment`'s, numbered into the
+    /// line at the seam the caller names by its base — the
+    /// version displayed immediately OLDER than the seam
+    /// (`base_version_id`), or None for the seam behind the
+    /// oldest version (the line's tail). The numbering is
+    /// `insert_working_at`'s, verbatim: the new number is the
+    /// base's minor bump and every version displayed newer
+    /// than the base is minor-bumped in turn, each shift
+    /// leaving a renumber record; at the tail the new version
+    /// takes the oldest version's own number and the whole
+    /// line shifts up the same way. The version is born
+    /// published (status "normal", a numbered card) — NOT
+    /// through the working draft: the working draft is the
+    /// user's own edit surface and may hold unrelated work,
+    /// and it is born as a copy of the head's pages, while
+    /// this version must hold the pasted pages and nothing
+    /// else. Published history is never rewritten: the seam
+    /// creates a row, it never inserts into an existing one.
+    /// The new row's basis_revision is the line head's — the
+    /// value seed_working_draft would have copied had this
+    /// version arrived through the working draft. An arranged
+    /// line keeps its arrangement: the new version takes the
+    /// display slot at the seam. Returns the new version and
+    /// the (from, to) shift list in assignment order.
+    pub fn insert_version_at_seam(
+        &self,
+        rendition_id: &str,
+        base_version_id: Option<&str>,
+        fragment: &[u8],
+        author: &str,
+    ) -> SResult<(VersionRec, Vec<(String, String)>)> {
+        self.get_rendition(rendition_id)?;
+        let line = self.version_line_order(rendition_id)?;
+        if line.is_empty() {
+            return Err("版本线尚无版本，无法在缝位新建版本".into());
+        }
+        // The seam's place in the line: the base's index, or
+        // the tail (one past the oldest).
+        let (k, base_semver, base_note_name) = match base_version_id {
+            Some(base_id) => {
+                let base = line
+                    .iter()
+                    .find(|v| v.id == base_id)
+                    .ok_or_else(|| "缝位基点不在版本线内".to_string())?;
+                if base.status == "working" {
+                    return Err("缝位基点无效".into());
+                }
+                let k = line.iter().position(|v| v.id == base.id).unwrap_or(0);
+                (k, base.semver.clone(), base.semver.clone())
+            }
+            None => (line.len(), line[line.len() - 1].semver.clone(), String::new()),
+        };
+        let base_sv = SemVer::parse(&base_semver)
+            .map_err(|_| "基点版本编号无效".to_string())?;
+        // The numbering plan (insert_working_at's cascade):
+        // at a base, the new number is the base's minor bump
+        // and the versions displayed newer than the base
+        // (line[..k]) shift; at the tail the new version
+        // takes the oldest's number and the whole line
+        // (line[..len]) shifts up over it.
+        let inserted = if base_version_id.is_some() {
+            base_sv.bumped(crate::semver::Increment::Minor)
+        } else {
+            base_sv
+        };
+        let mut last = inserted;
+        let mut plan: Vec<(String, SemVer, SemVer)> = Vec::new();
+        for v in line[..k].iter().rev() {
+            let from = SemVer::parse(&v.semver)
+                .map_err(|_| "版本线编号无效".to_string())?;
+            let mut nv = from.bumped(crate::semver::Increment::Minor);
+            while nv <= last {
+                nv = nv.bumped(crate::semver::Increment::Minor);
+            }
+            plan.push((v.id.clone(), from, nv));
+            last = nv;
+        }
+        let basis_revision = self
+            .latest_version(rendition_id)?
+            .map(|v| v.basis_revision)
+            .unwrap_or(0);
+        // Parse and entity-ize the fragment exactly the way
+        // insert_version_with_scripts births a version: the
+        // new version stores the ordered page-reference
+        // sequence, unchanged pages re-registering to their
+        // existing entities.
+        let pkg = Package::load(fragment)?;
+        let slide_refs = crate::pptx::slides(&pkg)?;
+        if slide_refs.is_empty() {
+            return Err("片段里没有页面，无法新建版本".into());
+        }
+        let mut pages = Vec::new();
+        let mut texts = Vec::new();
+        let mut scripts = Vec::new();
+        for s in &slide_refs {
+            let xml = pkg.get_text(&s.part)?;
+            pages.push(PageInfo {
+                id: String::new(),
+                fp: s.fingerprint.clone(),
+                title: slide_title(&xml),
+                desc: slide_desc(&xml),
+            });
+            texts.push(slide_full_text(&xml));
+            scripts.push(crate::text::notes_text(&pkg, &s.part));
+        }
+        let mut entity_failures = 0usize;
+        match crate::pptx::split(&pkg) {
+            Ok(singles) if singles.len() == pages.len() => {
+                for (i, page) in pages.iter_mut().enumerate() {
+                    match singles[i]
+                        .to_bytes()
+                        .and_then(|b| self.register_page(&page.fp, &page.title, &page.desc, &b))
+                    {
+                        Ok(rec) => page.id = rec.id,
+                        Err(_) => entity_failures += 1,
+                    }
+                }
+            }
+            _ => entity_failures = pages.len(),
+        }
+        if entity_failures > 0 {
+            eprintln!(
+                "insert_version_at_seam: {entity_failures}/{} pages failed entity registration (rendition {rendition_id})",
+                pages.len()
+            );
+            if entity_failures == pages.len() {
+                return Err("页面实体登记全部失败，新建版本未写入".into());
+            }
+        }
+        let hash = self.file_put(fragment)?;
+        let at = now_ms();
+        // Phase 1: park every shifting version on a temporary
+        // high number so the unique index never sees two rows
+        // holding the same number mid-cascade.
+        for (idx, (vid, from, _)) in plan.iter().enumerate() {
+            let tmp_major = from.major + 1_000_000 + idx as u64;
+            self.conn
+                .execute(
+                    "UPDATE versions SET semver=?2, major=?3 WHERE id=?1",
+                    params![vid, format!("{tmp_major}.{}.{}", from.minor, from.patch), tmp_major as i64],
+                )
+                .map_err(db_err)?;
+        }
+        // Phase 2: land the final numbers, each with its record.
+        let reason = format!("插入新版 {} 于其后，编号级联顺移", inserted);
+        for (vid, from, to) in &plan {
+            self.conn
+                .execute(
+                    "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
+                    params![
+                        vid,
+                        to.to_string(),
+                        semver_part(to.major),
+                        semver_part(to.minor),
+                        semver_part(to.patch)
+                    ],
+                )
+                .map_err(db_err)?;
+            self.conn
+                .execute(
+                    "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![new_id("rnm"), vid, from.to_string(), to.to_string(), reason, author, at],
+                )
+                .map_err(db_err)?;
+        }
+        // Phase 3: the new row itself, born published at the
+        // seam's number, with its own birth record.
+        let note = if base_version_id.is_some() {
+            format!("粘贴页新建的版本（以 {} 为基 · 小版本定号）", base_note_name)
+        } else {
+            "粘贴页新建的版本（版本线末尾 · 小版本定号）".to_string()
+        };
+        let id = new_id("ver");
+        self.conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                params![
+                    id,
+                    rendition_id,
+                    inserted.to_string(),
+                    semver_part(inserted.major),
+                    semver_part(inserted.minor),
+                    semver_part(inserted.patch),
+                    basis_revision,
+                    author,
+                    note,
+                    at,
+                    hash,
+                    pages.len() as i64,
+                    serde_json::to_string(&pages).unwrap_or_default(),
+                    texts.join("\n"),
+                    "normal",
+                    serde_json::to_string(&scripts).unwrap_or_default(),
+                    Option::<i64>::None,
+                    at
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,'',?3,?4,?5,?6)",
+                params![
+                    new_id("rnm"),
+                    id,
+                    inserted.to_string(),
+                    if base_version_id.is_some() {
+                        format!("粘贴页在此新建版本定号（以 {} 为基 · 小版本定号）", base_note_name)
+                    } else {
+                        "粘贴页在此新建版本定号（版本线末尾 · 小版本定号）".to_string()
+                    },
+                    author,
+                    at
+                ],
+            )
+            .map_err(db_err)?;
+        // An arranged line keeps its arrangement: the new
+        // version takes the display slot at the seam (the
+        // base's own slot for a base seam — the base and
+        // everything older shift one down; the tail slot for
+        // a tail seam).
+        if line.iter().any(|v| v.line_pos.is_some()) {
+            let mut ids: Vec<String> = line.iter().map(|v| v.id.clone()).collect();
+            ids.insert(k, id.clone());
+            self.set_version_line_order(rendition_id, &ids)?;
+        }
+        Ok((
+            self.get_version(&id)?,
+            plan.iter()
+                .map(|(_, f, t)| (f.to_string(), t.to_string()))
+                .collect(),
+        ))
+    }
+
     /// The rendition's numbered versions in DISPLAY order: the
     /// user's arranged order when any row carries a line
     /// position, else the stock semver order. The working

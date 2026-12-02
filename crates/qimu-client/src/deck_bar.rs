@@ -420,6 +420,30 @@ impl App {
         running
     }
 
+    /// The surface a paste-button press lands on, spelled
+    /// for the paste log (pastefix2b): the frame the bar is
+    /// serving when the press is handled, so a logged click
+    /// can be read against the landing clip_paste chose.
+    fn paste_click_frame(&self) -> String {
+        match self.page {
+            Page::Content => match self.content.stack.top() {
+                ContentFrame::Wall(_) => format!(
+                    "Content/Wall folder={:?}",
+                    self.content.folder_filter
+                ),
+                ContentFrame::Unit(_) => "Content/Unit".to_string(),
+                _ => "Content/Other".to_string(),
+            },
+            Page::Index => match self.index.stack.top() {
+                IndexFrame::Overview(_) => "Index/Overview".to_string(),
+                IndexFrame::Detail(_) => "Index/Detail".to_string(),
+                _ => "Index/Other".to_string(),
+            },
+            Page::Showroom => format!("Showroom zone={}", self.showroom.zone),
+            other => format!("Other {}", other.label()),
+        }
+    }
+
     fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 6.0;
         // Snapshot of the open deck, cloned out of the frame: the
@@ -1339,6 +1363,22 @@ impl App {
             )
             .clicked()
         {
+            // Paste log (pastefix2b): the click itself, with
+            // the surface and the light-up source. This is
+            // the line whose ABSENCE in a reproduction
+            // proves the press never reached this handler —
+            // an overlay ate it, or the press turned into a
+            // drag before release — read against clip_paste's
+            // own entry line, which follows immediately.
+            paste_log(
+                "button",
+                &format!(
+                    "PasteSplit clicked page={} frame={} has_clip={has_clip} src={}",
+                    self.page.label(),
+                    self.paste_click_frame(),
+                    if self.ppt_clip.is_some() { "in-app" } else { "host" },
+                ),
+            );
             self.clip_paste(true);
         }
         if ChromeIcons
@@ -1352,6 +1392,17 @@ impl App {
             )
             .clicked()
         {
+            // Paste log (pastefix2b): same seat as the
+            // PasteSplit click line above.
+            paste_log(
+                "button",
+                &format!(
+                    "PasteGroup clicked page={} frame={} has_clip={has_clip} src={}",
+                    self.page.label(),
+                    self.paste_click_frame(),
+                    if self.ppt_clip.is_some() { "in-app" } else { "host" },
+                ),
+            );
             self.clip_paste(false);
         }
         if ChromeIcons
@@ -2779,21 +2830,31 @@ impl App {
         if !pressed {
             return;
         }
+        // Paste log P4 (paste hardening 2026-12-02): every
+        // guard's verdict on a real press, so a "Ctrl+V did
+        // nothing" report can be read off the log — above all
+        // the focused verdict, the one silent swallow on this
+        // route.
         if ctx.memory(|m| m.focused().is_some()) {
+            paste_log("paste_key", "pressed; guard focused=true -> swallowed");
             return;
         }
         if self.delete_key_dialog_open() {
+            paste_log("paste_key", "pressed; guard delete-dialog open -> swallowed");
             return;
         }
         if self.import_dup_prompt.is_some()
             || self.page_merge.is_some()
             || self.suspected_prompt.is_some()
         {
+            paste_log("paste_key", "pressed; guard follow-up prompt open -> swallowed");
             return;
         }
         if self.pick.is_some() {
+            paste_log("paste_key", "pressed; guard pick in flight -> swallowed");
             return;
         }
+        paste_log("paste_key", "pressed; all guards clear -> paste_dispatch");
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
         self.paste_dispatch();
     }
@@ -2862,6 +2923,7 @@ impl App {
                 || st.renum_edit.is_some()
                 || st.meta_edit.is_some()
                 || st.pinned_seam.is_some()
+                || st.vh_pinned_seam.is_some()
             {
                 return true;
             }

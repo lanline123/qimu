@@ -2256,6 +2256,12 @@ impl App {
     /// 2026-12-02) outranks the selection rule: while a pin
     /// stands, the paste lands at the seam.
     pub(super) fn clip_paste_into_index(&mut self, split_into_blocks: bool) {
+        // Resume arming (paste hardening 2026-12-02): the
+        // take inside may start a bridge capture; the poll
+        // then replays this entry. Arming here — deeper than
+        // the calling button's own arm — makes the replay
+        // land directly in the index, the press's intent.
+        self.clip_cap_armed = Some(ClipResume::IntoIndex(split_into_blocks));
         let at = self.idx_seam_landing();
         self.clip_paste_into_index_inner(split_into_blocks, at);
     }
@@ -2288,6 +2294,10 @@ impl App {
         at: usize,
         split_into_blocks: bool,
     ) {
+        // Resume arming (paste hardening 2026-12-02), with
+        // the explicit position carried so the replay lands
+        // at the same seat the strip click named.
+        self.clip_cap_armed = Some(ClipResume::IntoIndexAt(at, split_into_blocks));
         self.clip_paste_into_index_inner(split_into_blocks, Some(at));
     }
 

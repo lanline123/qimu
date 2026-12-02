@@ -22,6 +22,52 @@
 
 use serde::Serialize;
 
+/// Paste diagnostics log (paste hardening 2026-12-02): the
+/// bridge's half of `paste-debug.log`. The client owns the
+/// canonical location (`qimu_home()/paste-debug.log`) and
+/// hands it over through `set_paste_log_path` at startup;
+/// until then — or if it never does — the bridge appends to
+/// the same file name in the OS temp dir, so a capture never
+/// loses its trace over a path detail. Lines are one per COM
+/// step (step name, outcome, the error's own text, nothing
+/// about page content), each written with its own
+/// open/append/close so the last line on disk is exactly the
+/// step a hang stopped at. Rotation is size-based and shared
+/// with the client's writer: past ~1 MB the file is renamed
+/// to `paste-debug.log.1` (one previous generation), success
+/// and failure alike — the log is a ring, not an archive.
+static PASTE_LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_paste_log_path(path: std::path::PathBuf) {
+    let _ = PASTE_LOG_PATH.set(path);
+}
+
+pub fn paste_log(step: &str, msg: &str) {
+    let path = PASTE_LOG_PATH
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("qimu-paste-debug.log"));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 1_000_000)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!("[{millis}] bridge {step}: {msg}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+}
+
 /// Display name for a host id (the `BridgeStatus.host` vocabulary,
 /// also carried by the capture / publish results): what the client
 /// prints when it names the host a capture came from or a publish

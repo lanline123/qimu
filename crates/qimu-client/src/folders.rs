@@ -909,13 +909,13 @@ impl App {
         // Undo snapshot (Ctrl+Z): move_folder renumbers only
         // its own scope's tree, so the pre-image is that scope's
         // folder positions, taken before the call.
+        let scope = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == id)
+            .map(|f| s(f, "scope"))
+            .unwrap_or_default();
         let undo_positions = self.local.as_ref().and_then(|l| {
-            let scope = self
-                .folders
-                .iter()
-                .find(|f| s(f, "id") == id)
-                .map(|f| s(f, "scope"))
-                .unwrap_or_default();
             if scope.is_empty() {
                 None
             } else {
@@ -930,9 +930,19 @@ impl App {
             Ok(_) => {
                 self.msg = "已移动文件夹".into();
                 if let Some(positions) = undo_positions {
+                    // Post-image (multi-open §4.5): the scope's
+                    // tree positions with the move in effect —
+                    // the undo's guard image. A move never
+                    // changes the folder's scope, so the scope
+                    // read above still names the right tree.
+                    let post = self
+                        .local
+                        .as_ref()
+                        .map(|l| l.undo_snapshot_folder_positions(&scope))
+                        .unwrap_or_default();
                     self.push_undo(
                         "移动文件夹".to_string(),
-                        UndoAction::FolderMoved { positions },
+                        UndoAction::FolderMoved { positions, post },
                     );
                 }
                 self.reload_folders();

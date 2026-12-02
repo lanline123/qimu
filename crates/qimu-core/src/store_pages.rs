@@ -915,15 +915,18 @@ impl Store {
             error: r.get(14)?,
             created_ms: r.get(15)?,
             index_id: r.get(16)?,
+            lease_pid: r.get(17)?,
+            lease_boot: r.get(18)?,
+            lease_ms: r.get(19)?,
         })
     }
 
-    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id";
+    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms";
 
     pub fn insert_pending_import(&self, rec: &PendingImportRec) -> SResult<()> {
         self.conn
             .execute(
-                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
                 params![
                     rec.id,
                     rec.filename,
@@ -945,6 +948,9 @@ impl Store {
                     rec.error,
                     rec.created_ms,
                     rec.index_id,
+                    rec.lease_pid,
+                    rec.lease_boot,
+                    rec.lease_ms,
                 ],
             )
             .map_err(db_err)?;
@@ -1024,6 +1030,62 @@ impl Store {
             .execute("DELETE FROM pending_imports WHERE id=?1", params![id])
             .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Claim (or refresh) the split lease on one pending
+    /// import for one client instance (multi-open line 2/3).
+    /// The claim is ONE conditional UPDATE: it lands only
+    /// when the row is unleased or its lease has gone stale
+    /// (`lease_ms <= stale_before_ms`), or when the caller
+    /// already holds it — in which case the same statement is
+    /// the heartbeat, restamping `lease_ms` to `now_ms`.
+    /// A single statement is its own transaction and SQLite
+    /// serializes writers (WAL + busy_timeout), so the
+    /// condition is evaluated against the row as the write
+    /// lock is taken: two instances racing one deck cannot
+    /// both observe it free — exactly one sees `true`.
+    /// Returns whether the caller holds the lease afterwards.
+    pub fn claim_pending_import(
+        &self,
+        id: &str,
+        pid: i64,
+        boot: &str,
+        now_ms: i64,
+        stale_before_ms: i64,
+    ) -> SResult<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE pending_imports SET lease_pid=?2, lease_boot=?3, lease_ms=?4 \
+                 WHERE id=?1 AND (lease_ms<=?5 OR (lease_pid=?2 AND lease_boot=?3))",
+                params![id, pid, boot, now_ms, stale_before_ms],
+            )
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    /// Heartbeat every split lease this instance already
+    /// holds (decks still splitting or held for the duplicate
+    /// decision): restamp `lease_ms` so a live holder's decks
+    /// never look expired merely because its worker went
+    /// idle. Never takes a deck — rows leased to another
+    /// instance or to nobody are untouched. Returns how many
+    /// leases were refreshed.
+    pub fn heartbeat_pending_imports(
+        &self,
+        pid: i64,
+        boot: &str,
+        now_ms: i64,
+    ) -> SResult<usize> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE pending_imports SET lease_ms=?3 \
+                 WHERE lease_pid=?1 AND lease_boot=?2 AND state IN ('splitting', 'dup_hold')",
+                params![pid, boot, now_ms],
+            )
+            .map_err(db_err)?;
+        Ok(n)
     }
 
     /// The whole-deck backing of a not-yet-split wrapper version:

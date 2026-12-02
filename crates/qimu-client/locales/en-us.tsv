@@ -651,3 +651,8 @@
 	读取「{name}」失败：{e}	Failed to read “{name}”: {e}
 	本地库未打开，无法保存到索引（请重启启幕或检查本地库状态）	The local library is not open, so this cannot be saved into an index (restart Qimu or check the local library state)
 	本地库未打开，本次操作已拦下，不会写入服务器	The local library is not open; this operation was blocked and nothing was written to the server
+	粘贴失败：未能读取剪贴板内容	Paste failed: the clipboard content could not be read
+	正在从 {host} 取页，请稍候	Taking pages from {host}, please wait
+	从 {host} 取页超时，粘贴已取消（请确认 {host} 没有弹窗待处理后重试）	Taking pages from {host} timed out, so the paste was cancelled (make sure {host} has no dialog waiting, then try again)
+	已在缝位新建版本 {semver}（粘贴 {pages} 页）	Created version {semver} at the seam ({pages} pasted pages)
+	已在缝位新建版本 {semver}（粘贴 {pages} 页）· 级联顺移：{shifts}	Created version {semver} at the seam ({pages} pasted pages) · renumbered: {shifts}

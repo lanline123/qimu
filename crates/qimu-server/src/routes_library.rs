@@ -1061,6 +1061,48 @@ pub(crate) async fn insert_working_at(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct InsertVersionAtReq {
+    base_version_id: Option<String>,
+    data_base64: String,
+}
+
+/// POST /v1/renditions/:id/insert-version-at — 缝位新建版本
+/// (user ruling 2026-12-02): birth a version holding only the
+/// pasted fragment's pages, numbered into the line at the
+/// seam named by the base version (null = the tail seam
+/// behind the oldest version), cascade-shifting newer
+/// numbers (each shift is ledgered).
+pub(crate) async fn insert_version_at(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<InsertVersionAtReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        let rend = store.get_rendition(&id).map_err(|_| not_found())?;
+        store.get_unit(&rend.unit_id).map_err(bad)?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let bytes = b64d(&req.data_base64)?;
+    let store = st.store.lock().unwrap();
+    let (ver, shifts) = store
+        .insert_version_at_seam(
+            &id,
+            req.base_version_id.as_deref(),
+            &bytes,
+            &user.display_name,
+        )
+        .map_err(bad)?;
+    let shifts: Vec<Value> = shifts
+        .iter()
+        .map(|(from, to)| json!({ "from": from, "to": to }))
+        .collect();
+    Ok(Json(json!({ "version": ver, "shifts": shifts })))
+}
+
+#[derive(Deserialize)]
 pub(crate) struct RenumberReq {
     semver: String,
 }

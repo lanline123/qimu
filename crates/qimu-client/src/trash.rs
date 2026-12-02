@@ -95,7 +95,15 @@ pub(super) struct RemovedPageSnap {
 pub(super) enum UndoAction {
     /// Card drag (move_units): restore every unit's recorded
     /// home + seat (the move renumbers the whole library).
-    MoveUnits { positions: Vec<UnitPosition> },
+    /// `post` is the move's post-image — the undo's guard
+    /// image (multi-open §4.5, the MergePage pre/post
+    /// precedent): the restore refuses when the library's
+    /// positions no longer match it, so an undo can never
+    /// blindly overwrite a reorder another window made.
+    MoveUnits {
+        positions: Vec<UnitPosition>,
+        post: Vec<UnitPosition>,
+    },
     /// Single-page merge into a draft: restore the target draft
     /// row (pre) and resurrect the dissolved source unit. `post`
     /// is the draft the merge produced — the undo's guard image.
@@ -104,6 +112,19 @@ pub(super) enum UndoAction {
         source: UnitSnapshot,
         pre: VersionRowSnap,
         post: VersionRowSnap,
+    },
+    /// 缝位新建版本 (user ruling 2026-12-02): the inverse
+    /// deletes the seam-born version and restores the whole
+    /// line's pre-insert numbers + display positions. `pre` /
+    /// `post` are whole-line snapshots (rows + positions);
+    /// `post` includes the created row — it is the undo's
+    /// guard image.
+    InsertedVersionAt {
+        unit_id: String,
+        rendition_id: String,
+        new_version_id: String,
+        pre: Vec<VersionLineSnap>,
+        post: Vec<VersionLineSnap>,
     },
     /// Page-entity merge (fingerprint dedup phase 2): the
     /// inverse is the core alias rollback — drop the alias
@@ -177,8 +198,12 @@ pub(super) enum UndoAction {
     /// recorded note back.
     FolderNote { id: String, old_note: String },
     /// Sidebar folder drag: restore the scope's recorded tree
-    /// positions.
-    FolderMoved { positions: Vec<FolderPosition> },
+    /// positions. `post` is the move's post-image, the undo's
+    /// guard image (multi-open §4.5, as on MoveUnits).
+    FolderMoved {
+        positions: Vec<FolderPosition>,
+        post: Vec<FolderPosition>,
+    },
     /// Folder delete (either mode): restore from the delete's
     /// pre-image snapshot.
     FolderDeleted { snap: FolderDeleteSnapshot },
@@ -212,7 +237,14 @@ pub(super) enum RedoAction {
     /// Card drag: restore every unit's post-move home + seat
     /// (the same whole-library restore as the undo, fed the
     /// positions captured while the move was in effect).
-    MoveUnits { positions: Vec<UnitPosition> },
+    /// `post` is the image the redo presumes the library is
+    /// still in — the state the undo left behind (the undo
+    /// entry's `positions`) — and guards the restore the same
+    /// way (multi-open §4.5).
+    MoveUnits {
+        positions: Vec<UnitPosition>,
+        post: Vec<UnitPosition>,
+    },
     /// Single-page merge: re-apply the merge — the target
     /// draft returns to the `post` row and the source unit
     /// (resurrected by the undo, verified unchanged against
@@ -222,6 +254,17 @@ pub(super) enum RedoAction {
         source: UnitSnapshot,
         pre: VersionRowSnap,
         post: VersionRowSnap,
+    },
+    /// 缝位新建版本： re-apply the insert from the recorded
+    /// line snapshots — the shifted rows take their
+    /// post-insert numbers back and the created row is
+    /// resurrected verbatim.
+    InsertedVersionAt {
+        unit_id: String,
+        rendition_id: String,
+        new_version_id: String,
+        pre: Vec<VersionLineSnap>,
+        post: Vec<VersionLineSnap>,
     },
     /// Page-entity merge: re-apply the merge — the undo
     /// restored the loser as an independent page; merging
@@ -283,8 +326,12 @@ pub(super) enum RedoAction {
     /// Folder note edit: write the post-edit note back.
     FolderNote { id: String, new_note: String },
     /// Sidebar folder drag: restore the scope's post-move
-    /// tree positions.
-    FolderMoved { positions: Vec<FolderPosition> },
+    /// tree positions. `post` is the guard image, as on the
+    /// MoveUnits redo.
+    FolderMoved {
+        positions: Vec<FolderPosition>,
+        post: Vec<FolderPosition>,
+    },
     /// Folder delete: re-run the delete the snapshot
     /// describes (same root, same mode) against the current
     /// tree; core returns the fresh pre-image it consumed for
@@ -683,18 +730,22 @@ impl App {
         };
         let label = entry.label.clone();
         let result: Result<(Vec<Change>, Option<RedoEntry>), String> = match entry.action {
-            UndoAction::MoveUnits { positions } => match &self.local {
+            UndoAction::MoveUnits { positions, post } => match &self.local {
                 Some(local) => {
                     // Redo capture: the whole library's CURRENT
-                    // positions are the move's post-image.
+                    // positions are the move's post-image. The
+                    // redo's guard image is this entry's
+                    // pre-image — the state the undo leaves
+                    // behind (multi-open §4.5).
                     let redo = RedoEntry {
                         label: label.clone(),
                         action: RedoAction::MoveUnits {
                             positions: local.undo_snapshot_unit_positions(),
+                            post: positions.clone(),
                         },
                     };
                     local
-                        .undo_restore_unit_positions(&positions)
+                        .undo_restore_unit_positions_checked(&positions, &post)
                         .map(|_| (vec![Change::Units], Some(redo)))
                 }
                 None => Err("本地库不可用".into()),
@@ -729,6 +780,45 @@ impl App {
                             };
                             if open_target {
                                 self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], Some(redo)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            UndoAction::InsertedVersionAt {
+                unit_id,
+                rendition_id,
+                new_version_id,
+                pre,
+                post,
+            } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the entry itself is the
+                    // whole payload (both line images) — the
+                    // redo re-applies the recorded insert
+                    // under redo_insert_version_at's own
+                    // guards, no fresh grab needed.
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::InsertedVersionAt {
+                            unit_id: unit_id.clone(),
+                            rendition_id: rendition_id.clone(),
+                            new_version_id: new_version_id.clone(),
+                            pre: pre.clone(),
+                            post: post.clone(),
+                        },
+                    };
+                    match local.undo_insert_version_at(new_version_id, pre, post) {
+                        Ok(()) => {
+                            let open_unit = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == *unit_id,
+                                _ => false,
+                            };
+                            if open_unit {
+                                self.reload_unit_detail(unit_id);
                             }
                             Ok((vec![Change::Units], Some(redo)))
                         }
@@ -1000,12 +1090,15 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
-            UndoAction::FolderMoved { positions } => match &self.local {
+            UndoAction::FolderMoved { positions, post } => match &self.local {
                 Some(local) => {
                     // Redo capture: the scope's CURRENT tree
                     // positions are the move's post-image. The
                     // positions don't name their scope, so it is
-                    // read off any moved folder's row first.
+                    // read off any moved folder's row first. The
+                    // redo's guard image is this entry's
+                    // pre-image, as on MoveUnits (multi-open
+                    // §4.5).
                     let redo = positions.first().and_then(|first| {
                         local.redo_snapshot_folder_row(&first.id).map(|row| {
                             RedoEntry {
@@ -1013,11 +1106,12 @@ impl App {
                                 action: RedoAction::FolderMoved {
                                     positions: local
                                         .undo_snapshot_folder_positions(&row.scope),
+                                    post: positions.clone(),
                                 },
                             }
                         })
                     });
-                    match local.undo_restore_folder_positions(&positions) {
+                    match local.undo_restore_folder_positions_checked(&positions, &post) {
                         Ok(()) => {
                             self.reload_folders();
                             Ok((vec![Change::Folders], redo))
@@ -1198,16 +1292,20 @@ impl App {
         };
         let label = entry.label.clone();
         let result: Result<(Vec<Change>, Option<UndoAction>), String> = match entry.action {
-            RedoAction::MoveUnits { positions } => match &self.local {
+            RedoAction::MoveUnits { positions, post } => match &self.local {
                 Some(local) => {
                     // Counter-capture: the library's CURRENT
                     // positions — the state this redo replaces,
                     // which is what an undo of the redo restores.
+                    // The counter-entry's guard image is this
+                    // redo's own restore target: the state the
+                    // redo leaves behind (multi-open §4.5).
                     let counter = UndoAction::MoveUnits {
                         positions: local.undo_snapshot_unit_positions(),
+                        post: positions.clone(),
                     };
                     local
-                        .undo_restore_unit_positions(&positions)
+                        .undo_restore_unit_positions_checked(&positions, &post)
                         .map(|_| (vec![Change::Units], Some(counter)))
                 }
                 None => Err("本地库不可用".into()),
@@ -1245,6 +1343,39 @@ impl App {
                                 self.reload_unit_detail(&target_id);
                             }
                             Ok((vec![Change::Units], counter))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            RedoAction::InsertedVersionAt {
+                unit_id,
+                rendition_id,
+                new_version_id,
+                pre,
+                post,
+            } => match &self.local {
+                Some(local) => {
+                    // Counter-entry: the undo of this redo is
+                    // the same recorded insert (both images).
+                    let counter = UndoAction::InsertedVersionAt {
+                        unit_id: unit_id.clone(),
+                        rendition_id: rendition_id.clone(),
+                        new_version_id: new_version_id.clone(),
+                        pre: pre.clone(),
+                        post: post.clone(),
+                    };
+                    match local.redo_insert_version_at(new_version_id, pre, post) {
+                        Ok(()) => {
+                            let open_unit = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == *unit_id,
+                                _ => false,
+                            };
+                            if open_unit {
+                                self.reload_unit_detail(unit_id);
+                            }
+                            Ok((vec![Change::Units], Some(counter)))
                         }
                         Err(e) => Err(e),
                     }
@@ -1455,20 +1586,23 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
-            RedoAction::FolderMoved { positions } => match &self.local {
+            RedoAction::FolderMoved { positions, post } => match &self.local {
                 Some(local) => {
                     // Counter-capture: the scope's CURRENT tree
                     // positions (scope read off a moved folder's
-                    // row, as in the undo arm).
+                    // row, as in the undo arm). The counter-
+                    // entry's guard image is this redo's restore
+                    // target, as on MoveUnits (multi-open §4.5).
                     let counter = positions.first().and_then(|first| {
                         local.redo_snapshot_folder_row(&first.id).map(|row| {
                             UndoAction::FolderMoved {
                                 positions: local
                                     .undo_snapshot_folder_positions(&row.scope),
+                                post: positions.clone(),
                             }
                         })
                     });
-                    match local.undo_restore_folder_positions(&positions) {
+                    match local.undo_restore_folder_positions_checked(&positions, &post) {
                         Ok(()) => {
                             self.reload_folders();
                             Ok((vec![Change::Folders], counter))

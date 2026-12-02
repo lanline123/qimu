@@ -648,28 +648,46 @@ impl App {
             return;
         }
         let mut from_bridge = false;
-        let frag: Option<std::path::PathBuf> = std::env::var("QIMU_PASTE_FRAGMENT")
+        // The bridge leg goes through the capture gate (paste
+        // hardening 2026-12-02): this button used to call the
+        // bridge synchronously on the UI thread — the same
+        // freeze class as the paste buttons. The headless
+        // fixture stays synchronous (it is a plain file read,
+        // no COM). The gate's detailed outcome maps onto this
+        // path's plain-capture contract: Captured is the pair,
+        // NoHost / NoSlides are the old Ok(None), Err is Err —
+        // and an Err now returns with its own message instead
+        // of falling through to the "copy something first"
+        // line, which used to overwrite it (a real capture
+        // error misreported as "you copied nothing").
+        let fixture: Option<std::path::PathBuf> = std::env::var("QIMU_PASTE_FRAGMENT")
             .ok()
             .map(std::path::PathBuf::from)
-            .filter(|p| p.exists())
-            .or_else(
-                || match qimu_bridge::platform_bridge().capture_copied_slides() {
-                    Ok(p) => {
-                        from_bridge = p.is_some();
-                        // The capture also names its host; this
-                        // path names the new block from the pages
-                        // themselves, so only the path is kept.
-                        p.map(|(path, _host)| path)
-                    }
-                    Err(e) => {
-                        self.msg = craft_i18n::fmt(
-                            tr("无法读取 PowerPoint / WPS 剪贴板：{e}"),
-                            &[("e", &e)],
-                        );
-                        None
-                    }
-                },
-            );
+            .filter(|p| p.exists());
+        let frag: Option<std::path::PathBuf> = match fixture {
+            Some(p) => Some(p),
+            None => match self.capture_gate(Some(ClipResume::PasteNew)) {
+                CaptureGate::Pending => return,
+                CaptureGate::Outcome(Ok(qimu_bridge::CaptureOutcome::Captured(
+                    path,
+                    _host,
+                ))) => {
+                    from_bridge = true;
+                    Some(path)
+                }
+                CaptureGate::Outcome(Ok(qimu_bridge::CaptureOutcome::NoHost))
+                | CaptureGate::Outcome(Ok(qimu_bridge::CaptureOutcome::NoSlides(_))) => {
+                    None
+                }
+                CaptureGate::Outcome(Err(e)) => {
+                    self.msg = craft_i18n::fmt(
+                        tr("无法读取 PowerPoint / WPS 剪贴板：{e}"),
+                        &[("e", &e)],
+                    );
+                    return;
+                }
+            },
+        };
         let Some(path) = frag else {
             self.msg = tr("先在 PowerPoint 或 WPS 里复制页面，再点「粘贴 PPT 页新建」").into();
             return;
@@ -739,12 +757,21 @@ impl App {
                 }
             }
             Err(e) => {
-                self.msg = format!("新建失败：{e}");
+                // Paste log + voice (pastefix2b): the
+                // publish choke point's failures were bare
+                // msg writes — on the paste routes an
+                // identical repeat would never re-display.
+                // They go through say() now; the text (and
+                // so the msg every caller reads afterwards)
+                // is unchanged.
+                paste_log("publish", &format!("create unit failed: {e}"));
+                self.say(format!("新建失败：{e}"));
                 return None;
             }
         };
         if uid.is_empty() {
-            self.msg = "新建失败：服务器未返回内容块".into();
+            paste_log("publish", "create unit failed: no id in response");
+            self.say("新建失败：服务器未返回内容块");
             return None;
         }
         match self.call_work(
@@ -760,7 +787,8 @@ impl App {
         ) {
             Ok(_) => Some(uid),
             Err(e) => {
-                self.msg = format!("发布失败：{e}");
+                paste_log("publish", &format!("publish unit failed: {e}"));
+                self.say(format!("发布失败：{e}"));
                 None
             }
         }
@@ -2369,9 +2397,26 @@ impl App {
         let (folder, before) = self.wall_paste_seat();
         let (created, total, failed) =
             self.paste_pages_as_blocks(bytes, folder.clone());
+        // Paste log P7: the landing's exit triple, whichever
+        // way the summary below goes.
+        paste_log(
+            "paste_into_content_wall",
+            &format!(
+                "exit created={} total={total} failed={failed}",
+                created.len()
+            ),
+        );
         if created.is_empty() {
             if total > 0 {
                 self.say(format!("粘贴失败：{total} 页均未能成块"));
+            } else {
+                // Paste hardening (2026-12-02): total == 0 is
+                // the fragment-parse-failure case (paste_pages_
+                // as_blocks returns (0, 0, 1) when the package
+                // cannot be loaded or split) — it used to
+                // return in silence on the Ctrl+V route. It
+                // speaks now, like every other failure.
+                self.say("粘贴失败：片段没能解析出页面".to_string());
             }
             return;
         }
@@ -2503,12 +2548,22 @@ impl App {
             Ok(_) => {
                 self.msg = format!("已移动 {} 个内容块", moved);
                 if let Some(positions) = undo_positions {
+                    // Post-image (multi-open §4.5): every unit's
+                    // home + seat with the move in effect — the
+                    // undo entry's guard image, so the restore
+                    // can refuse when another window reorders
+                    // the library in between.
+                    let post = self
+                        .local
+                        .as_ref()
+                        .map(|l| l.undo_snapshot_unit_positions())
+                        .unwrap_or_default();
                     let label = if moved == 1 {
                         "移动内容块".to_string()
                     } else {
                         format!("移动 {moved} 个内容块")
                     };
-                    self.push_undo(label, UndoAction::MoveUnits { positions });
+                    self.push_undo(label, UndoAction::MoveUnits { positions, post });
                 }
                 self.changed(Change::Units);
             }
@@ -4061,6 +4116,16 @@ impl App {
                 st.bind_pick = None;
                 self.msg = "已取消页面挑选".into();
             }
+        }
+        if st.deck_view != UnitDeckView::Detail {
+            // The version seam lives on the detail face
+            // (user ruling 2026-12-02): leaving the face
+            // destroys the pin and its presses, so a stale
+            // pin can never meet a paste aimed at another
+            // face.
+            st.vh_pinned_seam = None;
+            st.vh_seam_press = None;
+            st.vh_blank_press = None;
         }
         let detail = st.detail.clone();
         let unit = detail.get("unit").cloned().unwrap_or(json!({}));

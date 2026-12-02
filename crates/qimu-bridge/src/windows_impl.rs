@@ -339,10 +339,32 @@ fn active_presentation(app: &IDispatch, kind: HostKind) -> Result<IDispatch, Str
         .map_err(|_| format!("{} 中没有打开的演示文稿", kind.display_name()))
 }
 
+/// The last (host, running) pair `status` reported, so the
+/// paste log records status CHANGES only (diagnosis point
+/// P3): the button's lit state can then be lined up against
+/// a capture attempt without a line per probe.
+static STATUS_MEMO: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+
+fn log_status_change(st: &BridgeStatus) {
+    if let Ok(mut memo) = STATUS_MEMO.lock() {
+        let cur = (st.host.clone(), st.running);
+        if memo.as_ref() != Some(&cur) {
+            crate::paste_log(
+                "status",
+                &format!(
+                    "host={} running={} version={:?} active_path={:?}",
+                    st.host, st.running, st.version, st.active_path
+                ),
+            );
+            *memo = Some(cur);
+        }
+    }
+}
+
 impl PowerPointBridge for WindowsBridge {
     fn status(&self) -> BridgeStatus {
         let _com = ComGuard::new();
-        match active_host() {
+        let st = match active_host() {
             Ok((app, kind)) => {
                 let version = get_string(&app, "Version").ok();
                 let active_path = active_presentation(&app, kind)
@@ -366,7 +388,9 @@ impl PowerPointBridge for WindowsBridge {
                 active_path: None,
                 detail: e,
             },
-        }
+        };
+        log_status_change(&st);
+        st
     }
 
     /// Open-and-present route (settings 「放映打开方式」=
@@ -516,23 +540,59 @@ impl PowerPointBridge for WindowsBridge {
     /// is exhausted the error, not a miss, is what the caller
     /// sees (the paste-fix line's third, honest failure line).
     fn capture_copied_slides_detailed(&self) -> Result<CaptureOutcome, String> {
+        // Paste log P1: the entry line and each host's
+        // active_app verdict; capture_via logs its own steps
+        // (P2) between this function's per-host lines, so the
+        // file reads as one timeline per attempt.
+        crate::paste_log("capture", "detailed begin");
+        let t0 = std::time::Instant::now();
         let _com = ComGuard::new()?;
         let mut first_err: Option<String> = None;
         let mut first_running: Option<HostKind> = None;
         for kind in HostKind::ORDER {
             let app = match active_app(kind) {
-                Ok(a) => a,
-                Err(_) => continue,
+                Ok(a) => {
+                    crate::paste_log(
+                        "capture",
+                        &format!("host {}: active_app ok", kind.host_id()),
+                    );
+                    a
+                }
+                Err(e) => {
+                    crate::paste_log(
+                        "capture",
+                        &format!("host {}: active_app err: {e}", kind.host_id()),
+                    );
+                    continue;
+                }
             };
             if first_running.is_none() {
                 first_running = Some(kind);
             }
             match capture_via(&app) {
                 Ok(Some(path)) => {
+                    crate::paste_log(
+                        "capture",
+                        &format!(
+                            "host {}: captured {} in {}ms",
+                            kind.host_id(),
+                            path.display(),
+                            t0.elapsed().as_millis()
+                        ),
+                    );
                     return Ok(CaptureOutcome::Captured(path, kind.host_id().to_string()));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    crate::paste_log(
+                        "capture",
+                        &format!("host {}: no slides", kind.host_id()),
+                    );
+                }
                 Err(e) => {
+                    crate::paste_log(
+                        "capture",
+                        &format!("host {}: capture err: {e}", kind.host_id()),
+                    );
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -540,12 +600,29 @@ impl PowerPointBridge for WindowsBridge {
             }
         }
         if let Some(e) = first_err {
+            crate::paste_log(
+                "capture",
+                &format!("detailed exit Err after {}ms: {e}", t0.elapsed().as_millis()),
+            );
             return Err(e);
         }
-        match first_running {
+        let out = match first_running {
             Some(kind) => Ok(CaptureOutcome::NoSlides(kind.host_id().to_string())),
             None => Ok(CaptureOutcome::NoHost),
-        }
+        };
+        crate::paste_log(
+            "capture",
+            &format!(
+                "detailed exit {} after {}ms",
+                match &out {
+                    Ok(CaptureOutcome::NoSlides(h)) => format!("NoSlides({h})"),
+                    Ok(CaptureOutcome::NoHost) => "NoHost".to_string(),
+                    _ => "Captured".to_string(),
+                },
+                t0.elapsed().as_millis()
+            ),
+        );
+        out
     }
     /// Clipboard publish route — the mirror of capture; the
     /// per-host mechanics live in `publish_via` below. (This note
@@ -597,8 +674,13 @@ impl PowerPointBridge for WindowsBridge {
 ///   1. `Presentations.Add(msoFalse)` creates a hidden throwaway
 ///      presentation — the user's open files are never touched.
 ///   2. `Slides.Paste()` pastes whatever slides are on the clipboard.
-///      It raises when the clipboard holds no slides (e.g. plain
-///      text), which maps to `Ok(None)` — "nothing copied".
+///      A Paste that returns cleanly but leaves zero slides maps
+///      to `Ok(None)` — "nothing copied". A Paste that RAISES is
+///      a hard `Err` carrying the COM error's own text (paste
+///      hardening 2026-12-02): folding it into `Ok(None)` told
+///      the user "you copied nothing" when the host had in fact
+///      refused the paste — a misreport on the most failure-
+///      prone step of the whole capture.
 ///   3. `Presentation.SaveAs(path, ppSaveAsOpenXMLPresentation = 24)`
 ///      writes the fragment; `Close()` discards the throwaway deck.
 /// The copied slides keep their original design because Paste into a
@@ -612,22 +694,75 @@ impl PowerPointBridge for WindowsBridge {
 /// of this bridge it has NOT yet run on a real Windows machine
 /// (first live check pending, for both hosts).
 fn capture_via(app: &IDispatch) -> Result<Option<std::path::PathBuf>, String> {
-    let presentations = get_obj(app, "Presentations")?;
+    // Paste log P2: one line per COM step, written BEFORE the
+    // steps that can hang (Add, Paste) as well as after — if
+    // the log ends at a "begin" line, that call is the hang.
+    crate::paste_log("capture_via", "Presentations get begin");
+    let presentations = match get_obj(app, "Presentations") {
+        Ok(p) => p,
+        Err(e) => {
+            crate::paste_log("capture_via", &format!("Presentations get err: {e}"));
+            return Err(e);
+        }
+    };
     // Add(WithWindow = msoFalse = 0): no window for the temp deck.
-    let added = call(&presentations, "Add", &mut [VARIANT::from(0i32)])?;
-    let pres = IDispatch::try_from(&added).map_err(|e| format!("新建临时演示失败: {e}"))?;
+    crate::paste_log("capture_via", "Add begin");
+    let added = match call(&presentations, "Add", &mut [VARIANT::from(0i32)]) {
+        Ok(v) => {
+            crate::paste_log("capture_via", "Add ok");
+            v
+        }
+        Err(e) => {
+            crate::paste_log("capture_via", &format!("Add err: {e}"));
+            return Err(e);
+        }
+    };
+    let pres = match IDispatch::try_from(&added) {
+        Ok(p) => p,
+        Err(e) => {
+            let err = format!("新建临时演示失败: {e}");
+            crate::paste_log("capture_via", &format!("Add result not an object: {err}"));
+            return Err(err);
+        }
+    };
     // Audit2 E-L3: a failure here must still close the
     // throwaway presentation — the Paste/SaveAs paths below
     // already do, this early return used to leak it.
     let slides = match get_obj(&pres, "Slides") {
-        Ok(s) => s,
+        Ok(s) => {
+            crate::paste_log("capture_via", "Slides get ok");
+            s
+        }
         Err(e) => {
+            crate::paste_log("capture_via", &format!("Slides get err: {e}"));
             let _ = call(&pres, "Close", &mut []);
             return Err(e);
         }
     };
-    if call(&slides, "Paste", &mut []).is_err() || get_i32(&slides, "Count").unwrap_or(0) == 0 {
+    // Paste hardening (2026-12-02): a raised Paste is a hard
+    // error with its text kept — NOT the old fold into
+    // Ok(None), which reported "nothing copied" when the host
+    // had refused a real copy. Only a clean Paste that leaves
+    // zero slides is a true no-slides outcome; a Count read
+    // that fails is likewise an error, not a silent zero.
+    crate::paste_log("capture_via", "Paste begin");
+    if let Err(e) = call(&slides, "Paste", &mut []) {
+        crate::paste_log("capture_via", &format!("Paste err: {e}"));
         let _ = call(&pres, "Close", &mut []);
+        return Err(e);
+    }
+    let count = match get_i32(&slides, "Count") {
+        Ok(c) => c,
+        Err(e) => {
+            crate::paste_log("capture_via", &format!("Count err after Paste: {e}"));
+            let _ = call(&pres, "Close", &mut []);
+            return Err(e);
+        }
+    };
+    crate::paste_log("capture_via", &format!("Paste ok, Count={count}"));
+    if count == 0 {
+        let _ = call(&pres, "Close", &mut []);
+        crate::paste_log("capture_via", "Close done (no slides)");
         return Ok(None);
     }
     let stamp = std::time::SystemTime::now()
@@ -642,6 +777,10 @@ fn capture_via(app: &IDispatch) -> Result<Option<std::path::PathBuf>, String> {
         "qimu-paste-{stamp}-{}.pptx",
         std::process::id()
     ));
+    crate::paste_log(
+        "capture_via",
+        &format!("SaveAs begin path={}", path.display()),
+    );
     let saved = call(
         &pres,
         "SaveAs",
@@ -650,7 +789,12 @@ fn capture_via(app: &IDispatch) -> Result<Option<std::path::PathBuf>, String> {
             VARIANT::from(24i32), // ppSaveAsOpenXMLPresentation
         ],
     );
+    match &saved {
+        Ok(_) => crate::paste_log("capture_via", "SaveAs ok"),
+        Err(e) => crate::paste_log("capture_via", &format!("SaveAs err: {e}")),
+    }
     let _ = call(&pres, "Close", &mut []);
+    crate::paste_log("capture_via", "Close done");
     saved?;
     Ok(Some(path))
 }

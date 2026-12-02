@@ -50,6 +50,44 @@ fn heavy_arm(method: &str, path: &str) -> bool {
         || (method == "POST" && p.starts_with("/v1/indexes/") && p.ends_with("/export"))
 }
 
+/// Whether an error string is a SQLite contention failure
+/// (multi-open §4.1): core's `db_err` maps busy/locked failures
+/// to the distinct `DB_BUSY_MESSAGE` wording, and the raw
+/// SQLite texts are matched too, for the few core paths that
+/// surface a rusqlite error without going through `db_err`.
+/// Nothing else is ever retried by the dispatch throat.
+fn is_busy_error(e: &str) -> bool {
+    e == qimu_core::store::DB_BUSY_MESSAGE
+        || e.contains("database is locked")
+        || e.contains("database table is locked")
+}
+
+/// How long a lazy-split lease may go without a claim or a
+/// heartbeat before another client instance may take the
+/// deck over (multi-open line 2/3). Conservative on purpose:
+/// a split step is one page (seconds at worst), and the
+/// holder heartbeats through every list read and every
+/// split step, so two minutes of silence means the holder
+/// is gone or wedged — never merely slow.
+pub(super) const LAZY_LEASE_TTL_MS: i64 = 120_000;
+
+/// This client process's split-lease identity: its pid and
+/// a per-process boot token (the pid plus the process's
+/// start time in ms). The pid alone cannot name an instance
+/// across restarts (pids are recycled); the pair can — a
+/// restarted process always mints a fresh token, so a dead
+/// instance's lease is never mistaken for its successor's.
+/// Generated once per process; the worker, the dispatcher
+/// and the UI all read the same value.
+pub(super) fn lazy_lease_id() -> (i64, String) {
+    static ID: std::sync::OnceLock<(i64, String)> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let pid = std::process::id() as i64;
+        (pid, format!("{pid}:{}", qimu_core::auth::now_ms()))
+    })
+    .clone()
+}
+
 /// Whether (method, path) is a WRITE route this dispatcher
 /// claims — the shape-level mirror of dispatch_impl's write
 /// arms, in the same order, for the no-local-library throat
@@ -89,6 +127,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "import", "lazy-fail"])
             | ("POST", ["v1", "import", "lazy-forget"])
             | ("POST", ["v1", "import", "lazy-dup-decision"])
+            | ("POST", ["v1", "import", "lazy-claim"])
             | ("POST", ["v1", "import"])
             | ("POST", ["v1", "units"])
             | ("POST", ["v1", "units", "move"])
@@ -109,6 +148,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "versions", _, "reject"])
             | ("POST", ["v1", "versions", _, "restore"])
             | ("POST", ["v1", "renditions", _, "seed-working"])
+            | ("POST", ["v1", "renditions", _, "insert-version-at"])
             | ("POST", ["v1", "units", _, "use-sel"])
             | ("POST", ["v1", "renditions", _, "language"])
             | ("POST", ["v1", "units", _, "move-pages-to-language"])
@@ -186,6 +226,38 @@ impl LocalStore {
     /// table); organization showroom items fall through the same
     /// way, by the same ownership test.
     pub fn dispatch(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Option<Result<Value, String>> {
+        // Multi-open §4.1 throat retry: this entry is the single
+        // throat both working-data callers pass through
+        // (call_work on the UI thread, work_call_thread on the
+        // import workers), so the retry lives here, once.
+        // Contention that outlasts SQLite's own 30s busy timeout
+        // surfaces as core's distinct busy wording; the whole
+        // dispatch is then re-run a few times with backoff —
+        // safe because a busy failure means the failing store
+        // call rolled back, and the heavy multi-step arms run
+        // their store work inside single core transactions, so
+        // a re-run starts from the pre-call state. Any other
+        // outcome (success, an unclaimed path's fallthrough, a
+        // real error) returns on the first attempt, unchanged.
+        const BACKOFF_MS: [u64; 3] = [200, 500, 1200];
+        let mut attempt = 0usize;
+        loop {
+            let r = self.dispatch_once(method, path, body);
+            let busy = matches!(&r, Some(Err(e)) if is_busy_error(e));
+            if !busy || attempt >= BACKOFF_MS.len() {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+            attempt += 1;
+        }
+    }
+
+    fn dispatch_once(
         &self,
         method: &str,
         path: &str,
@@ -300,12 +372,73 @@ impl LocalStore {
                         blocks.as_deref(),
                         opt_str_field(&body, "lang"),
                     )?;
+                    // The opening instance holds the split
+                    // lease from birth (multi-open line 2/3):
+                    // claim the fresh record so no second
+                    // instance's worker — and no second
+                    // duplicate prompt — ever treats this deck
+                    // as free. A record lazy_open completed
+                    // and deleted inline makes the claim a
+                    // harmless no-op (zero rows match).
+                    let (lease_pid, lease_boot) = lazy_lease_id();
+                    let now = qimu_core::auth::now_ms();
+                    let _ = store.claim_pending_import(
+                        &opened.pending_id,
+                        lease_pid,
+                        &lease_boot,
+                        now,
+                        now - LAZY_LEASE_TTL_MS,
+                    );
                     Ok(serde_json::to_value(&opened).unwrap_or_default())
                 }
                 ("POST", ["v1", "import", "lazy-list"]) => {
                     let store = self.store.lock().unwrap();
+                    // Split-lease heartbeat (multi-open line
+                    // 2/3): listing is every instance's regular
+                    // touch point, so refresh the leases THIS
+                    // instance already holds before reading
+                    // the states — a live holder's decks never
+                    // look expired merely because its worker
+                    // went idle. This never takes a deck: rows
+                    // leased to another instance, or to
+                    // nobody, are untouched by the heartbeat.
+                    let (lease_pid, lease_boot) = lazy_lease_id();
+                    let _ = store.heartbeat_pending_imports(
+                        lease_pid,
+                        &lease_boot,
+                        qimu_core::auth::now_ms(),
+                    );
                     let states = store.lazy_states()?;
                     Ok(serde_json::to_value(&states).unwrap_or_default())
+                }
+                // Split-lease claim (multi-open line 2/3): the
+                // one atomic take-or-refresh, exposed for the
+                // duplicate prompt's presentation gate — a
+                // client presents the decision only after this
+                // call makes it the deck's holder. The worker
+                // itself never calls it: its split steps claim
+                // through the lazy-split arm directly.
+                ("POST", ["v1", "import", "lazy-claim"]) => {
+                    let pending_id =
+                        str_field(&body, "pending_id").unwrap_or_default();
+                    let store = self.store.lock().unwrap();
+                    let (lease_pid, lease_boot) = lazy_lease_id();
+                    let now = qimu_core::auth::now_ms();
+                    let claimed = store.claim_pending_import(
+                        &pending_id,
+                        lease_pid,
+                        &lease_boot,
+                        now,
+                        now - LAZY_LEASE_TTL_MS,
+                    )?;
+                    let state = store
+                        .lazy_states()?
+                        .into_iter()
+                        .find(|st| st.pending_id == pending_id);
+                    Ok(json!({
+                        "claimed": claimed,
+                        "state": serde_json::to_value(&state).unwrap_or_default(),
+                    }))
                 }
                 // One page per call: the store lock is held for a
                 // single page's split, never across a whole deck,
@@ -313,12 +446,46 @@ impl LocalStore {
                 // (the freeze line's F3 discipline).
                 ("POST", ["v1", "import", "lazy-split"]) => {
                     let index = body.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let pending_id =
+                        str_field(&body, "pending_id").unwrap_or_default();
                     let store = self.store.lock().unwrap();
-                    let outcome = store.lazy_split_page(
-                        &str_field(&body, "pending_id").unwrap_or_default(),
-                        index,
+                    // Split lease (multi-open line 2/3): a
+                    // step runs only for the deck's lease
+                    // holder. The claim is one atomic UPDATE —
+                    // it takes a free or expired deck,
+                    // refreshes (heartbeats) the holder's own
+                    // lease, and refuses a deck another live
+                    // instance holds. A refusal is NOT an
+                    // error: the caller gets a `not_owner`
+                    // outcome it must drop quietly, because
+                    // the other instance is working the deck
+                    // and this step's failure accounting must
+                    // never mark it failed from over here.
+                    let (lease_pid, lease_boot) = lazy_lease_id();
+                    let now = qimu_core::auth::now_ms();
+                    let claimed = store.claim_pending_import(
+                        &pending_id,
+                        lease_pid,
+                        &lease_boot,
+                        now,
+                        now - LAZY_LEASE_TTL_MS,
                     )?;
-                    Ok(serde_json::to_value(&outcome).unwrap_or_default())
+                    if claimed {
+                        let outcome = store.lazy_split_page(&pending_id, index)?;
+                        Ok(serde_json::to_value(&outcome).unwrap_or_default())
+                    } else {
+                        Ok(json!({
+                            "pending_id": pending_id,
+                            "index": index,
+                            "split_count": 0,
+                            "slide_count": 0,
+                            "grouped_units": [],
+                            "done": false,
+                            "failed": false,
+                            "error": "",
+                            "not_owner": true,
+                        }))
+                    }
                 }
                 // The split worker's retry cap landed: mark the
                 // deck failed with the failing step's own error
@@ -326,9 +493,44 @@ impl LocalStore {
                 // in the failed presentation instead of spinning
                 // the queue forever.
                 ("POST", ["v1", "import", "lazy-fail"]) => {
+                    let pending_id =
+                        str_field(&body, "pending_id").unwrap_or_default();
                     let store = self.store.lock().unwrap();
+                    // Split-lease gate (multi-open line 2/3):
+                    // only the deck's holder may land its
+                    // failure. A non-holder's call returns the
+                    // standing state untouched — under the
+                    // split arm's discipline its worker never
+                    // gets here (its steps are refused first),
+                    // so this is the belt behind those braces:
+                    // one instance's retry cap must never mark
+                    // another instance's deck failed. A record
+                    // that does not exist falls through to
+                    // lazy_fail, which errors exactly as
+                    // before.
+                    if store.get_pending_import(&pending_id)?.is_some() {
+                        let (lease_pid, lease_boot) = lazy_lease_id();
+                        let now = qimu_core::auth::now_ms();
+                        if !store.claim_pending_import(
+                            &pending_id,
+                            lease_pid,
+                            &lease_boot,
+                            now,
+                            now - LAZY_LEASE_TTL_MS,
+                        )? {
+                            if let Some(state) = store
+                                .lazy_states()?
+                                .into_iter()
+                                .find(|st| st.pending_id == pending_id)
+                            {
+                                return Ok(
+                                    serde_json::to_value(&state).unwrap_or_default()
+                                );
+                            }
+                        }
+                    }
                     let state = store.lazy_fail(
-                        &str_field(&body, "pending_id").unwrap_or_default(),
+                        &pending_id,
                         &str_field(&body, "error").unwrap_or_default(),
                     )?;
                     Ok(serde_json::to_value(&state).unwrap_or_default())
@@ -350,11 +552,42 @@ impl LocalStore {
                         .get("proceed")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let pending_id =
+                        str_field(&body, "pending_id").unwrap_or_default();
                     let store = self.store.lock().unwrap();
-                    let state = store.lazy_resolve_duplicate(
-                        &str_field(&body, "pending_id").unwrap_or_default(),
-                        proceed,
-                    )?;
+                    // Split-lease gate (multi-open line 2/3):
+                    // the duplicate decision is the lease
+                    // holder's alone. A caller that does not
+                    // hold the deck — and cannot take it
+                    // because another live instance does — is
+                    // refused BEFORE anything is recorded, so
+                    // a deck can never be answered twice; the
+                    // atomic claim is what makes "first answer
+                    // wins" a fact rather than a hope. (The
+                    // holding instance's prompt is also the
+                    // only one ever presented — see
+                    // lazy_adopt_state — so this refusal is
+                    // the belt behind that braces.) A record
+                    // that does not exist falls through to the
+                    // core call, which errors exactly as
+                    // before.
+                    if store.get_pending_import(&pending_id)?.is_some() {
+                        let (lease_pid, lease_boot) = lazy_lease_id();
+                        let now = qimu_core::auth::now_ms();
+                        if !store.claim_pending_import(
+                            &pending_id,
+                            lease_pid,
+                            &lease_boot,
+                            now,
+                            now - LAZY_LEASE_TTL_MS,
+                        )? {
+                            return Err(
+                                "这份导入正由另一个启幕窗口处理，无法在此作答"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    let state = store.lazy_resolve_duplicate(&pending_id, proceed)?;
                     Ok(serde_json::to_value(&state).unwrap_or_default())
                 }
                 ("POST", ["v1", "import"]) => {
@@ -773,6 +1006,35 @@ impl LocalStore {
                     let ver = store.seed_working_draft(id, &self.owner.display_name)?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
+                    }))
+                }
+                ("POST", ["v1", "renditions", id, "insert-version-at"]) => {
+                    // 缝位新建版本 (server insert_version_at,
+                    // user ruling 2026-12-02): birth a version
+                    // holding only the pasted fragment's pages,
+                    // numbered into the line at the seam named
+                    // by base_version_id (null = the tail seam
+                    // behind the oldest version).
+                    let store = self.store.lock().unwrap();
+                    if store.get_rendition(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let base_id = body
+                        .get("base_version_id")
+                        .and_then(|v| v.as_str());
+                    let bytes = b64_field(&body, "data_base64")?;
+                    let (ver, shifts) = store.insert_version_at_seam(
+                        id,
+                        base_id,
+                        &bytes,
+                        &self.owner.display_name,
+                    )?;
+                    Ok(json!({
+                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
+                        "shifts": shifts
+                            .iter()
+                            .map(|(from, to)| json!({ "from": from, "to": to }))
+                            .collect::<Vec<_>>(),
                     }))
                 }
                 ("POST", ["v1", "units", id, "use-sel"]) => {
