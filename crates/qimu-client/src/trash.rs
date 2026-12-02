@@ -164,6 +164,18 @@ pub(super) enum UndoAction {
     /// Soft deletes (bottom-bar batch, Delete key, single-item
     /// trash buttons, cut): drop these trash overlay rows.
     TrashBatch { rows: Vec<TrashRec> },
+    /// A delete that locally removed server decks (user
+    /// ruling 2026-12-02 15:36, the deletion exception to the
+    /// copy rule), alone or mixed into a batch with local
+    /// soft deletes: restore the trash rows through the trash
+    /// channel and lift the removed decks' shadows
+    /// (org_shadowed) — one entry, one Ctrl+Z, however the
+    /// batch was mixed. `rows` may be empty (a pure-removal
+    /// batch); `org_ids` names the shadowed server items.
+    RemovedDecks {
+        rows: Vec<TrashRec>,
+        org_ids: Vec<String>,
+    },
     /// Creations (combine, paste): the inverse of creating is
     /// the app's own soft delete — the created blocks go to the
     /// trash, from where the user can still restore them by
@@ -370,6 +382,13 @@ pub(super) enum RedoAction {
     /// dropped (core re-mints the rows and returns them for
     /// the counter-entry).
     TrashBatch { rows: Vec<TrashRec> },
+    /// Locally removed server decks: re-apply the removal —
+    /// re-trash the rows (core re-mints them for the
+    /// counter-entry) and re-shadow the decks.
+    RemovedDecks {
+        rows: Vec<TrashRec>,
+        org_ids: Vec<String>,
+    },
     /// Creations the undo soft-deleted: restore exactly the
     /// trash rows that undo created for them.
     CreatedUnits { rows: Vec<TrashRec> },
@@ -1059,6 +1078,46 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
+            UndoAction::RemovedDecks { rows, org_ids } => {
+                // Redo capture: the rows are the redo's trash
+                // template and the ids its shadow list — the
+                // removal re-applies from exactly these.
+                let redo = RedoEntry {
+                    label: label.clone(),
+                    action: RedoAction::RemovedDecks {
+                        rows: rows.clone(),
+                        org_ids: org_ids.clone(),
+                    },
+                };
+                let has_rows = !rows.is_empty();
+                let restored = if !has_rows {
+                    Ok(())
+                } else {
+                    match &self.local {
+                        Some(local) => local.undo_trash_restore(&rows),
+                        None => Err("本地库不可用".into()),
+                    }
+                };
+                match restored {
+                    Ok(()) => {
+                        if has_rows {
+                            self.trash.loaded = false;
+                        }
+                        // Lifting a shadow is client-settings
+                        // state, not library state: it needs
+                        // nothing but the shadow set itself.
+                        for id in &org_ids {
+                            self.org_shadow_remove(id);
+                        }
+                        let mut changes = vec![Change::ShowroomLive];
+                        if has_rows {
+                            changes.push(Change::Trash);
+                        }
+                        Ok((changes, Some(redo)))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             UndoAction::CreatedUnits { ids } => {
                 match self.undo_trash_created("unit", &ids) {
                     Ok(()) => {
@@ -1840,6 +1899,41 @@ impl App {
                 },
                 None => Err("本地库不可用".into()),
             },
+            RedoAction::RemovedDecks { rows, org_ids } => {
+                // Re-apply the removal: re-trash the rows
+                // (core re-mints them; the fresh rows are the
+                // counter-entry's restore image) and re-shadow
+                // the decks, cache bundles included — the same
+                // org_remove_local the delete itself ran.
+                let trashed = if rows.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    match &self.local {
+                        Some(local) => local.redo_trash_apply(&rows),
+                        None => Err("本地库不可用".into()),
+                    }
+                };
+                match trashed {
+                    Ok(fresh) => {
+                        if !fresh.is_empty() {
+                            self.trash.loaded = false;
+                        }
+                        for id in &org_ids {
+                            self.org_remove_local(id);
+                        }
+                        let mut changes = vec![Change::ShowroomLive];
+                        if !fresh.is_empty() {
+                            changes.push(Change::Trash);
+                        }
+                        let counter = UndoAction::RemovedDecks {
+                            rows: fresh,
+                            org_ids: org_ids.clone(),
+                        };
+                        Ok((changes, Some(counter)))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             RedoAction::CreatedUnits { rows } => match &self.local {
                 Some(local) => match local.undo_trash_restore(&rows) {
                     Ok(()) => {
@@ -2298,35 +2392,44 @@ impl App {
             return false;
         }
         // A showroom item this library does not hold is a
-        // server (organization) deck. Under the local-first
-        // copy rule (user ruling 2026-12-02) a modification
-        // never writes to the server original and never fails
-        // for want of a server: the deck is materialized into
-        // a local copy first (org_copy.rs) and the delete
-        // lands on the copy; the original is then shadowed
-        // locally so a refresh cannot resurrect it. A deck
-        // whose content is not on this machine at all is the
-        // only refusal, with materialization's human reason.
-        // Local decks, and every unit / index / version, go
-        // through the local face below with no network at all.
-        let mut trash_id = object_id.to_string();
-        let mut shadow_org: Option<String> = None;
+        // server (organization) deck, and deleting one is the
+        // standing exception to the copy rule (user ruling
+        // 2026-12-02 15:36): no copy is materialized — the
+        // deck is REMOVED LOCALLY (org_copy.rs's
+        // org_remove_local: shadowed, cache bundle dropped),
+        // the server original is never written, and the
+        // removal cannot fail for want of a server. The
+        // inverse is lifting the shadow, recorded as this
+        // delete's undo; the deck returns through the
+        // server-directory sync. Local decks, and every unit
+        // / index / version, go through the local face below
+        // with no network at all.
         if kind == "showroom"
             && self.local.is_some()
-            && !self.local_showroom.iter().any(|x| s(x, "id") == object_id)
+            && !self.showroom_is_local(object_id)
         {
-            match self.ensure_org_materialized(object_id) {
-                Ok(copy_id) if copy_id != object_id => {
-                    trash_id = copy_id;
-                    shadow_org = Some(object_id.to_string());
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    self.say(format!("删除失败：{e}"));
-                    return false;
-                }
+            let name = self
+                .showroom_live
+                .iter()
+                .chain(self.local_showroom.iter())
+                .find(|x| s(x, "id") == object_id)
+                .map(|x| s(x, "title"))
+                .unwrap_or_default();
+            self.org_remove_local(object_id);
+            if self.undo_suspend == 0 {
+                self.push_undo(
+                    format!("删除演示稿「{name}」"),
+                    UndoAction::RemovedDecks {
+                        rows: Vec::new(),
+                        org_ids: vec![object_id.to_string()],
+                    },
+                );
             }
+            self.say(tr("已从本地移除，服务器原件保留"));
+            self.changed(Change::ShowroomLive);
+            return true;
         }
+        let trash_id = object_id.to_string();
         match self.call_work(
             "POST",
             "/v1/trash",
@@ -2365,16 +2468,6 @@ impl App {
                     _ => "移入回收站".to_string(),
                 };
                 self.record_trash_undo(undo_label, &[(kind, trash_id.as_str())]);
-                if let Some(org_id) = &shadow_org {
-                    // The copy is in the trash; the server
-                    // original is shadowed so the wall never
-                    // shows it again (org_copy.rs). Restoring
-                    // the copy later returns it as an
-                    // independent local deck — the shadow
-                    // stays, by the ruling's wording.
-                    self.org_shadow_add(org_id);
-                    self.refresh_local();
-                }
                 self.trash.loaded = false;
                 // Phase-1 (design §3.1 point 18): the source
                 // slice follows the trashed kind (this funnel
@@ -2405,25 +2498,26 @@ impl App {
     /// The batch face of trash_add for the bottom bar's delete
     /// (user ruling 2026-11-25: every selected object, of every
     /// kind, deletes in one click; failures report per item and
-    /// never block the rest). Each target goes through the same
-    /// POST /v1/trash the single-item path uses — the importing
-    /// guard is trash_add's own, repeated here because trash_add
-    /// folds its verdict into the message bar, while the batch
-    /// needs the reason per item. Returns the failures as
-    /// (target, reason) plus the id substitutions a server
-    /// deck's delete made (organization id → the local copy
-    /// its trash row actually names, for the caller's undo
-    /// record); successes only mark the trash stale — the
-    /// caller refreshes once, scoped to the kinds that
+    /// never block the rest). Each local target goes through
+    /// the same POST /v1/trash the single-item path uses — the
+    /// importing guard is trash_add's own, repeated here
+    /// because trash_add folds its verdict into the message
+    /// bar, while the batch needs the reason per item. Server
+    /// decks never reach the route at all: their delete is a
+    /// local removal (the 15:36 exception in trash_add), so
+    /// they cannot fail and create no trash row. Returns the
+    /// failures as (target, reason) plus the ids of the server
+    /// decks removed locally (for the caller's undo record and
+    /// result wording); successes only mark the trash stale —
+    /// the caller refreshes once, scoped to the kinds that
     /// actually went away (refresh_after_trash_delete).
     pub(super) fn trash_add_many(
         &mut self,
         targets: &[DelTarget],
-    ) -> (Vec<(DelTarget, String)>, Vec<(String, String)>) {
+    ) -> (Vec<(DelTarget, String)>, Vec<String>) {
         let mut failures = Vec::new();
-        let mut substitutions: Vec<(String, String)> = Vec::new();
+        let mut removed_org: Vec<String> = Vec::new();
         let mut any_ok = false;
-        let mut shadowed_any = false;
         for t in targets {
             if t.kind == "unit"
                 && self.importing.is_some()
@@ -2435,54 +2529,35 @@ impl App {
                 ));
                 continue;
             }
-            // Same copy rule as trash_add (user ruling
-            // 2026-12-02): a server deck is materialized into
-            // a local copy first and the delete lands on the
-            // copy — never on the server, never failing for
-            // want of one. A deck whose content is not on
-            // this machine fails with materialization's
-            // human reason.
-            let mut trash_id = t.id.clone();
-            let mut shadow_org = false;
+            // The deletion exception, as in trash_add (user
+            // ruling 2026-12-02 15:36): a server deck is
+            // removed locally — shadowed, cache bundle
+            // dropped. No materialization, no trash row, no
+            // network: this arm cannot fail.
             if t.kind == "showroom"
                 && self.local.is_some()
-                && !self.local_showroom.iter().any(|x| s(x, "id") == t.id)
+                && !self.showroom_is_local(&t.id)
             {
-                match self.ensure_org_materialized(&t.id) {
-                    Ok(copy_id) if copy_id != t.id => {
-                        substitutions.push((t.id.clone(), copy_id.clone()));
-                        trash_id = copy_id;
-                        shadow_org = true;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        failures.push((t.clone(), e));
-                        continue;
-                    }
-                }
+                self.org_remove_local(&t.id);
+                removed_org.push(t.id.clone());
+                any_ok = true;
+                continue;
             }
             match self.call_work(
                 "POST",
                 "/v1/trash",
-                Some(json!({ "kind": t.kind, "object_id": trash_id })),
+                Some(json!({ "kind": t.kind, "object_id": t.id })),
             ) {
                 Ok(_) => {
                     any_ok = true;
-                    if shadow_org {
-                        self.org_shadow_add(&t.id);
-                        shadowed_any = true;
-                    }
                 }
                 Err(e) => failures.push((t.clone(), e)),
             }
         }
-        if shadowed_any {
-            self.refresh_local();
-        }
         if any_ok {
             self.trash.loaded = false;
         }
-        (failures, substitutions)
+        (failures, removed_org)
     }
 
     /// Post-delete refresh for the bottom-bar batch, scoped to

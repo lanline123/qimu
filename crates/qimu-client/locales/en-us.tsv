@@ -729,3 +729,6 @@
 	已移动 {n} 份演示	Moved {n} decks
 	从 PowerPoint / WPS 粘贴	Paste from PowerPoint / WPS
 	没有可粘贴的内容：先在启幕内复制页面，或通过「文件」菜单的「从 PowerPoint / WPS 粘贴」取回宿主中复制的页	Nothing to paste: copy pages inside Qimu first, or use File > Paste from PowerPoint / WPS to bring in pages copied in a host
+	已从本地移除，服务器原件保留	Removed locally — the server original is untouched
+	本地库中没有这份演示，无法移入回收站	This deck is not in the local library, so it cannot be moved to the recycle bin
+	本地库中没有这份演示，无法重命名	This deck is not in the local library, so it cannot be renamed

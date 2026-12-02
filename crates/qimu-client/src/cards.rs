@@ -628,8 +628,7 @@ impl App {
                 let mut rename_id = item_id.clone();
                 let mut switch_copy: Option<Value> = None;
                 let mut materialize_failed: Option<String> = None;
-                if self.local.is_some()
-                    && !self.local_showroom.iter().any(|x| s(x, "id") == item_id)
+                if self.local.is_some() && !self.showroom_is_local(&item_id)
                 {
                     match self.ensure_org_materialized(&item_id) {
                         Ok(copy_id) if copy_id != item_id => {

@@ -183,9 +183,14 @@ pub(super) fn apply_modern_style(ctx: &egui::Context) {
     // Windows/dialogs: the prototype's dialog cascade resolves to
     // 10px (18px → 14px → 10px rules of equal specificity, last wins).
     v.window_corner_radius = egui::CornerRadius::same(10);
-    // Menus/popovers take the prototype's menu tier: .ctx-menu /
-    // .edit-menu are 8px.
-    v.menu_corner_radius = egui::CornerRadius::same(8);
+    // Menus/popovers: the prototype's menu tier is 8px (.ctx-menu /
+    // .edit-menu), superseded by the user's slight-radius ruling
+    // (2026-12-02: context menus read as too round) — 4px, the
+    // micro tier of the settled 0/2/4/6 scale. This one field is
+    // the frame radius of every egui Popup / context menu /
+    // menu-button submenu (Frame::popup / Frame::menu in the
+    // fork); dialogs keep the window tier above.
+    v.menu_corner_radius = egui::CornerRadius::same(4);
     // Shadows live only on windows/popups: the prototype's single
     // --shadow token (0 14px 34px rgba(0,0,0,.5)); cards and chrome
     // layer by brightness + border alone.

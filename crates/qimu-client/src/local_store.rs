@@ -396,6 +396,20 @@ impl LocalStore {
             .collect()
     }
 
+    /// Single-row locality probe: does THIS library's
+    /// showroom table hold this id? The same fact the local
+    /// dispatcher's ownership arms decide on (Store::
+    /// get_showroom, itself a find over the same
+    /// list_showroom), exposed so the client's locality
+    /// criterion (org_copy.rs's `showroom_is_local`) can read
+    /// the store itself instead of trusting the in-memory
+    /// list alone — the list is a cache of this answer, never
+    /// the only witness.
+    pub fn has_local_showroom(&self, id: &str) -> bool {
+        let store = self.store.lock().unwrap();
+        matches!(store.get_showroom(id), Ok(Some(_)))
+    }
+
     /// Whole-sequence duplicate lookup for the paste
     /// channels (paste phase 2): the first existing index
     /// whose branch head — or a published tag — resolves

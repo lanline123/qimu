@@ -15,13 +15,23 @@
 //! fail when the deck's content is not on this machine at
 //! all, and then with a human reason.
 //!
-//! The four modification entrances share the one front door
-//! (`ensure_org_materialized`): the trash funnel (trash.rs),
-//! the deck rename (cards.rs), the speaker-script saves
-//! (content_light.rs / present.rs / showroom.rs) and the
-//! reorder save-as (showroom.rs). Organization actions —
-//! submit, apply-for-public, review, save-to-my-library —
-//! keep their server channel and never pass through here.
+//! The modification entrances share the one front door
+//! (`ensure_org_materialized`): the deck rename (cards.rs),
+//! the speaker-script saves (content_light.rs / present.rs /
+//! showroom.rs) and the reorder save-as (showroom.rs).
+//! Organization actions — submit, apply-for-public, review,
+//! save-to-my-library — keep their server channel and never
+//! pass through here.
+//!
+//! DELETION is the standing exception (user ruling
+//! 2026-12-02 15:36): deleting a server deck does NOT
+//! materialize a copy to delete. It is a purely local
+//! removal (`org_remove_local`): the deck is shadowed
+//! (org_shadowed) and its cache bundle dropped — the server
+//! original is untouched, nothing is sent anywhere, and the
+//! removal cannot fail for want of a server. Its inverse is
+//! lifting the shadow (the trash funnel's undo); the deck
+//! itself returns through the server-directory sync.
 
 use super::*;
 
@@ -79,15 +89,67 @@ impl App {
     /// local deck — see the trash page's wording).
     pub(super) fn org_shadow_add(&mut self, item_id: &str) {
         if self.org_shadowed.insert(item_id.to_string()) {
-            let arr: Vec<Value> = self
-                .org_shadowed
-                .iter()
-                .map(|id| Value::String(id.clone()))
-                .collect();
-            save_client_settings(json!({ "org_shadowed_items": arr }));
+            self.persist_org_shadowed();
         }
         self.showroom_live.retain(|it| s(it, "id") != item_id);
         self.showroom_pending.retain(|it| s(it, "id") != item_id);
+    }
+
+    /// Lift a server item's local shadow (the local
+    /// removal's undo): the item rejoins the live lists at
+    /// the next refresh — nothing is fetched or restored
+    /// here, and an item whose cache bundle went with the
+    /// removal re-downloads when it is next opened online.
+    pub(super) fn org_shadow_remove(&mut self, item_id: &str) {
+        if self.org_shadowed.remove(item_id) {
+            self.persist_org_shadowed();
+        }
+    }
+
+    fn persist_org_shadowed(&self) {
+        let arr: Vec<Value> = self
+            .org_shadowed
+            .iter()
+            .map(|id| Value::String(id.clone()))
+            .collect();
+        save_client_settings(json!({ "org_shadowed_items": arr }));
+    }
+
+    /// The one locality criterion for showroom decks: a deck
+    /// is LOCAL when this library's showroom table holds its
+    /// row. The in-memory list is the fast path; behind a
+    /// stale list the store itself is asked, so the verdict
+    /// is the same fact the local dispatcher's ownership arms
+    /// read (Store::get_showroom) — the funnel and the
+    /// dispatcher can never disagree about which side owns a
+    /// deck, and a deck the list merely forgot is never
+    /// mistaken for a server deck. Every locality judgment in
+    /// the client (the trash funnel's gates, the rename gate,
+    /// this module's front door) goes through here.
+    pub(super) fn showroom_is_local(&self, item_id: &str) -> bool {
+        if self.local_showroom.iter().any(|x| s(x, "id") == item_id) {
+            return true;
+        }
+        match &self.local {
+            Some(local) => local.has_local_showroom(item_id),
+            None => false,
+        }
+    }
+
+    /// Remove a server deck from this machine (user ruling
+    /// 2026-12-02 15:36, the deletion exception to the copy
+    /// rule): shadow it so no refresh resurrects it, and drop
+    /// its offline cache bundle. The server original is
+    /// untouched and nothing is sent anywhere — the removal
+    /// works offline and cannot fail. The callers (the trash
+    /// funnel) record the undo (lifting the shadow) and word
+    /// the result; this is only the state change.
+    pub(super) fn org_remove_local(&mut self, item_id: &str) {
+        self.org_shadow_add(item_id);
+        let key = format!("sr_{item_id}");
+        if self.cache_entries.iter().any(|e| s(e, "key") == key) {
+            self.remove_cache(&key);
+        }
     }
 
     /// The one front door for modifying a showroom deck
@@ -108,20 +170,15 @@ impl App {
         if let Some(copy_id) = self.org_copy_of(item_id) {
             return Ok(copy_id);
         }
-        let Some(local) = self.local.clone() else {
+        if self.local.is_none() {
             return Err(
                 tr("本地库未打开，无法为组织演示建立本地副本").to_string(),
             );
-        };
-        // A row this library holds — in the standing list or,
-        // behind a stale list, in the store itself — is a
-        // local deck: the modification lands on it directly.
-        if self.local_showroom.iter().any(|x| s(x, "id") == item_id)
-            || local
-                .list_local_showroom()
-                .iter()
-                .any(|x| s(x, "id") == item_id)
-        {
+        }
+        // A row this library holds (the one locality
+        // criterion, store-backed) is a local deck: the
+        // modification lands on it directly.
+        if self.showroom_is_local(item_id) {
             return Ok(item_id.to_string());
         }
         self.org_materialize(item_id)
@@ -303,7 +360,15 @@ impl App {
     /// item's pinned resolution (the fetch_cache_bundle
     /// discipline — the rows are the item's, never the
     /// index head's drift). Only reachable while the server
-    /// answers; offline it fails with the human reason.
+    /// answers; offline it fails with the human reason. A
+    /// transport failure anywhere in the fetch is answered
+    /// with that same reason (fix B): the reachability
+    /// pre-check above is a session-state verdict that can
+    /// be stale-optimistic before the session's first failed
+    /// call, so the fetch itself — not the pre-check — is
+    /// the authority on whether the server answered. Only a
+    /// business error (the server DID answer, with a verdict)
+    /// keeps its own wording.
     fn org_fetch_materials(
         &mut self,
         item_id: &str,
@@ -322,18 +387,18 @@ impl App {
         if source.is_empty() {
             return Err(tr("这份演示缺少来源索引，无法建立本地副本").to_string());
         }
-        let data = self.call(
-            "POST",
-            &format!("/v1/showroom/{item_id}/export"),
-            Some(json!({ "kind": "personal" })),
-        )?;
+        let data = self
+            .call_k(
+                "POST",
+                &format!("/v1/showroom/{item_id}/export"),
+                Some(json!({ "kind": "personal" })),
+            )
+            .map_err(org_fetch_fail)?;
         let bytes = b64d(&s(&data, "data_base64"))
             .map_err(|_| tr("演示导出数据损坏，无法建立本地副本").to_string())?;
-        let mut detail = self.call(
-            "GET",
-            &format!("/v1/indexes/{source}"),
-            None,
-        )?;
+        let mut detail = self
+            .call_k("GET", &format!("/v1/indexes/{source}"), None)
+            .map_err(org_fetch_fail)?;
         if let Some(rows) = item
             .get("resolved_entries")
             .and_then(|r| r.as_array())
@@ -342,5 +407,25 @@ impl App {
             detail["resolved_entries"] = Value::Array(rows.clone());
         }
         Ok((bytes, detail))
+    }
+}
+
+/// Map a materialization-fetch failure to the error the
+/// modification entrances surface (fix B): a transport
+/// failure means the server never answered, so the deck's
+/// content is — for this machine, right now — not available,
+/// and the honest reason is the offline one; the raw
+/// transport text goes to the perf log only, never to the
+/// screen. A business error is the server's own verdict and
+/// keeps its wording verbatim.
+fn org_fetch_fail(f: CallFail) -> String {
+    match f {
+        CallFail::Transport(raw) => {
+            crate::perf_log(&format!(
+                "org fetch transport failure, answered as content-not-on-machine: {raw}"
+            ));
+            tr("这份演示的内容不在本机，联网打开一次后即可离线修改").to_string()
+        }
+        CallFail::Http(s) => s,
     }
 }

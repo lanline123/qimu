@@ -87,6 +87,22 @@ pub(super) fn env_autologin_requested() -> bool {
 }
 impl App {
     pub(super) fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        self.call_k(method, path, body).map_err(CallFail::into_string)
+    }
+
+    /// The kind-carrying form of `call`: same request, same
+    /// reachability latch, but the failure keeps its
+    /// `CallFail` kind for callers that must act on the
+    /// distinction (the org materialization fetch: a transport
+    /// failure means the deck's content is not on this
+    /// machine, a business error is the server's own verdict
+    /// and keeps its wording).
+    pub(super) fn call_k(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CallFail> {
         // Reachability latch (audit issue 4): every call against
         // the active server feeds `org_unreachable` — a transport
         // failure marks the server unreachable, so `org_online`
@@ -107,7 +123,7 @@ impl App {
             Err(CallFail::Http(_)) => self.org_unreachable.set(false),
             Err(CallFail::Transport(_)) => self.org_unreachable.set(true),
         }
-        r.map_err(CallFail::into_string)
+        r
     }
 
     /// Working-data call (local-first P1/P4): the working-data

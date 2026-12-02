@@ -14,6 +14,17 @@ pub(super) struct FolderEdit {
     /// (sidebar isolation, user ruling 2026-11-24): a create
     /// lands in that surface's tree and no other.
     pub(super) scope: String,
+    /// Landing anchor for a create (user ruling 2026-12-02):
+    /// the row the new folder sits directly beneath — the
+    /// right-clicked folder for a sibling create, the parent
+    /// itself for a child create (core reads anchor == parent
+    /// as "first among the children"). The editor row renders
+    /// under that same row, so the input position and the
+    /// committed landing agree. None = the unanchored entries
+    /// (blank area, 目录 header button): the editor sits at
+    /// the top and the folder lands at the group's end, as
+    /// before.
+    pub(super) after: Option<String>,
 }
 
 
@@ -59,7 +70,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 2.0;
         enum Act {
             NewChild(String),
-            NewSibling(Option<String>),
+            NewSibling(Option<String>, Option<String>),
             Rename(String, String),
             Delete(String, String),
             Color(String, Option<String>),
@@ -163,7 +174,9 @@ impl App {
             });
         }
         // an inline editor for a NEW root folder sits right under 全部
-        if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none()) {
+        // (unanchored creates only: an anchored root create renders
+        // under its anchor row in the loop below)
+        if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none() && e.after.is_none()) {
             self.folder_edit_row(ui, 0.0, ChromeIcon::Folder, palette_color(ICON_TINT));
             ui.add_space(2.0);
         }
@@ -411,7 +424,7 @@ impl App {
                         ui.close();
                     }
                     if ui.button("新建文件夹").clicked() {
-                        action = Some(Act::NewSibling(b.clone()));
+                        action = Some(Act::NewSibling(b.clone(), Some(a.clone())));
                         ui.close();
                     }
                     if ui.button("重命名").clicked() {
@@ -458,11 +471,37 @@ impl App {
                 }
             }
             // an inline editor for a NEW child of this folder
-            if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.as_deref() == Some(fid.as_str()))
+            // (a child create is the one whose anchor IS the
+            // parent; a sibling create shares the same parent
+            // value but anchors on a sibling row, and its editor
+            // renders under that sibling — see below)
+            if matches!(&self.folder_edit, Some(e) if e.target.is_none()
+                && e.parent.as_deref() == Some(fid.as_str())
+                && e.after == e.parent)
             {
                 self.folder_edit_row(
                     ui,
                     (d + 1) as f32 * 15.0,
+                    ChromeIcon::Folder,
+                    palette_color(ICON_TINT),
+                );
+                ui.add_space(2.0);
+            }
+            // an inline editor for a NEW sibling of this folder
+            // (anchored create, user ruling 2026-12-02): the
+            // input row sits directly under the folder the menu
+            // was opened on, at that folder's own depth — which
+            // is also where the new folder lands on commit. The
+            // child case is excluded by the anchor differing
+            // from the parent (there anchor == parent, and the
+            // child editor above owns that row).
+            if matches!(&self.folder_edit, Some(e) if e.target.is_none()
+                && e.after.as_deref() == Some(fid.as_str())
+                && e.after != e.parent)
+            {
+                self.folder_edit_row(
+                    ui,
+                    d as f32 * 15.0,
                     ChromeIcon::Folder,
                     palette_color(ICON_TINT),
                 );
@@ -476,7 +515,7 @@ impl App {
         );
         blank.context_menu(|ui| {
             if ui.button("新建文件夹").clicked() {
-                action = Some(Act::NewSibling(None));
+                action = Some(Act::NewSibling(None, None));
                 ui.close();
             }
         });
@@ -930,18 +969,23 @@ impl App {
             Some(Act::NewChild(parent)) => {
                 self.folder_edit = Some(FolderEdit {
                     target: None,
-                    parent: Some(parent),
+                    parent: Some(parent.clone()),
                     text: "新文件夹".into(),
                     scope: scope.into(),
+                    // Anchor == parent: the new folder lands
+                    // first among the children, directly under
+                    // the parent row (user ruling 2026-12-02).
+                    after: Some(parent),
                 });
                 self.folder_edit_focus = true;
             }
-            Some(Act::NewSibling(parent)) => {
+            Some(Act::NewSibling(parent, anchor)) => {
                 self.folder_edit = Some(FolderEdit {
                     target: None,
                     parent,
                     text: "新文件夹".into(),
                     scope: scope.into(),
+                    after: anchor,
                 });
                 self.folder_edit_focus = true;
             }
@@ -951,6 +995,7 @@ impl App {
                     parent: None,
                     text: name,
                     scope: scope.into(),
+                    after: None,
                 });
                 self.folder_edit_focus = true;
             }
@@ -1088,7 +1133,8 @@ impl App {
                     Some(json!({
                         "name": name,
                         "parent_id": edit.parent,
-                        "scope": edit.scope
+                        "scope": edit.scope,
+                        "after_id": edit.after
                     })),
                 ) {
                     Ok(v) => {

@@ -3004,9 +3004,9 @@ impl Store {
             let _ = admin;
             let g = self.create_group("公司介绍")?;
             self.create_group("技术")?;
-            self.create_folder("公司介绍", None, "index")?;
-            self.create_folder("公司技术", None, "index")?;
-            self.create_folder("公司案例", None, "index")?;
+            self.create_folder("公司介绍", None, "index", None)?;
+            self.create_folder("公司技术", None, "index", None)?;
+            self.create_folder("公司案例", None, "index", None)?;
             self.set_setting(
                 "languages",
                 &serde_json::json!(["中文", "英语", "日语"]).to_string(),

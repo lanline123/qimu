@@ -69,6 +69,7 @@ impl App {
             parent: None,
             text: "新文件夹".into(),
             scope: scope.into(),
+            after: None,
         });
         self.folder_edit_focus = true;
     }

@@ -522,11 +522,21 @@ impl Store {
         Ok(chain)
     }
 
+    /// Create a folder. `after_id` optionally anchors the new
+    /// row's position (user ruling 2026-12-02): it names the
+    /// row the new folder should sit directly beneath in the
+    /// tree's display order — an anchor inside the new folder's
+    /// own sibling group puts the new folder right after it,
+    /// and an anchor equal to `parent_id` means "first among
+    /// the parent's children" (directly under the parent row).
+    /// A missing anchor, or one naming neither, keeps the
+    /// historical landing: the end of the sibling group.
     pub fn create_folder(
         &self,
         name: &str,
         parent_id: Option<&str>,
         scope: &str,
+        after_id: Option<&str>,
     ) -> SResult<FolderRec> {
         let id = new_id("fld");
         // A child folder lives in its parent's tree: with a
@@ -539,12 +549,12 @@ impl Store {
         // hangs on no tree at all. The same validation covers a
         // child whose parent predates scoping (empty scope) and
         // therefore falls back to the supplied value.
+        let all = self.list_folders()?;
         let parent_scope = match parent_id {
-            Some(pid) => self
-                .list_folders()?
-                .into_iter()
+            Some(pid) => all
+                .iter()
                 .find(|f| f.id == pid)
-                .map(|f| f.scope)
+                .map(|f| f.scope.clone())
                 .filter(|sc| !sc.is_empty()),
             None => None,
         };
@@ -552,6 +562,29 @@ impl Store {
             Some(sc) => sc,
             None => validate_folder_scope(scope)?,
         };
+        // The anchor resolves, BEFORE the insert, to the
+        // sibling the new folder must sit in front of (None =
+        // it is the group's last row, which the insert below
+        // already achieves on its own). An anchor that names
+        // no sibling and is not the parent itself leaves
+        // `anchored` unset: the create degrades to the
+        // historical end-of-group landing.
+        let siblings: Vec<&FolderRec> = all
+            .iter()
+            .filter(|f| {
+                f.scope == scope && f.parent_id.as_deref() == parent_id
+            })
+            .collect();
+        let mut anchored: Option<Option<String>> = None;
+        if let Some(anchor) = after_id {
+            if Some(anchor) == parent_id {
+                anchored = Some(siblings.first().map(|f| f.id.clone()));
+            } else if let Some(pos) =
+                siblings.iter().position(|f| f.id == anchor)
+            {
+                anchored = Some(siblings.get(pos + 1).map(|f| f.id.clone()));
+            }
+        }
         let sort: i64 = self
             .conn
             .query_row(
@@ -566,6 +599,23 @@ impl Store {
                 params![id, name, parent_id, sort, scope],
             )
             .map_err(db_err)?;
+        // Reposition through the move machinery (same sibling
+        // regroup + depth-first renumber as a drag), so the
+        // anchored create shares the one ordering invariant.
+        // `Some(None)` needs no move: the fresh row's sort is
+        // the scope maximum, which already makes it the last
+        // row of its sibling group — directly under the anchor.
+        let mut sort = sort;
+        if let Some(Some(before)) = &anchored {
+            self.move_folder(&id, parent_id, Some(before))?;
+            if let Some(me) = self
+                .list_folders()?
+                .into_iter()
+                .find(|f| f.id == id)
+            {
+                sort = me.sort;
+            }
+        }
         Ok(FolderRec {
             id,
             name: name.into(),

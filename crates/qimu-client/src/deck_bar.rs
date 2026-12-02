@@ -4197,37 +4197,49 @@ impl App {
         if !library_succeeded.is_empty() {
             self.reread_library();
         }
-        let (failures, trash_subs) = self.trash_add_many(&targets);
+        let (failures, removed_org) = self.trash_add_many(&targets);
         let failed: std::collections::HashSet<&str> =
             failures.iter().map(|(t, _)| t.id.as_str()).collect();
         let succeeded: Vec<&DelTarget> = targets
             .iter()
             .filter(|t| !failed.contains(t.id.as_str()))
             .collect();
-        // Undo (Ctrl+Z): the batch records as ONE entry — the
-        // locally-held rows among the successes. A server
-        // deck's success names its materialized local copy
-        // (trash_add_many's substitutions), whose trash row
-        // is local like any other's; a pair with no local row
-        // still drops out inside record_trash_undo.
+        // Undo (Ctrl+Z): the batch records as ONE entry,
+        // however it mixed. A purely local batch keeps the
+        // long-standing recording (the locally-held trash rows
+        // among the successes). A batch that removed server
+        // decks locally records a RemovedDecks entry instead:
+        // the local successes' trash rows plus the removed
+        // decks' ids, whose inverse lifts their shadows.
         if !succeeded.is_empty() {
-            let pairs: Vec<(&str, &str)> = succeeded
-                .iter()
-                .map(|t| {
-                    let eff = trash_subs
-                        .iter()
-                        .find(|(org, _)| org == &t.id)
-                        .map(|(_, copy)| copy.as_str())
-                        .unwrap_or(t.id.as_str());
-                    (t.kind, eff)
-                })
-                .collect();
             let undo_label = if succeeded.len() == 1 {
                 format!("删除「{}」", succeeded[0].label)
             } else {
                 format!("删除 {} 项", succeeded.len())
             };
-            self.record_trash_undo(undo_label, &pairs);
+            if removed_org.is_empty() {
+                let pairs: Vec<(&str, &str)> = succeeded
+                    .iter()
+                    .map(|t| (t.kind, t.id.as_str()))
+                    .collect();
+                self.record_trash_undo(undo_label, &pairs);
+            } else if self.undo_suspend == 0 {
+                let rows: Vec<TrashRec> = match &self.local {
+                    Some(local) => succeeded
+                        .iter()
+                        .filter(|t| !removed_org.contains(&t.id))
+                        .filter_map(|t| local.undo_trash_find(t.kind, &t.id))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.push_undo(
+                    undo_label,
+                    UndoAction::RemovedDecks {
+                        rows,
+                        org_ids: removed_org.clone(),
+                    },
+                );
+            }
         }
         let mut version_gone = false;
         for t in &succeeded {
@@ -4370,32 +4382,45 @@ impl App {
             }
         }
         // Result lines: the trash family's wording is the
-        // long-standing one below, kept verbatim; the library
-        // family gets its own line (nothing went to the
-        // recycle bin, so it must not claim so). Batches from
-        // deckbar_delete_targets are homogeneous in practice —
-        // the lines simply join if one ever mixes.
+        // long-standing one below, kept verbatim for the
+        // targets that actually went to the recycle bin; the
+        // library family and the locally removed server decks
+        // each get their own line (nothing went to the
+        // recycle bin for them, so they must not claim so).
+        // Batches from deckbar_delete_targets are homogeneous
+        // in practice — the lines simply join if one ever
+        // mixes.
+        let removed_org_set: std::collections::HashSet<&str> =
+            removed_org.iter().map(|id| id.as_str()).collect();
+        let org_succeeded: Vec<&DelTarget> = succeeded
+            .iter()
+            .filter(|t| removed_org_set.contains(t.id.as_str()))
+            .copied()
+            .collect();
+        let trash_succeeded = succeeded.len() - org_succeeded.len();
         let mut lines: Vec<String> = Vec::new();
-        if !targets.is_empty() || !failures.is_empty() {
-            match (succeeded.len(), failures.len()) {
-                (1, 0) => lines.push("已移入回收站，可随时恢复".to_string()),
-                (n, 0) => lines.push(format!("已移入回收站 {n} 项，可随时恢复")),
-                (0, _) => {
-                    let list = failures
-                        .iter()
-                        .map(|(t, e)| format!("「{}」：{e}", t.label))
-                        .collect::<Vec<_>>()
-                        .join("；");
-                    lines.push(format!("删除失败：{list}"));
-                }
-                (n, _) => {
-                    let list = failures
-                        .iter()
-                        .map(|(t, e)| format!("「{}」：{e}", t.label))
-                        .collect::<Vec<_>>()
-                        .join("；");
-                    lines.push(format!("已移入回收站 {n} 项；未能删除：{list}"));
-                }
+        if trash_succeeded == 1 && failures.is_empty() {
+            lines.push("已移入回收站，可随时恢复".to_string());
+        } else if trash_succeeded > 0 && failures.is_empty() {
+            lines.push(format!("已移入回收站 {trash_succeeded} 项，可随时恢复"));
+        } else if trash_succeeded > 0 {
+            lines.push(format!("已移入回收站 {trash_succeeded} 项"));
+        }
+        match org_succeeded.len() {
+            0 => {}
+            1 => lines.push(format!("已从本地移除「{}」", org_succeeded[0].label)),
+            n => lines.push(format!("已从本地移除 {n} 项")),
+        }
+        if !failures.is_empty() {
+            let list = failures
+                .iter()
+                .map(|(t, e)| format!("「{}」：{e}", t.label))
+                .collect::<Vec<_>>()
+                .join("；");
+            if succeeded.is_empty() {
+                lines.push(format!("删除失败：{list}"));
+            } else {
+                lines.push(format!("未能删除：{list}"));
             }
         }
         match (library_succeeded.len(), library_failures.len()) {

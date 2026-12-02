@@ -24,6 +24,11 @@ pub(crate) struct FolderReq {
     name: String,
     parent_id: Option<String>,
     scope: Option<String>,
+    /// Landing anchor (user ruling 2026-12-02): the row the
+    /// new folder sits directly beneath; absent = end of its
+    /// sibling group. Forwarded to the same core create the
+    /// local dispatch calls, so both faces land identically.
+    after_id: Option<String>,
 }
 
 pub(crate) async fn create_folder(
@@ -38,6 +43,7 @@ pub(crate) async fn create_folder(
             &req.name,
             req.parent_id.as_deref(),
             req.scope.as_deref().unwrap_or("showroom"),
+            req.after_id.as_deref(),
         )
         .map_err(bad)?)))
 }

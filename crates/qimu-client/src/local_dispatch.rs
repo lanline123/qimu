@@ -291,10 +291,15 @@ impl LocalStore {
     /// caller falls through to REST unchanged. The arms added in
     /// P4 additionally fall through when the target object is not
     /// in this library at all, so a stray organization object can
-    /// never be answered from the wrong store. The trash arm owns
-    /// showroom rows this library itself holds (its own showroom
-    /// table); organization showroom items fall through the same
-    /// way, by the same ownership test.
+    /// never be answered from the wrong store. Two showroom arms
+    /// are the standing exception to that fall-through (the copy
+    /// rule, user rulings 2026-12-02): the trash arm and the
+    /// showroom rename arm own the rows this library itself
+    /// holds, and a miss is an honest local error, never a
+    /// fall-through — deleting or renaming an organization deck
+    /// must not land on the server (deletion is a local removal
+    /// in the funnel; rename materializes a copy first), so
+    /// neither route has a lawful server landing.
     pub fn dispatch(
         &self,
         method: &str,
@@ -1739,6 +1744,7 @@ impl LocalStore {
                         &str_field(&body, "name").unwrap_or_default(),
                         opt_str_field(&body, "parent_id"),
                         opt_str_field(&body, "scope").unwrap_or("showroom"),
+                        opt_str_field(&body, "after_id"),
                     )?;
                     Ok(serde_json::to_value(&f).unwrap_or(Value::Null))
                 }
@@ -1902,12 +1908,26 @@ impl LocalStore {
                             // landings) trashes locally, with the
                             // server handler's title and origin
                             // (演示厅). A row this library does not
-                            // hold is an organization item — its
-                            // trash row is the server's, so fall
-                            // through unchanged.
+                            // hold is an organization item — and
+                            // since the deletion exception (user
+                            // ruling 2026-12-02 15:36) its delete
+                            // is a local removal in the funnel,
+                            // which never sends this route an
+                            // organization id. A miss here has no
+                            // lawful landing: falling through
+                            // would write a trash row on the
+                            // server for a deck the copy rule
+                            // forbids touching, so the arm
+                            // answers with the honest local error
+                            // instead of the UNHANDLED sentinel.
                             let item = match store.get_showroom(&object_id) {
                                 Ok(Some(it)) => it,
-                                Ok(None) => return Err(UNHANDLED.to_string()),
+                                Ok(None) => {
+                                    return Err(
+                                        "本地库中没有这份演示，无法移入回收站"
+                                            .to_string(),
+                                    )
+                                }
                                 Err(e) => return Err(e),
                             };
                             (item.title.clone(), "演示厅".to_string())
@@ -1979,11 +1999,16 @@ impl LocalStore {
                 // ---- showroom ----
                 ("POST", ["v1", "showroom", id, "rename"]) => {
                     // The std_title's deck rename: a row THIS
-                    // library holds renames locally; a row it
+                    // library holds renames locally. A row it
                     // does not hold is an organization item —
-                    // its rename is the server's, so fall
-                    // through (the get_showroom ownership
-                    // discipline of the trash arm above).
+                    // and the funnel materializes those into a
+                    // local copy BEFORE this route is called
+                    // (the copy rule: a rename never writes to
+                    // the server original), so a miss here has
+                    // no lawful landing either: falling through
+                    // would rename the server's deck. The arm
+                    // answers with the honest local error, the
+                    // trash arm's discipline.
                     let store = self.store.lock().unwrap();
                     match store.get_showroom(id) {
                         Ok(Some(_)) => {
@@ -1993,7 +2018,9 @@ impl LocalStore {
                             )?;
                             Ok(json!({ "ok": true }))
                         }
-                        Ok(None) => return Err(UNHANDLED.to_string()),
+                        Ok(None) => {
+                            Err("本地库中没有这份演示，无法重命名".to_string())
+                        }
                         Err(e) => return Err(e),
                     }
                 }
