@@ -25,8 +25,26 @@ jobs:
         with:
           submodules: true
 
+      # apt deb 下载缓存 (用户 2026-12-02 定): Install mingw 的耗时
+      # 双峰 (14s vs 425s) 全在从 Ubuntu 归档现下载 mingw 工具链的
+      # deb, 由 runner 落点网络决定。把 apt 的 deb 下载目录指到
+      # ~/apt-debs 并滚动缓存: apt 装包时按当前软件源清单选版本、
+      # 按清单哈希校验 deb, 缓存里版本对不上的 deb 会自动重下,
+      # 不存在装到半旧工具链的风险 —— 缓存只省下载, 不决定装
+      # 什么。key 带 run_id 保证每轮都存新一代, restore-keys 取
+      # 最近一代; 归档升版后失效的只是个别 deb 的下载节省。
+      - name: Cache apt debs (mingw)
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-debs
+          key: qimu-apt-check-v1-${{ github.run_id }}
+          restore-keys: |
+            qimu-apt-check-v1-
+
       - name: Install mingw
         run: |
+          mkdir -p "$HOME/apt-debs/partial"
+          sudo chown -R _apt "$HOME/apt-debs" 2>/dev/null || true
           # The security pocket's default host (security.ubuntu.com)
           # is unreachable from some runner placements (AWS EC2,
           # 2026-12-01: two build failures at this step); point it at
@@ -36,7 +54,9 @@ jobs:
             sudo sed -i "s|https\?://security\.ubuntu\.com|$MAIN_MIRROR|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
           fi
           sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-x86-64
+          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-debs" g++-mingw-w64-x86-64
+          sudo rm -f "$HOME/apt-debs/lock"
+          sudo rm -rf "$HOME/apt-debs/partial"
 
       - name: Install Rust (gnu target)
         uses: dtolnay/rust-toolchain@stable
