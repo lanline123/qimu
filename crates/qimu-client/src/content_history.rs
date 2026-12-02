@@ -1209,7 +1209,7 @@ impl App {
                                 ),
                             );
                         }
-                        if self.pending_cut_covers(thumb_version_id, p) {
+                        if self.pending_cut_covers(thumb_version_id, &page_id_at(version, p)) {
                             // Deferred cut (phase 2): the
                             // same ghost wash the page wall
                             // wears — this face's state

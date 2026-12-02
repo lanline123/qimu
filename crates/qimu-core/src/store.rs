@@ -644,6 +644,39 @@ pub struct VersionRec {
     pub pub_at: i64,
 }
 
+/// One row of the `edit_locks` table (page edit lock,
+/// phase 1 — design ~/workspace/qimu-pagelock/DESIGN.md
+/// §5.2): the cross-instance occupation of one version
+/// working surface. `lock_key` is `ver:{version_id}` for
+/// draft-shaped surfaces and `work:{rendition_id}` for a
+/// published version (whose contested surface is the
+/// rendition's one working-draft slot); the entry page is
+/// registration information only — the lock's force is the
+/// version, because the editor's save lands whole-version
+/// bytes. The holder identity is the (pid, boot) pair the
+/// split lease uses: a restarted process mints a fresh
+/// boot token, so a dead instance's lock is never mistaken
+/// for its successor's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditLockRec {
+    pub lock_key: String,
+    /// The version the holder opened (for a `work:` key,
+    /// the published base version).
+    pub version_id: String,
+    pub unit_id: String,
+    pub rendition_id: String,
+    /// The page slot the holder entered through (-1 when
+    /// unknown) and that slot's page entity id.
+    pub entry_slot: i64,
+    pub entry_page_id: String,
+    pub holder_pid: i64,
+    pub holder_boot: String,
+    /// First claim time (a self-refresh never moves it).
+    pub started_ms: i64,
+    /// Most recent claim / heartbeat time.
+    pub beat_ms: i64,
+}
+
 /// One entry of the renumber ledger (`version_renumbers`):
 /// every governance renumber — a super admin's manual renumber,
 /// a 定号插入 and each cascade shift it causes — leaves one of
@@ -1733,6 +1766,7 @@ CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT 
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT, lease_pid INTEGER NOT NULL DEFAULT 0, lease_boot TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS edit_locks(lock_key TEXT PRIMARY KEY, version_id TEXT NOT NULL, unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, entry_slot INTEGER NOT NULL DEFAULT -1, entry_page_id TEXT NOT NULL DEFAULT '', holder_pid INTEGER NOT NULL, holder_boot TEXT NOT NULL, started_ms INTEGER NOT NULL, beat_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, name TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', cover_ref TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'personal', owner_id TEXT NOT NULL DEFAULT '', folder_id TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'on');

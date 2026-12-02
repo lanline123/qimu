@@ -655,5 +655,7 @@
 	粘贴失败：未能读取剪贴板内容	Paste failed: the clipboard content could not be read
 	正在从 {host} 取页，请稍候	Taking pages from {host}, please wait
 	从 {host} 取页超时，粘贴已取消（请确认 {host} 没有弹窗待处理后重试）	Taking pages from {host} timed out, so the paste was cancelled (make sure {host} has no dialog waiting, then try again)
+	打开编辑器超时：后台加载未返回，请重试	Opening the editor timed out: the background load did not return. Please try again.
+	系统剪贴板在读取期间发生变化，请重试粘贴	The system clipboard changed while it was being read. Please try pasting again.
 	已在缝位新建版本 {semver}（粘贴 {pages} 页）	Created version {semver} at the seam ({pages} pasted pages)
 	已在缝位新建版本 {semver}（粘贴 {pages} 页）· 级联顺移：{shifts}	Created version {semver} at the seam ({pages} pasted pages) · renumbered: {shifts}

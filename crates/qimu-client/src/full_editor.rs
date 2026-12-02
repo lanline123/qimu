@@ -70,6 +70,158 @@ pub(super) struct PageEditState {
     /// itself is in `App::msg`, and the bottom bar's buttons
     /// retry from the session's current bytes.
     pub(super) save_failed: bool,
+    /// Page edit lock (phase 1, design
+    /// ~/workspace/qimu-pagelock/DESIGN.md): the occupation
+    /// this session holds in the local library, if any. None
+    /// for server-resident versions (out of phase-1 scope —
+    /// no local row to lock) and for a session whose
+    /// post-save migration claim failed and degraded to
+    /// stamp-gate-only protection.
+    pub(super) lock_key: Option<String>,
+    /// The entry page recorded on the lock row (slot + page
+    /// entity id); the heartbeat re-claim restates it
+    /// verbatim.
+    pub(super) lock_entry_slot: i64,
+    pub(super) lock_entry_page_id: String,
+    /// The base the session opened on, for the overwrite
+    /// landing's stamp gate; refreshed from every landed
+    /// save's version payload, so a session is never refused
+    /// by its own landing.
+    pub(super) base_stamp: EditBaseStamp,
+    /// Last edit-lock claim / heartbeat.
+    pub(super) last_beat: std::time::Instant,
+    /// The occupation is gone (it expired and another window
+    /// took it over, or a heartbeat / the overwrite gate
+    /// found another holder): overwrite refuses from here
+    /// on; save-as stays open.
+    pub(super) lock_lost: bool,
+}
+
+/// The base a 106 session opened on, remembered for the
+/// overwrite landing's stamp gate (design §5.6): the
+/// version row's fragment hash, speaker scripts and
+/// page-id sequence as they stood when the editor opened.
+/// The gate compares all three on the draft face (the
+/// scripts leg exists because a scripts PUT moves
+/// scripts_json without touching the fragment hash).
+#[derive(Clone)]
+pub(super) struct EditBaseStamp {
+    pub(super) fragment_hash: String,
+    pub(super) scripts: Vec<String>,
+    pub(super) page_ids: Vec<String>,
+}
+
+fn stamp_of_version(v: &Value) -> EditBaseStamp {
+    let scripts = v
+        .get("scripts")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|t| t.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let page_ids = v
+        .get("pages")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().map(|p| s(p, "id")).collect())
+        .unwrap_or_default();
+    EditBaseStamp {
+        fragment_hash: s(v, "fragment_hash"),
+        scripts,
+        page_ids,
+    }
+}
+
+/// The lock key a session on this version contends for
+/// (design §5.1): a draft-shaped row is itself the
+/// contested surface; a published version's contested
+/// surface is its rendition's one working-draft slot, so
+/// two windows opening different published versions of one
+/// rendition still meet on one key.
+fn edit_lock_key(version_id: &str, status: &str, rendition_id: &str) -> String {
+    if status == "normal" || status.is_empty() {
+        format!("work:{rendition_id}")
+    } else {
+        format!("ver:{version_id}")
+    }
+}
+
+/// Find one version's row payload inside a unit detail
+/// (rendition rows carry `versions`, `working`, `latest` —
+/// the working draft leaves the numbered list).
+fn find_version_row(detail: &Value, version_id: &str) -> Option<Value> {
+    let rends = detail.get("renditions").and_then(|r| r.as_array())?;
+    for row in rends {
+        if let Some(versions) = row.get("versions").and_then(|x| x.as_array()) {
+            if let Some(v) = versions.iter().find(|v| s(v, "id") == version_id) {
+                return Some(v.clone());
+            }
+        }
+        for field in ["working", "latest"] {
+            if let Some(v) = row.get(field) {
+                if v.is_object() && s(v, "id") == version_id {
+                    return Some(v.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The contention text for a refused open (design §5.5):
+/// only what the lock row proves. The holder is another
+/// Qimu window on this machine — no person or machine
+/// names (the library's owner is the same person, the
+/// host is this host; either would say nothing).
+fn edit_lock_contention_say(
+    holder: &Value,
+    my_page_id: &str,
+    my_slot: i64,
+    semver: &str,
+    status: &str,
+) -> String {
+    let started = holder
+        .get("started_ms")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    if started <= 0 {
+        // No provable holder row (it vanished between the
+        // claim and the read): say only that it is taken.
+        return "这一页正被另一个启幕窗口编辑，暂时无法打开编辑器。".to_string();
+    }
+    let mins = ((qimu_core::auth::now_ms() - started) / 60_000).max(0);
+    let span = if mins < 1 {
+        "不足 1 分钟".to_string()
+    } else {
+        format!("约 {mins} 分钟")
+    };
+    let face = if status == "working" || (status == "draft" && semver.is_empty()) {
+        "未定号草稿".to_string()
+    } else if status == "normal" || status.is_empty() {
+        format!("已发布版本 v{semver}（写入时落工作草稿）")
+    } else {
+        format!("版本 v{semver}")
+    };
+    let holder_page = holder
+        .get("entry_page_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let holder_slot = holder
+        .get("entry_slot")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(-1);
+    let same_page = (!my_page_id.is_empty() && holder_page == my_page_id)
+        || (holder_slot >= 0 && holder_slot == my_slot);
+    let tail = if same_page {
+        "对方编辑的正是这一页。"
+    } else {
+        "对方编辑的是同一版本的其他页；编辑器保存时会整版写入，因此不能同时编辑。"
+    };
+    format!(
+        "这一页正被另一个启幕窗口编辑：{face}，对方于 {} 开始编辑，已持续 {span}。{tail}",
+        fmt_time(started)
+    )
 }
 
 impl PageEditState {
@@ -93,7 +245,18 @@ pub(super) struct EditorOpening {
     /// 2026-12-02): the poll's deadline anchor and the
     /// landed-wait measurement for the perf log.
     started: std::time::Instant,
+    /// The page edit lock claimed for this open (phase 1):
+    /// released again if the open never lands — load
+    /// failure, timeout, disconnect, start failure — and
+    /// handed to the PageEditState when it does.
+    lock_key: Option<String>,
 }
+
+/// How often the open editor restamps its edit lock. The
+/// TTL itself (120s) lives with the dispatch arm
+/// (EDIT_LOCK_TTL_MS), beside the split lease's; 30s is
+/// its quarter, tolerating three lost beats.
+pub(super) const EDIT_LOCK_BEAT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long the frame loop waits for the editor-open worker
 /// before calling it: the load's own legs are individually
@@ -257,6 +420,96 @@ fn full_rendition_row(detail: &Value, rendition_id: &str) -> Option<Value> {
 }
 
 impl App {
+    /// One edit-lock claim (page edit lock, phase 1): the
+    /// open's take, the frame loop's heartbeat and the
+    /// overwrite gate's re-check are the same call — the
+    /// dispatch arm's conditional UPDATE makes a self-claim
+    /// a restamp. Returns the arm's payload: `claimed`,
+    /// plus `holder` when another window holds it, plus
+    /// `absent` when the version is not in the local
+    /// library (server-resident — outside the lock's
+    /// phase-1 scope, the caller proceeds unlocked).
+    fn claim_edit_lock(
+        &mut self,
+        version_id: &str,
+        lock_key: &str,
+        unit_id: &str,
+        rendition_id: &str,
+        entry_slot: i64,
+        entry_page_id: &str,
+    ) -> Result<Value, String> {
+        self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/edit-lock"),
+            Some(json!({
+                "lock_key": lock_key,
+                "unit_id": unit_id,
+                "rendition_id": rendition_id,
+                "entry_slot": entry_slot,
+                "entry_page_id": entry_page_id,
+            })),
+        )
+    }
+
+    /// Best-effort edit-lock release: every path that never
+    /// reaches here is still covered by the lock's TTL and
+    /// the dead-holder fast path, so a failure is logged,
+    /// never surfaced. (The version id only shapes the
+    /// route; the arm deletes by key + holder identity.)
+    /// pub(super): main.rs's editor close paths release
+    /// through here too — one release mouth for every exit.
+    pub(super) fn release_edit_lock(&mut self, version_id: &str, lock_key: &str) {
+        if let Err(e) = self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/edit-unlock"),
+            Some(json!({ "lock_key": lock_key })),
+        ) {
+            crate::perf_log(&format!("editor lock release failed key={lock_key}: {e}"));
+        }
+    }
+
+    /// After a save re-bases the session (page edit lock,
+    /// phase 1): move the occupation to the key the landed
+    /// surface contends for, under the same rule the open
+    /// used — a draft landing keeps a `ver:` key, a
+    /// published landing contends for the rendition's
+    /// working-draft slot like any fresh open of it would.
+    /// Returns false when the migration claim failed: the
+    /// save already landed, so the session degrades to
+    /// stamp-gate-only protection rather than pretending it
+    /// still holds a lock it could not take.
+    fn migrate_edit_lock(&mut self, pe: &mut PageEditState) -> bool {
+        let Some(old_key) = pe.lock_key.clone() else {
+            return true;
+        };
+        let new_key = edit_lock_key(&pe.version_id, &pe.status, &pe.rendition_id);
+        if new_key == old_key {
+            return true;
+        }
+        self.release_edit_lock(&pe.version_id, &old_key);
+        match self.claim_edit_lock(
+            &pe.version_id,
+            &new_key,
+            &pe.unit_id,
+            &pe.rendition_id,
+            pe.lock_entry_slot,
+            &pe.lock_entry_page_id,
+        ) {
+            Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {
+                pe.lock_key = Some(new_key);
+                pe.last_beat = std::time::Instant::now();
+                true
+            }
+            _ => {
+                pe.lock_key = None;
+                crate::perf_log(&format!(
+                    "editor lock migration to {new_key} failed; session degraded to stamp gate only"
+                ));
+                false
+            }
+        }
+    }
+
     /// Open 106 on a unit version (the Light's「编辑这一页」
     /// door, content_detail.rs's open_light_editor): assemble
     /// the version's deck bytes and start the full editor on
@@ -278,6 +531,69 @@ impl App {
         if self.editor_opening.is_some() {
             self.say("编辑器正在打开，请稍候");
             return;
+        }
+        // Page edit lock (phase 1, design §5.3): a version
+        // this process already edits is brought forward, not
+        // stacked into a second session on the same base.
+        let version_id = s(v, "id");
+        if let Some(pos) = self.overlays.iter().rposition(|o| {
+            matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id)
+        }) {
+            let ov = self.overlays.remove(pos);
+            self.overlays.push(ov);
+            return;
+        }
+        // Claim the occupation before the load starts (a
+        // refused claim opens nothing and says whose it is).
+        // Only a local library can be locked: with no local
+        // store every version is server-resident, and a
+        // version the local store does not hold answers
+        // `absent` — both proceed unlocked, the lock's
+        // phase-1 scope being local-library versions.
+        let status_raw = s(v, "status");
+        let status = if status_raw.is_empty() {
+            "normal".to_string()
+        } else {
+            status_raw
+        };
+        let lock_key = edit_lock_key(&version_id, &status, &s(v, "rendition_id"));
+        let entry_page_id = v
+            .get("pages")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| arr.get(page))
+            .map(|p| s(p, "id"))
+            .unwrap_or_default();
+        let mut held_lock: Option<String> = None;
+        if self.local.is_some() {
+            match self.claim_edit_lock(
+                &version_id,
+                &lock_key,
+                &s(unit, "id"),
+                &s(v, "rendition_id"),
+                page as i64,
+                &entry_page_id,
+            ) {
+                Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {
+                    held_lock = Some(lock_key.clone());
+                }
+                Ok(resp)
+                    if resp.get("absent").and_then(|x| x.as_bool()) == Some(true) => {}
+                Ok(resp) => {
+                    let holder = resp.get("holder").cloned().unwrap_or(Value::Null);
+                    self.say(edit_lock_contention_say(
+                        &holder,
+                        &entry_page_id,
+                        page as i64,
+                        &s(v, "semver"),
+                        &status,
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    self.say(format!("打开编辑器失败：{e}"));
+                    return;
+                }
+            }
         }
         let (tx, rx) = std::sync::mpsc::channel();
         // The worker's owned context, bundled so the spawn
@@ -306,6 +622,7 @@ impl App {
             version: v.clone(),
             page,
             started: std::time::Instant::now(),
+            lock_key: held_lock,
         });
     }
 
@@ -327,11 +644,19 @@ impl App {
                     waited.as_millis(),
                     bytes.len()
                 ));
-                self.start_page_editor(&job.unit, &job.version, job.page, bytes);
+                let lock_key = job.lock_key.clone();
+                self.start_page_editor(&job.unit, &job.version, job.page, bytes, lock_key);
             }
             Ok(Err(e)) => {
                 let waited = job.started.elapsed();
+                let lock_key = job.lock_key.clone();
+                let vid = s(&job.version, "id");
                 self.editor_opening = None;
+                // An open that never lands gives its edit
+                // lock back at once (page edit lock, phase 1).
+                if let Some(key) = &lock_key {
+                    self.release_edit_lock(&vid, key);
+                }
                 crate::perf_log(&format!(
                     "editor.open load failed after {}ms: {}",
                     waited.as_millis(),
@@ -351,18 +676,28 @@ impl App {
                 // the click can simply be retried.
                 if job.started.elapsed() > EDITOR_OPEN_TIMEOUT {
                     let waited = job.started.elapsed();
+                    let lock_key = job.lock_key.clone();
+                    let vid = s(&job.version, "id");
                     self.editor_opening = None;
+                    if let Some(key) = &lock_key {
+                        self.release_edit_lock(&vid, key);
+                    }
                     crate::perf_log(&format!(
                         "editor.open TIMEOUT after {}ms (limit {}s); worker abandoned",
                         waited.as_millis(),
                         EDITOR_OPEN_TIMEOUT.as_secs()
                     ));
-                    self.say("打开编辑器超时：后台加载未返回，请重试");
+                    self.say(tr("打开编辑器超时：后台加载未返回，请重试"));
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let waited = job.started.elapsed();
+                let lock_key = job.lock_key.clone();
+                let vid = s(&job.version, "id");
                 self.editor_opening = None;
+                if let Some(key) = &lock_key {
+                    self.release_edit_lock(&vid, key);
+                }
                 crate::perf_log(&format!(
                     "editor.open worker disconnected after {}ms",
                     waited.as_millis()
@@ -381,7 +716,14 @@ impl App {
     /// (plus the once-per-process font scan), which the
     /// diagnosis measured at seconds — not the minutes the
     /// lock wait produced.
-    fn start_page_editor(&mut self, unit: &Value, v: &Value, page: usize, bytes: Vec<u8>) {
+    fn start_page_editor(
+        &mut self,
+        unit: &Value,
+        v: &Value,
+        page: usize,
+        bytes: Vec<u8>,
+        lock_key: Option<String>,
+    ) {
         let unit_id = s(unit, "id");
         let unit_name = s(unit, "name");
         let t_start = std::time::Instant::now();
@@ -393,6 +735,11 @@ impl App {
                     t_start.elapsed().as_millis(),
                     e
                 ));
+                // A start that fails hands the edit lock
+                // back — no session will ever hold it.
+                if let Some(key) = &lock_key {
+                    self.release_edit_lock(&s(v, "id"), key);
+                }
                 self.say(format!("打开编辑器失败：{e}"));
                 return;
             }
@@ -404,6 +751,12 @@ impl App {
         ));
         let damage = core.damage;
         let status = s(v, "status");
+        let lock_entry_page_id = v
+            .get("pages")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| arr.get(page))
+            .map(|p| s(p, "id"))
+            .unwrap_or_default();
         self.overlays.push(Overlay::PageEdit(PageEditState {
             unit_id,
             unit_name,
@@ -420,6 +773,12 @@ impl App {
             note: String::new(),
             save_as_open: false,
             save_failed: false,
+            lock_key,
+            lock_entry_slot: page as i64,
+            lock_entry_page_id,
+            base_stamp: stamp_of_version(v),
+            last_beat: std::time::Instant::now(),
+            lock_lost: false,
         }));
         if damage.lost_slides > 0 || damage.import_warnings > 0 {
             self.msg = format!(
@@ -504,6 +863,33 @@ impl App {
                                 });
                         });
                 }
+                if pe.lock_lost {
+                    // The lock-lost banner (page edit lock,
+                    // phase 1): overwrite refuses while this
+                    // stands; save-as remains the way out.
+                    let banner_w = 560.0_f32.min(screen.width() - 24.0);
+                    let pos = egui::pos2(
+                        screen.center().x - banner_w / 2.0,
+                        screen.min.y + 52.0,
+                    );
+                    egui::Area::new(egui::Id::new("page_edit_lock_lost"))
+                        .fixed_pos(pos)
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::NONE
+                                .fill(palette_color(PANEL_BG))
+                                .corner_radius(8)
+                                .stroke(egui::Stroke::new(
+                                    1.5,
+                                    palette_color(CARD_BORDER),
+                                ))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(banner_w - 20.0);
+                                    ui.label("编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本。");
+                                });
+                        });
+                }
             });
         if save_as_cancel {
             pe.save_as_open = false;
@@ -521,6 +907,39 @@ impl App {
                 Err(e) => {
                     self.msg = format!("另存失败：{e}");
                     pe.save_failed = true;
+                }
+            }
+        }
+        // Edit-lock heartbeat (page edit lock, phase 1): the
+        // claim call restamps this session's occupation. A
+        // claim that comes back held by another window means
+        // the occupation expired and was taken over — the
+        // session keeps editing (save-as stays open) but
+        // overwrite refuses from here on, with the banner
+        // above saying why; the overwrite landing re-checks
+        // at save time regardless (the double gate). A call
+        // failure is not a loss — it is logged and retried
+        // next interval.
+        if pe.lock_key.is_some() && !pe.lock_lost && pe.last_beat.elapsed() >= EDIT_LOCK_BEAT {
+            pe.last_beat = std::time::Instant::now();
+            let key = pe.lock_key.clone().unwrap_or_default();
+            match self.claim_edit_lock(
+                &pe.version_id,
+                &key,
+                &pe.unit_id,
+                &pe.rendition_id,
+                pe.lock_entry_slot,
+                &pe.lock_entry_page_id,
+            ) {
+                Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
+                Ok(_) => {
+                    pe.lock_lost = true;
+                    self.msg =
+                        "编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本"
+                            .into();
+                }
+                Err(e) => {
+                    crate::perf_log(&format!("editor lock heartbeat failed: {e}"));
                 }
             }
         }
@@ -583,6 +1002,41 @@ impl App {
         pe: &mut PageEditState,
         bytes: Vec<u8>,
     ) -> Option<String> {
+        // Page edit lock double gate (phase 1, design
+        // §5.6) — overwrite only; save-as never passes
+        // through here and stays ungated, because it lands
+        // a new row and can bury nobody.
+        // Gate 1, the occupation: a session that already
+        // knows it lost the lock refuses without a call;
+        // otherwise the re-claim IS the check (a self-claim
+        // restamps, a takeover surfaces as another holder).
+        if pe.lock_lost {
+            self.msg = "编辑占用已失效，覆盖保存已拒绝；请另存为新版本".into();
+            return None;
+        }
+        if let Some(key) = pe.lock_key.clone() {
+            match self.claim_edit_lock(
+                &pe.version_id,
+                &key,
+                &pe.unit_id,
+                &pe.rendition_id,
+                pe.lock_entry_slot,
+                &pe.lock_entry_page_id,
+            ) {
+                Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
+                Ok(_) => {
+                    pe.lock_lost = true;
+                    self.msg =
+                        "这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本"
+                            .into();
+                    return None;
+                }
+                Err(e) => {
+                    self.msg = format!("覆盖保存失败：无法确认编辑占用（{e}）");
+                    return None;
+                }
+            }
+        }
         let target = if pe.status == "draft" || pe.status == "working" {
             pe.version_id.clone()
         } else if pe.status == "normal" || pe.status.is_empty() {
@@ -627,6 +1081,41 @@ impl App {
             return None;
         };
         let landed_on_draft = target != pe.version_id;
+        // Gate 2, the stamp (design §5.6), draft face only:
+        // the target row is replaced in place, so its
+        // current fragment hash, scripts and page sequence
+        // must still equal the base this session opened on.
+        // Writers the lock
+        // cannot see — an older client, a #31 page op, a
+        // scripts PUT — move at least one of the two; a
+        // mismatch refuses the overwrite and points at
+        // save-as. The published face needs no stamp: its
+        // target is the draft seeded a moment ago (a fresh
+        // copy whose only prior content is the seed itself),
+        // and an already-existing working draft refused
+        // above — nothing of anyone's can be buried there.
+        if !landed_on_draft {
+            let detail = match self.call_work("GET", &format!("/v1/units/{}", pe.unit_id), None)
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    self.msg = format!("覆盖保存失败：{e}");
+                    return None;
+                }
+            };
+            let stamp_ok = find_version_row(&detail, &target).is_some_and(|row| {
+                let st = stamp_of_version(&row);
+                st.fragment_hash == pe.base_stamp.fragment_hash
+                    && st.scripts == pe.base_stamp.scripts
+                    && st.page_ids == pe.base_stamp.page_ids
+            });
+            if !stamp_ok {
+                self.msg =
+                    "这一版本在你编辑期间已被其他窗口修改，覆盖保存已拒绝；请另存为新版本"
+                        .into();
+                return None;
+            }
+        }
         match self.call_work(
             "POST",
             &format!("/v1/versions/{target}/replace-content"),
@@ -640,12 +1129,25 @@ impl App {
                     pe.status = landed_status;
                 }
                 pe.semver = s(&v, "semver");
+                // Re-base the session's stamp + lock on the
+                // landed row (page edit lock, phase 1): the
+                // stamp refresh keeps a second save from
+                // refusing itself, and the lock follows the
+                // landed surface's key.
+                pe.base_stamp = stamp_of_version(&v);
+                let still_holding = self.migrate_edit_lock(pe);
                 if self.page_edit_after_save(pe, &bytes) {
                     self.msg = if landed_on_draft {
                         "已写入未定号草稿（发布后定号）".into()
                     } else {
                         "已覆盖保存到草稿".into()
                     };
+                }
+                if !still_holding {
+                    self.msg = format!(
+                        "{}（编辑占用迁移失败，本会话已降级为仅戳记保护）",
+                        self.msg
+                    );
                 }
                 Some(target)
             }
@@ -712,9 +1214,22 @@ impl App {
                 } else {
                     landed_status
                 };
+                // Re-base the stamp + lock on the landed row
+                // (page edit lock, phase 1), exactly as the
+                // overwrite landing does: save-as itself is
+                // ungated, but the session that continues on
+                // the new base is not.
+                pe.base_stamp = stamp_of_version(&v);
+                let still_holding = self.migrate_edit_lock(pe);
                 let semver = pe.semver.clone();
                 if self.page_edit_after_save(pe, &bytes) {
                     self.msg = format!("已保存为新版本 v{semver}");
+                }
+                if !still_holding {
+                    self.msg = format!(
+                        "{}（编辑占用迁移失败，本会话已降级为仅戳记保护）",
+                        self.msg
+                    );
                 }
                 Some(id)
             }

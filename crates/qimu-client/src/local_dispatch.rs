@@ -71,6 +71,17 @@ fn is_busy_error(e: &str) -> bool {
 /// is gone or wedged — never merely slow.
 pub(super) const LAZY_LEASE_TTL_MS: i64 = 120_000;
 
+/// How long a page edit lock (phase 1, design
+/// ~/workspace/qimu-pagelock/DESIGN.md §5.3) may go without
+/// a claim or a heartbeat before another client instance
+/// may take the surface over. The same 120s as the split
+/// lease, deliberately: the editor heartbeats every 30s,
+/// so two minutes of silence means the holder is gone or
+/// wedged — and a holder provably dead on this machine is
+/// taken over at once through the arm's pid_alive fast
+/// path, without waiting the TTL out.
+pub(super) const EDIT_LOCK_TTL_MS: i64 = 120_000;
+
 /// This client process's split-lease identity: its pid and
 /// a per-process boot token (the pid plus the process's
 /// start time in ms). The pid alone cannot name an instance
@@ -162,6 +173,8 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("PUT", ["v1", "versions", _, "scripts"])
             | ("POST", ["v1", "versions", _, "edit-pages"])
             | ("POST", ["v1", "versions", _, "replace-content"])
+            | ("POST", ["v1", "versions", _, "edit-lock"])
+            | ("POST", ["v1", "versions", _, "edit-unlock"])
             | ("POST", ["v1", "folders"])
             | ("POST", ["v1", "folders", _, "rename"])
             | ("POST", ["v1", "folders", _, "note"])
@@ -1526,6 +1539,88 @@ impl LocalStore {
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null)
                     }))
+                }
+                ("POST", ["v1", "versions", id, "edit-lock"]) => {
+                    // Page edit lock claim / heartbeat (phase
+                    // 1, design ~/workspace/qimu-pagelock):
+                    // one conditional-UPDATE take-or-refresh
+                    // in core, mirroring the split lease's
+                    // lazy-claim arm. This arm NEVER falls
+                    // through to REST: a version this library
+                    // does not hold is answered `absent` here
+                    // and the caller proceeds unlocked — the
+                    // lock guards local-library versions only,
+                    // and a lock request shipped to the server
+                    // would guard nothing.
+                    let lock_key = str_field(&body, "lock_key").unwrap_or_default();
+                    if lock_key.is_empty() {
+                        return Err("编辑锁认领缺少锁键".to_string());
+                    }
+                    let store = self.store.lock().unwrap();
+                    if store.get_version(id).is_err() {
+                        return Ok(json!({ "claimed": false, "absent": true }));
+                    }
+                    let (pid, boot) = lazy_lease_id();
+                    let now = qimu_core::auth::now_ms();
+                    let entry_slot =
+                        body.get("entry_slot").and_then(|x| x.as_i64()).unwrap_or(-1);
+                    let claim = |stale_before: i64| {
+                        store.claim_edit_lock(
+                            &lock_key,
+                            id,
+                            &str_field(&body, "unit_id").unwrap_or_default(),
+                            &str_field(&body, "rendition_id").unwrap_or_default(),
+                            entry_slot,
+                            &str_field(&body, "entry_page_id").unwrap_or_default(),
+                            pid,
+                            &boot,
+                            now,
+                            stale_before,
+                        )
+                    };
+                    let mut outcome = claim(now - EDIT_LOCK_TTL_MS)?;
+                    // Dead-holder fast path (design §5.3): a
+                    // holder whose beat is still fresh normally
+                    // waits out the TTL — but on this machine a
+                    // pid is provable, and a holder process that
+                    // is demonstrably gone holds nothing,
+                    // whatever its last beat says. Retry the
+                    // claim with every beat counting as stale.
+                    // pid_alive is conservative (unprovable
+                    // reads as alive), so a live holder's lock
+                    // is never taken through here.
+                    if !outcome.0 {
+                        let holder_dead = outcome.1.as_ref().is_some_and(|h| {
+                            h.holder_pid > 0
+                                && h.holder_pid != pid
+                                && u32::try_from(h.holder_pid)
+                                    .is_ok_and(|p| !crate::local_store::pid_alive(p))
+                        });
+                        if holder_dead {
+                            outcome = claim(now)?;
+                        }
+                    }
+                    let (claimed, holder) = outcome;
+                    Ok(json!({
+                        "claimed": claimed,
+                        "holder": serde_json::to_value(&holder).unwrap_or(Value::Null),
+                    }))
+                }
+                ("POST", ["v1", "versions", _, "edit-unlock"]) => {
+                    // Page edit lock release (phase 1): the
+                    // core delete is identity-checked, so a
+                    // release can only ever drop the caller's
+                    // own row. A missing lock is fine — release
+                    // is idempotent, and the TTL plus the
+                    // dead-holder fast path backstop every
+                    // close path that never reaches here.
+                    let lock_key = str_field(&body, "lock_key").unwrap_or_default();
+                    if !lock_key.is_empty() {
+                        let store = self.store.lock().unwrap();
+                        let (pid, boot) = lazy_lease_id();
+                        store.release_edit_lock(&lock_key, pid, &boot)?;
+                    }
+                    Ok(json!({ "ok": true }))
                 }
                 // ---- folders ----
                 ("GET", ["v1", "folders"]) => {

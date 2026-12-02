@@ -676,7 +676,7 @@ impl App {
             // honestly with the same line the no-fragment case
             // already used; the baseline stays untouched, so a
             // plain retry re-captures the new generation.
-            self.say("系统剪贴板在读取期间发生变化，请重试粘贴");
+            self.say(tr("系统剪贴板在读取期间发生变化，请重试粘贴"));
             return ClipTake::Failed;
         }
 
@@ -2598,12 +2598,17 @@ impl App {
         Some(pc)
     }
 
-    /// Whether (version, slot) stands in the standing
-    /// pending cut — the page faces' ghost-wash query.
-    pub(super) fn pending_cut_covers(&self, version_id: &str, slot: usize) -> bool {
-        self.pending_cut
-            .as_ref()
-            .is_some_and(|pc| pc.version_id == version_id && pc.source_order.contains(&slot))
+    /// Whether the page entity (version, page_id) stands
+    /// in the standing pending cut — the page faces'
+    /// ghost-wash query. Entity-keyed on purpose (watchfix
+    /// 2026-12-02): the registration slots in `source_order`
+    /// are a snapshot, and validation allows in-version
+    /// reordering to pass, so a slot-keyed query would wash
+    /// the wrong page after a reorder.
+    pub(super) fn pending_cut_covers(&self, version_id: &str, page_id: &str) -> bool {
+        self.pending_cut.as_ref().is_some_and(|pc| {
+            pc.version_id == version_id && pc.page_ids.iter().any(|id| id == page_id)
+        })
     }
 
     /// Retire the standing pending cut, if any (phase 3
@@ -2687,99 +2692,10 @@ impl App {
         }
     }
 
-    // ---------------- 组合 (combine) ----------------
-
-    /// 组合为新内容块：the selected blocks' pages, in selection
-    /// order, assembled into one new block.
-    /// Cut pages out of a DRAFT / WORKING version in place
-    /// (#31 version-management page ops): the picked pages
-    /// land on the clipboard first (cut semantics), then the
-    /// governed remove-pages call takes them out of the
-    /// draft — no publish, no trash, the draft keeps its
-    /// identity with the surviving pages. Unlike the unit
-    /// cut above (which publishes the remainder as a new
-    /// numbered version), a draft has nothing to preserve:
-    /// removal IS the edit, and the clipboard itself is the
-    /// recovery path (paste the pages back). A version never
-    /// empties: cutting every page refuses up front, before
-    /// anything is stored.
-    pub(super) fn clip_cut_working_pages(
-        &mut self,
-        unit_id: &str,
-        version_id: &str,
-        slots: &[usize],
-    ) -> bool {
-        if slots.is_empty() {
-            return false;
-        }
-        if !self.need_identity_local("剪切页面") {
-            return false;
-        }
-        let (frag, total) = match self.version_fragment_bytes(version_id) {
-            Ok(bytes) => match qimu_core::pptx::Package::load(&bytes) {
-                Ok(pkg) => match qimu_core::pptx::slides(&pkg) {
-                    Ok(s) => (bytes, s.len()),
-                    Err(e) => {
-                        self.msg = format!("剪切失败：{e}");
-                        return false;
-                    }
-                },
-                Err(e) => {
-                    self.msg = format!("剪切失败：{e}");
-                    return false;
-                }
-            },
-            Err(e) => {
-                self.msg = format!("剪切失败：{e}");
-                return false;
-            }
-        };
-        if slots.len() >= total {
-            self.msg = "不能剪切全部页面（至少保留一页）".into();
-            return false;
-        }
-        let picked = match self.clip_pick_pages(&frag, slots) {
-            Ok(p) => p,
-            Err(e) => {
-                self.msg = format!("剪切失败：{e}");
-                return false;
-            }
-        };
-        let source = self.unit_name(unit_id);
-        if !self.clip_store(&picked, &source, true) {
-            return false;
-        }
-        // The picked fragment's own page ids name exactly
-        // what leaves the draft (fragment_page_ids is the
-        // paste guard's reader).
-        let page_ids = match fragment_page_ids(&picked) {
-            Some(ids) if ids.len() == slots.len() => ids,
-            _ => {
-                self.msg = "页面已复制到剪贴板，但移除失败：页面标识缺失".into();
-                return false;
-            }
-        };
-        match self.call_work(
-            "POST",
-            &format!("/v1/versions/{version_id}/remove-pages"),
-            Some(json!({ "page_ids": page_ids })),
-        ) {
-            Ok(_) => {
-                self.msg = format!("已剪切 {} 页（可粘贴到任意位置）", slots.len());
-                self.changed(Change::Units);
-                true
-            }
-            Err(e) => {
-                self.msg = format!("页面已复制到剪贴板，但从草稿移除失败：{e}");
-                false
-            }
-        }
-    }
-
     /// Delete pages out of a DRAFT / WORKING version in place
     /// (the #31 bottom-bar delete with a page selection, user
-    /// ruling 2026-12-01): the same governed remove-pages call
-    /// the cut above uses takes the pages out of the draft —
+    /// ruling 2026-12-01): the governed remove-pages call
+    /// takes the pages out of the draft —
     /// no clipboard, no publish, no trash; the draft keeps its
     /// identity with the surviving pages. The recovery path is
     /// the session undo stack instead of the clipboard: before

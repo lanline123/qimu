@@ -2441,7 +2441,16 @@ impl App {
                             action: ConfirmAction::DiscardPageEdit,
                         }));
                     } else {
-                        self.overlays.pop();
+                        // A clean close hands the page edit
+                        // lock back at once (phase 1): the
+                        // popped state carries the key.
+                        if let Some(Overlay::PageEdit(pe)) = self.overlays.pop() {
+                            if let Some(key) = &pe.lock_key {
+                                let vid = pe.version_id.clone();
+                                let key = key.clone();
+                                self.release_edit_lock(&vid, &key);
+                            }
+                        }
                         hosted_show::HostedShow::restore_host_ui(ui.ctx());
                     }
                 }
@@ -2866,7 +2875,17 @@ impl App {
                         .iter()
                         .rposition(|o| matches!(o, Overlay::PageEdit(_)))
                     {
-                        self.overlays.remove(pos);
+                        // Discarding the editor releases its
+                        // page edit lock too (phase 1) — the
+                        // removed state carries the key.
+                        let removed = self.overlays.remove(pos);
+                        if let Overlay::PageEdit(pe) = &removed {
+                            if let Some(key) = &pe.lock_key {
+                                let vid = pe.version_id.clone();
+                                let key = key.clone();
+                                self.release_edit_lock(&vid, &key);
+                            }
+                        }
                         if let Some(ctx) = &self.egui_ctx {
                             hosted_show::HostedShow::restore_host_ui(ctx);
                         }
