@@ -556,6 +556,7 @@
 	打开详情	Open details
 	指定成员	Specified members
 	改号	Renumber
+	修订版本号	Revise version number
 	放弃	Discard
 	日语	Japanese
 	暂无版本	No version yet
@@ -682,3 +683,14 @@
 	编辑中	Editing
 	只读打开：修改不会保存	Read-only: changes will not be saved
 	只读打开：这一页正被另一个启幕窗口编辑，本次只能查看，修改不会保存。	Read-only: this page is being edited in another Qimu window; this open is view-only and changes will not be saved.
+	移动失败：{e}（源页未动）	Move failed: {e} (the source page was not touched)
+	移动失败：不能把源版本的页面全部移走（至少保留一页）	Move failed: a version's pages cannot all be moved away (keep at least one page)
+	新建内容块失败	Could not create the content block
+	新内容块没有可用的工作版本	The new content block has no usable working version
+	把页面移入文件夹「{folder}」	Move the page into the folder “{folder}”
+	已把这一页移入文件夹「{folder}」，在其中新建为一个内容块	Moved this page into the folder “{folder}” as a new content block
+	移动失败：目标文件夹不存在	Move failed: the target folder no longer exists
+	把演示移入文件夹	Move the deck into the folder
+	把 {n} 份演示移入文件夹	Move {n} decks into the folder
+	已把演示移入文件夹「{folder}」	Moved the deck into the folder “{folder}”
+	已把 {n} 份演示移入文件夹「{folder}」	Moved {n} decks into the folder “{folder}”

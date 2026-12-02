@@ -353,6 +353,30 @@ pub(super) fn load_plaza_item_folders() -> std::collections::HashMap<String, Str
     out
 }
 
+/// The local decks' library-folder assignments, persisted in
+/// client-settings.json under `library_item_folders` as
+/// { deck_id: folder_id } — the plaza map's shape, one scope
+/// over (move-to-folder, user ruling 2026-12-02). A local deck
+/// homes in no folder column: its showroom row's folder_id
+/// names a "showroom"-scope folder (core validates it so, and
+/// the publish dialog spends it), never one of the library
+/// tree's folders — scope trees are isolated — so the library
+/// filing is a client-side mapping, like the plaza local
+/// assignment the plaza wall falls back to.
+pub(super) fn load_library_item_folders() -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(obj) = client_settings()["library_item_folders"].as_object() {
+        for (item_id, folder_id) in obj {
+            if let Some(fid) = folder_id.as_str() {
+                if !item_id.is_empty() && !fid.is_empty() {
+                    out.insert(item_id.clone(), fid.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn load_cache_auto() -> bool {
     client_settings()["auto_cache"].as_bool().unwrap_or(false)
 }
@@ -368,6 +392,31 @@ pub(super) fn load_my_contacts() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The inbox shares' folder assignments, persisted in
+/// client-settings.json under `inbox_item_folders` as
+/// { item_id: folder_id } — the library decks' assignment
+/// map's shape, one scope over (move-to-folder, user ruling
+/// 2026-12-02). A share record homes in no folder model at
+/// all — no column, no core backfill carries inbox-scope
+/// folders — so the filing is a client-side mapping, like
+/// the plaza local assignment and the library decks' map.
+/// Keying by item_id matches the inbox wall's own identity
+/// space (the id its selection lives in), so the assignment
+/// survives inbox-list replacement.
+pub(super) fn load_inbox_item_folders() -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(obj) = client_settings()["inbox_item_folders"].as_object() {
+        for (item_id, folder_id) in obj {
+            if let Some(fid) = folder_id.as_str() {
+                if !item_id.is_empty() && !fid.is_empty() {
+                    out.insert(item_id.clone(), fid.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Persist the cache index. Returns false when the write failed

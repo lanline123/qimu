@@ -604,6 +604,58 @@ impl App {
                 }
             }
         }
+        // Deck drag-and-drop from the showroom walls (user
+        // ruling 2026-12-02: move-to-folder is one site-wide
+        // gesture): while a deck drag is armed, hovering a
+        // folder row of the deck's own tree marks it as the
+        // move target (the card drag's dashed onto frame), and
+        // releasing there files the dragged decks into that
+        // folder through the channel the drag belongs to —
+        // plaza items through the plaza assignment (the
+        // right-click move menu's backend), local decks
+        // through the library assignment map. Each tree takes
+        // only its own channel's drags. The sidebar renders
+        // before the wall, so consuming the drop here (and
+        // retiring the press) keeps the wall's housekeeping
+        // from resolving the same release as a cancel. The
+        // 全部 row is not in row_rects and is not a drop
+        // target; neither are the library tree's fixed view
+        // rows above it (they are not folder rows).
+        if scope == "showroom" || scope == "library" {
+            let want_library = scope == "library";
+            let deck_drag: Option<DeckFolderDrag> =
+                egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
+                    .filter(|p| p.library == want_library)
+                    .map(|p| DeckFolderDrag {
+                        ids: p.ids.clone(),
+                        library: p.library,
+                    });
+            let deck_pos = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+            if let (Some(drag), Some(pos)) = (deck_drag, deck_pos) {
+                if let Some((tid, _, rect)) =
+                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
+                {
+                    let (tid, rect) = (tid.clone(), *rect);
+                    let r = rect.shrink(0.5);
+                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+                    let corners = [
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ];
+                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                        ui.painter().add(shape);
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        self.showroom.deck_press = None;
+                        self.deck_folder_drop(want_library, drag.ids, tid);
+                    }
+                }
+            }
+        }
         // Card drag-and-drop from the content wall (user ruling
         // 2026-11-25): while a card drag is armed, hovering a
         // folder row of the CONTENT tree marks it as the move
@@ -642,6 +694,106 @@ impl App {
                     if ui.input(|i| i.pointer.any_released()) {
                         self.card_press = None;
                         self.card_drag_move(ids, Some(tid), None);
+                    }
+                }
+            }
+        }
+        // Page drag-and-drop from the #31 page wall (user
+        // ruling 2026-12-02): while a page drag is armed, the
+        // same folder rows are its move targets — the hit test
+        // and the dashed onto frame are the card drag's own —
+        // and releasing on a row files the page out of its
+        // block into a new single-page block in that folder
+        // (App::page_folder_drop_move). The tree renders before
+        // the detail body, so consuming the drop here — and
+        // retiring the wall's press state on its frame — keeps
+        // the body from resolving the same release as a
+        // reorder. The 全部 / 未分类 rows are not in row_rects
+        // and are not drop targets, exactly as for card drags.
+        if scope == "content" {
+            let page_drag: Option<PageFolderDrag> =
+                egui::DragAndDrop::payload::<PageFolderDrag>(ui.ctx()).map(|p| PageFolderDrag {
+                    unit_id: p.unit_id.clone(),
+                    version_id: p.version_id.clone(),
+                    page_id: p.page_id.clone(),
+                    slot: p.slot,
+                });
+            let page_pos =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+            if let (Some(drag), Some(pos)) = (page_drag, page_pos) {
+                if let Some((tid, _, rect)) =
+                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
+                {
+                    let (tid, rect) = (tid.clone(), *rect);
+                    let r = rect.shrink(0.5);
+                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+                    let corners = [
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ];
+                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                        ui.painter().add(shape);
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                            if st.unit_id == drag.unit_id {
+                                st.page_press = None;
+                                st.page_drag = None;
+                            }
+                        }
+                        self.page_folder_drop_move(drag, tid);
+                    }
+                }
+            }
+        }
+        // Inbox drag-and-drop from the share wall (user ruling
+        // 2026-12-02: move-to-folder is one site-wide gesture,
+        // and the inbox wall is its last surface): while an
+        // inbox drag is armed, hovering a folder row of the
+        // INBOX tree marks it as the move target (the card
+        // drag's dashed onto frame), and releasing there files
+        // the dragged shares into that folder through the
+        // client-side inbox assignment map — the wall filters
+        // by that map, so the drop is read as well as written.
+        // The inbox tree is the third scope tree: this segment
+        // reads only the InboxFolderDrag payload and only
+        // under the inbox scope, so a share drag can never
+        // land in the showroom / library / content trees, nor
+        // theirs here. The sidebar renders before the wall, so
+        // consuming the drop here (and retiring the press)
+        // keeps the wall's housekeeping from resolving the
+        // same release as a cancel. The 全部 row is not in
+        // row_rects and is not a drop target.
+        if scope == "inbox" {
+            let inbox_drag: Option<InboxFolderDrag> =
+                egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx()).map(|p| InboxFolderDrag {
+                    ids: p.ids.clone(),
+                });
+            let inbox_pos =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+            if let (Some(drag), Some(pos)) = (inbox_drag, inbox_pos) {
+                if let Some((tid, _, rect)) =
+                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
+                {
+                    let (tid, rect) = (tid.clone(), *rect);
+                    let r = rect.shrink(0.5);
+                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+                    let corners = [
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ];
+                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                        ui.painter().add(shape);
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        self.showroom.inbox_press = None;
+                        self.inbox_folder_drop(drag.ids, tid);
                     }
                 }
             }

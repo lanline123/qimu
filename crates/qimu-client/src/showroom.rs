@@ -26,8 +26,12 @@ pub(super) struct ShowroomState {
     /// Selected folder of the library scope's tree (rendered in
     /// the 我的 zone below its fixed view rows; folderfix
     /// 2026-11-30 — the tree is the scope's only listing
-    /// surface). Tree state only: library entries carry no
-    /// folder assignment the wall could filter by.
+    /// surface). Mostly tree state: library entries carry no
+    /// folder assignment the wall could filter by — the one
+    /// exception is the local decks （本地演示）, which carry a
+    /// client-side filing (App::library_folder_of) the wall
+    /// honors under a selected folder (move-to-folder, user
+    /// ruling 2026-12-02).
     pub(super) library_folder: Option<String>,
     /// Same, for the inbox scope's tree in the 分享 zone.
     pub(super) inbox_folder: Option<String>,
@@ -46,6 +50,15 @@ pub(super) struct ShowroomState {
     /// sidebar's 待保存 · N button counts. Toggled by that
     /// button; reset on every zone switch.
     pub(super) inbox_unsaved_only: bool,
+    /// In-progress long-press drag of an inbox wall card
+    /// toward the sidebar folder tree (move-to-folder, user
+    /// ruling 2026-12-02): created by the shared card fn in
+    /// the inbox zone, run by showroom_wall's housekeeping;
+    /// the inbox scope's folder tree consumes the drop and
+    /// retires it. The filing it feeds is the client-side
+    /// inbox assignment map (App::inbox_folder_of), which the
+    /// inbox wall honors under a selected folder.
+    pub(super) inbox_press: Option<InboxPress>,
     pub(super) group_id: Option<String>,
     pub(super) selected_card: Option<String>,
     /// Ctrl/⌘-click multi-selection, in click order, over
@@ -59,6 +72,12 @@ pub(super) struct ShowroomState {
     /// rebuilt by every showroom_wall render: the
     /// blank-click hit test reads them.
     pub(super) frame_rects: Vec<egui::Rect>,
+    /// In-progress long-press drag of a wall card toward the
+    /// sidebar folder tree (move-to-folder, user ruling
+    /// 2026-12-02): created by the plaza / local card fns,
+    /// run by showroom_wall's housekeeping; the folder tree
+    /// consumes the drop and retires it.
+    pub(super) deck_press: Option<DeckPress>,
     pub(super) stack: NavStack<SrFrame>,
 }
 
@@ -74,10 +93,12 @@ impl Default for ShowroomState {
             all_filter: 0,
             all_search: String::new(),
             inbox_unsaved_only: false,
+            inbox_press: None,
             group_id: None,
             selected_card: None,
             multi: Vec::new(),
             frame_rects: Vec::new(),
+            deck_press: None,
             stack: NavStack::new(SrFrame::Wall),
         }
     }

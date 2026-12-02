@@ -2861,16 +2861,6 @@ impl App {
                     st.thumb_cell_h
                         .insert(slot, frame_resp.response.rect.height() - pad);
                     cell_rects.push((slot, frame_resp.response.rect));
-                    if picking {
-                        // .thumb-grid.picking: a 2px dashed accent outline per cell.
-                        dashed_card_border(
-                            ui.painter(),
-                            frame_resp.response.rect.expand(2.0),
-                            6.0,
-                            ACCENT,
-                            1.0,
-                        );
-                    }
                     if self.pending_cut_covers(&version_id, &page_id_at(&shown.version, slot)) {
                         // Deferred cut (phase 2): a page
                         // standing in the pending cut wears
@@ -2945,25 +2935,63 @@ impl App {
                     }
                     if let Some(slot) = arm {
                         st.page_drag = Some(slot);
+                        // The folder-tree landing rides along
+                        // from the arm (user ruling 2026-12-02):
+                        // the payload names the page by entity,
+                        // so the tree can offer its folder rows
+                        // as drop targets while the drag is out
+                        // of the wall — the CardDrag division of
+                        // labour, one payload type per drag.
+                        egui::DragAndDrop::set_payload(
+                            ui.ctx(),
+                            PageFolderDrag {
+                                unit_id: st.unit_id.clone(),
+                                version_id: version_id.clone(),
+                                page_id: page_id_at(&shown.version, slot),
+                                slot,
+                            },
+                        );
                     }
                 }
                 if let Some(from) = st.page_drag {
+                    // Keep the folder-drop payload warm every
+                    // frame, the way the content wall keeps
+                    // CardDrag warm.
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        PageFolderDrag {
+                            unit_id: st.unit_id.clone(),
+                            version_id: version_id.clone(),
+                            page_id: page_id_at(&shown.version, from),
+                            slot: from,
+                        },
+                    );
+                    // A drag that has left the detail body —
+                    // the pointer over the sidebar — belongs to
+                    // the folder tree: no insertion seam paints
+                    // here (the tree's dashed frame is the
+                    // affordance there), and the release below
+                    // cancels instead of reordering when the
+                    // tree did not consume the drop.
+                    let over_body = ui.clip_rect().contains(pos);
                     let target = deck_drag_target(&cell_rects, pos);
                     let painter = ui.painter();
                     // Insertion seam at the target cell's left
                     // edge (or the last cell's right).
-                    if let Some((_, r)) = cell_rects.get(target) {
-                        let x = r.left() - 6.0;
-                        painter.line_segment(
-                            [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                            egui::Stroke::new(2.5, ACCENT),
-                        );
-                    } else if let Some((_, r)) = cell_rects.last() {
-                        let x = r.right() + 6.0;
-                        painter.line_segment(
-                            [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                            egui::Stroke::new(2.5, ACCENT),
-                        );
+                    if over_body {
+                        if let Some((_, r)) = cell_rects.get(target) {
+                            let x = r.left() - 6.0;
+                            painter.line_segment(
+                                [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        } else if let Some((_, r)) = cell_rects.last() {
+                            let x = r.right() + 6.0;
+                            painter.line_segment(
+                                [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                                egui::Stroke::new(2.5, ACCENT),
+                            );
+                        }
                     }
                     // The dragged page floats with the pointer.
                     let ghost = egui::Rect::from_min_size(
@@ -2992,7 +3020,19 @@ impl App {
                 }
                 if primary_released {
                     if let Some(from) = st.page_drag.take() {
-                        let target = deck_drag_target(&cell_rects, pos);
+                        // A release outside the detail body
+                        // that the folder tree did not consume
+                        // (a consumed drop clears page_drag on
+                        // the frame itself, so this take comes
+                        // back empty) missed every folder: the
+                        // gesture cancels. Targeting the drag's
+                        // own slot makes the reorder computation
+                        // below a no-op, so nothing is pushed.
+                        let target = if ui.clip_rect().contains(pos) {
+                            deck_drag_target(&cell_rects, pos)
+                        } else {
+                            from
+                        };
                         // Move semantics mirror deck_move_page:
                         // the seam indexes the pre-move sequence.
                         let mut order: Vec<usize> = (0..page_count).collect();

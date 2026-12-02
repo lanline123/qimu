@@ -2026,6 +2026,150 @@ impl App {
         }
     }
 
+    /// #31 page-wall landing of a page dragged onto a
+    /// sidebar folder row (user ruling 2026-12-02): the page
+    /// MOVES out of its block into a new single-page block
+    /// created in the target folder — one leg of the wall
+    /// landing's shape below (blank block first, then the
+    /// core's atomic move into its working version), so the
+    /// page leaves the source inside the move's own
+    /// transaction or not at all. The source endpoint goes
+    /// through move_editable_endpoint: when the wall shows a
+    /// sealed (in-use published) version, the move is taken
+    /// out of its seeded working draft — the published row
+    /// is never rewritten in place. One undo entry
+    /// (MovedVersionPages, the single leg marked
+    /// dst_created_unit) takes the page back to its recorded
+    /// slot and retires the created block. Only the dragged
+    /// page moves: a standing multi-selection on the wall is
+    /// not a drag set (the wall's drag has always carried
+    /// one page), and the commit renumbers the source, so
+    /// the selection retires / shifts with it — the reorder
+    /// drop's discipline.
+    pub(super) fn page_folder_drop_move(&mut self, drag: PageFolderDrag, folder_id: String) {
+        let fail = |this: &mut Self, e: String| {
+            this.say(craft_i18n::fmt(
+                tr("移动失败：{e}（源页未动）"),
+                &[("e", e.as_str())],
+            ));
+        };
+        let eff_src = match self.move_editable_endpoint(&drag.version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                fail(self, e);
+                return;
+            }
+        };
+        let (src_before_ids, moved_snaps) =
+            match self.cut_move_snapshot(&eff_src, std::slice::from_ref(&drag.page_id)) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    fail(self, e);
+                    return;
+                }
+            };
+        // The never-empty-source rule, checked before the
+        // block is created (the core would refuse the move
+        // otherwise): the source keeps at least one page.
+        if src_before_ids.len() == 1 {
+            self.say(tr("移动失败：不能把源版本的页面全部移走（至少保留一页）"));
+            return;
+        }
+        let folder_name = self.folder_name(&folder_id);
+        let src_name = self.unit_name(&drag.unit_id);
+        let Some(new_unit) =
+            self.create_blank_unit_quiet(&Some(folder_id.clone()), &src_name)
+        else {
+            fail(self, tr("新建内容块失败").to_string());
+            return;
+        };
+        let dst_version = self
+            .local
+            .as_ref()
+            .and_then(|l| l.undo_snapshot_working_version(&new_unit))
+            .map(|snap| snap.id);
+        let Some(dst_version) = dst_version else {
+            // No receiving version: the shell must not stay
+            // behind as an orphan block.
+            self.trash_add("unit", &new_unit);
+            fail(self, tr("新内容块没有可用的工作版本").to_string());
+            return;
+        };
+        let dst_before_ids = self
+            .local
+            .as_ref()
+            .and_then(|l| l.redo_snapshot_version_page_ids(&dst_version))
+            .unwrap_or_default();
+        if let Err(e) = self.call_move_pages(
+            &eff_src,
+            &dst_version,
+            std::slice::from_ref(&drag.page_id),
+            Some(0),
+        ) {
+            self.trash_add("unit", &new_unit);
+            fail(self, e);
+            return;
+        }
+        let dst_after_ids = {
+            let mut ids = dst_before_ids.clone();
+            ids.insert(0, drag.page_id.clone());
+            ids
+        };
+        self.push_undo(
+            craft_i18n::fmt(
+                tr("把页面移入文件夹「{folder}」"),
+                &[("folder", folder_name.as_str())],
+            ),
+            UndoAction::MovedVersionPages {
+                src_version_id: eff_src,
+                src_unit_id: drag.unit_id.clone(),
+                src_before_ids,
+                moved: moved_snaps,
+                legs: vec![MovedPageLeg {
+                    dst_version_id: dst_version,
+                    dst_unit_id: new_unit,
+                    dst_after_ids,
+                    dst_before_ids,
+                    dst_pos: 0,
+                    page_ids: vec![drag.page_id.clone()],
+                    dst_created_unit: true,
+                }],
+            },
+        );
+        // The commit renumbered the source version: the
+        // wall's slot-addressed selections retire or shift
+        // down past the removed slot (the reorder drop's
+        // discipline).
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id == drag.unit_id {
+                st.page_anchor = None;
+                st.page_sel.clear();
+                if let Some(sel) = st.selected_page {
+                    st.selected_page = match sel.cmp(&drag.slot) {
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(sel - 1),
+                        std::cmp::Ordering::Less => Some(sel),
+                    };
+                }
+                if let Some(UnitVisualSel::Page(s)) = st.visual_sel {
+                    st.visual_sel = match s.cmp(&drag.slot) {
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => {
+                            Some(UnitVisualSel::Page(s - 1))
+                        }
+                        std::cmp::Ordering::Less => Some(UnitVisualSel::Page(s)),
+                    };
+                }
+            }
+        }
+        self.reload_unit_detail(&drag.unit_id);
+        self.changed(Change::Units);
+        self.say(craft_i18n::fmt(
+            tr("已把这一页移入文件夹「{folder}」，在其中新建为一个内容块"),
+            &[("folder", folder_name.as_str())],
+        ));
+    }
+
     /// #30 wall landing of a deferred cut (stage 3): the
     /// cut pages MOVE onto the wall as new blocks — one
     /// blank block per page in the per-page form, one

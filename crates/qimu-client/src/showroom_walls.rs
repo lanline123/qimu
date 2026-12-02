@@ -367,7 +367,26 @@ impl App {
         let fav_nonempty = !self.library_refs.is_empty();
         let cache_nonempty = !self.cache_entries.is_empty();
         let asm_nonempty = !self.my_assemblies.is_empty();
-        let local_nonempty = !self.local_showroom.is_empty();
+        // Local decks are the library tree's filing species
+        // (move-to-folder, user ruling 2026-12-02): with a
+        // library folder selected, the group shows only the
+        // decks filed into it — the plaza wall's
+        // folder_filter_ok semantics; no selection passes
+        // everything, exactly as before. The group's emptiness
+        // follows the filtered list, so a folder with nothing
+        // filed into it draws no separator either.
+        let local_items: Vec<Value> = self
+            .local_showroom
+            .iter()
+            .filter(|e| {
+                self.folder_filter_ok(
+                    &self.showroom.library_folder,
+                    &self.library_folder_of(&s(e, "id")),
+                )
+            })
+            .cloned()
+            .collect();
+        let local_nonempty = !local_items.is_empty();
         egui::ScrollArea::vertical()
             .id_salt("showroom-library")
             .show(ui, |ui| {
@@ -613,12 +632,9 @@ impl App {
                         ui.add_space(18.0);
                     }
                     // 本地演示: this library's own showroom rows
-                    // (local_showroom, fed by refresh_local).
-                    self.showroom_cards(
-                        ui,
-                        &self.local_showroom.clone(),
-                        Self::showroom_local_card,
-                    );
+                    // (local_showroom, fed by refresh_local),
+                    // folder-filtered above (local_items).
+                    self.showroom_cards(ui, &local_items, Self::showroom_local_card);
                 }
                 // Blank click clears the selection (the
                 // shared wall model).
@@ -707,6 +723,68 @@ impl App {
                 });
             },
         );
+        // While this card belongs to an armed deck drag it
+        // wears the content wall's wash: the gesture is a
+        // move now, not a click (move-to-folder, user ruling
+        // 2026-12-02).
+        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid)) {
+            ui.painter().rect_filled(
+                cover_rect,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
+            );
+        }
+        // Move-to-folder drag: a fresh primary press on the
+        // cover starts the shared long-press watch;
+        // showroom_wall's housekeeping arms it and the
+        // sidebar's library tree consumes the drop into the
+        // library assignment map. Only the library zone arms
+        // one — the 全部 wall renders this same card with no
+        // folder tree beside it. The dragged set is the wall's
+        // effective selection when this card belongs to it,
+        // this card alone otherwise (the content wall's
+        // CardDrag rule).
+        if self.showroom.zone == "library"
+            && self.showroom.deck_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_rect.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &lid) {
+                self.local_showroom
+                    .iter()
+                    .map(|x| s(x, "id"))
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![lid.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.deck_press = Some(DeckPress {
+                    ids,
+                    title: s(e, "title"),
+                    library: true,
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_rect.min,
+                    size: cover_rect.size(),
+                });
+            }
+        }
+        // Armed for this card — read off the press, or off
+        // the live payload: on the release frame the
+        // housekeeping has already retired the press, and the
+        // payload (read as this pass's snapshot) is what keeps
+        // the gesture's last frame from also landing as a
+        // click (content_wall's discipline).
+        let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid))
+            || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
+                .is_some_and(|p| p.library && p.ids.iter().any(|t| t == &lid));
         // Selection takes the real value
         // (the unified card's selected
         // state): a click on the cover marks
@@ -743,7 +821,11 @@ impl App {
                 self.trash_add("showroom", &s(e, "id"));
             }
         });
-        if response.double_clicked() {
+        if deck_armed {
+            // An armed drag owns this gesture: no open, no
+            // select (the folder tree or the housekeeping
+            // resolves the release).
+        } else if response.double_clicked() {
             self.open_showroom_deck(e);
         } else if response.clicked() {
             // The shared selection model: in the 全部
@@ -868,12 +950,76 @@ impl App {
                 }
             },
         );
+        // While this card belongs to an armed inbox drag it
+        // wears the content wall's wash: the gesture is a
+        // move now, not a click (move-to-folder, user ruling
+        // 2026-12-02).
+        if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)) {
+            ui.painter().rect_filled(
+                cover_response,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
+            );
+        }
+        // Move-to-folder drag: a fresh primary press on the
+        // cover starts the shared long-press watch;
+        // showroom_wall's housekeeping arms it and the
+        // sidebar's inbox tree consumes the drop into the
+        // inbox assignment map. Only the inbox zone arms one
+        // — the groups wall and the 全部 wall render this
+        // same card with no inbox folder tree beside them.
+        // The dragged set is the wall's effective selection
+        // when this card belongs to it, this card alone
+        // otherwise (the content wall's CardDrag rule).
+        if self.showroom.zone == "inbox"
+            && self.showroom.inbox_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_response.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_response.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.inbox_press = Some(InboxPress {
+                    ids,
+                    title: title.clone(),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_response.min,
+                    size: cover_response.size(),
+                });
+            }
+        }
+        // Armed for this card — read off the press, or off
+        // the live payload: on the release frame the
+        // housekeeping has already retired the press, and the
+        // payload (read as this pass's snapshot) is what keeps
+        // the gesture's last frame from also landing as a
+        // click (content_wall's discipline).
+        let inbox_armed = matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx())
+                .is_some_and(|p| p.ids.iter().any(|t| t == &id));
         let response = ui.interact(
             cover_response,
             ui.scope_id().with(("share", s(item, "id"))),
             egui::Sense::click(),
         );
-        if response.double_clicked() && self.share_ref_openable(item, &id) {
+        if inbox_armed {
+            // An armed drag owns this gesture: no open, no
+            // select (the folder tree or the housekeeping
+            // resolves the release).
+        } else if response.double_clicked() && self.share_ref_openable(item, &id) {
             let kind = s(item, "item_kind");
             self.open_shared_ref(&kind, &id, &title);
         } else if response.double_clicked()
@@ -1215,13 +1361,24 @@ impl App {
 
     /// The inbox wall's items (inbox_view's own source
     /// filter, plus the 待保存 unsaved-only filter when the
-    /// sidebar toggle is on), shared by the wall render and
-    /// the selection display order.
+    /// sidebar toggle is on, plus the inbox folder filter:
+    /// with an inbox folder selected, only the shares filed
+    /// into it show — the client-side inbox assignment map,
+    /// honored exactly as the plaza wall honors its own
+    /// (move-to-folder, user ruling 2026-12-02); no selection
+    /// passes everything, exactly as before), shared by the
+    /// wall render and the selection display order.
     pub(super) fn inbox_wall_items(&self) -> Vec<Value> {
         self.inbox
             .iter()
             .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
             .filter(|item| !self.showroom.inbox_unsaved_only || !self.share_in_library(item))
+            .filter(|item| {
+                self.folder_filter_ok(
+                    &self.showroom.inbox_folder,
+                    &self.inbox_folder_of(&s(item, "item_id")),
+                )
+            })
             .cloned()
             .collect()
     }
@@ -1520,10 +1677,89 @@ impl App {
     /// The zone wall (root frame body): the plaza card grid,
     /// the 全部 merged wall, or the library / inbox / groups
     /// sub-view for the zone.
+    /// The deck drag's per-frame housekeeping (move-to-folder,
+    /// user ruling 2026-12-02): run the long-press gate of a
+    /// live deck press, set / keep warm the DeckFolderDrag
+    /// payload once armed, paint the ghost, and retire the
+    /// press when the gesture ends without the folder tree
+    /// consuming it — a release anywhere else is a cancel:
+    /// showroom cards have no in-wall drop semantics. The
+    /// folder tree renders before the wall and consumes
+    /// sidebar drops itself, retiring the press there, so a
+    /// release over a folder row never reaches this code with
+    /// a live press. Mirrors content_wall's card-press
+    /// discipline (App::card_press).
+    pub(super) fn deck_drag_housekeep(&mut self, ui: &mut egui::Ui) {
+        enum Step {
+            Keep,
+            Cancel,
+            Arm,
+        }
+        let step = match &mut self.showroom.deck_press {
+            None => Step::Keep,
+            Some(press) => match press.gate.update(ui.ctx()) {
+                LongPressStep::Keep => Step::Keep,
+                LongPressStep::Cancel => Step::Cancel,
+                LongPressStep::Arm => Step::Arm,
+            },
+        };
+        match step {
+            Step::Cancel => self.showroom.deck_press = None,
+            Step::Arm => {
+                if let Some(press) = &self.showroom.deck_press {
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        DeckFolderDrag {
+                            ids: press.ids.clone(),
+                            library: press.library,
+                        },
+                    );
+                }
+            }
+            Step::Keep => {}
+        }
+        if let Some(press) = &self.showroom.deck_press {
+            if press.gate.armed {
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    DeckFolderDrag {
+                        ids: press.ids.clone(),
+                        library: press.library,
+                    },
+                );
+                // The ghost: the content wall's drag ghost at
+                // the pointer, wearing the pressed card's grip.
+                if let Some(pos) = ui.input(|i| {
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                }) {
+                    let ghost = egui::Rect::from_min_size(pos - press.grab, press.size);
+                    paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+                }
+            }
+        }
+        // Escape aborts a drag at the plugin level (the payload
+        // is cleared at pass start): mirror that in the press
+        // state so the ghost disappears too (content_wall's
+        // CardDrag discipline).
+        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed)
+            && egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx()).is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            self.showroom.deck_press = None;
+        }
+        // The press watch ends with the gesture: a release the
+        // folder tree did not consume cancels the drag.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.showroom.deck_press = None;
+        }
+    }
+
     pub(super) fn showroom_wall(&mut self, ui: &mut egui::Ui) {
+        self.deck_drag_housekeep(ui);
         // Per-frame content rects for the blank-click hit
         // test: showroom_card pushes every card it builds.
         self.showroom.frame_rects.clear();
+        self.inbox_drag_housekeep(ui);
         // No zone-name heading here: content areas never display
         // board/zone names (user ruling 2026-11-24); the sidebar
         // segmented control already says which zone this is.
@@ -1715,6 +1951,17 @@ impl App {
                 }
             });
         });
+        // While this card belongs to an armed deck drag it
+        // wears the content wall's wash: the gesture is a
+        // move now, not a click (move-to-folder, user ruling
+        // 2026-12-02).
+        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)) {
+            ui.painter().rect_filled(
+                cover_rect,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
+            );
+        }
         let response = ui
             .interact(
                 cover_rect,
@@ -1765,7 +2012,62 @@ impl App {
         if let Some(target) = move_pick {
             self.set_plaza_item_folder(&id, &target);
         }
-        if response.double_clicked()
+        // Move-to-folder drag (user ruling 2026-12-02): a
+        // fresh primary press on the cover starts the shared
+        // long-press watch; showroom_wall's housekeeping arms
+        // it and the sidebar's showroom tree consumes the
+        // drop — the same plaza assignment the menu above
+        // applies, so drag and menu can never disagree. Only
+        // the plaza zone arms one: the 全部 wall renders this
+        // same card with no folder tree beside it. The
+        // dragged set is the wall's effective selection when
+        // this card belongs to it, this card alone otherwise
+        // (the content wall's CardDrag rule).
+        if self.showroom.zone == "plaza"
+            && self.showroom.deck_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_rect.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.deck_press = Some(DeckPress {
+                    ids,
+                    title: title.clone(),
+                    library: false,
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_rect.min,
+                    size: cover_rect.size(),
+                });
+            }
+        }
+        // Armed for this card — read off the press, or off
+        // the live payload: on the release frame the
+        // housekeeping has already retired the press, and the
+        // payload (read as this pass's snapshot) is what keeps
+        // the gesture's last frame from also landing as a
+        // click (content_wall's discipline).
+        let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
+                .is_some_and(|p| !p.library && p.ids.iter().any(|t| t == &id));
+        if deck_armed {
+            // An armed drag owns this gesture: no open, no
+            // select (the folder tree or the housekeeping
+            // resolves the release).
+        } else if response.double_clicked()
             && (self.org_online() || self.sr_bundle_cached(&id))
         {
             self.open_showroom_deck(item);
@@ -2006,6 +2308,117 @@ impl App {
         }
     }
 
+    /// A local deck's library-folder assignment (the library
+    /// tree's filing): the client-side library assignment map,
+    /// "" when unfiled. Local decks home in no folder column —
+    /// their showroom row's folder_id names a "showroom"-scope
+    /// folder (core validates it so, and the publish dialog
+    /// spends it) — so the library filing is a client-side
+    /// mapping in exactly the plaza local assignment's shape.
+    pub(super) fn library_folder_of(&self, item_id: &str) -> String {
+        self.library_item_folders
+            .get(item_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Set (or, with an empty folder id, clear) a local deck's
+    /// library-folder assignment, persisted with the client
+    /// settings like the plaza map.
+    pub(super) fn set_library_item_folder(&mut self, item_id: &str, folder_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        let changed = if folder_id.is_empty() {
+            self.library_item_folders.remove(item_id).is_some()
+        } else {
+            self.library_item_folders
+                .insert(item_id.to_string(), folder_id.to_string())
+                .as_deref()
+                != Some(folder_id)
+        };
+        if changed {
+            save_client_settings(json!({
+                "library_item_folders": self.library_item_folders.clone(),
+            }));
+        }
+    }
+
+    /// Landing of a deck drag on a folder row (move-to-folder,
+    /// user ruling 2026-12-02), consumed by the folder tree:
+    /// file every dragged deck into the target folder through
+    /// its own channel — plaza items through the plaza
+    /// assignment (the very backend the cover's right-click
+    /// 移动到文件夹 menu applies), local decks through the
+    /// library assignment map. The filing is a move: each deck
+    /// leaves its previous folder for the target. Decks
+    /// already filed there stay silent partners; when nothing
+    /// actually moves the drop says nothing, exactly like a
+    /// same-folder card drop on the content wall. A target
+    /// that is no longer a folder of the channel's scope
+    /// fails honestly and files nothing.
+    pub(super) fn deck_folder_drop(
+        &mut self,
+        library: bool,
+        ids: Vec<String>,
+        folder_id: String,
+    ) {
+        let scope = if library { "library" } else { "showroom" };
+        let Some(folder) = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == folder_id && s(f, "scope") == scope)
+            .cloned()
+        else {
+            self.msg = tr("移动失败：目标文件夹不存在").into();
+            return;
+        };
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for id in &ids {
+            let cur = if library {
+                self.library_folder_of(id)
+            } else {
+                self.plaza_folder_of(id)
+            };
+            if cur != folder_id {
+                entries.push((id.clone(), cur));
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        for (id, _) in &entries {
+            if library {
+                self.set_library_item_folder(id, &folder_id);
+            } else {
+                self.set_plaza_item_folder(id, &folder_id);
+            }
+        }
+        let moved = entries.len();
+        let name = s(&folder, "name");
+        self.push_undo(
+            if moved == 1 {
+                tr("把演示移入文件夹").to_string()
+            } else {
+                craft_i18n::fmt(tr("把 {n} 份演示移入文件夹"), &[("n", &moved.to_string())])
+            },
+            UndoAction::DeckFolderFiled { library, entries },
+        );
+        self.changed(if library {
+            Change::Library
+        } else {
+            Change::ShowroomLive
+        });
+        self.msg = if moved == 1 {
+            craft_i18n::fmt(tr("已把演示移入文件夹「{folder}」"), &[("folder", &name)])
+        } else {
+            craft_i18n::fmt(
+                tr("已把 {n} 份演示移入文件夹「{folder}」"),
+                &[("n", &moved.to_string()), ("folder", &name)],
+            )
+        };
+    }
+
     /// The plaza sidebar's folders ("showroom" scope) in tree
     /// order, as (id, name, depth) — the move menu's targets.
     pub(super) fn plaza_folder_options(&self) -> Vec<(String, String, usize)> {
@@ -2172,6 +2585,172 @@ impl App {
             None => true,
             Some(f) => f == folder_id,
         }
+    }
+
+    /// The inbox drag's per-frame housekeeping (move-to-folder,
+    /// user ruling 2026-12-02): run the long-press gate of a
+    /// live inbox press, set / keep warm the InboxFolderDrag
+    /// payload once armed, paint the ghost, and retire the
+    /// press when the gesture ends without the folder tree
+    /// consuming it — a release anywhere else is a cancel:
+    /// inbox cards have no in-wall drop semantics. The folder
+    /// tree renders before the wall and consumes sidebar
+    /// drops itself, retiring the press there, so a release
+    /// over a folder row never reaches this code with a live
+    /// press. Mirrors the deck drag's housekeeping
+    /// (App::deck_drag_housekeep), one payload over.
+    pub(super) fn inbox_drag_housekeep(&mut self, ui: &mut egui::Ui) {
+        enum Step {
+            Keep,
+            Cancel,
+            Arm,
+        }
+        let step = match &mut self.showroom.inbox_press {
+            None => Step::Keep,
+            Some(press) => match press.gate.update(ui.ctx()) {
+                LongPressStep::Keep => Step::Keep,
+                LongPressStep::Cancel => Step::Cancel,
+                LongPressStep::Arm => Step::Arm,
+            },
+        };
+        match step {
+            Step::Cancel => self.showroom.inbox_press = None,
+            Step::Arm => {
+                if let Some(press) = &self.showroom.inbox_press {
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        InboxFolderDrag {
+                            ids: press.ids.clone(),
+                        },
+                    );
+                }
+            }
+            Step::Keep => {}
+        }
+        if let Some(press) = &self.showroom.inbox_press {
+            if press.gate.armed {
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    InboxFolderDrag {
+                        ids: press.ids.clone(),
+                    },
+                );
+                // The ghost: the content wall's drag ghost at
+                // the pointer, wearing the pressed card's grip.
+                if let Some(pos) = ui.input(|i| {
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                }) {
+                    let ghost = egui::Rect::from_min_size(pos - press.grab, press.size);
+                    paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+                }
+            }
+        }
+        // Escape aborts a drag at the plugin level (the payload
+        // is cleared at pass start): mirror that in the press
+        // state so the ghost disappears too (content_wall's
+        // CardDrag discipline).
+        if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed)
+            && egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx()).is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            self.showroom.inbox_press = None;
+        }
+        // The press watch ends with the gesture: a release the
+        // folder tree did not consume cancels the drag.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.showroom.inbox_press = None;
+        }
+    }
+
+    /// An inbox share's folder assignment (the inbox tree's
+    /// filing): the client-side inbox assignment map, "" when
+    /// unfiled. A share record homes in no folder model — no
+    /// column, and core's folder backfill carries only
+    /// indexes and content blocks — so the inbox filing is a
+    /// client-side mapping in exactly the library decks'
+    /// assignment shape, keyed by item_id (the wall's own
+    /// identity space).
+    pub(super) fn inbox_folder_of(&self, item_id: &str) -> String {
+        self.inbox_item_folders
+            .get(item_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Set (or, with an empty folder id, clear) an inbox
+    /// share's folder assignment, persisted with the client
+    /// settings like the library map.
+    pub(super) fn set_inbox_item_folder(&mut self, item_id: &str, folder_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        let changed = if folder_id.is_empty() {
+            self.inbox_item_folders.remove(item_id).is_some()
+        } else {
+            self.inbox_item_folders
+                .insert(item_id.to_string(), folder_id.to_string())
+                .as_deref()
+                != Some(folder_id)
+        };
+        if changed {
+            save_client_settings(json!({
+                "inbox_item_folders": self.inbox_item_folders.clone(),
+            }));
+        }
+    }
+
+    /// Landing of an inbox drag on a folder row (move-to-folder,
+    /// user ruling 2026-12-02), consumed by the inbox scope's
+    /// folder tree: file every dragged share into the target
+    /// folder through the inbox assignment map. The filing is
+    /// a move: each share leaves its previous folder for the
+    /// target. Shares already filed there stay silent
+    /// partners; when nothing actually moves the drop says
+    /// nothing, exactly like a same-folder deck drop. A
+    /// target that is no longer a folder of the inbox scope
+    /// fails honestly and files nothing.
+    pub(super) fn inbox_folder_drop(&mut self, ids: Vec<String>, folder_id: String) {
+        let Some(folder) = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == folder_id && s(f, "scope") == "inbox")
+            .cloned()
+        else {
+            self.msg = tr("移动失败：目标文件夹不存在").into();
+            return;
+        };
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for id in &ids {
+            let cur = self.inbox_folder_of(id);
+            if cur != folder_id {
+                entries.push((id.clone(), cur));
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        for (id, _) in &entries {
+            self.set_inbox_item_folder(id, &folder_id);
+        }
+        let moved = entries.len();
+        let name = s(&folder, "name");
+        self.push_undo(
+            if moved == 1 {
+                tr("把演示移入文件夹").to_string()
+            } else {
+                craft_i18n::fmt(tr("把 {n} 份演示移入文件夹"), &[("n", &moved.to_string())])
+            },
+            UndoAction::InboxFolderFiled { entries },
+        );
+        self.changed(Change::Inbox);
+        self.msg = if moved == 1 {
+            craft_i18n::fmt(tr("已把演示移入文件夹「{folder}」"), &[("folder", &name)])
+        } else {
+            craft_i18n::fmt(
+                tr("已把 {n} 份演示移入文件夹「{folder}」"),
+                &[("n", &moved.to_string()), ("folder", &name)],
+            )
+        };
     }
     /// Ctrl+V landing on an open deck's page wall (paste
     /// phase 2, plan §3 #211): the fragment's pages join

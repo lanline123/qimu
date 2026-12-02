@@ -162,6 +162,13 @@ pub(super) enum UndoAction {
     CreatedUnits { ids: Vec<String> },
     /// 组合为索引： same soft-delete inverse for the index.
     CreatedIndex { id: String },
+    /// Inbox folder filing (share wall drag, user ruling
+    /// 2026-12-02): restore every share's recorded previous
+    /// folder assignment ("" = unfiled) through the inbox
+    /// assignment map — the only channel the filing used.
+    /// `entries` is (item id, previous folder id) in drop
+    /// order.
+    InboxFolderFiled { entries: Vec<(String, String)> },
     /// 解除组合： trash the split blocks AND restore the
     /// original from the trash, as one step.
     Ungroup {
@@ -247,6 +254,17 @@ pub(super) enum UndoAction {
     /// Folder delete (either mode): restore from the delete's
     /// pre-image snapshot.
     FolderDeleted { snap: FolderDeleteSnapshot },
+    /// Deck folder filing (showroom / library deck drag, user
+    /// ruling 2026-12-02): restore every deck's recorded
+    /// previous folder assignment ("" = unfiled) through the
+    /// channel the filing used — the plaza assignment for
+    /// showroom items, the library assignment map for local
+    /// decks. `library` names the channel; `entries` is
+    /// (deck id, previous folder id) in drop order.
+    DeckFolderFiled {
+        library: bool,
+        entries: Vec<(String, String)>,
+    },
 }
 
 /// One undo stack entry: the user-readable label the undo
@@ -320,6 +338,9 @@ pub(super) enum RedoAction {
     CreatedUnits { rows: Vec<TrashRec> },
     /// 组合为索引： same, for the index's trash row.
     CreatedIndex { rows: Vec<TrashRec> },
+    /// Inbox folder filing: re-apply the recorded assignments
+    /// (item id, folder id) through the inbox assignment map.
+    InboxFolderFiled { entries: Vec<(String, String)> },
     /// 解除组合： re-trash the original and restore the split
     /// blocks from the trash rows the undo created for them.
     Ungroup {
@@ -395,6 +416,12 @@ pub(super) enum RedoAction {
     /// tree; core returns the fresh pre-image it consumed for
     /// the counter-entry.
     FolderDeleted { snap: FolderDeleteSnapshot },
+    /// Deck folder filing: re-apply the recorded assignments
+    /// (deck id, folder id) through the filing's channel.
+    DeckFolderFiled {
+        library: bool,
+        entries: Vec<(String, String)>,
+    },
 }
 
 /// One redo stack entry: the label of the operation it
@@ -982,6 +1009,27 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
+            UndoAction::InboxFolderFiled { entries } => {
+                // Redo capture: every share's CURRENT assignment
+                // is the filing the redo re-applies. The restore
+                // itself runs through the filing's own channel
+                // setter, so undo and the original drop can
+                // never disagree about where an assignment
+                // lives.
+                let redo = RedoEntry {
+                    label: label.clone(),
+                    action: RedoAction::InboxFolderFiled {
+                        entries: entries
+                            .iter()
+                            .map(|(id, _)| (id.clone(), self.inbox_folder_of(id)))
+                            .collect(),
+                    },
+                };
+                for (id, old) in &entries {
+                    self.set_inbox_item_folder(id, old);
+                }
+                Ok((vec![Change::Inbox], Some(redo)))
+            }
             UndoAction::Ungroup { created, original } => {
                 match self.undo_trash_created("unit", &created) {
                     Ok(()) => match &self.local {
@@ -1179,6 +1227,46 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
+            UndoAction::DeckFolderFiled { library, entries } => {
+                // Redo capture: every deck's CURRENT assignment
+                // is the filing the redo re-applies. The restore
+                // itself runs through the filing's own channel
+                // setters, so undo and the original drop can
+                // never disagree about where an assignment
+                // lives.
+                let redo = RedoEntry {
+                    label: label.clone(),
+                    action: RedoAction::DeckFolderFiled {
+                        library,
+                        entries: entries
+                            .iter()
+                            .map(|(id, _)| {
+                                let cur = if library {
+                                    self.library_folder_of(id)
+                                } else {
+                                    self.plaza_folder_of(id)
+                                };
+                                (id.clone(), cur)
+                            })
+                            .collect(),
+                    },
+                };
+                for (id, old) in &entries {
+                    if library {
+                        self.set_library_item_folder(id, old);
+                    } else {
+                        self.set_plaza_item_folder(id, old);
+                    }
+                }
+                Ok((
+                    vec![if library {
+                        Change::Library
+                    } else {
+                        Change::ShowroomLive
+                    }],
+                    Some(redo),
+                ))
+            }
             UndoAction::FolderDeleted { snap } => match &self.local {
                 Some(local) => {
                     // Redo capture: the delete's own pre-image
@@ -1631,6 +1719,21 @@ impl App {
                 },
                 None => Err("本地库不可用".into()),
             },
+            RedoAction::InboxFolderFiled { entries } => {
+                // Counter-capture: every share's CURRENT
+                // assignment — the state this redo replaces,
+                // which is what an undo of the redo restores.
+                let counter = UndoAction::InboxFolderFiled {
+                    entries: entries
+                        .iter()
+                        .map(|(id, _)| (id.clone(), self.inbox_folder_of(id)))
+                        .collect(),
+                };
+                for (id, folder_id) in &entries {
+                    self.set_inbox_item_folder(id, folder_id);
+                }
+                Ok((vec![Change::Inbox], Some(counter)))
+            }
             RedoAction::Ungroup {
                 created_rows,
                 original_id,
@@ -1791,6 +1894,40 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
+            RedoAction::DeckFolderFiled { library, entries } => {
+                // Counter-capture: every deck's CURRENT
+                // assignment — the state this redo replaces,
+                // which is what an undo of the redo restores.
+                let counter = UndoAction::DeckFolderFiled {
+                    library,
+                    entries: entries
+                        .iter()
+                        .map(|(id, _)| {
+                            let cur = if library {
+                                self.library_folder_of(id)
+                            } else {
+                                self.plaza_folder_of(id)
+                            };
+                            (id.clone(), cur)
+                        })
+                        .collect(),
+                };
+                for (id, folder_id) in &entries {
+                    if library {
+                        self.set_library_item_folder(id, folder_id);
+                    } else {
+                        self.set_plaza_item_folder(id, folder_id);
+                    }
+                }
+                Ok((
+                    vec![if library {
+                        Change::Library
+                    } else {
+                        Change::ShowroomLive
+                    }],
+                    Some(counter),
+                ))
+            }
             RedoAction::FolderDeleted { snap } => match &self.local {
                 Some(local) => match local.redo_folder_delete(&snap) {
                     Ok(fresh) => {

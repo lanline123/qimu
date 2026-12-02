@@ -105,7 +105,6 @@ use content_detail::{
     unit_page_note_click, unit_page_targets, unit_versions, DetailAct,
     RendRow, UnitDeckView, UnitState, UnitVersion, UnitVisualSel,
 };
-use content_history::{dashed_card_border};
 use content_light::{light_pages_of, LightCtx, LightPage, LightState};
 use deck_bar::*;
 use drag::*;
@@ -580,6 +579,11 @@ struct App {
     /// see load_plaza_item_folders). An item with no entry is
     /// unassigned and appears only under the plaza 全部 node.
     plaza_item_folders: std::collections::HashMap<String, String>,
+    /// Local deck （本地演示） → library-folder assignments
+    /// (client-side mapping; see load_library_item_folders).
+    /// A deck with no entry is unfiled and appears only under
+    /// the library tree's 全部 node.
+    library_item_folders: std::collections::HashMap<String, String>,
     showroom_pending: Vec<Value>,
     /// This local library's OWN showroom rows (bundled-server era
     /// rows in the library's showroom table), surfaced in the
@@ -587,6 +591,11 @@ struct App {
     /// never mixed into showroom_live, which stays the
     /// organization wall's single data face.
     local_showroom: Vec<Value>,
+    /// Inbox share → inbox-folder assignments (client-side
+    /// mapping; see load_inbox_item_folders). A share with no
+    /// entry is unfiled and appears only under the inbox
+    /// tree's 全部 node.
+    inbox_item_folders: std::collections::HashMap<String, String>,
     /// P3 submission chain (design §6.3): pending real-byte
     /// submissions feeding the super approval queue, and the
     /// signed-in user's own submissions for 「我的提交」.
@@ -1261,7 +1270,9 @@ impl App {
             undo_suspend: 0,
             folder_del_undo: None,
             plaza_item_folders: load_plaza_item_folders(),
+            library_item_folders: load_library_item_folders(),
             show_models: direct_show::ShowModelStore::new(),
+            inbox_item_folders: load_inbox_item_folders(),
             winit_window: cc.winit_window().cloned(),
             view_slots: view_slots::ViewSlots::new(),
             index_maintenance_return: None,

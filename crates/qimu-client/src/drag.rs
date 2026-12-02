@@ -87,6 +87,27 @@ pub(super) struct CardDrag {
     pub(super) ids: Vec<String>,
 }
 
+/// Drag-and-drop payload for a #31 page wall card dragged out
+/// to the sidebar folder tree (user ruling 2026-12-02): the
+/// block and shown version the press started in, and the page
+/// entity being carried. Set when the wall's long-press drag
+/// arms (the PagePress in `App::unit_thumbs_ui`) and consumed
+/// by the folder tree, exactly the CardDrag division of labour
+/// — a separate payload type from CardDrag, whose ids name
+/// whole blocks, so a page drag and a block drag can never
+/// read each other. `slot` is the display slot the press
+/// started on; it addresses the shown version's sequence at
+/// press time and is only used for the source frame's
+/// selection fix-up after the move (the move itself names
+/// the page by entity id).
+#[derive(Clone)]
+pub(super) struct PageFolderDrag {
+    pub(super) unit_id: String,
+    pub(super) version_id: String,
+    pub(super) page_id: String,
+    pub(super) slot: usize,
+}
+
 /// One in-progress press on a content-wall card, tracked by
 /// `App::content_wall` — the folder tree's FolderPress pattern
 /// applied to cards (user ruling 2026-11-25): the press must
@@ -103,6 +124,48 @@ pub(super) struct CardDrag {
 pub(super) struct CardPress {
     pub(super) ids: Vec<String>,
     pub(super) title: String,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
+}
+
+/// Drag-and-drop payload for a showroom wall card dragged out
+/// to the sidebar folder tree (user ruling 2026-12-02:
+/// move-to-folder is one site-wide feature — #30's blocks,
+/// #31's pages, and the showroom's decks alike): the deck ids
+/// being carried, in display order, and the filing channel
+/// they belong to. `library == false` decks are plaza items,
+/// filed through the plaza assignment
+/// (App::set_plaza_item_folder — the right-click move menu's
+/// own backend) into "showroom"-scope folders;
+/// `library == true` decks are this library's own local decks
+/// （本地演示）, filed through the library assignment map into
+/// "library"-scope folders. A separate payload type from
+/// CardDrag / PageFolderDrag, so a deck drag can never be
+/// read as a block or page drag; each folder tree consumes
+/// only its own channel's drags.
+#[derive(Clone)]
+pub(super) struct DeckFolderDrag {
+    pub(super) ids: Vec<String>,
+    pub(super) library: bool,
+}
+
+/// One in-progress press on a showroom wall card (plaza item
+/// or local deck), tracked by App::showroom_wall's
+/// housekeeping — the CardPress pattern applied to decks: the
+/// press must rest for LONG_PRESS_SECS within
+/// FOLDER_PRESS_MOVE_TOLERANCE before the drag arms, so plain
+/// clicks and scroll starts never become drags. `ids` is the
+/// dragged set in display order — the showroom's effective
+/// selection (ShowroomState::targets) when the pressed card
+/// belongs to it, the pressed card alone otherwise. `grab` /
+/// `size` shape the ghost, as on CardPress (the showroom
+/// card's cover rect is the grip the card fns have at hand).
+#[derive(Clone)]
+pub(super) struct DeckPress {
+    pub(super) ids: Vec<String>,
+    pub(super) title: String,
+    pub(super) library: bool,
     pub(super) gate: LongPressGate,
     pub(super) grab: egui::Vec2,
     pub(super) size: egui::Vec2,
@@ -171,6 +234,45 @@ pub(super) struct BindPress {
     pub(super) cover_size: egui::Vec2,
 }
 
+/// Drag-and-drop payload for an inbox （分享） wall card dragged
+/// out to the sidebar folder tree (user ruling 2026-12-02:
+/// move-to-folder is one site-wide feature; the inbox wall is
+/// its last surface): the shared items' ids being carried, in
+/// display order — the wall's own identity space (item_id, the
+/// id `selected_card` / `multi` live in). A separate payload
+/// type from CardDrag / PageFolderDrag / DeckFolderDrag, so an
+/// inbox drag can never be read as a block, page or deck drag:
+/// the inbox scope's tree is the third scope tree, and it
+/// consumes only this payload, exactly as each deck tree
+/// consumes only its own channel's drags. The filing itself is
+/// a client-side mapping (App::inbox_folder_of — the library
+/// decks' assignment map, one scope over): a share record has
+/// no folder home in any model, so the drop writes the mapping
+/// and the wall filters by it.
+#[derive(Clone)]
+pub(super) struct InboxFolderDrag {
+    pub(super) ids: Vec<String>,
+}
+
+/// One in-progress press on an inbox wall card, tracked by
+/// App::showroom_wall's housekeeping — the CardPress /
+/// DeckPress pattern applied to shares: the press must rest
+/// for LONG_PRESS_SECS within FOLDER_PRESS_MOVE_TOLERANCE
+/// before the drag arms, so plain clicks and scroll starts
+/// never become drags. `ids` is the dragged set in display
+/// order — the showroom's effective selection
+/// (ShowroomState::targets) when the pressed card belongs to
+/// it, the pressed card alone otherwise. `grab` / `size`
+/// shape the ghost, as on CardPress.
+#[derive(Clone)]
+pub(super) struct InboxPress {
+    pub(super) ids: Vec<String>,
+    pub(super) title: String,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
+}
+
 /// THE long-press duration of the whole client (user ruling
 /// 2026-11-30: one site-wide value — it began as the folder
 /// tree's 0.4s, which felt too long on #7c, so every gate now
@@ -236,55 +338,9 @@ impl LongPressGate {
             self.armed = true;
             LongPressStep::Arm
         } else {
-            paint_press_charge(ctx, self.origin, ((now - self.since) / LONG_PRESS_SECS) as f32);
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
             LongPressStep::Keep
         }
-    }
-}
-
-/// Charge feedback for a pending long-press (discoverability,
-/// user ruling 2026-12-02: the trigger stays the silent 0.25s
-/// rest, but the rest now shows itself). While a gate is still
-/// charging, a small ring floats just below-right of the press
-/// point: a faint full circle as the track, and an accent arc
-/// that sweeps it over LONG_PRESS_SECS. It is painted from the
-/// gate's own update, so every long-press site (folder rows,
-/// wall cards, entries, page tiles, version cards, bind cards)
-/// gets it with no per-site wiring; the frame the gate arms,
-/// the ring is gone and the drag ghost takes over, and a
-/// cancelled press (release / drift) simply stops painting it.
-/// The ring carries no text, so there is nothing to localize.
-fn paint_press_charge(ctx: &egui::Context, origin: egui::Pos2, frac: f32) {
-    let frac = frac.clamp(0.0, 1.0);
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("qimu_press_charge"),
-    ));
-    let center = origin + egui::vec2(15.0, 15.0);
-    let radius = 9.0;
-    painter.circle_stroke(
-        center,
-        radius,
-        egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
-    );
-    if frac <= 0.0 {
-        return;
-    }
-    let start = -std::f32::consts::FRAC_PI_2;
-    let total = std::f32::consts::TAU * frac;
-    let steps = (frac * 28.0).ceil() as usize;
-    let stroke = egui::Stroke::new(2.0, palette_color(ACCENT));
-    for i in 0..steps {
-        let a0 = start + total * (i as f32 / steps as f32);
-        let a1 = start + total * ((i + 1) as f32 / steps as f32);
-        painter.line_segment(
-            [
-                center + egui::vec2(radius * a0.cos(), radius * a0.sin()),
-                center + egui::vec2(radius * a1.cos(), radius * a1.sin()),
-            ],
-            stroke,
-        );
     }
 }
 
