@@ -157,6 +157,12 @@ pub enum CaptureOutcome {
 pub trait PowerPointBridge {
     fn status(&self) -> BridgeStatus;
 
+    /// Cheap system clipboard generation counter. `None` means the platform
+    /// cannot expose one; callers then retain the legacy in-app-first behavior.
+    fn clipboard_sequence_number(&self) -> Option<u32> {
+        None
+    }
+
     /// Open `path` in PowerPoint and present it per `mode`; the
     /// show modes start the slide show at `from` (0-based page).
     ///
