@@ -460,7 +460,7 @@ fn local_of(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-fn find_child<'a>(el: &'a El, local: &str) -> Option<&'a El> {
+fn find_child<'a>(el: &'a El, local: &'a str) -> Option<&'a El> {
     el.children(Local(local)).next()
 }
 
