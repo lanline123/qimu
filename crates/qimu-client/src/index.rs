@@ -4122,28 +4122,14 @@ impl App {
                 st.confirm_remove_entry = None;
             }
         }
-        // Insert strip (paste plan §2.3): with in-app
-        // clipboard pages waiting, a strip click no longer
-        // commits to the page-library pick at once — it arms
-        // the strip's two-way choice in place （从页面库选 /
-        // 粘贴剪贴板页到此位）, rendered in the strip's own
-        // 28px row until the user picks or cancels. With an
-        // empty clipboard the strip keeps its original
-        // one-click behavior. (Only the in-app clipboard arms
-        // the choice: probing the bridge capture would grab
-        // PowerPoint's clipboard as a side effect of a mere
-        // strip click.)
-        // Pinned seam (B line, user ruling 2026-12-02 — the
-        // #30 wall's pinned seam carried to this wall): a
-        // strip click also pins its position (the dispatch
-        // arms set it); the pinned strip paints its affordance
-        // active without hover, and position-less insertions
-        // (paste, whole-PPT files) land there until the pin
-        // is spent by a commit or retired by Esc / a blank
-        // click. The armed choice gains a third way out — the
-        // whole-PPT file choice — the file counterpart of the
-        // clipboard-pages choice.
-        let has_clip = self.ppt_clip.is_some();
+        // Insert strip: the circular + is the page-library
+        // picker; the surrounding strip is a paste landing
+        // activation only. Keeping the hit targets separate is
+        // important: clicking a seam must never accidentally
+        // launch page selection (or vice versa).
+        // Pinned seam (B line, user ruling 2026-12-02): the
+        // strip stays lit and position-less paste lands here
+        // until a commit or explicit retirement.
         let insert_bar = |ui: &mut egui::Ui,
                           at: usize,
                           action: &mut Option<IndexDetailAction>,
