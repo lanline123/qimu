@@ -2031,11 +2031,24 @@ impl App {
                     .map(|p| p.gate.origin - drect.min)
                     .unwrap_or_else(|| egui::vec2(30.0, 14.0));
                 let ghost = egui::Rect::from_min_size(pos - grab, drect.size());
-                let painter = ui.painter();
+                // The ghost paints on the Foreground layer,
+                // not the body's painter: the body painter is
+                // clipped to the detail area and sits under
+                // the fixed sidebar in paint order, so a drag
+                // carried over the sidebar lost its ghost
+                // there (user report 2026-12-02; the page
+                // wall's ghost takes the same layer for the
+                // same reason). The drop-target highlight
+                // above stays on the body painter — it only
+                // ever shows over the body.
+                let ghost_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("version_drag_ghost"),
+                ));
                 let alpha = |c: egui::Color32| {
                     egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 205)
                 };
-                painter.rect_filled(ghost, 6.0, alpha(palette_color(PANEL_BG)));
+                ghost_painter.rect_filled(ghost, 6.0, alpha(palette_color(PANEL_BG)));
                 // The dragged card's version row (the working
                 // card reads its pages from the working row).
                 let version = if drag_key == "working" {
@@ -2043,7 +2056,7 @@ impl App {
                 } else {
                     versions.iter().find(|v| s(v, "id") == drag_key).cloned()
                 };
-                let inner = painter.with_clip_rect(ghost.shrink(1.0));
+                let inner = ghost_painter.with_clip_rect(ghost.shrink(1.0));
                 let inner_w = (ghost.width() - 22.0).max(160.0);
                 let origin = ghost.min + egui::vec2(11.0, 11.0);
                 // Head tag row: the bigver chip and the status
@@ -2164,9 +2177,9 @@ impl App {
                     })
                 };
                 if let Some(color) = dash_color {
-                    dashed_card_border(&painter, ghost, 6.0, color, 1.5);
+                    dashed_card_border(&ghost_painter, ghost, 6.0, color, 1.5);
                 } else {
-                    painter.rect_stroke(
+                    ghost_painter.rect_stroke(
                         ghost,
                         6.0,
                         egui::Stroke::new(1.5, ACCENT),

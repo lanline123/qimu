@@ -257,14 +257,65 @@ impl PageEditState {
     }
 }
 
+/// The edit-lock claim an editor-open job runs as its first
+/// step (editor async phase 1, design ~/workspace/
+/// qimu-editorasync §5): everything the claim call needs,
+/// precomputed on the UI thread before the spawn — the key
+/// is a pure function of the version payload, the entry
+/// page id a pure read of it — so the worker never touches
+/// UI state to claim. The body the worker posts is the
+/// `claim_edit_lock` body byte for byte; only the calling
+/// thread and the result envelope changed.
+pub(super) struct EditorClaim {
+    version_id: String,
+    lock_key: String,
+    unit_id: String,
+    rendition_id: String,
+    entry_slot: i64,
+    entry_page_id: String,
+}
+
+/// What an editor-open job reports (editor async phase 1):
+/// the claim runs inside the job now, so contention is an
+/// outcome the poll surfaces — the same Confirm dialog the
+/// synchronous claim used to push from the click — and a
+/// failure carries the lock key the job still holds so the
+/// poll can give it back.
+pub(super) enum EditorOpenOutcome {
+    /// Deck bytes loaded; the base64 encoding rides along
+    /// (encoded on the worker) so the UI-thread start never
+    /// re-encodes. `held` is the lock key the job actually
+    /// claimed on the way in — None when the claim answered
+    /// `absent` (server-resident version) or never ran
+    /// (read-only open, no local library).
+    Ready {
+        bytes: Vec<u8>,
+        encoded: String,
+        held: Option<String>,
+    },
+    /// Another window holds the version's edit lock: the
+    /// job stopped before loading or encoding anything
+    /// (fail-fast — the dialog needs only the holder).
+    Contention { holder: Value },
+    /// The open failed (claim error, load error). `held` is
+    /// the lock key the job claimed before failing — the
+    /// poll releases it; None when the claim itself failed
+    /// or never ran.
+    Failed {
+        msg: String,
+        held: Option<String>,
+    },
+}
+
 /// An in-flight 106 open (106 freeze fix, 2026-12-02): the
-/// worker thread loads the version's deck bytes; the frame
-/// loop's poll collects them into `start_page_editor`. The
-/// unit / version payloads ride along because the Light
-/// overlay that supplied them is already closed by the time
-/// the bytes land.
+/// worker thread claims the edit lock, loads the version's
+/// deck bytes and pre-encodes them; the frame loop's poll
+/// collects the outcome into `start_page_editor` (or the
+/// contention dialog). The unit / version payloads ride
+/// along because the Light overlay that supplied them is
+/// already closed by the time the bytes land.
 pub(super) struct EditorOpening {
-    rx: std::sync::mpsc::Receiver<Result<(Vec<u8>, i64), String>>,
+    rx: std::sync::mpsc::Receiver<EditorOpenOutcome>,
     unit: Value,
     version: Value,
     page: usize,
@@ -272,10 +323,20 @@ pub(super) struct EditorOpening {
     /// 2026-12-02): the poll's deadline anchor and the
     /// landed-wait measurement for the perf log.
     started: std::time::Instant,
-    /// The page edit lock claimed for this open (phase 1):
-    /// released again if the open never lands — load
-    /// failure, timeout, disconnect, start failure — and
-    /// handed to the PageEditState when it does.
+    /// The lock key this open contends for, precomputed at
+    /// registration (editor async phase 1): the claim itself
+    /// runs inside the job, so this field no longer proves
+    /// a claim landed — it is the abandonment key. If the
+    /// open never lands (timeout, disconnect), the poll
+    /// releases it on a background thread; the release
+    /// deletes by key + this process's holder identity, so
+    /// it can only ever remove this process's own row, and
+    /// a claim that lands after the release is left to the
+    /// TTL / a retry's restamp (design §6 race analysis).
+    /// The key a landed session actually holds arrives in
+    /// the job's Ready outcome instead. None for read-only
+    /// opens and for opens with no local library (nothing
+    /// is ever claimed, so every release is a no-op).
     lock_key: Option<String>,
     /// Read-only open (phase 2): the landed session is
     /// marked readonly and holds no lock (lock_key stays
@@ -435,6 +496,119 @@ fn load_editor_deck(
     }
 }
 
+/// The editor-open worker's whole run (editor async phase
+/// 1, design ~/workspace/qimu-editorasync §5): claim →
+/// load → encode, one outcome sent back. The claim used to
+/// run synchronously on the UI thread inside
+/// open_page_editor, where a store contended by another
+/// window froze the frame loop before the «正在打开» face
+/// could even stand; it is the job's first step now, over
+/// work_call_thread — call_work's own thread twin, same
+/// dispatch-then-REST routing (the edit-lock arm is a local
+/// dispatch arm and never falls through to REST). A refused
+/// claim stops the job before any load: contention is
+/// fail-fast. The deck bytes are base64-encoded here, on
+/// the worker, so the UI-thread start spends nothing on
+/// encoding (the `editor.encode` perf segment below is
+/// where that cost lives now). Read-only opens pass
+/// claim=None and skip the claim step entirely — they
+/// never claimed, and still don't.
+fn run_editor_open_job(
+    local: &Option<std::sync::Arc<local_store::LocalStore>>,
+    version: &Value,
+    server: &str,
+    token: Option<&str>,
+    claim: Option<EditorClaim>,
+    tx: &std::sync::mpsc::Sender<EditorOpenOutcome>,
+) {
+    let mut held: Option<String> = None;
+    if let Some(c) = &claim {
+        if local.is_some() {
+            let t_claim = std::time::Instant::now();
+            let resp = work_call_thread(
+                local,
+                server,
+                token,
+                "POST",
+                &format!("/v1/versions/{}/edit-lock", c.version_id),
+                Some(json!({
+                    "lock_key": c.lock_key,
+                    "unit_id": c.unit_id,
+                    "rendition_id": c.rendition_id,
+                    "entry_slot": c.entry_slot,
+                    "entry_page_id": c.entry_page_id,
+                })),
+            );
+            match resp {
+                Ok(resp)
+                    if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) =>
+                {
+                    crate::perf_log(&format!(
+                        "editor.claim version={} outcome=claimed claim_ms={}",
+                        c.version_id,
+                        t_claim.elapsed().as_millis()
+                    ));
+                    held = Some(c.lock_key.clone());
+                }
+                Ok(resp)
+                    if resp.get("absent").and_then(|x| x.as_bool()) == Some(true) =>
+                {
+                    // Server-resident version: outside the
+                    // lock's phase-1 scope, proceed unlocked
+                    // — the synchronous claim's exact answer.
+                    crate::perf_log(&format!(
+                        "editor.claim version={} outcome=absent claim_ms={}",
+                        c.version_id,
+                        t_claim.elapsed().as_millis()
+                    ));
+                }
+                Ok(resp) => {
+                    let holder = resp.get("holder").cloned().unwrap_or(Value::Null);
+                    crate::perf_log(&format!(
+                        "editor.claim version={} outcome=contention claim_ms={}",
+                        c.version_id,
+                        t_claim.elapsed().as_millis()
+                    ));
+                    let _ = tx.send(EditorOpenOutcome::Contention { holder });
+                    return;
+                }
+                Err(e) => {
+                    crate::perf_log(&format!(
+                        "editor.claim version={} outcome=err claim_ms={} err={}",
+                        c.version_id,
+                        t_claim.elapsed().as_millis(),
+                        e
+                    ));
+                    let _ = tx.send(EditorOpenOutcome::Failed {
+                        msg: e,
+                        held: None,
+                    });
+                    return;
+                }
+            }
+        }
+    }
+    let (bytes, _) = match load_editor_deck(local, version, server, token) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.send(EditorOpenOutcome::Failed { msg: e, held });
+            return;
+        }
+    };
+    let t_enc = std::time::Instant::now();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    crate::perf_log(&format!(
+        "editor.encode bytes={} encode_ms={}",
+        bytes.len(),
+        t_enc.elapsed().as_millis()
+    ));
+    let _ = tx.send(EditorOpenOutcome::Ready {
+        bytes,
+        encoded,
+        held,
+    });
+}
+
 /// The rendition row (form / lang / working draft) for a
 /// rendition id, from the unit detail payload — the read both
 /// save paths resolve through (the retired unit view's
@@ -499,6 +673,49 @@ impl App {
         }
     }
 
+    /// Fire-and-forget edit-lock release on a one-shot
+    /// thread (editor async phase 1, design §6): the open
+    /// poll's never-landed arms used to release through the
+    /// synchronous release above, on the UI thread — with
+    /// the store wedged (the very state the timeout arm
+    /// exists for), the release call itself could freeze
+    /// the frame loop it was rescuing. The release is
+    /// best-effort everywhere it is used — the TTL and the
+    /// dead-holder fast path stand behind it — so nothing
+    /// waits on this thread; a failure lands in the perf
+    /// log, exactly as the synchronous mouth's does. The
+    /// route, body and delete-by-key+holder-identity are
+    /// release_edit_lock's own, over work_call_thread (the
+    /// same documented deviation as load_editor_deck's REST
+    /// leg: this thread does not feed the org_unreachable
+    /// latch). Editor close paths and the save migration
+    /// keep the synchronous mouth — this one serves only
+    /// the open chain's abandonment arms.
+    fn release_edit_lock_bg(&self, version_id: &str, lock_key: &str) {
+        let ctx = (
+            self.local.clone(),
+            self.server.clone(),
+            self.token.clone(),
+            version_id.to_string(),
+            lock_key.to_string(),
+        );
+        std::thread::spawn(move || {
+            let (local, server, cred, vid, key) = ctx;
+            if let Err(e) = work_call_thread(
+                &local,
+                &server,
+                cred.as_deref(),
+                "POST",
+                &format!("/v1/versions/{vid}/edit-unlock"),
+                Some(json!({ "lock_key": key })),
+            ) {
+                crate::perf_log(&format!(
+                    "editor lock release (bg) failed key={key}: {e}"
+                ));
+            }
+        });
+    }
+
     /// After a save re-bases the session (page edit lock,
     /// phase 1): move the occupation to the key the landed
     /// surface contends for, under the same rule the open
@@ -541,6 +758,118 @@ impl App {
         }
     }
 
+    /// Spawn the editor-open job and register it (editor
+    /// async phase 1): both opens — the claiming one and
+    /// the read-only one — run the same worker
+    /// (run_editor_open_job) over the same owned context;
+    /// they differ only in the claim spec (None = read-only,
+    /// never claims) and in the abandonment key the poll
+    /// releases if the open never lands (the precomputed
+    /// contention key, and only when a local library exists
+    /// to claim against).
+    fn begin_editor_open(
+        &mut self,
+        unit: &Value,
+        v: &Value,
+        page: usize,
+        claim: Option<EditorClaim>,
+        readonly: bool,
+    ) {
+        let release_key = match (&claim, &self.local) {
+            (Some(c), Some(_)) => Some(c.lock_key.clone()),
+            _ => None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The worker's owned context, bundled so the spawn
+        // closure captures exactly one value (the
+        // work_call_thread shape: Arc store, payload clones,
+        // server, credential).
+        let job_ctx = (
+            self.local.clone(),
+            v.clone(),
+            self.server.clone(),
+            self.token.clone(),
+            claim,
+        );
+        std::thread::spawn(move || {
+            let (local, version, server, cred, claim) = job_ctx;
+            run_editor_open_job(
+                &local,
+                &version,
+                &server,
+                cred.as_deref(),
+                claim,
+                &tx,
+            );
+        });
+        self.editor_opening = Some(EditorOpening {
+            rx,
+            unit: unit.clone(),
+            version: v.clone(),
+            page,
+            started: std::time::Instant::now(),
+            lock_key: release_key,
+            readonly,
+        });
+    }
+
+    /// The contention dialog for a refused open (design
+    /// §5.5, lockfix 2026-12-02): not a toast — the
+    /// established Overlay::Confirm form, so the user can
+    /// retry the claim in place. The say/toast channel
+    /// carries no buttons (its toast is a 3.4s text label);
+    /// the dialog's dismiss is its weak 取消 button
+    /// (= 知道了), the affirmative re-runs the open and
+    /// re-claims, and a still-held lock brings the dialog
+    /// back; the third answer, 只读打开, rides the same
+    /// Confirm (main.rs's confirm renderer). This used to
+    /// be pushed from open_page_editor's synchronous claim;
+    /// the claim runs inside the job now (editor async
+    /// phase 1), so the poll pushes it when the job reports
+    /// contention — same dialog, same buttons, same retry
+    /// semantics, one «正在打开» beat later.
+    fn push_edit_lock_contention(
+        &mut self,
+        unit: &Value,
+        v: &Value,
+        page: usize,
+        holder: &Value,
+    ) {
+        let version_id = s(v, "id");
+        let status_raw = s(v, "status");
+        let status = if status_raw.is_empty() {
+            "normal".to_string()
+        } else {
+            status_raw
+        };
+        let entry_page_id = v
+            .get("pages")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| arr.get(page))
+            .map(|p| s(p, "id"))
+            .unwrap_or_default();
+        crate::perf_log(&format!(
+            "editor lock contention: version={version_id}"
+        ));
+        self.overlays.push(Overlay::Confirm(ConfirmState {
+            title: tr("这一页正被另一个启幕窗口编辑").to_string(),
+            body: edit_lock_contention_detail(
+                holder,
+                &entry_page_id,
+                page as i64,
+                &s(v, "semver"),
+                &status,
+            ),
+            confirm_label: tr("再试一次").to_string(),
+            danger: false,
+            action: ConfirmAction::RetryEditOpen {
+                unit: unit.clone(),
+                version: v.clone(),
+                page,
+            },
+        }));
+    }
+
     /// Open 106 on a unit version (the Light's「编辑这一页」
     /// door, content_detail.rs's open_light_editor): assemble
     /// the version's deck bytes and start the full editor on
@@ -574,13 +903,21 @@ impl App {
             self.overlays.push(ov);
             return;
         }
-        // Claim the occupation before the load starts (a
-        // refused claim opens nothing and says whose it is).
-        // Only a local library can be locked: with no local
-        // store every version is server-resident, and a
-        // version the local store does not hold answers
-        // `absent` — both proceed unlocked, the lock's
-        // phase-1 scope being local-library versions.
+        // The occupation claim is the job's first step now
+        // (editor async phase 1, design §5): this click only
+        // precomputes the claim's pure inputs — the key is a
+        // pure function of the version payload, the entry
+        // page id a pure read of it — and registers the job.
+        // A refused claim comes back as the job's Contention
+        // outcome and the poll pushes the same dialog the
+        // synchronous claim used to push from here; a claim
+        // error comes back as Failed. Only a local library
+        // can be locked: with no local store every version
+        // is server-resident, and a version the local store
+        // does not hold answers `absent` — both proceed
+        // unlocked, the lock's phase-1 scope being
+        // local-library versions; the worker keeps that
+        // gate (it claims only when a local store exists).
         let status_raw = s(v, "status");
         let status = if status_raw.is_empty() {
             "normal".to_string()
@@ -594,94 +931,20 @@ impl App {
             .and_then(|arr| arr.get(page))
             .map(|p| s(p, "id"))
             .unwrap_or_default();
-        let mut held_lock: Option<String> = None;
-        if self.local.is_some() {
-            match self.claim_edit_lock(
-                &version_id,
-                &lock_key,
-                &s(unit, "id"),
-                &s(v, "rendition_id"),
-                page as i64,
-                &entry_page_id,
-            ) {
-                Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {
-                    held_lock = Some(lock_key.clone());
-                }
-                Ok(resp)
-                    if resp.get("absent").and_then(|x| x.as_bool()) == Some(true) => {}
-                Ok(resp) => {
-                    let holder = resp.get("holder").cloned().unwrap_or(Value::Null);
-                    // Contention (design §5.5, lockfix
-                    // 2026-12-02): not a toast — the established
-                    // Overlay::Confirm two-button form, so the
-                    // user can retry the claim in place. The
-                    // say/toast channel carries no buttons (its
-                    // toast is a 3.4s text label); the dialog's
-                    // dismiss is its weak 取消 button
-                    // (= 知道了), the affirmative re-runs this
-                    // same open and re-claims, and a still-held
-                    // lock brings the dialog back.
-                    crate::perf_log(&format!(
-                        "editor lock contention: version={version_id}"
-                    ));
-                    self.overlays.push(Overlay::Confirm(ConfirmState {
-                        title: tr("这一页正被另一个启幕窗口编辑").to_string(),
-                        body: edit_lock_contention_detail(
-                            &holder,
-                            &entry_page_id,
-                            page as i64,
-                            &s(v, "semver"),
-                            &status,
-                        ),
-                        confirm_label: tr("再试一次").to_string(),
-                        danger: false,
-                        action: ConfirmAction::RetryEditOpen {
-                            unit: unit.clone(),
-                            version: v.clone(),
-                            page,
-                        },
-                    }));
-                    return;
-                }
-                Err(e) => {
-                    self.say(craft_i18n::fmt(
-                        tr("打开编辑器失败：{e}"),
-                        &[("e", &e.to_string())],
-                    ));
-                    return;
-                }
-            }
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        // The worker's owned context, bundled so the spawn
-        // closure captures exactly one value (the
-        // work_call_thread shape: Arc store, payload clones,
-        // server, credential).
-        let job_ctx = (
-            self.local.clone(),
-            v.clone(),
-            self.server.clone(),
-            self.token.clone(),
-        );
-        std::thread::spawn(move || {
-            let (local, version, server, cred) = job_ctx;
-            let out = load_editor_deck(&local, &version, &server, cred.as_deref());
-            let _ = tx.send(out);
-        });
+        let claim = EditorClaim {
+            version_id: version_id.clone(),
+            lock_key,
+            unit_id: s(unit, "id"),
+            rendition_id: s(v, "rendition_id"),
+            entry_slot: page as i64,
+            entry_page_id,
+        };
+        self.begin_editor_open(unit, v, page, Some(claim), false);
         crate::perf_log(&format!(
             "editor.open begin version={} page={}",
             s(v, "id"),
             page
         ));
-        self.editor_opening = Some(EditorOpening {
-            rx,
-            unit: unit.clone(),
-            version: v.clone(),
-            page,
-            started: std::time::Instant::now(),
-            lock_key: held_lock,
-            readonly: false,
-        });
     }
 
     /// Read-only open (page edit lock, phase 2, design
@@ -708,45 +971,39 @@ impl App {
             self.overlays.push(ov);
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let job_ctx = (
-            self.local.clone(),
-            v.clone(),
-            self.server.clone(),
-            self.token.clone(),
-        );
-        std::thread::spawn(move || {
-            let (local, version, server, cred) = job_ctx;
-            let out = load_editor_deck(&local, &version, &server, cred.as_deref());
-            let _ = tx.send(out);
-        });
+        // The same job as the claiming open, minus the
+        // claim (editor async phase 1): claim=None, so the
+        // worker loads and encodes only, and the registered
+        // opening carries no abandonment key.
+        self.begin_editor_open(unit, v, page, None, true);
         crate::perf_log(&format!(
             "editor.open readonly begin version={} page={}",
             s(v, "id"),
             page
         ));
-        self.editor_opening = Some(EditorOpening {
-            rx,
-            unit: unit.clone(),
-            version: v.clone(),
-            page,
-            started: std::time::Instant::now(),
-            lock_key: None,
-            readonly: true,
-        });
     }
 
     /// Collect a finished editor-open job (frame loop, beside
-    /// the other channel drains): success starts the editor on
-    /// this thread; failure reports through say() and opens
-    /// nothing — the outcome the synchronous open produced,
-    /// minus the freeze.
+    /// the other channel drains): Ready starts the editor on
+    /// this thread; Contention pushes the edit-lock dialog
+    /// the synchronous claim used to push from the click;
+    /// failure reports through say() and opens nothing — the
+    /// outcomes the synchronous open produced, minus the
+    /// freeze. Every never-landed arm gives the edit lock
+    /// back on a background thread (release_edit_lock_bg):
+    /// with the store wedged — the state these arms exist
+    /// for — a synchronous release on this thread could
+    /// freeze the frame loop all over again.
     pub(super) fn poll_editor_open(&mut self) {
         let Some(job) = &self.editor_opening else {
             return;
         };
         match job.rx.try_recv() {
-            Ok(Ok((bytes, _))) => {
+            Ok(EditorOpenOutcome::Ready {
+                bytes,
+                encoded,
+                held,
+            }) => {
                 let waited = job.started.elapsed();
                 let job = self.editor_opening.take().unwrap();
                 crate::perf_log(&format!(
@@ -754,32 +1011,37 @@ impl App {
                     waited.as_millis(),
                     bytes.len()
                 ));
-                let lock_key = job.lock_key.clone();
                 self.start_page_editor(
                     &job.unit,
                     &job.version,
                     job.page,
                     bytes,
-                    lock_key,
+                    encoded,
+                    held,
                     job.readonly,
                 );
             }
-            Ok(Err(e)) => {
+            Ok(EditorOpenOutcome::Contention { holder }) => {
+                let job = self.editor_opening.take().unwrap();
+                self.push_edit_lock_contention(&job.unit, &job.version, job.page, &holder);
+            }
+            Ok(EditorOpenOutcome::Failed { msg, held }) => {
                 let waited = job.started.elapsed();
-                let lock_key = job.lock_key.clone();
                 let vid = s(&job.version, "id");
                 self.editor_opening = None;
                 // An open that never lands gives its edit
-                // lock back at once (page edit lock, phase 1).
-                if let Some(key) = &lock_key {
-                    self.release_edit_lock(&vid, key);
+                // lock back at once (page edit lock, phase
+                // 1) — on a background thread now, like every
+                // never-landed arm below.
+                if let Some(key) = &held {
+                    self.release_edit_lock_bg(&vid, key);
                 }
                 crate::perf_log(&format!(
-                    "editor.open load failed after {}ms: {}",
+                    "editor.open failed after {}ms: {}",
                     waited.as_millis(),
-                    e
+                    msg
                 ));
-                self.say(format!("打开编辑器失败：{e}"));
+                self.say(format!("打开编辑器失败：{msg}"));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 // The bounded wait (106 open timeout,
@@ -790,14 +1052,27 @@ impl App {
                 // worker's send then lands on a dropped
                 // receiver and the thread ends with its
                 // load; nothing is killed) and say so, so
-                // the click can simply be retried.
+                // the click can simply be retried. The
+                // deadline is now the whole job's abandonment
+                // line (editor async phase 1, design §6):
+                // claim + load + encode all count against
+                // it, and the frame loop never blocked on any
+                // of them, so retiring the face is all it
+                // does. The lock release goes on a background
+                // thread: the job may not even have claimed
+                // yet (the release deletes only this process's
+                // own row for the key, and a claim landing
+                // after it is left to the TTL / a retry's
+                // restamp), and a wedged store must not be
+                // able to freeze this thread through the
+                // release itself.
                 if job.started.elapsed() > EDITOR_OPEN_TIMEOUT {
                     let waited = job.started.elapsed();
                     let lock_key = job.lock_key.clone();
                     let vid = s(&job.version, "id");
                     self.editor_opening = None;
                     if let Some(key) = &lock_key {
-                        self.release_edit_lock(&vid, key);
+                        self.release_edit_lock_bg(&vid, key);
                     }
                     crate::perf_log(&format!(
                         "editor.open TIMEOUT after {}ms (limit {}s); worker abandoned",
@@ -813,7 +1088,7 @@ impl App {
                 let vid = s(&job.version, "id");
                 self.editor_opening = None;
                 if let Some(key) = &lock_key {
-                    self.release_edit_lock(&vid, key);
+                    self.release_edit_lock_bg(&vid, key);
                 }
                 crate::perf_log(&format!(
                     "editor.open worker disconnected after {}ms",
@@ -828,24 +1103,35 @@ impl App {
     /// on the loaded bytes and push its overlay. This half
     /// cannot move to the worker — EmbeddedFullEditor carries
     /// an Rc save queue, so the started editor is !Send and
-    /// must be constructed on the thread that will own it. Its
-    /// cost is the fork's own parse of one version's bytes
-    /// (plus the once-per-process font scan), which the
-    /// diagnosis measured at seconds — not the minutes the
-    /// lock wait produced.
+    /// must be constructed on the thread that will own it.
+    /// What remains here after editor async phase 1 is the
+    /// fork's own parse of one version's bytes (plus the
+    /// once-per-process font scan): the claim and the base64
+    /// encode moved into the job, and the parse itself is
+    /// phase 2's subject (the fork's loaded_file + adopt
+    /// finisher, design ~/workspace/qimu-editorasync §3) —
+    /// until then this stays the open's one UI-thread cost,
+    /// measured by editor.start / editor.build in the perf
+    /// log.
     fn start_page_editor(
         &mut self,
         unit: &Value,
         v: &Value,
         page: usize,
         bytes: Vec<u8>,
+        encoded: String,
         lock_key: Option<String>,
         readonly: bool,
     ) {
         let unit_id = s(unit, "id");
         let unit_name = s(unit, "name");
         let t_start = std::time::Instant::now();
-        let core = match hosted_show::EmbeddedFullEditor::start(&unit_name, &bytes, page) {
+        let core = match hosted_show::EmbeddedFullEditor::start_preencoded(
+            &unit_name,
+            &encoded,
+            bytes.len(),
+            page,
+        ) {
             Ok(core) => core,
             Err(e) => {
                 crate::perf_log(&format!(
@@ -854,9 +1140,14 @@ impl App {
                     e
                 ));
                 // A start that fails hands the edit lock
-                // back — no session will ever hold it.
+                // back — no session will ever hold it. The
+                // release goes on a background thread, like
+                // the poll's never-landed arms: it is
+                // best-effort, and this thread has just
+                // proved it has better things to do than
+                // wait on the store.
                 if let Some(key) = &lock_key {
-                    self.release_edit_lock(&s(v, "id"), key);
+                    self.release_edit_lock_bg(&s(v, "id"), key);
                 }
                 self.say(format!("打开编辑器失败：{e}"));
                 return;

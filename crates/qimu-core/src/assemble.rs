@@ -21,7 +21,8 @@
 //! boundaries live in the manifest alone.
 
 use crate::pptx::{
-    described_part, parse_rels, parse_xml, rels_xml, resolve_target, serialize_xml, slides, Package,
+    described_part, parse_rels, parse_xml, prune_unresolved_refs, rels_xml, resolve_target,
+    serialize_xml, slides, Package,
 };
 use craft_xml::{El, Local, Node};
 use std::collections::BTreeMap;
@@ -126,6 +127,18 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     // The base presentation tree, edited in place at the end (imports
     // never touch the shared presentation part itself).
     let mut pres_root = parse_xml(&base.get_text(PRESENTATION)?, PRESENTATION)?;
+    // The base's original slide ids, in sldIdLst order. The section
+    // list references slides by these numeric ids; once the final
+    // numbering is known they are rewritten through this list
+    // (base slides occupy the head of the final order, in order).
+    let base_old_ids: Vec<String> = pres_root
+        .find(Local("sldIdLst"))
+        .map(|lst| {
+            lst.children(Local("sldId"))
+                .filter_map(|el| el.attr("id").map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut master_id: u64 = pres_root
         .find(Local("sldMasterIdLst"))
         .and_then(|lst| {
@@ -137,12 +150,25 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
         + 1;
 
     // The base [Content_Types].xml tree; fragment overrides for
-    // imported parts are appended to it.
+    // imported parts are appended to it, and fragment Defaults are
+    // unioned in (see the import loop).
     let mut ct_root = parse_xml(&out.get_text(CONTENT_TYPES)?, CONTENT_TYPES)?;
     let mut ct_known: std::collections::BTreeSet<String> = ct_root
         .elements()
         .filter(|el| el.is(Local("Override")))
         .filter_map(|el| el.attr("PartName").map(str::to_string))
+        .collect();
+    // Default registrations (extension -> content type, extension
+    // lowercased) already in the output, base first.
+    let mut ct_defaults: BTreeMap<String, String> = ct_root
+        .elements()
+        .filter(|el| el.is(Local("Default")))
+        .filter_map(|el| {
+            Some((
+                el.attr("Extension")?.to_ascii_lowercase(),
+                el.attr("ContentType")?.to_string(),
+            ))
+        })
         .collect();
 
     for (i, frag) in fragments.iter().enumerate().skip(1) {
@@ -181,10 +207,40 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
                 out.parts.insert(new.clone(), bytes.to_vec());
             }
         }
-        // content types: adopt this fragment's overrides for imported parts
+        // content types: union this fragment's Defaults in, and
+        // adopt its overrides for imported parts. The Defaults half
+        // is not optional: a source deck that registers an extension
+        // (svg, webp, emf, embedded fonts, ...) only by Default
+        // leaves every imported part of that extension uncovered in
+        // the output — no Override names them — and strict readers
+        // reject the whole package over a part with no content type.
         if let Ok(frag_ct) = frag.get_text(CONTENT_TYPES) {
             if let Ok(frag_ct_root) = parse_xml(&frag_ct, CONTENT_TYPES) {
                 for el in frag_ct_root.elements() {
+                    if el.is(Local("Default")) {
+                        let (Some(ext), Some(cty)) =
+                            (el.attr("Extension"), el.attr("ContentType"))
+                        else {
+                            continue;
+                        };
+                        let key = ext.to_ascii_lowercase();
+                        match ct_defaults.get(&key) {
+                            Some(existing) if existing != cty => {
+                                return Err(format!(
+                                    "内容类型默认值冲突：扩展名 {ext} 在不同源稿中分别登记为 {existing} 与 {cty}，无法组装"
+                                ));
+                            }
+                            Some(_) => {}
+                            None => {
+                                ct_defaults.insert(key, cty.to_string());
+                                let mut d = El::new("Default");
+                                d.set_attr("Extension", ext);
+                                d.set_attr("ContentType", cty);
+                                ct_root.push(d);
+                            }
+                        }
+                        continue;
+                    }
                     if !el.is(Local("Override")) {
                         continue;
                     }
@@ -268,8 +324,6 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
             })
             .collect();
     }
-    out.parts
-        .insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
 
     // presentation rels: base rels (document order) + new entries
     let mut rel_items: Vec<(String, String, String, bool)> =
@@ -278,6 +332,31 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
             .map(|r| (r.id, r.ty, r.target, r.external))
             .collect();
     rel_items.extend(new_pres_rel_items);
+
+    // Sections reference slides by numeric id, not by relationship —
+    // the renumbering above just invalidated every id the base's
+    // section list carries. Rewrite the list through the old->new
+    // map before the tree is serialized.
+    let section_id_map: BTreeMap<String, String> = base_old_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, old)| (old.clone(), (256 + idx).to_string()))
+        .collect();
+    rewrite_section_list(&mut pres_root, &section_id_map);
+
+    // Exit invariant, the same sweep split applies: no r:id-bearing
+    // entry may survive in the presentation tree unless the output
+    // relationship table defines it. A base fragment split before
+    // split learned to prune its bookkeeping lists can carry a
+    // second master entry or a presentation-level tags reference
+    // whose relationship is not in this package; left in place,
+    // strict readers reject the whole deck.
+    let defined: std::collections::BTreeSet<String> =
+        rel_items.iter().map(|r| r.0.clone()).collect();
+    prune_unresolved_refs(&mut pres_root, &defined);
+
+    out.parts
+        .insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
     out.parts.insert(
         PRESENTATION_RELS.to_string(),
         rels_xml(&rel_items).into_bytes(),
@@ -286,6 +365,82 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     out.parts
         .insert(CONTENT_TYPES.to_string(), serialize_xml(&ct_root));
     Ok(out)
+}
+
+/// Rewrite the base presentation's section list (`p14:sectionLst`,
+/// inside the root `extLst`) through the slide-id renumbering:
+/// members are remapped to their new ids, members naming slides
+/// the output does not contain are dropped, and a section left
+/// empty — then the list itself, then its extension element — is
+/// removed rather than left pointing at slides that do not exist.
+/// Lossless for every slide actually assembled; section membership
+/// of slides that were never part of this assembly is the only
+/// thing dropped, and dropping it is what keeps the package valid.
+fn rewrite_section_list(pres_root: &mut El, id_map: &BTreeMap<String, String>) {
+    let Some(ext_lst) = pres_root.child_mut(Local("extLst")) else {
+        return;
+    };
+    let mut ext_idx = 0;
+    while ext_idx < ext_lst.children.len() {
+        let mut drop_ext = false;
+        if let Node::El(ext) = &mut ext_lst.children[ext_idx] {
+            if let Some(lst) = ext.child_mut(Local("sectionLst")) {
+                let mut sec_idx = 0;
+                while sec_idx < lst.children.len() {
+                    let mut keep_sec = true;
+                    if let Node::El(sec) = &mut lst.children[sec_idx] {
+                        keep_sec = false;
+                        if let Some(id_lst) = sec.child_mut(Local("sldIdLst")) {
+                            let mut id_idx = 0;
+                            while id_idx < id_lst.children.len() {
+                                let mut keep_id = true;
+                                if let Node::El(id_el) = &mut id_lst.children[id_idx] {
+                                    keep_id = false;
+                                    if let Some(new) = id_el
+                                        .attr("id")
+                                        .and_then(|old| id_map.get(old))
+                                        .cloned()
+                                    {
+                                        id_el.set_attr("id", &new);
+                                        keep_id = true;
+                                    }
+                                }
+                                if keep_id {
+                                    id_idx += 1;
+                                } else {
+                                    id_lst.children.remove(id_idx);
+                                }
+                            }
+                            keep_sec = id_lst
+                                .children
+                                .iter()
+                                .any(|n| matches!(n, Node::El(_)));
+                        }
+                    }
+                    if keep_sec {
+                        sec_idx += 1;
+                    } else {
+                        lst.children.remove(sec_idx);
+                    }
+                }
+                if lst.children.iter().all(|n| !matches!(n, Node::El(_))) {
+                    ext.children
+                        .retain(|n| !matches!(n, Node::El(e) if e.is(Local("sectionLst"))));
+                    drop_ext = ext.elements().next().is_none();
+                }
+            }
+        }
+        if drop_ext {
+            ext_lst.children.remove(ext_idx);
+        } else {
+            ext_idx += 1;
+        }
+    }
+    if ext_lst.children.iter().all(|n| !matches!(n, Node::El(_))) {
+        pres_root
+            .children
+            .retain(|n| !matches!(n, Node::El(e) if e.is(Local("extLst"))));
+    }
 }
 
 #[cfg(test)]

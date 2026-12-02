@@ -832,13 +832,6 @@ fn split_slide_at(
             parts.insert(name.clone(), bytes.clone());
         }
 
-        // Prune presentation.xml: keep only this slide's sldId element.
-        let mut frag_pres = pres_root.clone();
-        if let Some(lst) = frag_pres.child_mut(Local("sldIdLst")) {
-            lst.children = vec![Node::El(sld_el.clone())];
-        }
-        parts.insert(PRESENTATION.to_string(), serialize_xml(&frag_pres));
-
         // Prune presentation rels: drop relationships to removed parts.
         let pres_rels = parse_rels(&pkg.get_text(PRESENTATION_RELS)?);
         let kept_rels: Vec<(String, String, String, bool)> = pres_rels
@@ -846,6 +839,23 @@ fn split_slide_at(
             .filter(|r| !removed.contains(&resolve_target(PRESENTATION, &r.target)))
             .map(|r| (r.id.clone(), r.ty.clone(), r.target.clone(), r.external))
             .collect();
+
+        // Prune presentation.xml: keep only this slide's sldId element,
+        // and drop every other r:id-bearing bookkeeping entry whose
+        // relationship the pruned rels no longer define — a second
+        // slide master the fragment did not keep, a presentation-level
+        // tags reference, and their kin. The lists are cloned from the
+        // source deck wholesale, so without this sweep an entry is
+        // left pointing at a relationship that is not in the package,
+        // and strict readers reject the whole file over it
+        // (PowerPoint: "content problem", repair cannot fix it).
+        let mut frag_pres = pres_root.clone();
+        if let Some(lst) = frag_pres.child_mut(Local("sldIdLst")) {
+            lst.children = vec![Node::El(sld_el.clone())];
+        }
+        let defined: BTreeSet<String> = kept_rels.iter().map(|r| r.0.clone()).collect();
+        prune_unresolved_refs(&mut frag_pres, &defined);
+        parts.insert(PRESENTATION.to_string(), serialize_xml(&frag_pres));
         parts.insert(
             PRESENTATION_RELS.to_string(),
             rels_xml(&kept_rels).into_bytes(),
@@ -1002,7 +1012,110 @@ pub fn structural_errors(pkg: &Package) -> Vec<String> {
             }
         }
     }
+    // Referenced relationships are defined (the reverse direction):
+    // every `r:*` attribute in an XML part names a relationship id,
+    // and that id must be defined by the part's own .rels. A .rels
+    // table can be perfectly resolvable while the XML still points
+    // at an id that pruning removed — the split defect behind the
+    // rejected single-page exports (presentation.xml kept a second
+    // sldMasterId and a tags reference whose relationships the
+    // fragment no longer carried). Parts that do not parse are
+    // skipped: their readability is other layers' verdict, this
+    // check is about reference integrity only.
+    for name in pkg.parts.keys() {
+        if !name.ends_with(".xml") || name == CONTENT_TYPES {
+            continue;
+        }
+        let Ok(text) = pkg.get_text(name) else {
+            continue;
+        };
+        let Ok(root) = parse_xml(&text, name) else {
+            continue;
+        };
+        let rels_name = rels_part_name(name);
+        let defined: BTreeSet<String> = pkg
+            .parts
+            .get(&rels_name)
+            .map(|bytes| {
+                parse_rels(&String::from_utf8_lossy(bytes))
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut refs: BTreeSet<String> = BTreeSet::new();
+        collect_ref_ids(&root, &mut refs);
+        for rid in refs {
+            if !defined.contains(&rid) {
+                errors.push(format!(
+                    "{name}: reference r:id=\"{rid}\" is not defined in {rels_name}"
+                ));
+            }
+        }
+    }
     errors
+}
+
+/// Every relationship id referenced by `r:*` attributes in the
+/// tree (`r:id`, `r:embed`, `r:link`, and the diagram/hyperlink
+/// kin — in OOXML the `r:` namespace carries relationship
+/// references only).
+fn collect_ref_ids(el: &El, out: &mut BTreeSet<String>) {
+    for (k, v) in &el.attrs {
+        if k.starts_with("r:") {
+            out.insert(v.clone());
+        }
+    }
+    for child in el.elements() {
+        collect_ref_ids(child, out);
+    }
+}
+
+/// Drop every element in the tree that carries an `r:id` attribute
+/// whose value is not in `defined`, recursing into the survivors;
+/// a `custDataLst` left with no element child is dropped as well
+/// (the schema requires it to hold at least one tags entry). Used
+/// to keep presentation.xml's bookkeeping lists in lockstep with
+/// the relationship table that survives pruning — split applies
+/// it with the fragment's kept rels, assemble with the output's.
+pub(crate) fn prune_unresolved_refs(el: &mut El, defined: &BTreeSet<String>) {
+    for node in el.children.iter_mut() {
+        if let Node::El(child) = node {
+            prune_unresolved_refs(child, defined);
+        }
+    }
+    el.children.retain(|node| {
+        let Node::El(child) = node else {
+            return true;
+        };
+        if let Some(rid) = child.attr_local("r:id") {
+            if !defined.contains(rid) {
+                return false;
+            }
+        }
+        !(child.is(Local("custDataLst")) && child.elements().next().is_none())
+    });
+}
+
+/// The export gate: the finished deck bytes, exactly as they
+/// would be written to disk, must be structurally sound — every
+/// part covered by [Content_Types].xml, every relationship target
+/// present, every referenced relationship defined. Anything less
+/// is a file strict readers (PowerPoint above all) reject, so the
+/// export routes refuse with the problem list instead of silently
+/// saving a broken file.
+pub fn check_exportable(deck: &[u8]) -> PptxResult<()> {
+    let pkg = Package::load(deck)?;
+    let errs = structural_errors(&pkg);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "导出已拦截：组装出的文件结构校验未通过（{} 项）：{}",
+            errs.len(),
+            errs.join("；")
+        ))
+    }
 }
 
 #[derive(Debug, Serialize)]

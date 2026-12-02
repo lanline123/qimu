@@ -129,6 +129,72 @@ pub(super) struct CardPress {
     pub(super) size: egui::Vec2,
 }
 
+/// Drag-and-drop payload for the index overview's card drag:
+/// the index ids being dragged, in display order (see
+/// `App::index_overview`). A separate payload type from
+/// CardDrag, so the two walls' drags can never read each
+/// other. The folder tree's index filing rides its own
+/// payload (the folder-drag line's IndexFolderDrag), never
+/// this one; this payload's reader is the overview's own
+/// abort discipline — Escape clears it at pass start, which
+/// is how the overview's gate housekeeping learns the drag
+/// was aborted, exactly as on the content wall.
+#[derive(Clone)]
+pub(super) struct IndexCardDrag {
+    pub(super) ids: Vec<String>,
+}
+
+/// One in-progress press on an index overview card, tracked
+/// by `App::index_overview` — the CardPress pattern on the
+/// shared LongPressGate: the press must rest for
+/// LONG_PRESS_SECS within FOLDER_PRESS_MOVE_TOLERANCE before
+/// the drag arms, so plain clicks and scroll starts never
+/// become drags. `ids` is the dragged set in display order —
+/// the overview's effective selection
+/// (OverviewState::targets) when the pressed card belongs to
+/// it, the pressed card alone otherwise — restricted to the
+/// pressed card's home folder group (`folder`, None for the
+/// folder-less root group): seats exist only inside a folder
+/// partition, so a cross-folder selection travels as its
+/// same-folder members only. `grab` / `size` shape the
+/// ghost, as on CardPress.
+#[derive(Clone)]
+pub(super) struct IndexPress {
+    pub(super) ids: Vec<String>,
+    pub(super) title: String,
+    pub(super) folder: Option<String>,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
+}
+
+/// One in-progress press on a card of the merged 全部
+/// showroom wall (#10), tracked by App::showroom_wall's
+/// housekeeping — the content wall's CardPress applied to
+/// decks (user ruling 2026-12-02: #30's drag is complete,
+/// call it directly and wire it to #10 as well). The dragged
+/// set lives in the merged wall's own selection space
+/// (`sr_entry_sel_id`: a plaza / library entry's `id`, a
+/// share's `item_id`), so one press can carry cards of mixed
+/// sources — the reason this is its own type and not
+/// DeckPress / InboxPress, whose ids each name a single
+/// filing channel. The drop is an in-wall reorder: the wall's
+/// seat list (App::all_wall_seats) is rewritten, the landing
+/// card_drag_move performs through /v1/units/move for
+/// blocks. No DragAndDrop payload rides along — nothing
+/// outside the wall consumes this drag (the 全部 sidebar is
+/// a zone filter, not a folder tree), so the press state
+/// alone carries it, exactly the content wall's own
+/// discipline (its payload exists for the folder tree).
+#[derive(Clone)]
+pub(super) struct DeckOrderPress {
+    pub(super) ids: Vec<String>,
+    pub(super) title: String,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
+}
+
 /// Drag-and-drop payload for a showroom wall card dragged out
 /// to the sidebar folder tree (user ruling 2026-12-02:
 /// move-to-folder is one site-wide feature — #30's blocks,
@@ -273,6 +339,24 @@ pub(super) struct InboxPress {
     pub(super) size: egui::Vec2,
 }
 
+/// Drag-and-drop payload for a #20 overview index card
+/// dragged out to the sidebar folder tree (user ruling
+/// 2026-12-02: move-to-folder is one site-wide gesture; the
+/// overview wall was its last unwired surface): the index
+/// ids being carried, in display order. A separate payload
+/// type from CardDrag / PageFolderDrag / DeckFolderDrag /
+/// InboxFolderDrag, so an index drag can never be read as a
+/// block, page, deck or share drag; the index scope's tree
+/// consumes only this payload, exactly as each other tree
+/// consumes only its own channel's drags. The filing itself
+/// rides the existing move_index_to_folder route — the very
+/// backend #20.1's move dialog applies.
+#[derive(Clone)]
+pub(super) struct IndexFolderDrag {
+    pub(super) ids: Vec<String>,
+}
+
+
 /// THE long-press duration of the whole client (user ruling
 /// 2026-11-30: one site-wide value — it began as the folder
 /// tree's 0.4s, which felt too long on #7c, so every gate now
@@ -382,6 +466,182 @@ pub(super) fn paint_drag_ghost(ui: &egui::Ui, ghost: egui::Rect, title: &str, co
     }
 }
 
+/// The insertion seat a card drag's pointer indicates, in
+/// the shape every wall's drop consumes: (home folder,
+/// seat-before card id) — a before of Some(id) inserts in
+/// front of that card, None appends to the folder's group.
+/// This is the one shared seat computation of the drag
+/// machine (extracted verbatim from the content wall's
+/// card_drag_resolve, user ruling 2026-12-02: the #20
+/// overview calls the same implementation, never a parallel
+/// one): the hovered card's left half seats in front of it,
+/// its right half in front of its successor in the same
+/// folder group; a pointer inside a folder block but off
+/// any card appends to that block's folder; above the first
+/// block / below the last, the nearest block's edge seats.
+/// `home` restricts the landing to one folder group for
+/// walls whose drags cannot rehome (the index overview's
+/// reseat): a target outside the home group resolves to
+/// None, so no seam is painted for a drop that would not
+/// land. The content wall passes None — its drops may
+/// rehome, so every group is a landing.
+pub(super) fn drag_seam_target(
+    card_rects: &[(String, Option<String>, egui::Rect)],
+    block_rects: &[(Option<String>, egui::Rect)],
+    pos: egui::Pos2,
+    home: Option<&Option<String>>,
+) -> Option<(Option<String>, Option<String>)> {
+    let in_home = |f: &Option<String>| home.map_or(true, |h| h == f);
+    if let Some((hid, hfolder, hrect)) = card_rects
+        .iter()
+        .find(|(_, _, r)| r.contains(pos))
+        .map(|(id, f, r)| (id.clone(), f.clone(), *r))
+    {
+        if !in_home(&hfolder) {
+            return None;
+        }
+        if pos.x < hrect.center().x {
+            return Some((hfolder, Some(hid)));
+        }
+        // After the hovered card: seat in front of its
+        // successor in the same folder group, or at the
+        // group's end.
+        let next = card_rects
+            .iter()
+            .skip_while(|(id, _, _)| id != &hid)
+            .nth(1)
+            .filter(|(_, f, _)| *f == hfolder)
+            .map(|(id, _, _)| id.clone());
+        return Some((hfolder, next));
+    }
+    if let Some((bfolder, _)) = block_rects
+        .iter()
+        .find(|(_, r)| r.contains(pos))
+        .map(|(f, r)| (f.clone(), *r))
+    {
+        // Inside a folder's block but not on a card: append
+        // to that block's folder.
+        if !in_home(&bfolder) {
+            return None;
+        }
+        return Some((bfolder, None));
+    }
+    if !block_rects.is_empty() {
+        // Above the first block / below the last one: seat
+        // at the nearest block's edge.
+        let first = block_rects[0].clone();
+        let last = block_rects[block_rects.len() - 1].clone();
+        if pos.y < first.1.top() {
+            if !in_home(&first.0) {
+                return None;
+            }
+            let before = card_rects
+                .iter()
+                .find(|(_, f, _)| *f == first.0)
+                .map(|(id, _, _)| id.clone());
+            return Some((first.0, before));
+        }
+        if !in_home(&last.0) {
+            return None;
+        }
+        return Some((last.0, None));
+    }
+    None
+}
+
+/// Paint the insertion seam for a drag seat, in the folder
+/// drag's language: a 2pt accent line in the gap at the seat
+/// (the painting half of the shared drag machine, extracted
+/// verbatim from card_drag_resolve — see drag_seam_target).
+/// A seat in front of a card draws at that card's left edge;
+/// an append seat draws after the folder's last card on its
+/// row, as a horizontal line under a full row, or as the
+/// empty placeholder's own frame when the folder holds no
+/// cards.
+pub(super) fn paint_drag_seam(
+    painter: &egui::Painter,
+    card_rects: &[(String, Option<String>, egui::Rect)],
+    empty_rects: &[(Option<String>, egui::Rect)],
+    clip: egui::Rect,
+    folder: &Option<String>,
+    before: &Option<String>,
+) {
+    let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
+    match before {
+        Some(bid) => {
+            if let Some((_, _, r)) = card_rects.iter().find(|(id, _, _)| id == bid) {
+                let x = (r.left() - 6.0).max(clip.left() + 1.0);
+                painter.line_segment(
+                    [
+                        egui::pos2(x, r.top() + 2.0),
+                        egui::pos2(x, r.bottom() - 2.0),
+                    ],
+                    accent,
+                );
+            }
+        }
+        None => {
+            // Append: after the folder's last card on its
+            // row, under the last row when the row is full,
+            // or the empty placeholder's frame when the
+            // folder holds no cards.
+            let last_in = card_rects
+                .iter()
+                .filter(|(_, f, _)| f == folder)
+                .last()
+                .map(|(id, f, r)| (id.clone(), f.clone(), *r));
+            if let Some((_, _, r)) = last_in {
+                if r.right() + 12.0 < clip.right() {
+                    let x = r.right() + 6.0;
+                    painter.line_segment(
+                        [
+                            egui::pos2(x, r.top() + 2.0),
+                            egui::pos2(x, r.bottom() - 2.0),
+                        ],
+                        accent,
+                    );
+                } else {
+                    let y = r.bottom() + 6.0;
+                    painter.line_segment(
+                        [
+                            egui::pos2(clip.left() + 4.0, y),
+                            egui::pos2(clip.right() - 4.0, y),
+                        ],
+                        accent,
+                    );
+                }
+            } else if let Some((_, r)) = empty_rects.iter().find(|(f, _)| f == folder) {
+                painter.rect_stroke(
+                    *r,
+                    6.0,
+                    egui::Stroke::new(1.0, palette_color(ACCENT)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+}
+
+/// The drag ghost's rect for a pointer position: the
+/// pressed card's size and grip, clamped into the wall's
+/// clip (extracted verbatim from card_drag_resolve; the
+/// ghost's painting itself is paint_drag_ghost).
+pub(super) fn drag_ghost_rect(
+    pos: egui::Pos2,
+    grab: egui::Vec2,
+    size: egui::Vec2,
+    clip: egui::Rect,
+) -> egui::Rect {
+    let mut top_left = pos - grab;
+    top_left.x = top_left
+        .x
+        .clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
+    top_left.y = top_left
+        .y
+        .clamp(clip.top(), (clip.bottom() - size.y).max(clip.top()));
+    egui::Rect::from_min_size(top_left, size)
+}
+
 pub(super) fn paint_insert_affordance(ui: &egui::Ui, rect: egui::Rect, active: bool) {
     let color = if active {
         palette_color(ACCENT)
@@ -433,4 +693,58 @@ pub(super) fn paint_insert_affordance(ui: &egui::Ui, rect: egui::Rect, active: b
         ],
         egui::Stroke::new(1.4, color),
     );
+}
+
+/// The drag seam's "in front of this card" line: a 2pt
+/// accent segment in the gap at the card's left edge,
+/// clipped to the wall — the content wall's seam language,
+/// extracted from card_drag_resolve so every wall that
+/// seats cards by drag paints the one seam (the #30 wall
+/// and the #10 merged showroom wall today).
+pub(super) fn paint_seam_line_before(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    clip: egui::Rect,
+) {
+    let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
+    let x = (rect.left() - 6.0).max(clip.left() + 1.0);
+    painter.line_segment(
+        [
+            egui::pos2(x, rect.top() + 2.0),
+            egui::pos2(x, rect.bottom() - 2.0),
+        ],
+        accent,
+    );
+}
+
+/// The drag seam's "after this card" line, for a seat at
+/// the end of a card group: beside the card when its row
+/// still has room, under the row when it is full —
+/// extracted from card_drag_resolve beside
+/// paint_seam_line_before, in the same seam language.
+pub(super) fn paint_seam_line_after(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    clip: egui::Rect,
+) {
+    let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
+    if rect.right() + 12.0 < clip.right() {
+        let x = rect.right() + 6.0;
+        painter.line_segment(
+            [
+                egui::pos2(x, rect.top() + 2.0),
+                egui::pos2(x, rect.bottom() - 2.0),
+            ],
+            accent,
+        );
+    } else {
+        let y = rect.bottom() + 6.0;
+        painter.line_segment(
+            [
+                egui::pos2(clip.left() + 4.0, y),
+                egui::pos2(clip.right() - 4.0, y),
+            ],
+            accent,
+        );
+    }
 }

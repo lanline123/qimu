@@ -1010,16 +1010,17 @@ impl Store {
     /// the trash. What moves is the reference layer: the page
     /// entity stays in the page store untouched, exactly like an
     /// import fold absorbing its wrapper units. The write stays
-    /// inside the version system: when the target's working
-    /// version is a draft, the page is appended to that draft
-    /// row itself (a draft is unpublished work — the in-place
-    /// field updates `set_version_scripts` and
-    /// `set_version_fragment_hash` are the precedent); when the
-    /// working version is published, a NEW draft version (next
-    /// minor number, status draft) is born carrying the extended
-    /// sequence and the published version is never touched. A
-    /// fresh draft also sorts first in the history list (highest
-    /// number), ahead of the numbered versions newest-to-oldest.
+    /// inside the version system and lands by the same endpoint
+    /// discipline as a page move: when the target has an
+    /// unnumbered working draft, the page is appended to that
+    /// row itself; when the head is a numbered draft, it is
+    /// appended to that draft row itself (a draft is unpublished
+    /// work — the in-place field updates `set_version_scripts`
+    /// and `set_version_fragment_hash` are the precedent); when
+    /// the head is published, a working draft is seeded from it
+    /// at landing time and the page lands there — a numbered
+    /// draft is never born here, and a published row is never
+    /// touched.
     /// Guards, all checked before any write: the source must be
     /// a different unit whose lead working version holds exactly
     /// one already-split, entity-backed page; the target's
@@ -1071,33 +1072,55 @@ impl Store {
                     .into(),
             );
         }
-        // --- target: working version, entity-backed pages ---
+        // --- target: resolve the landing row by the page-move
+        // endpoint discipline (shared with
+        // `snapshot_working_version`, so the undo pre-image names
+        // the row this merge is about to touch). An existing
+        // unnumbered working draft is asked first —
+        // `latest_version` structurally skips working rows —
+        // and is itself the landing row: the page joins the
+        // draft the user is actually editing. Otherwise the
+        // head decides: a numbered draft head is extended in
+        // place; a published head is never touched — a working
+        // draft is seeded from it at landing time (after every
+        // check below has passed, so a refused merge writes
+        // nothing) and the page lands there. The extended
+        // sequence is built from `base` in all three cases: the
+        // landing row itself in the first two, the published
+        // head in the third (the seed is a verbatim copy of it).
         let tgt_unit = self.get_unit(target_id)?;
         let tgt_rends = self.list_renditions(&tgt_unit.id)?;
         let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
-        let working = self
-            .latest_version(&tgt_rend.id)?
-            .ok_or("目标内容块暂无版本")?;
-        if working.fragment_hash.is_empty() {
+        let (base, seed_first) =
+            if let Some(w) = self.working_version(&tgt_rend.id)? {
+                (w, false)
+            } else {
+                let head = self
+                    .latest_version(&tgt_rend.id)?
+                    .ok_or("目标内容块暂无版本")?;
+                let seed = head.status != "draft";
+                (head, seed)
+            };
+        if base.fragment_hash.is_empty() {
             return Err("目标内容块尚未拆分完成，不能并入".into());
         }
-        if working.pages.iter().any(|p| p.id.is_empty()) {
+        if base.pages.iter().any(|p| p.id.is_empty()) {
             return Err("目标内容块含未实体化的页面，不能并入".into());
         }
         // --- build the extended sequence ---
-        let mut pages: Vec<PageInfo> = working.pages.clone();
+        let mut pages: Vec<PageInfo> = base.pages.clone();
         pages.push(src_page);
-        let mut scripts: Vec<String> = working.scripts.clone();
-        scripts.resize(working.pages.len(), String::new());
+        let mut scripts: Vec<String> = base.scripts.clone();
+        scripts.resize(base.pages.len(), String::new());
         scripts.push(src_ver.scripts.first().cloned().unwrap_or_default());
         // Fragment + per-page texts from the page packages (the
-        // import fold's assembly, generalized): the working
+        // import fold's assembly, generalized): the base
         // version's packages in reference order, then the source
         // page's own. Per-page texts feed only the search index
         // (`text_all`); scripts come from the stored rows above
         // so hand-edited scripts survive.
-        let mut pkgs = self.version_page_packages(&working)?;
-        if pkgs.len() != working.pages.len() {
+        let mut pkgs = self.version_page_packages(&base)?;
+        if pkgs.len() != base.pages.len() {
             return Err("目标内容块的页面组包不完整，不能并入".into());
         }
         let src_pkgs = self.version_page_packages(&src_ver)?;
@@ -1114,42 +1137,37 @@ impl Store {
         }
         let frag = crate::assemble::assemble(&pkgs)?;
         let frag_bytes = frag.to_bytes()?;
-        // --- land it in the draft layer ---
-        let draft = if working.status == "draft" {
-            let hash = self.file_put(&frag_bytes)?;
-            let n = self
-                .conn
-                .execute(
-                    "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status='draft'",
-                    params![
-                        working.id,
-                        hash,
-                        pages.len() as i64,
-                        serde_json::to_string(&pages).unwrap_or_default(),
-                        texts.join("\n"),
-                        serde_json::to_string(&scripts).unwrap_or_default()
-                    ],
-                )
-                .map_err(db_err)?;
-            if n == 0 {
-                return Err("目标草稿状态已变化，请重试".into());
-            }
-            self.get_version(&working.id)?
+        // --- land it in the draft layer: an in-place append to
+        // the resolved draft row — the working draft, the
+        // numbered draft head, or the working draft seeded from
+        // the published head a moment ago. The UPDATE's status
+        // guard keeps the write inside the draft layer: a row
+        // published in the meantime refuses rather than being
+        // rewritten, and a published row is never the target.
+        let landing_id = if seed_first {
+            self.seed_working_draft(&tgt_rend.id, author)?.id
         } else {
-            let next = SemVer::parse(&working.semver)?.bumped(crate::semver::Increment::Minor);
-            self.insert_version_from_pages(
-                &tgt_rend.id,
-                next,
-                tgt_unit.current_revision,
-                author,
-                "并入页面",
-                "draft",
-                &pages,
-                &texts,
-                &scripts,
-                Some(&frag_bytes),
-            )?
+            base.id.clone()
         };
+        let hash = self.file_put(&frag_bytes)?;
+        let n = self
+            .conn
+            .execute(
+                "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status IN ('draft','working')",
+                params![
+                    landing_id,
+                    hash,
+                    pages.len() as i64,
+                    serde_json::to_string(&pages).unwrap_or_default(),
+                    texts.join("\n"),
+                    serde_json::to_string(&scripts).unwrap_or_default()
+                ],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("目标草稿状态已变化，请重试".into());
+        }
+        let draft = self.get_version(&landing_id)?;
         // --- dissolve the source (its page entity stays) ---
         self.delete_unit_permanent(source_id)?;
         Ok(draft)

@@ -23,8 +23,8 @@
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
-    FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, Store, TrashRec,
-    UnitPosition, UnitSnapshot, UserRec, VersionLineSnap, VersionRowSnap,
+    FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition, Store,
+    TrashRec, UnitPosition, UnitSnapshot, UserRec, VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -647,6 +647,27 @@ impl LocalStore {
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.restore_unit_positions_checked(rows, expect)
+    }
+
+    /// Every index's overview seat (the index drag reseat's
+    /// undo capture — see Store::snapshot_index_positions).
+    pub fn undo_snapshot_index_positions(&self) -> Vec<IndexPosition> {
+        let store = self.store.lock().unwrap();
+        store.snapshot_index_positions().unwrap_or_default()
+    }
+
+    /// Guarded seat restore (multi-open §4.5): `expect` is
+    /// the post-reseat image the undo entry recorded; core
+    /// refuses — writing nothing — when another window has
+    /// reseated an index since. The refusal Err is shown to
+    /// the user verbatim, like the unit positions guard's.
+    pub fn undo_restore_index_positions_checked(
+        &self,
+        rows: &[IndexPosition],
+        expect: &[IndexPosition],
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.restore_index_positions_checked(rows, expect)
     }
 
     pub fn undo_snapshot_unit(&self, unit_id: &str) -> Option<UnitSnapshot> {

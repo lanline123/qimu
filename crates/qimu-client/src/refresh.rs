@@ -548,11 +548,12 @@ impl App {
     /// backfill when the fetch itself fails.
     pub(super) fn reread_showroom_live(&mut self) {
         let live_fetched = if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
-            self.showroom_live = v
-                .get("items")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
+            self.showroom_live = self.org_unshadowed(
+                v.get("items")
+                    .and_then(|f| f.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             self.reconcile_cache_staleness();
             self.index_covers.retain(|_, v| !v.is_empty());
             self.resolve_showroom_covers();
@@ -808,11 +809,12 @@ impl App {
             self.org = v;
         }
         let live_fetched = if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
-            self.showroom_live = v
-                .get("items")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
+            self.showroom_live = self.org_unshadowed(
+                v.get("items")
+                    .and_then(|f| f.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             self.reconcile_cache_staleness();
             // A guest pass earlier in this session may have parked
             // empty placeholders for covers it could not resolve;

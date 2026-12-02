@@ -82,6 +82,7 @@ mod lan_share;
 mod library_discovery;
 mod local_dispatch;
 mod local_store;
+mod org_copy;
 mod modal_kit;
 use present::*;
 use prototype_dialogs::{
@@ -116,8 +117,8 @@ use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
-    FolderDeleteSnapshot, FolderPosition, IndexGraph, TrashRec, UnitPosition, UnitSnapshot,
-    VersionLineSnap, VersionRowSnap,
+    FolderDeleteSnapshot, FolderPosition, IndexGraph, IndexPosition, TrashRec, UnitPosition,
+    UnitSnapshot, VersionLineSnap, VersionRowSnap,
 };
 use refresh::*;
 use review::*;
@@ -596,6 +597,17 @@ struct App {
     /// entry is unfiled and appears only under the inbox
     /// tree's 全部 node.
     inbox_item_folders: std::collections::HashMap<String, String>,
+    /// The merged 全部 showroom wall's (#10) manual seat
+    /// order: selection ids in the user's drag-arranged
+    /// order, persisted in client-settings.json under
+    /// `all_wall_seats` (see load_all_wall_seats). Entries
+    /// the list does not name keep the merged wall's
+    /// newest-first order behind the seated ones — a fresh
+    /// arrival seats last, the content wall's fresh-unit
+    /// rule one wall over. A seat is view state of this
+    /// client only: no deck record, local or server, is
+    /// ever written for it.
+    all_wall_seats: Vec<String>,
     /// P3 submission chain (design §6.3): pending real-byte
     /// submissions feeding the super approval queue, and the
     /// signed-in user's own submissions for 「我的提交」.
@@ -614,6 +626,22 @@ struct App {
     /// first). Carries the deck's item id so a stale request
     /// dies with its deck.
     deck_page_pending: Option<(String, DeckView)>,
+    /// A deck switch parked by a rename that landed on a
+    /// materialized local copy (org-copy line): the copy's
+    /// row (list_local_showroom shape); showroom_body swaps
+    /// the deck frame on top for the copy's frame once the
+    /// frame is back on the stack, so the user keeps working
+    /// on the deck that carries their change.
+    deck_switch_pending: Option<Value>,
+    /// Server showroom items deleted through the local-copy
+    /// path (org-copy line; see load_org_shadowed): the wall
+    /// lists filter these out, so a refresh never resurrects
+    /// a deck whose local copy sits in the trash.
+    org_shadowed: std::collections::HashSet<String>,
+    /// Materialized local copies of server decks (org-copy
+    /// line; see load_org_copies): server item id → the
+    /// copy's record (copy id + server→local version map).
+    org_copies: std::collections::HashMap<String, Value>,
     my_assemblies: Vec<Value>,
     inbox: Vec<Value>,
     group_spaces: Vec<Value>,
@@ -639,8 +667,6 @@ struct App {
     /// PPT clipboard sidecar meta (see `load_clip_meta`); None while
     /// the clipboard is empty. The fragment bytes stay on disk.
     ppt_clip: Option<Value>,
-    /// System clipboard generation last adopted by the in-app fragment.
-    clip_sequence: Option<u32>,
     /// Deferred cut (phase 2, clipboard.rs): the standing
     /// pending-cut registration, if any. Session state
     /// only — the fragment it describes is the clipboard's
@@ -658,9 +684,14 @@ struct App {
     // the timeout), `clip_cap_resume` the gesture the landed
     // capture replays, `clip_cap_outcome` a landed outcome
     // waiting for the replayed gesture's take to consume, and
-    // `clip_cap_armed` the scratch resume each paste entry
-    // sets immediately before its take chain (clip_take takes
-    // it at entry, so a stale arm never outlives one gesture).
+    // `clip_cap_armed` the scratch resume the external
+    // entry sets immediately before its take chain
+    // (clip_take_external takes it at entry, so a stale arm
+    // never outlives one gesture). The sequence counter's
+    // old in-app baseline field is gone with the
+    // dual-channel separation (2026-12-02): the counter
+    // now lives only inside the external channel
+    // (clip_cap_sequence / clip_cap_end_sequence below).
     clip_cap_rx: Option<
         std::sync::mpsc::Receiver<(
             Result<qimu_bridge::CaptureOutcome, String>,
@@ -763,6 +794,10 @@ struct App {
     /// thread; the «正在打开» face in overlay_stack_ui stands
     /// while this is Some, and poll_editor_open collects it.
     editor_opening: Option<EditorOpening>,
+    /// A running wall batch export (deck_bar): set up by
+    /// one directory pick, then drained one file per frame
+    /// by the deck bar's pump until the queue empties.
+    export_batch: Option<ExportBatch>,
     /// Page edit lock rows cache (phase 2): the #31
     /// version cards' 「编辑中」 badge reads the live rows
     /// through here; content_history refreshes it on a
@@ -1133,6 +1168,9 @@ impl App {
             showroom: ShowroomState::default(),
             products: ProductsState::default(),
             deck_page_pending: None,
+            deck_switch_pending: None,
+            org_shadowed: load_org_shadowed(),
+            org_copies: load_org_copies(),
             my_assemblies: vec![],
             inbox: vec![],
             group_spaces: vec![],
@@ -1147,22 +1185,6 @@ impl App {
             cache_auto: load_cache_auto(),
             my_contacts: load_my_contacts(),
             ppt_clip: load_clip_meta(),
-            // Restart baseline (graft onto PR #4, main chat):
-            // the sidecar's persisted `os_seq` wins, so a copy
-            // made in PowerPoint while Qimu was closed still
-            // registers as a change on the first paste. Only a
-            // stamp-less meta falls back to the PR's rule —
-            // treat the persisted fragment as current until
-            // the system clipboard changes during this process
-            // lifetime (probe the current counter).
-            clip_sequence: load_clip_meta()
-                .as_ref()
-                .and_then(|m| m.get("os_seq"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .or_else(|| {
-                    qimu_bridge::platform_bridge().clipboard_sequence_number()
-                }),
             pending_cut: None,
             pending_cut_seq: 0,
             clip_cap_rx: None,
@@ -1217,6 +1239,7 @@ impl App {
             import_rx,
             importing: None,
             editor_opening: None,
+            export_batch: None,
             edit_lock_cache: None,
             paste_import_queue: Vec::new(),
             lazy_pendings: std::collections::HashMap::new(),
@@ -1273,6 +1296,7 @@ impl App {
             library_item_folders: load_library_item_folders(),
             show_models: direct_show::ShowModelStore::new(),
             inbox_item_folders: load_inbox_item_folders(),
+            all_wall_seats: load_all_wall_seats(),
             winit_window: cc.winit_window().cloned(),
             view_slots: view_slots::ViewSlots::new(),
             index_maintenance_return: None,

@@ -254,6 +254,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "indexes", _, "merge", "batch", "preview"])
             | ("POST", ["v1", "indexes", _, "merge", "batch"])
             | ("POST", ["v1", "indexes", _, "folder"])
+            | ("POST", ["v1", "indexes", "reorder"])
             | ("POST", ["v1", "indexes", _, "lifecycle"])
             | ("POST", ["v1", "indexes", _, "english"])
             | ("POST", ["v1", "attachments"])
@@ -2170,6 +2171,29 @@ impl LocalStore {
                     store.move_index_to_folder(id, opt_str_field(&body, "folder_id"))?;
                     Ok(json!({ "ok": true }))
                 }
+                ("POST", ["v1", "indexes", "reorder"]) => {
+                    // Index overview card drag-and-drop (local
+                    // only — indexes never touch the server):
+                    // reseat a batch inside its shared home
+                    // folder group; seats persist in the
+                    // indexes_tbl.seat renumber inside the
+                    // store. The batch's group is the batch's
+                    // own business (a cross-folder batch is a
+                    // rehome and the store refuses it), so no
+                    // folder_id rides along.
+                    let store = self.store.lock().unwrap();
+                    let ids: Vec<String> = body
+                        .get("ids")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    store.reseat_indexes(&ids, opt_str_field(&body, "before_id"))?;
+                    Ok(json!({ "ok": true }))
+                }
                 ("POST", ["v1", "indexes", id, "lifecycle"]) => {
                     let store = self.store.lock().unwrap();
                     store.set_index_lifecycle(
@@ -2314,6 +2338,11 @@ impl LocalStore {
                         include_notes,
                         as_of,
                     )?;
+                    // Export gate: a structurally broken package is
+                    // refused here — never registered as an export,
+                    // never handed to the caller — with the problem
+                    // list as the error.
+                    qimu_core::pptx::check_exportable(&deck)?;
                     let export_id = qimu_core::auth::new_id("exp");
                     let deck_hash = store.file_put(&deck)?;
                     store.insert_export(&qimu_core::store::ExportRec {

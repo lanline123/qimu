@@ -727,7 +727,10 @@ impl App {
         // wears the content wall's wash: the gesture is a
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
-        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid)) {
+        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid))
+            || (self.showroom.zone == "all"
+                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid)))
+        {
             ui.painter().rect_filled(
                 cover_rect,
                 6.0,
@@ -782,9 +785,53 @@ impl App {
         // payload (read as this pass's snapshot) is what keeps
         // the gesture's last frame from also landing as a
         // click (content_wall's discipline).
+        // The #10 order drag (user ruling 2026-12-02): on
+        // the merged wall the same long-press watch starts
+        // an order press instead — the folder tree the home
+        // zone's press feeds does not stand beside this
+        // wall. The dragged set is the wall's effective
+        // selection when this card belongs to it, this card
+        // alone otherwise (the content wall's CardDrag rule,
+        // read in the merged wall's selection space).
+        if self.showroom.zone == "all"
+            && self.showroom.order_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_rect.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &lid) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![lid.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.order_press = Some(DeckOrderPress {
+                    ids,
+                    title: s(e, "title"),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_rect.min,
+                    size: cover_rect.size(),
+                });
+            }
+        }
+        // An armed order drag owns this card's gesture the
+        // same way the home zone's drag does: no open, no
+        // select — all_wall's resolve performs the drop.
+        let order_armed = self.showroom.zone == "all"
+            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid));
         let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &lid))
             || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
-                .is_some_and(|p| p.library && p.ids.iter().any(|t| t == &lid));
+                .is_some_and(|p| p.library && p.ids.iter().any(|t| t == &lid))
+            || order_armed;
         // Selection takes the real value
         // (the unified card's selected
         // state): a click on the cover marks
@@ -954,7 +1001,10 @@ impl App {
         // wears the content wall's wash: the gesture is a
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
-        if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)) {
+        if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || (self.showroom.zone == "all"
+                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
+        {
             ui.painter().rect_filled(
                 cover_response,
                 6.0,
@@ -1007,9 +1057,53 @@ impl App {
         // payload (read as this pass's snapshot) is what keeps
         // the gesture's last frame from also landing as a
         // click (content_wall's discipline).
+        // The #10 order drag (user ruling 2026-12-02): on
+        // the merged wall the same long-press watch starts
+        // an order press instead — the folder tree the home
+        // zone's press feeds does not stand beside this
+        // wall. The dragged set is the wall's effective
+        // selection when this card belongs to it, this card
+        // alone otherwise (the content wall's CardDrag rule,
+        // read in the merged wall's selection space).
+        if self.showroom.zone == "all"
+            && self.showroom.order_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_response.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_response.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.order_press = Some(DeckOrderPress {
+                    ids,
+                    title: title.clone(),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_response.min,
+                    size: cover_response.size(),
+                });
+            }
+        }
+        // An armed order drag owns this card's gesture the
+        // same way the home zone's drag does: no open, no
+        // select — all_wall's resolve performs the drop.
+        let order_armed = self.showroom.zone == "all"
+            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let inbox_armed = matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx())
-                .is_some_and(|p| p.ids.iter().any(|t| t == &id));
+                .is_some_and(|p| p.ids.iter().any(|t| t == &id))
+            || order_armed;
         let response = ui.interact(
             cover_response,
             ui.scope_id().with(("share", s(item, "id"))),
@@ -1558,6 +1652,16 @@ impl App {
             }
             num(&mut hash, 0x9e37_79b9_7f4a_7c15);
         }
+        // The manual seat list is an input of the merge
+        // (compute_all_zone_entries applies it), so it is
+        // part of the fingerprint: a drag on #10 must
+        // recompute the cached merge on the next read.
+        num(&mut hash, self.all_wall_seats.len() as u64);
+        for id in &self.all_wall_seats {
+            num(&mut hash, id.len() as u64);
+            bytes(&mut hash, id.as_bytes());
+        }
+        num(&mut hash, 0x9e37_79b9_7f4a_7c15);
         hash
     }
 
@@ -1572,7 +1676,9 @@ impl App {
     /// tag row carries the source chip. Sorted newest first
     /// (updated_ms when a record carries one, else
     /// created_ms — no list's records carry an updated
-    /// stamp today). The library zone contributes its own
+    /// stamp today), then re-seated by the wall's manual
+    /// seat list when one stands (see all_wall_seats). The
+    /// library zone contributes its own
     /// showroom rows (local_showroom): its 收藏 are
     /// references into the other zones' entries (already
     /// represented by the owning records), and its 缓存 /
@@ -1621,6 +1727,26 @@ impl App {
             };
             key(b).cmp(&key(a))
         });
+        // Manual seats (user ruling 2026-12-02: #30's drag,
+        // wired to #10): entries the seat list names lead
+        // in seat order; the rest keep the newest-first
+        // order behind them. A seat naming an entry the
+        // wall no longer carries is inert — the next drop
+        // rewrites the list from the live order and prunes
+        // it.
+        if !self.all_wall_seats.is_empty() {
+            let mut seated: Vec<Value> = Vec::new();
+            for id in &self.all_wall_seats {
+                if let Some(pos) = out
+                    .iter()
+                    .position(|e| &Self::sr_entry_sel_id(e) == id)
+                {
+                    seated.push(out.remove(pos));
+                }
+            }
+            seated.extend(out);
+            return seated;
+        }
         out
     }
 
@@ -1660,6 +1786,14 @@ impl App {
                     self.showroom.selected_card = None;
                     self.showroom.multi.clear();
                 }
+                // The order drag's drop resolution, run with
+                // this frame's card geometry (the content
+                // wall's post-render shape); the press watch
+                // then ends with the gesture.
+                self.all_order_resolve(ui);
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.showroom.order_press = None;
+                }
             });
     }
 
@@ -1667,10 +1801,22 @@ impl App {
     /// zone's own card, so the entry keeps its zone's action
     /// set and delete semantics (user ruling 2026-11-30).
     pub(super) fn showroom_all_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
+        // The order drag's geometry: showroom_card files
+        // every card it builds into frame_rects, so the
+        // first rect this dispatch adds is this entry's —
+        // pair it with the entry's selection id for the
+        // resolve.
+        let built = self.showroom.frame_rects.len();
         match s(item, "_zone").as_str() {
             "library" => self.showroom_local_card(ui, item, width),
             "inbox" | "groups" => self.showroom_shared_card(ui, item, width),
             _ => self.showroom_plaza_card(ui, item, width),
+        }
+        if self.showroom.frame_rects.len() > built {
+            let rect = self.showroom.frame_rects[built];
+            self.showroom
+                .order_rects
+                .push((Self::sr_entry_sel_id(item), rect));
         }
     }
 
@@ -1759,7 +1905,9 @@ impl App {
         // Per-frame content rects for the blank-click hit
         // test: showroom_card pushes every card it builds.
         self.showroom.frame_rects.clear();
+        self.showroom.order_rects.clear();
         self.inbox_drag_housekeep(ui);
+        self.all_order_housekeep(ui);
         // No zone-name heading here: content areas never display
         // board/zone names (user ruling 2026-11-24); the sidebar
         // segmented control already says which zone this is.
@@ -1955,7 +2103,10 @@ impl App {
         // wears the content wall's wash: the gesture is a
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
-        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)) {
+        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || (self.showroom.zone == "all"
+                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
+        {
             ui.painter().rect_filled(
                 cover_rect,
                 6.0,
@@ -2060,9 +2211,53 @@ impl App {
         // payload (read as this pass's snapshot) is what keeps
         // the gesture's last frame from also landing as a
         // click (content_wall's discipline).
+        // The #10 order drag (user ruling 2026-12-02): on
+        // the merged wall the same long-press watch starts
+        // an order press instead — the folder tree the home
+        // zone's press feeds does not stand beside this
+        // wall. The dragged set is the wall's effective
+        // selection when this card belongs to it, this card
+        // alone otherwise (the content wall's CardDrag rule,
+        // read in the merged wall's selection space).
+        if self.showroom.zone == "all"
+            && self.showroom.order_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_rect.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.order_press = Some(DeckOrderPress {
+                    ids,
+                    title: title.clone(),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_rect.min,
+                    size: cover_rect.size(),
+                });
+            }
+        }
+        // An armed order drag owns this card's gesture the
+        // same way the home zone's drag does: no open, no
+        // select — all_wall's resolve performs the drop.
+        let order_armed = self.showroom.zone == "all"
+            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
-                .is_some_and(|p| !p.library && p.ids.iter().any(|t| t == &id));
+                .is_some_and(|p| !p.library && p.ids.iter().any(|t| t == &id))
+            || order_armed;
         if deck_armed {
             // An armed drag owns this gesture: no open, no
             // select (the folder tree or the housekeeping
@@ -2259,17 +2454,27 @@ impl App {
         if item_id.is_empty() {
             return;
         }
-        let server = self.call_work(
-            "POST",
-            &format!("/v1/showroom/{item_id}/folder"),
-            Some(json!({
-                "folder_id": if folder_id.is_empty() {
-                    Value::Null
-                } else {
-                    json!(folder_id)
-                },
-            })),
-        );
+        // The server filing is attempted only while the
+        // server is actually reachable (org-copy line):
+        // offline it could only burn one doomed request
+        // before the local mapping below does the filing
+        // anyway — the copy rule's "never blocked by an
+        // unreachable server" applied to the light case.
+        let server = if self.org_online() {
+            self.call_work(
+                "POST",
+                &format!("/v1/showroom/{item_id}/folder"),
+                Some(json!({
+                    "folder_id": if folder_id.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(folder_id)
+                    },
+                })),
+            )
+        } else {
+            Err(String::new())
+        };
         if server.is_ok() {
             if let Some(item) = self
                 .showroom_live
@@ -2417,6 +2622,213 @@ impl App {
                 &[("n", &moved.to_string()), ("folder", &name)],
             )
         };
+    }
+
+    /// Replace the merged 全部 wall's manual seat order,
+    /// persisted with the client settings like the filing
+    /// maps (the setter deck_order_move and its undo / redo
+    /// arms all run through, so a restore can never disagree
+    /// with a drop about where the order lives).
+    pub(super) fn set_all_wall_seats(&mut self, seats: Vec<String>) {
+        if seats == self.all_wall_seats {
+            return;
+        }
+        self.all_wall_seats = seats;
+        save_client_settings(json!({
+            "all_wall_seats": self.all_wall_seats.clone(),
+        }));
+    }
+
+    /// Perform a #10 order drag's drop (user ruling
+    /// 2026-12-02): seat the dragged cards in front of
+    /// `before` — a selection id of the merged wall — or at
+    /// the visible wall's end when it is None. The content
+    /// wall's card_drag_move, one wall over: the move is
+    /// simulated on the display order first, and a drop that
+    /// changes nothing stays silent (no write, no undo, no
+    /// message). The seat list is rewritten whole from the
+    /// merged display order, so it speaks for every entry
+    /// the wall carries — under a zone filter the end seat
+    /// lands just past the last visible card, and hidden
+    /// entries keep their relative order around the moved
+    /// set. No deck record is touched: the list is this
+    /// client's view state (see load_all_wall_seats), so
+    /// server decks reorder without a copy and local decks
+    /// without a store write.
+    pub(super) fn deck_order_move(&mut self, ids: Vec<String>, before: Option<String>) {
+        if let Some(b) = &before {
+            if ids.contains(b) {
+                return;
+            }
+        }
+        let order: Vec<String> = self
+            .all_zone_entries()
+            .iter()
+            .map(Self::sr_entry_sel_id)
+            .collect();
+        let visible: Vec<String> = self
+            .all_wall_items()
+            .iter()
+            .map(Self::sr_entry_sel_id)
+            .collect();
+        let mut next: Vec<String> = order
+            .iter()
+            .filter(|id| !ids.contains(id))
+            .cloned()
+            .collect();
+        let at = match &before {
+            Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
+            None => {
+                // The visible wall's end in the full order:
+                // just past its last remaining member.
+                let mut end = next.len();
+                for (idx, id) in next.iter().enumerate() {
+                    if visible.contains(id) {
+                        end = idx + 1;
+                    }
+                }
+                end
+            }
+        };
+        for (k, id) in ids.iter().enumerate() {
+            next.insert(at + k, id.clone());
+        }
+        if next == order {
+            return;
+        }
+        let prev = self.all_wall_seats.clone();
+        let moved = ids.len();
+        self.set_all_wall_seats(next);
+        self.push_undo(
+            if moved == 1 {
+                tr("移动演示").to_string()
+            } else {
+                craft_i18n::fmt(tr("移动 {n} 份演示"), &[("n", &moved.to_string())])
+            },
+            UndoAction::DeckOrderMoved { seats: prev },
+        );
+        self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
+    }
+
+    /// The #10 order drag's per-frame housekeeping (user
+    /// ruling 2026-12-02): run the long-press gate of a live
+    /// order press — the content wall's gate block, one wall
+    /// over. An armed gate never cancels on release (the
+    /// gate's own rule), so on the release frame the press
+    /// still stands while the cards render: their click
+    /// branches read it and stand down, and all_wall's
+    /// resolve performs the drop before the press retires.
+    /// Escape aborts an armed drag. No payload is set:
+    /// nothing outside the wall consumes this drag.
+    pub(super) fn all_order_housekeep(&mut self, ui: &mut egui::Ui) {
+        if self.showroom.zone != "all" {
+            self.showroom.order_press = None;
+            return;
+        }
+        let cancel = match &mut self.showroom.order_press {
+            Some(press) => matches!(press.gate.update(ui.ctx()), LongPressStep::Cancel),
+            None => false,
+        };
+        if cancel {
+            self.showroom.order_press = None;
+        }
+        if matches!(&self.showroom.order_press, Some(p) if p.gate.armed)
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.showroom.order_press = None;
+        }
+    }
+
+    /// The #10 order drag's drop resolution, run at the end
+    /// of all_wall with this frame's card geometry — the
+    /// content wall's card_drag_resolve in the merged wall's
+    /// flatter shape: one list, no folder groups, no merge
+    /// target. While the drag is armed it paints the seam
+    /// (the shared painters in drag.rs) and the ghost; on
+    /// release it performs the drop through deck_order_move.
+    pub(super) fn all_order_resolve(&mut self, ui: &mut egui::Ui) {
+        let Some(press) = self.showroom.order_press.clone() else {
+            return;
+        };
+        if !press.gate.armed {
+            return;
+        }
+        let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+        let Some(pos) = pos else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        // The seat under the pointer: Some(id) seats in
+        // front of that card, None appends to the wall.
+        let mut before: Option<String> = None;
+        let mut target_known = false;
+        if let Some((hid, hrect)) = self
+            .showroom
+            .order_rects
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(id, r)| (id.clone(), *r))
+        {
+            target_known = true;
+            if pos.x < hrect.center().x {
+                before = Some(hid);
+            } else {
+                // After the hovered card: in front of its
+                // successor, or the wall's end.
+                before = self
+                    .showroom
+                    .order_rects
+                    .iter()
+                    .skip_while(|(id, _)| id != &hid)
+                    .nth(1)
+                    .map(|(id, _)| id.clone());
+            }
+        } else if !self.showroom.order_rects.is_empty() {
+            // Off a card but inside the wall: above the
+            // first card aims at its head seat; anywhere
+            // else falls to the wall's end (the single
+            // group's end, the content wall's block rule).
+            target_known = true;
+            let first = self.showroom.order_rects[0].clone();
+            if pos.y < first.1.top() {
+                before = Some(first.0);
+            }
+        }
+        if target_known {
+            match &before {
+                Some(bid) => {
+                    if let Some((_, r)) =
+                        self.showroom.order_rects.iter().find(|(id, _)| id == bid)
+                    {
+                        paint_seam_line_before(ui.painter(), *r, clip);
+                    }
+                }
+                None => {
+                    if let Some((_, r)) = self.showroom.order_rects.last() {
+                        paint_seam_line_after(ui.painter(), *r, clip);
+                    }
+                }
+            }
+        }
+        // The ghost, painted last so it floats over the
+        // wall — the shared painter, clamped into the wall
+        // the content wall's way.
+        let mut top_left = pos - press.grab;
+        top_left.x = top_left
+            .x
+            .clamp(clip.left(), (clip.right() - press.size.x).max(clip.left()));
+        top_left.y = top_left
+            .y
+            .clamp(clip.top(), (clip.bottom() - press.size.y).max(clip.top()));
+        let ghost = egui::Rect::from_min_size(top_left, press.size);
+        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+        // Perform the drop on release.
+        if target_known && ui.input(|i| i.pointer.any_released()) {
+            self.deck_order_move(press.ids.clone(), before);
+        }
     }
 
     /// The plaza sidebar's folders ("showroom" scope) in tree

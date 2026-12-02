@@ -835,6 +835,10 @@ pub(crate) fn build_export_asof(
         bindings,
     };
     let deck = qimu_core::manifest::embed_manifest(&deck, &manifest).map_err(bad)?;
+    // Export gate: a structurally broken package is refused here —
+    // never registered as an export, never handed to the caller —
+    // with the problem list as the error.
+    qimu_core::pptx::check_exportable(&deck).map_err(bad)?;
     Ok((deck, manifest, page_count))
 }
 

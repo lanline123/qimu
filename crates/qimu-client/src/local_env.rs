@@ -377,6 +377,50 @@ pub(super) fn load_library_item_folders() -> std::collections::HashMap<String, S
     out
 }
 
+/// The server showroom items this client has deleted through
+/// the local-copy path (org-copy line, user ruling 2026-12-02):
+/// the delete landed on a materialized local copy, and this
+/// shadow set — persisted in client-settings.json under
+/// `org_shadowed_items` as an array of item ids — keeps the
+/// server original from resurfacing on the wall when a later
+/// refresh re-fetches it. The original itself is never touched
+/// on the server; restoring the copy from the trash does not
+/// lift the shadow (the restored copy is an independent local
+/// deck from then on).
+pub(super) fn load_org_shadowed() -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    if let Some(arr) = client_settings()["org_shadowed_items"].as_array() {
+        for v in arr {
+            if let Some(id) = v.as_str() {
+                if !id.is_empty() {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The materialized local copies of server decks (org-copy
+/// line, user ruling 2026-12-02), persisted in
+/// client-settings.json under `org_copies` as
+/// { server_item_id: { "copy_id": local_item_id, "versions":
+/// { server_version_id: local_version_id } } }. The version
+/// map is what lets a later modification of the server deck —
+/// a speaker-script save above all — land on the copy's
+/// versions instead of the server's.
+pub(super) fn load_org_copies() -> std::collections::HashMap<String, Value> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(obj) = client_settings()["org_copies"].as_object() {
+        for (item_id, rec) in obj {
+            if !item_id.is_empty() {
+                out.insert(item_id.clone(), rec.clone());
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn load_cache_auto() -> bool {
     client_settings()["auto_cache"].as_bool().unwrap_or(false)
 }
@@ -417,6 +461,29 @@ pub(super) fn load_inbox_item_folders() -> std::collections::HashMap<String, Str
         }
     }
     out
+}
+
+/// The merged 全部 showroom wall's manual seat order,
+/// persisted in client-settings.json under `all_wall_seats`
+/// as an array of selection ids (the merged wall's own id
+/// space: `sr_entry_sel_id`) — the load_my_contacts array
+/// shape, carrying an order instead of a set (the #10
+/// in-wall drag reorder, user ruling 2026-12-02). The order
+/// is this client's view state only: it is never written
+/// into any deck record, so a server deck's seat needs no
+/// materialized copy and no server round-trip — the same
+/// reason the inbox filing above can live in a client map.
+pub(super) fn load_all_wall_seats() -> Vec<String> {
+    client_settings()["all_wall_seats"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Persist the cache index. Returns false when the write failed

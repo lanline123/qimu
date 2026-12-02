@@ -798,6 +798,64 @@ impl App {
                 }
             }
         }
+        // Index drag-and-drop from the #20 overview wall
+        // (user ruling 2026-12-02: move-to-folder is one
+        // site-wide gesture, and the overview wall was its
+        // last unwired surface): while an index drag is
+        // armed, hovering a folder row of the INDEX tree
+        // marks it as the move target (the card drag's
+        // dashed onto frame), and releasing there files the
+        // dragged indexes into that folder through the
+        // existing move_index_to_folder route — the very
+        // backend #20.1's move dialog applies. The segment
+        // is the content tree's CardDrag segment in shape
+        // and discipline; it reads only the IndexFolderDrag
+        // payload and only under the index scope, so an
+        // index drag can never land in the content /
+        // showroom / inbox trees, nor theirs here. The
+        // sidebar renders before the wall, so consuming the
+        // drop here (and retiring the press on the overview
+        // frame) keeps the wall's housekeeping from
+        // resolving the same release as a cancel. The
+        // 全部 / 未分类 rows are not in row_rects and are
+        // not drop targets.
+        if scope == "index" {
+            let index_drag: Option<IndexFolderDrag> =
+                egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).map(|p| {
+                    IndexFolderDrag {
+                        ids: p.ids.clone(),
+                    }
+                });
+            let index_pos =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+            if let (Some(drag), Some(pos)) = (index_drag, index_pos) {
+                if let Some((tid, _, rect)) =
+                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
+                {
+                    let (tid, rect) = (tid.clone(), *rect);
+                    let r = rect.shrink(0.5);
+                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+                    let corners = [
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ];
+                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                        ui.painter().add(shape);
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        if let IndexFrame::Overview(ov) =
+                            self.index.stack.top_mut()
+                        {
+                            ov.press = None;
+                        }
+                        self.index_folder_drop(drag.ids, tid);
+                    }
+                }
+            }
+        }
         // The lifted row: painted after the drop resolution so
         // it floats above the tree. Its x and width are locked to
         // the row's own slot; its y is the slot's y plus the

@@ -106,6 +106,32 @@ pub(super) struct OverviewState {
     /// never background (the content wall's wall_blank_hit
     /// shape).
     pub(super) card_rects: Vec<egui::Rect>,
+    /// Card geometry for the drag machine, in display order:
+    /// (index id, home folder — None for the folder-less
+    /// root group, rect). Rebuilt alongside card_rects by
+    /// every index_overview render; the overview drag's seam
+    /// resolution reads it after the scroll area, the content
+    /// wall's shape. card_rects itself keeps its blank-click
+    /// role — it also holds section header rows, which are
+    /// content for the hit test but are not cards and must
+    /// never enter the seam geometry.
+    pub(super) drag_rects: Vec<(String, Option<String>, egui::Rect)>,
+    /// Folder-section regions of the current frame: (home
+    /// folder, region from the section header's top to its
+    /// grid's end) — the shared seam target's block fallback
+    /// reads them, as on the content wall. The unpublished
+    /// sink contributes no block: it is not a folder group.
+    pub(super) block_rects: Vec<(Option<String>, egui::Rect)>,
+    /// The overview card drag's in-progress long press (the
+    /// content wall's CardPress pattern, on the shared
+    /// LongPressGate) — ONE press for both drags this wall
+    /// owns (user ruling 2026-12-02): created after the
+    /// render from the frame's drag_rects, armed by the gate
+    /// housekeeping at index_overview's top, and resolved by
+    /// target — the wall's own reseat resolve after the
+    /// render, or the sidebar's index tree for the
+    /// move-to-folder filing.
+    pub(super) press: Option<IndexPress>,
     pub(super) graphs: Option<Result<IndexGraphs, String>>,
     pub(super) hist_open: std::collections::HashSet<String>,
 }
@@ -2201,7 +2227,7 @@ impl App {
         } else {
             format!("{} 个条目", positions.len())
         };
-        if !self.clip_store(&bytes, &label, true) {
+        if !self.clip_store(&bytes, &label, false, "in_app") {
             return false;
         }
         if !cut {
@@ -2268,12 +2294,14 @@ impl App {
     /// 2026-12-02) outranks the selection rule: while a pin
     /// stands, the paste lands at the seam.
     pub(super) fn clip_paste_into_index(&mut self, split_into_blocks: bool) {
-        // Resume arming (paste hardening 2026-12-02): the
-        // take inside may start a bridge capture; the poll
-        // then replays this entry. Arming here — deeper than
-        // the calling button's own arm — makes the replay
-        // land directly in the index, the press's intent.
-        self.clip_cap_armed = Some(ClipResume::IntoIndex(split_into_blocks));
+        // Internal channel (dual-channel separation
+        // 2026-12-02): the take inside serves the in-app
+        // fragment only and never starts a bridge capture,
+        // so no resume is armed here any more. (The
+        // external dispatch reaches this same landing after
+        // its capture has been stored into the in-app
+        // clipboard, so the replay-free read below picks
+        // the captured pages up from the store.)
         let at = self.idx_seam_landing();
         self.clip_paste_into_index_inner(split_into_blocks, at);
     }
@@ -2306,10 +2334,9 @@ impl App {
         at: usize,
         split_into_blocks: bool,
     ) {
-        // Resume arming (paste hardening 2026-12-02), with
-        // the explicit position carried so the replay lands
-        // at the same seat the strip click named.
-        self.clip_cap_armed = Some(ClipResume::IntoIndexAt(at, split_into_blocks));
+        // Internal channel (dual-channel separation
+        // 2026-12-02): no capture, no resume arming — see
+        // clip_paste_into_index.
         self.clip_paste_into_index_inner(split_into_blocks, Some(at));
     }
 
@@ -2556,7 +2583,10 @@ impl App {
     /// (it can still be moved into a block afterwards, and
     /// creating an index must never consume it). The
     /// fragment the record pairs with is the cut pages
-    /// (stage 2), so the ordinary take supplies the bytes.
+    /// (stage 2); the bytes come straight from that
+    /// recorded fragment (clip_cut_fragment_bytes,
+    /// internalclip fix 2026-12-02) — the landing consumes
+    /// the record's OWN pages, never a fresh take.
     pub(super) fn copy_cut_into_index_detail(&mut self, cut: &PendingCut, split_into_blocks: bool) {
         paste_log(
             "clip_paste",
@@ -2565,7 +2595,7 @@ impl App {
                 cut.page_ids.len()
             ),
         );
-        let Some(bytes) = self.clip_source_bytes() else {
+        let Some(bytes) = self.clip_cut_fragment_bytes() else {
             return;
         };
         let at = self.idx_seam_landing();
@@ -2592,7 +2622,7 @@ impl App {
                 cut.page_ids.len()
             ),
         );
-        let Some(bytes) = self.clip_source_bytes() else {
+        let Some(bytes) = self.clip_cut_fragment_bytes() else {
             return;
         };
         let msg_before = self.msg.clone();
@@ -3710,11 +3740,43 @@ impl App {
         );
         let rect = resp.response.rect;
         ov.card_rects.push(rect);
+        // The drag machine's geometry: the card's id and its
+        // home folder group (the partition's own grouping —
+        // folder_id verbatim, empty for the root group). The
+        // overview's ONE press is built after the render from
+        // this geometry (see index_overview's tail): it
+        // serves both drags the wall owns — the in-wall
+        // reseat and the move-to-folder filing the sidebar
+        // consumes (user ruling 2026-12-02: one press, drop
+        // resolved by target).
+        ov.drag_rects.push((
+            xid.clone(),
+            {
+                let f = s(x, "folder_id");
+                if f.is_empty() { None } else { Some(f) }
+            },
+            rect,
+        ));
         if is_history {
             ui.painter().rect_filled(
                 rect,
                 6.0,
                 palette_color(PANEL_BG).gamma_multiply(0.35),
+            );
+        }
+        // While an overview drag is armed, the cards it
+        // carries wear the content wall's armed wash.
+        let drag_armed = matches!(&ov.press, Some(p) if p.gate.armed);
+        if drag_armed
+            && ov
+                .press
+                .as_ref()
+                .is_some_and(|p| p.ids.iter().any(|id| id == &xid))
+        {
+            ui.painter().rect_filled(
+                rect,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
             );
         }
         let click = ui
@@ -3744,7 +3806,22 @@ impl App {
                 egui::StrokeKind::Inside,
             );
         }
-        if click.double_clicked() {
+        // An armed drag owns this gesture: no select, no
+        // open — the drop resolves by target after the
+        // render (the reseat) or in the sidebar (the
+        // filing). Read off the press, or off a live
+        // payload: on the release frame the sidebar may
+        // already have retired the press, and the payload
+        // (read as this pass's snapshot) is what keeps the
+        // gesture's last frame from also landing as a click
+        // (the showroom card's discipline).
+        let idx_armed = drag_armed
+            || egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx())
+                .is_some_and(|p| p.ids.iter().any(|t| t == &xid))
+            || egui::DragAndDrop::payload::<IndexCardDrag>(ui.ctx())
+                .is_some_and(|p| p.ids.iter().any(|t| t == &xid));
+        if idx_armed {
+        } else if click.double_clicked() {
             open = Some(xid);
         } else if click.clicked() {
             // The shared selection model (the content
@@ -3755,6 +3832,161 @@ impl App {
             ov.select_click(order, &xid, mods);
         }
         open
+    }
+
+    /// The #20 overview grid's display order (index ids):
+    /// the same list index_overview builds for its
+    /// Shift+click ranges — the folder sections' cards in
+    /// render order, then the unpublished sink's; in the
+    /// relationships face (#21) the filtered items in list
+    /// order. The deck bar's wall export reads it to run a
+    /// multi-selection in the order the user sees (user
+    /// ruling 2026-12-02).
+    pub(super) fn index_overview_display_order(&self) -> Vec<String> {
+        let filter = self.index.overview_folder.clone();
+        if self.index.overview_controls.relationships {
+            return self
+                .indexes
+                .iter()
+                .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
+                .filter(|x| self.index.overview_controls.matches(x))
+                .map(|x| s(x, "id"))
+                .collect();
+        }
+        let hist_open = match self.index.stack.top() {
+            IndexFrame::Overview(ov) => &ov.hist_open,
+            _ => return Vec::new(),
+        };
+        let scoped_items: Vec<Value> = self
+            .indexes
+            .iter()
+            .filter(|x| self.folder_filter_ok(&filter, &s(x, "folder_id")))
+            .filter(|x| self.index.overview_controls.matches_scope(x))
+            .cloned()
+            .collect();
+        let my_name = self
+            .user
+            .as_ref()
+            .map(|u| s(u, "display_name"))
+            .unwrap_or_default();
+        let (sections, unpub) = index_controls::partition_overview_indexes(
+            &scoped_items,
+            &self.folders,
+            &self.index.overview_controls,
+            hist_open,
+            &my_name,
+        );
+        sections
+            .iter()
+            .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
+            .chain(unpub.iter().map(|x| s(x, "id")))
+            .collect()
+    }
+
+    /// Landing of an overview index drag on a folder row
+    /// (move-to-folder, user ruling 2026-12-02), consumed by
+    /// the index scope's folder tree: file every dragged
+    /// index into the target folder through the existing
+    /// move_index_to_folder route — the very call #20.1's
+    /// move dialog applies, one POST per index in drag
+    /// order. The filing is a move: each index leaves its
+    /// previous folder for the target. Indexes already
+    /// filed there stay silent partners; when nothing
+    /// actually moves the drop says nothing, exactly like a
+    /// same-folder deck drop. A target that is no longer a
+    /// folder of the index scope fails honestly and files
+    /// nothing; a backend failure mid-batch stops the batch
+    /// and reports its error after refreshing, so the wall
+    /// shows the true post-state of the indexes that did
+    /// move. A fully landed drop registers ONE batch undo
+    /// entry (IndexFolderFiled: every moved index's previous
+    /// folder), so Ctrl+Z files the whole batch back — the
+    /// #20.1 move dialog registers the same way (user ruling
+    /// 2026-12-02: index filing lines up with the deck /
+    /// inbox / unit filings, which all register).
+    pub(super) fn index_folder_drop(&mut self, ids: Vec<String>, folder_id: String) {
+        let Some(folder) = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == folder_id && s(f, "scope") == "index")
+            .cloned()
+        else {
+            self.msg = tr("移动失败：目标文件夹不存在").into();
+            return;
+        };
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for id in &ids {
+            let cur = self.index_folder_of(id);
+            if cur != folder_id {
+                entries.push((id.clone(), cur));
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let mut moved = 0usize;
+        for (id, _) in &entries {
+            match self.call_work(
+                "POST",
+                &format!("/v1/indexes/{id}/folder"),
+                Some(json!({ "folder_id": folder_id.clone() })),
+            ) {
+                Ok(_) => moved += 1,
+                Err(e) => {
+                    // The landed subset really moved: it
+                    // registers for undo before the failure is
+                    // reported, so Ctrl+Z can file back what
+                    // the batch managed to land (merge-time
+                    // fold-in: the filing lines up with the
+                    // other surfaces even on a partial drop).
+                    if moved > 0 {
+                        let landed: Vec<(String, String)> =
+                            entries[..moved].to_vec();
+                        self.push_undo(
+                            if moved == 1 {
+                                tr("把索引移入文件夹").to_string()
+                            } else {
+                                craft_i18n::fmt(
+                                    tr("把 {n} 份索引移入文件夹"),
+                                    &[("n", &moved.to_string())],
+                                )
+                            },
+                            UndoAction::IndexFolderFiled {
+                                entries: landed,
+                            },
+                        );
+                    }
+                    self.refresh_all();
+                    self.msg =
+                        craft_i18n::fmt(tr("移动失败：{e}"), &[("e", &e)]);
+                    return;
+                }
+            }
+        }
+        self.push_undo(
+            if moved == 1 {
+                tr("把索引移入文件夹").to_string()
+            } else {
+                craft_i18n::fmt(
+                    tr("把 {n} 份索引移入文件夹"),
+                    &[("n", &moved.to_string())],
+                )
+            },
+            UndoAction::IndexFolderFiled { entries },
+        );
+        self.refresh_all();
+        let name = s(&folder, "name");
+        self.msg = if moved == 1 {
+            craft_i18n::fmt(
+                tr("已把索引移入文件夹「{folder}」"),
+                &[("folder", &name)],
+            )
+        } else {
+            craft_i18n::fmt(
+                tr("已把 {n} 份索引移入文件夹「{folder}」"),
+                &[("n", &moved.to_string()), ("folder", &name)],
+            )
+        };
     }
 
     /// Index overview: folder-grouped standard cards + inline per-folder
@@ -3769,10 +4001,100 @@ impl App {
         ov: &mut OverviewState,
         action: &mut Option<IndexDetailAction>,
     ) -> Option<String> {
+        // Card drag housekeeping (the content wall's shape,
+        // on the shared LongPressGate): the overview's ONE
+        // press serves both drags this wall owns — the
+        // in-wall reseat and the move-to-folder filing (user
+        // ruling 2026-12-02: one press, the drop resolved by
+        // target). The gate runs here; once armed it sets /
+        // keeps warm BOTH payloads — IndexCardDrag for the
+        // wall's own post-render resolve, IndexFolderDrag
+        // for the sidebar's index tree. The press itself is
+        // created after the scroll render, when this frame's
+        // card rects exist; each consumer retires the press
+        // it consumes (the folder tree during its render,
+        // the resolve after the wall's), and the post-render
+        // watch retires whatever is left when the gesture
+        // ends, so a release nobody consumed is a cancel.
+        enum IndexPressStep {
+            Keep,
+            Cancel,
+            Arm,
+        }
+        let step = match &mut ov.press {
+            None => IndexPressStep::Keep,
+            Some(press) => match press.gate.update(ui.ctx()) {
+                LongPressStep::Keep => IndexPressStep::Keep,
+                LongPressStep::Cancel => IndexPressStep::Cancel,
+                LongPressStep::Arm => IndexPressStep::Arm,
+            },
+        };
+        match step {
+            IndexPressStep::Cancel => ov.press = None,
+            IndexPressStep::Arm => {
+                if let Some(press) = &ov.press {
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        IndexCardDrag {
+                            ids: press.ids.clone(),
+                        },
+                    );
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        IndexFolderDrag {
+                            ids: press.ids.clone(),
+                        },
+                    );
+                }
+            }
+            IndexPressStep::Keep => {}
+        }
+        if let Some(press) = &ov.press {
+            if press.gate.armed {
+                // Keep both payloads warm every frame, the
+                // way dnd_drag_source does for its own drags.
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    IndexCardDrag {
+                        ids: press.ids.clone(),
+                    },
+                );
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    IndexFolderDrag {
+                        ids: press.ids.clone(),
+                    },
+                );
+                // The ghost: the shared drag ghost at the
+                // pointer, wearing the pressed card's grip.
+                // (The wall resolve paints it again after the
+                // render, over the cards — same rect, same
+                // inks.)
+                if let Some(pos) = ui.input(|i| {
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                }) {
+                    let ghost =
+                        egui::Rect::from_min_size(pos - press.grab, press.size);
+                    paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+                }
+            }
+        }
+        // Escape aborts a drag at the plugin level (the
+        // payloads are cleared at pass start): mirror that
+        // in the press state so the ghost disappears too.
+        if matches!(&ov.press, Some(p) if p.gate.armed)
+            && egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).is_none()
+            && egui::DragAndDrop::payload::<IndexCardDrag>(ui.ctx()).is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            ov.press = None;
+        }
         // Per-frame content rects for the blank-click hit
         // test: the card renderer and the section headers
         // push theirs below.
         ov.card_rects.clear();
+        ov.drag_rects.clear();
+        ov.block_rects.clear();
         let filter = self.index.overview_folder.clone();
         // No leading spacers (top-height unification, user
         // ruling 2026-11-28): the overview's first section head
@@ -3843,6 +4165,11 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
+            // The wall's horizontal extent, for the folder
+            // sections' block regions (the drag machine's
+            // block fallback spans the wall, as the content
+            // wall's folder blocks span its flow).
+            let wall_clip = ui.clip_rect();
             // Column count follows the #211 standard (user
             // ruling 2026-11-30: the #6 and #7 card widths take
             // #211 as the standard): the divisor is
@@ -3914,6 +4241,7 @@ impl App {
                     }
                 });
                 ov.card_rects.push(sec_hdr.response.rect);
+                let drag_mark = ov.drag_rects.len();
                 for row in sec.cards.chunks(per_row_n) {
                     ui.horizontal_top(|ui| {
                         for x in row {
@@ -3931,6 +4259,27 @@ impl App {
                         }
                     });
                 }
+                // The section's block region for the drag
+                // machine: from the header's top to the
+                // section's last card bottom (the header's
+                // own bottom when the section shows no
+                // cards), spanning the wall.
+                let sec_folder: Option<String> = if sec.key == "__root__" {
+                    None
+                } else {
+                    Some(sec.key.clone())
+                };
+                let mut block_bottom = sec_hdr.response.rect.bottom();
+                for (_, _, r) in &ov.drag_rects[drag_mark..] {
+                    block_bottom = block_bottom.max(r.bottom());
+                }
+                ov.block_rects.push((
+                    sec_folder,
+                    egui::Rect::from_min_max(
+                        egui::pos2(wall_clip.left(), sec_hdr.response.rect.top()),
+                        egui::pos2(wall_clip.right(), block_bottom),
+                    ),
+                ));
                 ui.add_space(4.0);
             }
             if !unpub.is_empty() {
@@ -4000,7 +4349,245 @@ impl App {
                 ov.multi.clear();
             }
         });
+        // A fresh primary press on a card starts the
+        // overview drag's long-press watch (the gate
+        // housekeeping at this function's top arms it).
+        // Created here, after the render, because this wall
+        // collects its card geometry centrally into
+        // drag_rects — the press must name a real-built card,
+        // the same reason the content wall creates its press
+        // against real-built cards only. A press while
+        // another is live, or while a pick is running, never
+        // starts.
+        if ov.press.is_none()
+            && self.pick.is_none()
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            let pos = ui.input(|i| i.pointer.interact_pos());
+            if let Some(pos) = pos {
+                if let Some((pid, pfolder, prect)) = ov
+                    .drag_rects
+                    .iter()
+                    .find(|(_, _, r)| r.contains(pos))
+                    .map(|(id, f, r)| (id.clone(), f.clone(), *r))
+                {
+                    // The dragged set: the wall's effective
+                    // selection when the pressed card belongs
+                    // to it, else the pressed card alone — in
+                    // display order, and restricted to the
+                    // pressed card's home folder group: seats
+                    // exist only inside a folder partition, so
+                    // members homed elsewhere do not travel
+                    // (their move is a rehome, another
+                    // gesture's business).
+                    let targets = ov.targets();
+                    let ids: Vec<String> = if targets.iter().any(|t| t == &pid) {
+                        order
+                            .iter()
+                            .filter(|id| {
+                                targets.contains(id)
+                                    && self.index_home_folder(id) == pfolder
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        vec![pid.clone()]
+                    };
+                    if !ids.is_empty() {
+                        let title = self
+                            .indexes
+                            .iter()
+                            .find(|x| s(x, "id") == pid)
+                            .map(|x| s(x, "name"))
+                            .unwrap_or_default();
+                        let now = ui.input(|i| i.time);
+                        ov.press = Some(IndexPress {
+                            ids,
+                            title,
+                            folder: pfolder,
+                            gate: LongPressGate::start(now, pos),
+                            grab: pos - prect.min,
+                            size: prect.size(),
+                        });
+                    }
+                }
+            }
+        }
+        self.index_overview_drag_resolve(ui, ov, &order);
+        // The press watch ends with the gesture.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            ov.press = None;
+        }
         open
+    }
+
+    /// An index's home folder group for the overview drag:
+    /// its folder_id verbatim — None for the folder-less root
+    /// group (the partition's own grouping: a dangling
+    /// folder_id is its own group there, and it is here too).
+    pub(super) fn index_home_folder(&self, id: &str) -> Option<String> {
+        let f = self
+            .indexes
+            .iter()
+            .find(|x| s(x, "id") == id)
+            .map(|x| s(x, "folder_id"))
+            .unwrap_or_default();
+        if f.is_empty() {
+            None
+        } else {
+            Some(f)
+        }
+    }
+
+    /// The overview drag's drop resolution, run after the
+    /// overview render with this frame's card geometry — the
+    /// content wall's card_drag_resolve shape, on the shared
+    /// drag machine: the seam target and its painting are
+    /// drag::drag_seam_target / drag::paint_drag_seam (the
+    /// very functions #30's resolve calls), the ghost is
+    /// drag::paint_drag_ghost over drag::drag_ghost_rect.
+    /// The one local difference is the landing: the seat is
+    /// restricted to the pressed card's home folder group (a
+    /// reseat never rehomes — cross-folder travel is the
+    /// folder tree's drag), and the drop calls the indexes'
+    /// reseat route instead of the units' move.
+    pub(super) fn index_overview_drag_resolve(
+        &mut self,
+        ui: &mut egui::Ui,
+        ov: &mut OverviewState,
+        order: &[String],
+    ) {
+        let Some(press) = ov.press.clone() else {
+            return;
+        };
+        if !press.gate.armed {
+            return;
+        }
+        let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+        let Some(pos) = pos else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        let target = drag_seam_target(
+            &ov.drag_rects,
+            &ov.block_rects,
+            pos,
+            Some(&press.folder),
+        );
+        // Seam feedback, in the folder drag's language: a
+        // 2pt accent line in the gap at the seat.
+        if let Some((folder, before)) = &target {
+            paint_drag_seam(ui.painter(), &ov.drag_rects, &[], clip, folder, before);
+        }
+        // The ghost, painted last so it floats over the
+        // wall — a multi-card drag says how many cards are
+        // travelling.
+        let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
+        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+        // Perform the drop on release.
+        if ui.input(|i| i.pointer.any_released()) {
+            if let Some((_, before)) = target {
+                self.index_drag_reorder(press.ids.clone(), press.folder.clone(), before, order);
+            }
+        }
+    }
+
+    /// Perform an overview drag's reseat: the batch seats in
+    /// front of `before` inside its home folder group (None
+    /// appends to the group) — card_drag_move's shape, on the
+    /// indexes' reseat route. The undo snapshot discipline is
+    /// MoveUnits': the reseat renumbers the whole group's
+    /// seats, so the pre-image is every index's seat, taken
+    /// before the call, with the post-image as the undo's
+    /// guard.
+    pub(super) fn index_drag_reorder(
+        &mut self,
+        ids: Vec<String>,
+        folder: Option<String>,
+        before: Option<String>,
+        order: &[String],
+    ) {
+        if let Some(b) = &before {
+            if ids.contains(b) {
+                return;
+            }
+        }
+        // Already exactly there? Simulate the drop on the
+        // group's display order and compare (card_drag_move's
+        // no-op gate: a drop that changes nothing makes no
+        // call and leaves no undo entry).
+        {
+            let group: Vec<String> = order
+                .iter()
+                .filter(|id| self.index_home_folder(id) == folder)
+                .cloned()
+                .collect();
+            let mut next: Vec<String> =
+                group.iter().filter(|id| !ids.contains(id)).cloned().collect();
+            let at = match &before {
+                Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
+                None => next.len(),
+            };
+            for (k, id) in ids.iter().enumerate() {
+                next.insert(at + k, id.clone());
+            }
+            if next == group {
+                return;
+            }
+        }
+        if !self.need_identity_local("重排索引") {
+            return;
+        }
+        // Undo snapshot (Ctrl+Z): the reseat renumbers the
+        // whole group's seats, so the pre-image is every
+        // index's seat, taken before the call.
+        let undo_positions = self
+            .local
+            .as_ref()
+            .map(|l| l.undo_snapshot_index_positions());
+        let moved = ids.len();
+        match self.call_work(
+            "POST",
+            "/v1/indexes/reorder",
+            Some(json!({
+                "ids": ids,
+                "before_id": before,
+            })),
+        ) {
+            Ok(_) => {
+                let n = moved.to_string();
+                self.msg = if moved == 1 {
+                    tr("已重排索引").to_string()
+                } else {
+                    craft_i18n::fmt(tr("已重排 {n} 个索引"), &[("n", n.as_str())])
+                };
+                if let Some(positions) = undo_positions {
+                    // Post-image (multi-open §4.5): every
+                    // index's seat with the reseat in effect —
+                    // the undo entry's guard image, so the
+                    // restore can refuse when another window
+                    // reseats in between.
+                    let post = self
+                        .local
+                        .as_ref()
+                        .map(|l| l.undo_snapshot_index_positions())
+                        .unwrap_or_default();
+                    let label = if moved == 1 {
+                        tr("重排索引").to_string()
+                    } else {
+                        craft_i18n::fmt(tr("重排 {n} 个索引"), &[("n", n.as_str())])
+                    };
+                    self.push_undo(label, UndoAction::MoveIndexes { positions, post });
+                }
+                self.changed(Change::Indexes);
+            }
+            Err(e) => {
+                self.msg = craft_i18n::fmt(tr("重排失败：{e}"), &[("e", e.as_str())]);
+            }
+        }
     }
 
     pub(super) fn index_detail(

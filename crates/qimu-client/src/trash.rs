@@ -123,6 +123,16 @@ pub(super) enum UndoAction {
         positions: Vec<UnitPosition>,
         post: Vec<UnitPosition>,
     },
+    /// Index overview drag (reseat_indexes): restore every
+    /// index's recorded seat (the reseat renumbers the whole
+    /// folder group). Seat-only, where MoveUnits carries home
+    /// + seat: a reseat never rehomes, so there is no home to
+    /// restore. `post` is the reseat's post-image — the
+    /// undo's guard image (multi-open §4.5, as on MoveUnits).
+    MoveIndexes {
+        positions: Vec<IndexPosition>,
+        post: Vec<IndexPosition>,
+    },
     /// Single-page merge into a draft: restore the target draft
     /// row (pre) and resurrect the dissolved source unit. `post`
     /// is the draft the merge produced — the undo's guard image.
@@ -265,6 +275,23 @@ pub(super) enum UndoAction {
         library: bool,
         entries: Vec<(String, String)>,
     },
+    /// Index folder filing (#20 overview drag + #20.1 move
+    /// dialog, user ruling 2026-12-02): restore every index's
+    /// recorded previous folder ("" = 未分类) through the
+    /// filing's own route (POST /v1/indexes/{id}/folder).
+    /// `entries` is (index id, previous folder id) in filing
+    /// order.
+    IndexFolderFiled { entries: Vec<(String, String)> },
+    /// The #10 merged wall's seat reorder (user ruling
+    /// 2026-12-02): restore the seat list the drop replaced
+    /// — the whole list, since a seat order is one
+    /// indivisible arrangement (MoveUnits' whole-library
+    /// positions, one wall over). An empty list restores
+    /// the unseated newest-first order. The restore runs
+    /// through set_all_wall_seats, the drop's own setter.
+    DeckOrderMoved {
+        seats: Vec<String>,
+    },
 }
 
 /// One undo stack entry: the user-readable label the undo
@@ -302,6 +329,16 @@ pub(super) enum RedoAction {
     MoveUnits {
         positions: Vec<UnitPosition>,
         post: Vec<UnitPosition>,
+    },
+    /// Index overview drag: restore every index's post-reseat
+    /// seat (the same whole-set restore as the undo, fed the
+    /// positions captured while the reseat was in effect).
+    /// `post` is the image the redo presumes the library is
+    /// still in — the state the undo left behind — and
+    /// guards the restore the same way (multi-open §4.5).
+    MoveIndexes {
+        positions: Vec<IndexPosition>,
+        post: Vec<IndexPosition>,
     },
     /// Single-page merge: re-apply the merge — the target
     /// draft returns to the `post` row and the source unit
@@ -421,6 +458,14 @@ pub(super) enum RedoAction {
     DeckFolderFiled {
         library: bool,
         entries: Vec<(String, String)>,
+    },
+    /// Index folder filing: re-apply the recorded folders
+    /// (index id, folder id) through the filing's route.
+    IndexFolderFiled { entries: Vec<(String, String)> },
+    /// The #10 merged wall's seat reorder: re-apply the
+    /// seat list (the whole list, as the undo records it).
+    DeckOrderMoved {
+        seats: Vec<String>,
     },
 }
 
@@ -809,6 +854,31 @@ impl App {
         Ok(vec![Change::Units])
     }
 
+    /// Replay an index folder filing through the route the
+    /// filing itself used (POST /v1/indexes/{id}/folder —
+    /// the local dispatch arm behind both the #20 overview
+    /// drop and the #20.1 move dialog): one POST per entry,
+    /// in entry order, stopping at the first failure. An
+    /// empty folder id goes on the wire as null — the
+    /// 未分类 shape the move dialog itself sends.
+    pub(super) fn set_index_folders(
+        &mut self,
+        entries: &[(String, String)],
+    ) -> Result<(), String> {
+        for (id, folder_id) in entries {
+            self.call_work(
+                "POST",
+                &format!("/v1/indexes/{id}/folder"),
+                Some(if folder_id.is_empty() {
+                    json!({ "folder_id": Value::Null })
+                } else {
+                    json!({ "folder_id": folder_id })
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn do_undo(&mut self) {
         let Some(entry) = self.undo_stack.pop() else {
             return;
@@ -832,6 +902,26 @@ impl App {
                     local
                         .undo_restore_unit_positions_checked(&positions, &post)
                         .map(|_| (vec![Change::Units], Some(redo)))
+                }
+                None => Err("本地库不可用".into()),
+            },
+            UndoAction::MoveIndexes { positions, post } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the whole library's CURRENT
+                    // seats are the reseat's post-image. The
+                    // redo's guard image is this entry's
+                    // pre-image — the state the undo leaves
+                    // behind (multi-open §4.5).
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::MoveIndexes {
+                            positions: local.undo_snapshot_index_positions(),
+                            post: positions.clone(),
+                        },
+                    };
+                    local
+                        .undo_restore_index_positions_checked(&positions, &post)
+                        .map(|_| (vec![Change::Indexes], Some(redo)))
                 }
                 None => Err("本地库不可用".into()),
             },
@@ -1029,6 +1119,25 @@ impl App {
                     self.set_inbox_item_folder(id, old);
                 }
                 Ok((vec![Change::Inbox], Some(redo)))
+            }
+            UndoAction::DeckOrderMoved { seats } => {
+                // Redo capture: the CURRENT seat list is the
+                // arrangement the redo re-applies. The restore
+                // runs through the drop's own setter, so undo
+                // and the drop can never disagree about where
+                // the order lives. No Change slice rides
+                // along: no data list moved — the wall
+                // re-derives its order from the settings on
+                // the next frame (the seat list is part of
+                // the merged wall's cache fingerprint).
+                let redo = RedoEntry {
+                    label: label.clone(),
+                    action: RedoAction::DeckOrderMoved {
+                        seats: self.all_wall_seats.clone(),
+                    },
+                };
+                self.set_all_wall_seats(seats);
+                Ok((vec![], Some(redo)))
             }
             UndoAction::Ungroup { created, original } => {
                 match self.undo_trash_created("unit", &created) {
@@ -1266,6 +1375,29 @@ impl App {
                     }],
                     Some(redo),
                 ))
+            }
+            UndoAction::IndexFolderFiled { entries } => {
+                // Redo capture: every index's CURRENT folder
+                // is the filing the redo re-applies. The
+                // restore itself replays through the filing's
+                // own route (set_index_folders), so undo and
+                // the original filing can never disagree
+                // about the channel; a route failure stops
+                // the replay and fails the undo, as on the
+                // other call_work arms.
+                let redo = RedoEntry {
+                    label: label.clone(),
+                    action: RedoAction::IndexFolderFiled {
+                        entries: entries
+                            .iter()
+                            .map(|(id, _)| (id.clone(), self.index_folder_of(id)))
+                            .collect(),
+                    },
+                };
+                match self.set_index_folders(&entries) {
+                    Ok(()) => Ok((vec![Change::Indexes], Some(redo))),
+                    Err(e) => Err(e),
+                }
             }
             UndoAction::FolderDeleted { snap } => match &self.local {
                 Some(local) => {
@@ -1577,6 +1709,24 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
+            RedoAction::MoveIndexes { positions, post } => match &self.local {
+                Some(local) => {
+                    // Counter-capture: the library's CURRENT
+                    // seats — the state this redo replaces,
+                    // which is what an undo of the redo restores.
+                    // The counter-entry's guard image is this
+                    // redo's own restore target: the state the
+                    // redo leaves behind (multi-open §4.5).
+                    let counter = UndoAction::MoveIndexes {
+                        positions: local.undo_snapshot_index_positions(),
+                        post: positions.clone(),
+                    };
+                    local
+                        .undo_restore_index_positions_checked(&positions, &post)
+                        .map(|_| (vec![Change::Indexes], Some(counter)))
+                }
+                None => Err("本地库不可用".into()),
+            },
             RedoAction::MergePage {
                 target_id,
                 source,
@@ -1733,6 +1883,16 @@ impl App {
                     self.set_inbox_item_folder(id, folder_id);
                 }
                 Ok((vec![Change::Inbox], Some(counter)))
+            }
+            RedoAction::DeckOrderMoved { seats } => {
+                // Counter-capture: the CURRENT seat list —
+                // the state this redo replaces, which is what
+                // an undo of the redo restores.
+                let counter = UndoAction::DeckOrderMoved {
+                    seats: self.all_wall_seats.clone(),
+                };
+                self.set_all_wall_seats(seats);
+                Ok((vec![], Some(counter)))
             }
             RedoAction::Ungroup {
                 created_rows,
@@ -1928,6 +2088,21 @@ impl App {
                     Some(counter),
                 ))
             }
+            RedoAction::IndexFolderFiled { entries } => {
+                // Counter-capture: every index's CURRENT
+                // folder — the state this redo replaces,
+                // which is what an undo of the redo restores.
+                let counter = UndoAction::IndexFolderFiled {
+                    entries: entries
+                        .iter()
+                        .map(|(id, _)| (id.clone(), self.index_folder_of(id)))
+                        .collect(),
+                };
+                match self.set_index_folders(&entries) {
+                    Ok(()) => Ok((vec![Change::Indexes], Some(counter))),
+                    Err(e) => Err(e),
+                }
+            }
             RedoAction::FolderDeleted { snap } => match &self.local {
                 Some(local) => match local.redo_folder_delete(&snap) {
                     Ok(fresh) => {
@@ -2122,25 +2297,40 @@ impl App {
             self.say("正在导入成块，暂不能移入回收站");
             return false;
         }
-        // A showroom item this library does not hold is an
-        // organization item — its trash row lives on the server
-        // (the local dispatch's showroom arm says so itself).
-        // Offline, refuse at once with the reason instead of a
-        // raw transport error (user ruling 2026-11-30). Local
-        // decks, and every unit / index / version, go through
-        // the local face below with no network at all.
+        // A showroom item this library does not hold is a
+        // server (organization) deck. Under the local-first
+        // copy rule (user ruling 2026-12-02) a modification
+        // never writes to the server original and never fails
+        // for want of a server: the deck is materialized into
+        // a local copy first (org_copy.rs) and the delete
+        // lands on the copy; the original is then shadowed
+        // locally so a refresh cannot resurrect it. A deck
+        // whose content is not on this machine at all is the
+        // only refusal, with materialization's human reason.
+        // Local decks, and every unit / index / version, go
+        // through the local face below with no network at all.
+        let mut trash_id = object_id.to_string();
+        let mut shadow_org: Option<String> = None;
         if kind == "showroom"
             && self.local.is_some()
             && !self.local_showroom.iter().any(|x| s(x, "id") == object_id)
-            && !self.org_online()
         {
-            self.say("删除失败：该演示属于组织内容，需要连接服务器后删除");
-            return false;
+            match self.ensure_org_materialized(object_id) {
+                Ok(copy_id) if copy_id != object_id => {
+                    trash_id = copy_id;
+                    shadow_org = Some(object_id.to_string());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.say(format!("删除失败：{e}"));
+                    return false;
+                }
+            }
         }
         match self.call_work(
             "POST",
             "/v1/trash",
-            Some(json!({ "kind": kind, "object_id": object_id })),
+            Some(json!({ "kind": kind, "object_id": trash_id })),
         ) {
             Ok(_) => {
                 self.say("已移入回收站，可随时恢复");
@@ -2174,7 +2364,17 @@ impl App {
                     "version" => "删除历史版本".to_string(),
                     _ => "移入回收站".to_string(),
                 };
-                self.record_trash_undo(undo_label, &[(kind, object_id)]);
+                self.record_trash_undo(undo_label, &[(kind, trash_id.as_str())]);
+                if let Some(org_id) = &shadow_org {
+                    // The copy is in the trash; the server
+                    // original is shadowed so the wall never
+                    // shows it again (org_copy.rs). Restoring
+                    // the copy later returns it as an
+                    // independent local deck — the shadow
+                    // stays, by the ruling's wording.
+                    self.org_shadow_add(org_id);
+                    self.refresh_local();
+                }
                 self.trash.loaded = false;
                 // Phase-1 (design §3.1 point 18): the source
                 // slice follows the trashed kind (this funnel
@@ -2210,12 +2410,20 @@ impl App {
     /// guard is trash_add's own, repeated here because trash_add
     /// folds its verdict into the message bar, while the batch
     /// needs the reason per item. Returns the failures as
-    /// (target, reason); successes only mark the trash stale —
-    /// the caller refreshes once, scoped to the kinds that
+    /// (target, reason) plus the id substitutions a server
+    /// deck's delete made (organization id → the local copy
+    /// its trash row actually names, for the caller's undo
+    /// record); successes only mark the trash stale — the
+    /// caller refreshes once, scoped to the kinds that
     /// actually went away (refresh_after_trash_delete).
-    pub(super) fn trash_add_many(&mut self, targets: &[DelTarget]) -> Vec<(DelTarget, String)> {
+    pub(super) fn trash_add_many(
+        &mut self,
+        targets: &[DelTarget],
+    ) -> (Vec<(DelTarget, String)>, Vec<(String, String)>) {
         let mut failures = Vec::new();
+        let mut substitutions: Vec<(String, String)> = Vec::new();
         let mut any_ok = false;
+        let mut shadowed_any = false;
         for t in targets {
             if t.kind == "unit"
                 && self.importing.is_some()
@@ -2227,32 +2435,54 @@ impl App {
                 ));
                 continue;
             }
-            // Same org-showroom gate as trash_add: offline, an
-            // organization deck's trash row is the server's —
-            // fail the target at once with the reason (user
-            // ruling 2026-11-30) instead of one transport error
-            // per target.
+            // Same copy rule as trash_add (user ruling
+            // 2026-12-02): a server deck is materialized into
+            // a local copy first and the delete lands on the
+            // copy — never on the server, never failing for
+            // want of one. A deck whose content is not on
+            // this machine fails with materialization's
+            // human reason.
+            let mut trash_id = t.id.clone();
+            let mut shadow_org = false;
             if t.kind == "showroom"
                 && self.local.is_some()
                 && !self.local_showroom.iter().any(|x| s(x, "id") == t.id)
-                && !self.org_online()
             {
-                failures.push((t.clone(), "组织内容，需要连接服务器后删除".to_string()));
-                continue;
+                match self.ensure_org_materialized(&t.id) {
+                    Ok(copy_id) if copy_id != t.id => {
+                        substitutions.push((t.id.clone(), copy_id.clone()));
+                        trash_id = copy_id;
+                        shadow_org = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        failures.push((t.clone(), e));
+                        continue;
+                    }
+                }
             }
             match self.call_work(
                 "POST",
                 "/v1/trash",
-                Some(json!({ "kind": t.kind, "object_id": t.id })),
+                Some(json!({ "kind": t.kind, "object_id": trash_id })),
             ) {
-                Ok(_) => any_ok = true,
+                Ok(_) => {
+                    any_ok = true;
+                    if shadow_org {
+                        self.org_shadow_add(&t.id);
+                        shadowed_any = true;
+                    }
+                }
                 Err(e) => failures.push((t.clone(), e)),
             }
+        }
+        if shadowed_any {
+            self.refresh_local();
         }
         if any_ok {
             self.trash.loaded = false;
         }
-        failures
+        (failures, substitutions)
     }
 
     /// Post-delete refresh for the bottom-bar batch, scoped to
@@ -2304,11 +2534,12 @@ impl App {
                 None
             };
             if let Some(v) = live {
-                self.showroom_live = v
-                    .get("items")
-                    .and_then(|f| f.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                self.showroom_live = self.org_unshadowed(
+                    v.get("items")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
                 self.reconcile_cache_staleness();
                 self.index_covers.retain(|_, v| !v.is_empty());
                 self.resolve_showroom_covers();

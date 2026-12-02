@@ -366,6 +366,9 @@ impl App {
         if items.is_empty() {
             return;
         }
+        // Locally shadowed server items (org-copy line)
+        // stay off the wall even in the offline backfill.
+        items.retain(|it| !self.org_shadowed.contains(&s(it, "id")));
         self.showroom_live = items;
         // Seed covers from the bundles' cached index details —
         // the same first-resolved-version extraction the live

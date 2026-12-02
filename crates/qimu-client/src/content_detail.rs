@@ -1942,13 +1942,15 @@ impl App {
             Some((st.unit_id.clone(), rid, seat))
         })();
         if vh_seam.is_some() {
-            // Degrade to the ordinary seam copy: the take
-            // supplies the fragment the record pairs with,
-            // and paste_into_unit_detail's own head hook
+            // Degrade to the ordinary seam copy: the
+            // record's OWN fragment supplies the bytes
+            // (clip_cut_fragment_bytes, internalclip fix
+            // 2026-12-02 — never a fresh take), and
+            // paste_into_unit_detail's own head hook
             // routes it to the seam birth (consuming the
             // pin). The degrade note joins the birth's
             // summary line when the birth landed.
-            if let Some(bytes) = self.clip_source_bytes() {
+            if let Some(bytes) = self.clip_cut_fragment_bytes() {
                 self.paste_into_unit_detail(&bytes);
                 if self.msg.contains("已在缝位新建版本") {
                     self.msg = format!("{} · 剪切按复制处理：源页保留，待剪切未消费", self.msg);
@@ -2994,12 +2996,26 @@ impl App {
                         }
                     }
                     // The dragged page floats with the pointer.
+                    // The ghost paints on the Foreground layer,
+                    // not the body's painter: the body painter is
+                    // clipped to the detail area and sits under
+                    // the fixed sidebar in paint order, so a drag
+                    // carried over the sidebar lost its ghost
+                    // there (user report 2026-12-02; the #30
+                    // wall's ghost survives the same trip because
+                    // its resolve runs after the sidebar). The
+                    // seam above stays on the body painter — it
+                    // only ever shows over the body.
+                    let ghost_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("page_drag_ghost"),
+                    ));
                     let ghost = egui::Rect::from_min_size(
                         pos - egui::vec2(inner_w / 2.0, 10.0),
                         egui::vec2(inner_w, inner_w * 9.0 / 16.0),
                     );
                     if let Some(tex) = self.thumb(&version_id, from) {
-                        painter.image(
+                        ghost_painter.image(
                             tex.id(),
                             ghost,
                             egui::Rect::from_min_max(
@@ -3009,9 +3025,9 @@ impl App {
                             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
                         );
                     } else {
-                        painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
+                        ghost_painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
                     }
-                    painter.rect_stroke(
+                    ghost_painter.rect_stroke(
                         ghost,
                         0.0,
                         egui::Stroke::new(1.5, ACCENT),

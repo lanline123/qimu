@@ -169,9 +169,29 @@ pub(super) enum CallFail {
 impl CallFail {
     pub(super) fn into_string(self) -> String {
         match self {
-            CallFail::Http(s) | CallFail::Transport(s) => s,
+            CallFail::Http(s) => s,
+            // A transport failure's raw text is the ureq
+            // rendering — full URL, OS error and all. That
+            // text is for logs, never for the user's screen
+            // (user ruling 2026-12-02, the 127.0.0.1:8730
+            // incident): every caller of this conversion is
+            // display-bound eventually, so the translation
+            // lives here, at the one conversion point, and
+            // the reachability latch in App::call — which
+            // matches on the CallFail kind BEFORE this
+            // conversion — is untouched by it.
+            CallFail::Transport(s) => humanize_transport_error(&s),
         }
     }
+}
+
+/// Translate a transport failure into the one human sentence
+/// the screen may show; the raw text goes to the perf log
+/// only. Business errors (the Http kind) never pass through
+/// here — a server's own verdict keeps its wording.
+fn humanize_transport_error(raw: &str) -> String {
+    crate::perf_log(&format!("transport error (kept off screen): {raw}"));
+    tr("服务器不可达，请检查网络连接后重试").to_string()
 }
 
 /// The shared REST agent for ordinary calls (audit H2): bounded

@@ -93,7 +93,11 @@ pub fn embed_manifest(deck: &[u8], manifest: &Manifest) -> Result<Vec<u8>, Strin
     // that strip custom properties and unknown parts)
     upsert_keywords_token(&mut pkg, &format!("qimu:{}", manifest.deck_id));
 
-    // 3) content types overrides for both parts
+    // 3) content types overrides for all three parts embed touches.
+    // core.xml is in the list because upsert_keywords_token CREATES
+    // it when the deck has none — a part created here without an
+    // Override is a part with no content-type coverage, the same
+    // defect class as an uncovered media part.
     let ct_name = "[Content_Types].xml";
     let mut ct = pkg.get_text(ct_name)?;
     for (part, ctype) in [
@@ -102,6 +106,10 @@ pub fn embed_manifest(deck: &[u8], manifest: &Manifest) -> Result<Vec<u8>, Strin
             "application/vnd.openxmlformats-officedocument.custom-properties+xml",
         ),
         ("/qimu/manifest.json", "application/json"),
+        (
+            "/docProps/core.xml",
+            "application/vnd.openxmlformats-package.core-properties+xml",
+        ),
     ] {
         if !ct.contains(&format!("PartName=\"{part}\"")) {
             let ov = format!("<Override PartName=\"{part}\" ContentType=\"{ctype}\"/>");

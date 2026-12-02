@@ -8,6 +8,72 @@
 
 use super::*;
 
+/// One target of a wall export (user ruling 2026-12-02:
+/// the bottom bar's 导出 PPTX / 导出 PDF act on the wall
+/// selection — one selected card exports its one file, a
+/// multi-selection exports one file per card in wall
+/// display order).
+#[derive(Clone)]
+pub(super) enum WallExportItem {
+    /// A showroom deck resolved from a #10 wall card: the
+    /// item the existing deck export chains key on (its id
+    /// and title are all they read).
+    Deck(Value),
+    /// An index picked on the #20 overview: exported whole
+    /// through the index assembly chain (main branch, notes
+    /// included — the bar's standing export discipline).
+    Index { id: String, name: String },
+}
+
+impl WallExportItem {
+    /// The card's display name: the batch summary's label
+    /// for this file and the source of its file stem.
+    fn label(&self) -> String {
+        match self {
+            WallExportItem::Deck(item) => s(item, "title"),
+            WallExportItem::Index { name, .. } => name.clone(),
+        }
+    }
+}
+
+/// A running wall batch export: the files still to write,
+/// each with its collision-free destination inside the one
+/// directory the user picked when the batch was set up.
+/// Drained one item per frame by the deck bar (see
+/// export_batch_step), so the bar shows progress and the
+/// two export buttons stay greyed until it finishes.
+pub(super) struct ExportBatch {
+    /// "pptx" | "pdf" — every file in a batch shares a kind.
+    kind: &'static str,
+    dir: std::path::PathBuf,
+    queue: std::collections::VecDeque<(WallExportItem, std::path::PathBuf)>,
+    total: usize,
+    done: usize,
+    failed: Vec<(String, String)>,
+}
+
+/// A batch export's file stem from a deck title / index
+/// name: path-hostile characters become spaces. The
+/// single-export dialog path keeps the raw name (the OS
+/// dialog arbitrates it there); a batch lands unattended,
+/// so its names must be safe by construction.
+fn sanitize_export_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            c if (c as u32) < 0x20 => ' ',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        "未命名".to_string()
+    } else {
+        cleaned
+    }
+}
+
 impl App {
     /// Bottom-bar action group (prototype #deckBar .deckbar-acts):
     /// resident icon buttons, separator-grouped, present on every
@@ -399,27 +465,6 @@ impl App {
         None
     }
 
-    /// Whether a bridge host (PowerPoint) is currently
-    /// running, for the paste buttons' light-up rule. The
-    /// bridge `status()` is a COM round-trip and the deck bar
-    /// renders every frame, so the answer is probed at most
-    /// once every few seconds and cached in egui temp data
-    /// (the same cross-frame store the lineage faces use);
-    /// callers only probe while the in-app clipboard is empty,
-    /// the one case the answer can change the buttons.
-    fn bridge_host_running(&mut self, ui: &mut egui::Ui) -> bool {
-        let probe_id = egui::Id::new("bridge-host-probe");
-        let cached: Option<(std::time::Instant, bool)> = ui.data_mut(|d| d.get_temp(probe_id));
-        if let Some((at, running)) = cached {
-            if at.elapsed() < std::time::Duration::from_secs(3) {
-                return running;
-            }
-        }
-        let running = qimu_bridge::platform_bridge().status().running;
-        ui.data_mut(|d| d.insert_temp(probe_id, (std::time::Instant::now(), running)));
-        running
-    }
-
     /// The surface a paste-button press lands on, spelled
     /// for the paste log (pastefix2b): the frame the bar is
     /// serving when the press is handled, so a logged click
@@ -444,7 +489,424 @@ impl App {
         }
     }
 
+    /// Display-ordered deck items for the showroom walls'
+    /// effective selection (user rulings 2026-12-02: #10
+    /// first, the sibling zones the same day): the wall's
+    /// own display order first (sr_wall_order — zone-aware
+    /// for all / plaza / inbox / groups; the library zone
+    /// keeps per-group orders at its click sites by design
+    /// and has no single wall order, so its selection runs
+    /// in selection order), selected ids the wall no
+    /// longer renders keep their selection order at the tail
+    /// (the sequencing bar_view_target's wall arms use).
+    fn wall_export_decks(&self) -> Vec<Value> {
+        let targets = self.showroom.targets();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let mut ordered: Vec<String> = Vec::new();
+        for id in self.sr_wall_order() {
+            if targets.contains(&id) && !ordered.contains(&id) {
+                ordered.push(id);
+            }
+        }
+        for id in &targets {
+            if !ordered.contains(id) {
+                ordered.push(id.clone());
+            }
+        }
+        ordered
+            .iter()
+            .filter_map(|id| self.wall_export_deck_item(id))
+            .collect()
+    }
+
+    /// Resolve one showroom wall selection id to the deck item
+    /// the export chains consume: a real deck item when one
+    /// carries the id; otherwise the merged wall's winning
+    /// record is a share (inbox / groups), whose
+    /// corresponding deck is its item_id — the export then
+    /// addresses that deck (the local assembly misses, the
+    /// server path serves it, or the file fails honestly in
+    /// the batch summary).
+    fn wall_export_deck_item(&self, sel_id: &str) -> Option<Value> {
+        if let Some(item) = self.find_showroom_item(sel_id) {
+            return Some(item);
+        }
+        let rec = self.sr_resolve_item(sel_id)?;
+        let item_id = s(&rec, "item_id");
+        if item_id.is_empty() {
+            return None;
+        }
+        let mut item = rec;
+        item["id"] = json!(item_id);
+        Some(item)
+    }
+
+    /// Display-ordered index objects for the index
+    /// overview's effective selection (user rulings
+    /// 2026-12-02: #20 first, the #21 relationships face
+    /// the same day): the overview's render order first
+    /// (index_overview_display_order — the folder
+    /// sections' order on #20, the filtered list order
+    /// on #21), unrendered selected ids in selection
+    /// order at the tail.
+    fn wall_export_indexes(&self) -> Vec<Value> {
+        let targets = match self.index.stack.top() {
+            IndexFrame::Overview(ov) => ov.targets(),
+            _ => return Vec::new(),
+        };
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let mut ordered: Vec<String> = Vec::new();
+        for id in self.index_overview_display_order() {
+            if targets.contains(&id) && !ordered.contains(&id) {
+                ordered.push(id);
+            }
+        }
+        for id in &targets {
+            if !ordered.contains(id) {
+                ordered.push(id.clone());
+            }
+        }
+        ordered
+            .iter()
+            .filter_map(|id| self.indexes.iter().find(|x| s(x, "id") == *id).cloned())
+            .collect()
+    }
+
+    /// The PPTX bytes of one showroom deck, without the
+    /// save dialog: export_showroom_pptx's production half
+    /// (local assembly first, the server export as its
+    /// fallback), for the wall batch exporter. The
+    /// dialog-bearing original is unchanged.
+    fn deck_pptx_bytes(&mut self, item: &Value) -> Result<Vec<u8>, String> {
+        if let Some(local) = &self.local {
+            match local.assemble_showroom_deck(&s(item, "id"), true) {
+                Some(Ok((bytes, _))) => return Ok(bytes),
+                Some(Err(e)) => {
+                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                }
+                None => {}
+            }
+        }
+        let v = self.call(
+            "POST",
+            &format!("/v1/showroom/{}/export", s(item, "id")),
+            Some(json!({ "kind": "personal" })),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
+        b64d(data)
+    }
+
+    /// The PDF bytes (slides form) of one showroom deck,
+    /// without the save dialog: try_pdf_local's production
+    /// half when the deck is local, the server's export-pdf
+    /// otherwise — export_showroom_pdf's own two roads. A
+    /// local TextLoss is an honest per-item failure here: a
+    /// batch never raises the raster-fallback prompt
+    /// mid-run.
+    fn deck_pdf_bytes(&mut self, item: &Value) -> Result<Vec<u8>, String> {
+        if let Some(local) = &self.local {
+            match local.assemble_showroom_deck(&s(item, "id"), false) {
+                Some(Ok((deck, _))) => {
+                    return match local_render::export_pdf(&deck, "slides", None, true) {
+                        Ok(bytes) => Ok(bytes),
+                        Err(local_render::PdfFail::TextLoss { count, sample }) => {
+                            Err(craft_i18n::fmt(
+                                tr("{count} 个字没有覆盖字体（首个：{sample}）"),
+                                &[
+                                    ("count", &count.to_string()),
+                                    ("sample", &sample),
+                                ],
+                            ))
+                        }
+                        Err(local_render::PdfFail::Other(e)) => Err(e),
+                    };
+                }
+                Some(Err(e)) => {
+                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                }
+                None => {}
+            }
+        }
+        let v = self.call(
+            "POST",
+            &format!("/v1/showroom/{}/export-pdf", s(item, "id")),
+            Some(json!({ "kind": "personal", "form": "slides" })),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
+        b64d(data)
+    }
+
+    /// The assembled PPTX bytes of one index through the
+    /// existing index export chain (export_index_file's
+    /// call: the local dispatch assembles in-process for a
+    /// local index), with the exported page count.
+    fn index_pptx_bytes(
+        &mut self,
+        id: &str,
+        branch: &str,
+        include_notes: bool,
+    ) -> Result<(Vec<u8>, i64), String> {
+        let v = self.call_work(
+            "POST",
+            &format!("/v1/indexes/{id}/export"),
+            Some(json!({
+                "branch": branch,
+                "kind": "personal",
+                "include_notes": include_notes,
+            })),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
+        let bytes = b64d(data)?;
+        Ok((
+            bytes,
+            v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
+        ))
+    }
+
+    /// The PDF bytes of one index: its assembled deck fed
+    /// to the in-process DeckCraft PDF renderer (the
+    /// showroom local path's renderer — no index export-pdf
+    /// route exists).
+    fn index_pdf_bytes(
+        &mut self,
+        id: &str,
+        branch: &str,
+        include_notes: bool,
+    ) -> Result<Vec<u8>, String> {
+        let (deck, _) = self.index_pptx_bytes(id, branch, include_notes)?;
+        match local_render::export_pdf(&deck, "slides", None, true) {
+            Ok(bytes) => Ok(bytes),
+            Err(local_render::PdfFail::TextLoss { count, sample }) => Err(craft_i18n::fmt(
+                tr("{count} 个字没有覆盖字体（首个：{sample}）"),
+                &[("count", &count.to_string()), ("sample", &sample)],
+            )),
+            Err(local_render::PdfFail::Other(e)) => Err(e),
+        }
+    }
+
+    /// 导出 PPTX for one index picked on the #20 overview
+    /// (user ruling 2026-12-02): export_index_file's flow
+    /// (save dialog, the index assembly chain, its message)
+    /// addressed at an overview card — main branch, notes
+    /// included, personal kind, the bar's standing export
+    /// discipline. The detail page keeps export_index_file
+    /// itself, untouched.
+    fn export_index_bar_pptx(&mut self, id: &str, name: &str) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{name}.pptx"))
+            .save_file()
+        else {
+            return;
+        };
+        self.msg = match self.index_pptx_bytes(id, "main", true) {
+            Ok((bytes, pages)) => match std::fs::write(&path, bytes) {
+                Ok(()) => craft_i18n::fmt(
+                    tr("已导出 {pages} 页（个人版）"),
+                    &[("pages", &pages.to_string())],
+                ),
+                Err(e) => format!("导出失败：{e}"),
+            },
+            Err(e) => format!("导出失败：{e}"),
+        };
+    }
+
+    /// 导出 PDF for one index (a #20 overview card, or the
+    /// open index on #20.1.1): assemble through the index
+    /// chain, render in-process. A TextLoss raises the same
+    /// raster-fallback prompt the deck PDF path raises —
+    /// PdfRasterFallback carries raw deck bytes, so the
+    /// index rides it unchanged.
+    fn export_index_bar_pdf(&mut self, id: &str, branch: &str, include_notes: bool, name: &str) {
+        let (deck, _) = match self.index_pptx_bytes(id, branch, include_notes) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = format!("导出 PDF 失败：{e}");
+                return;
+            }
+        };
+        match local_render::export_pdf(&deck, "slides", None, true) {
+            Ok(bytes) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{name}.pdf"))
+                    .save_file()
+                {
+                    self.msg = match std::fs::write(path, bytes) {
+                        Ok(()) => "已保存".into(),
+                        Err(e) => format!("保存 PDF 失败：{e}"),
+                    };
+                }
+            }
+            Err(local_render::PdfFail::TextLoss { count, sample }) => {
+                self.overlays.push(Overlay::Confirm(ConfirmState {
+                    title: "导出 PDF".into(),
+                    body: craft_i18n::fmt(
+                        tr("这份索引有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
+                        &[("count", &count.to_string()), ("sample", &sample)],
+                    ),
+                    confirm_label: "纯图片导出".into(),
+                    danger: false,
+                    action: ConfirmAction::PdfRasterFallback {
+                        deck,
+                        form: "slides".to_string(),
+                        page: None,
+                        stem: name.to_string(),
+                    },
+                }));
+            }
+            Err(local_render::PdfFail::Other(e)) => {
+                self.msg = format!("导出 PDF 失败：{e}");
+            }
+        }
+    }
+
+    /// The wall-selection export behind the bar's two
+    /// export buttons (user ruling 2026-12-02): one target
+    /// runs the standing single-export flow (its own save
+    /// dialog); several first pick ONE directory, then
+    /// every target lands there under its own name —
+    /// same-named files (already on disk, or earlier in
+    /// this batch) take the dedupe suffix （2）, （3）, …
+    /// the library's own reimport naming.
+    fn wall_export(&mut self, items: Vec<WallExportItem>, kind: &'static str) {
+        if self.export_batch.is_some() {
+            return;
+        }
+        if items.len() == 1 {
+            match (items.into_iter().next().unwrap(), kind) {
+                (WallExportItem::Deck(item), "pptx") => self.export_showroom_pptx(&item),
+                (WallExportItem::Deck(item), _) => {
+                    self.export_showroom_pdf(&item, "slides", None)
+                }
+                (WallExportItem::Index { id, name }, "pptx") => {
+                    self.export_index_bar_pptx(&id, &name)
+                }
+                (WallExportItem::Index { id, name }, _) => {
+                    self.export_index_bar_pdf(&id, "main", true, &name)
+                }
+            }
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let ext = if kind == "pptx" { "pptx" } else { "pdf" };
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<(WallExportItem, std::path::PathBuf)> =
+            std::collections::VecDeque::new();
+        for item in items {
+            let stem = sanitize_export_stem(&item.label());
+            let mut file_name = format!("{stem}.{ext}");
+            let mut n = 2;
+            while used.contains(&file_name) || dir.join(&file_name).exists() {
+                file_name = format!("{stem}（{n}）.{ext}");
+                n += 1;
+            }
+            used.insert(file_name.clone());
+            queue.push_back((item, dir.join(file_name)));
+        }
+        let total = queue.len();
+        self.export_batch = Some(ExportBatch {
+            kind,
+            dir,
+            queue,
+            total,
+            done: 0,
+            failed: Vec::new(),
+        });
+    }
+
+    /// One step of a running wall batch export: produce
+    /// and write the next queued file, then report progress
+    /// in the bar's message; the last step lands the
+    /// summary (the success count, and every failure with
+    /// its reason — one file's failure never stops the
+    /// rest, user ruling 2026-12-02). Runs at the head of
+    /// deckbar_actions, one item per frame.
+    fn export_batch_step(&mut self) {
+        let (kind, next) = match &mut self.export_batch {
+            Some(batch) => (batch.kind, batch.queue.pop_front()),
+            None => return,
+        };
+        let Some((item, dest)) = next else {
+            return;
+        };
+        let label = item.label();
+        let produced = match (&item, kind) {
+            (WallExportItem::Deck(deck), "pptx") => self.deck_pptx_bytes(deck),
+            (WallExportItem::Deck(deck), _) => self.deck_pdf_bytes(deck),
+            (WallExportItem::Index { id, .. }, "pptx") => self
+                .index_pptx_bytes(id, "main", true)
+                .map(|(bytes, _)| bytes),
+            (WallExportItem::Index { id, .. }, _) => self.index_pdf_bytes(id, "main", true),
+        };
+        let result = produced.and_then(|bytes| {
+            std::fs::write(&dest, bytes).map_err(|e| format!("保存失败：{e}"))
+        });
+        let (done, total, finished) = {
+            let batch = self.export_batch.as_mut().unwrap();
+            batch.done += 1;
+            if let Err(e) = result {
+                batch.failed.push((label, e));
+            }
+            (batch.done, batch.total, batch.queue.is_empty())
+        };
+        if finished {
+            let batch = self.export_batch.take().unwrap();
+            let ok = batch.done - batch.failed.len();
+            self.msg = if batch.failed.is_empty() {
+                craft_i18n::fmt(
+                    tr("已导出 {n} 份到「{dir}」"),
+                    &[
+                        ("n", &batch.total.to_string()),
+                        ("dir", &batch.dir.display().to_string()),
+                    ],
+                )
+            } else {
+                let mut list = batch
+                    .failed
+                    .iter()
+                    .take(3)
+                    .map(|(label, reason)| format!("{label}：{reason}"))
+                    .collect::<Vec<_>>()
+                    .join("；");
+                if batch.failed.len() > 3 {
+                    list = format!("{list}；…");
+                }
+                craft_i18n::fmt(
+                    tr("导出完成：成功 {ok} 份，失败 {fail} 份（{list}）"),
+                    &[
+                        ("ok", &ok.to_string()),
+                        ("fail", &batch.failed.len().to_string()),
+                        ("list", &list),
+                    ],
+                )
+            };
+        } else {
+            self.msg = craft_i18n::fmt(
+                tr("正在导出 {done}/{total}"),
+                &[("done", &done.to_string()), ("total", &total.to_string())],
+            );
+        }
+    }
+
     fn deckbar_actions(&mut self, ui: &mut egui::Ui) {
+        // A running wall batch export advances one file per
+        // frame before anything renders (see
+        // export_batch_step).
+        self.export_batch_step();
         ui.spacing_mut().item_spacing.x = 6.0;
         // Snapshot of the open deck, cloned out of the frame: the
         // handlers below need &mut self. The deck frame is
@@ -610,11 +1072,19 @@ impl App {
         // card): while a unit detail is the open frame, its
         // page multi-selection is a deck-bar target set of
         // its own. Copy takes the SHOWN version's pages (the
-        // page wall's working ?? latest); cut additionally
-        // requires that version to be a draft / working one.
+        // page wall's working ?? latest); DELETE still
+        // requires that version to be a draft / working one
+        // (unit_page_cut_ok below), while CUT registration
+        // accepts any shown version since the internalclip
+        // fix (2026-12-02): the record names the version
+        // as-is and every landing resolves the move's
+        // source endpoint to the working draft first, so a
+        // published version's pages move for real without
+        // the sealed snapshot ever being rewritten.
         let (unit_page_targets, unit_page_shown, unit_page_editable) =
             self.unit_page_bar_ctx();
         let unit_page_cut_ok = !unit_page_targets.is_empty() && unit_page_editable;
+        let unit_page_cut_reg_ok = !unit_page_targets.is_empty();
         // The two walls that gained the shared selection
         // model (user ruling 2026-11-30): the index
         // overview's and the showroom wall's multi sets —
@@ -632,17 +1102,21 @@ impl App {
         } else {
             Vec::new()
         };
-        // The two pastes light on EITHER source (user ruling
-        // 2026-12-02, replacing the phase-1 rule under which
-        // they only ever read the in-app clipboard): the
-        // in-app clipboard holding pages, or a host
-        // (PowerPoint) running — the click runs the same
-        // clip_take route Ctrl+V runs and captures at click
-        // time, so having copied only in PowerPoint no longer
-        // leaves both buttons grey with Ctrl+V as the only
-        // (invisible) door. With neither source they stay
-        // grey, as the bar's three-state rule requires.
-        let has_clip = self.ppt_clip.is_some() || self.bridge_host_running(ui);
+        // The two pastes light on the IN-APP clipboard only
+        // (dual-channel separation, technical review adopted
+        // 2026-12-02 — superseding the same-day either-source
+        // rule): the buttons are internal-channel entries,
+        // so they light exactly when an internal paste can
+        // land — the in-app clipboard holding pages. No host
+        // probe of any kind feeds this judgment any more
+        // (the retired rule COM-attached to the host every
+        // few seconds just to light two buttons, stalling
+        // the bar's render whenever the host was busy):
+        // pages copied in PowerPoint / WPS enter through the
+        // explicit external entries (文件 → 从 PowerPoint /
+        // WPS 粘贴, 粘贴新建) and light the buttons once
+        // they stand in the in-app clipboard.
+        let has_clip = self.ppt_clip.is_some();
         let can_combine = wall_multi.len() >= 2;
         // 解除组合 target: exactly one effective wall target
         // (the multi set, or the anchor selection as a one-block
@@ -1252,19 +1726,117 @@ impl App {
             }
         }
         tool_vsep(ui);
+        // 导出 PDF / 导出 PPTX (user ruling 2026-12-02):
+        // three contexts, in priority order — the page's own
+        // context outranks the standing deck snapshot, so a
+        // deck chain left open on the showroom stack cannot
+        // hijack another page's export (the page-scoped
+        // discipline the view buttons already follow).
+        //   1. #20.1.1 (the index detail's entry wall): the
+        //      open index, whole — PPTX through the detail's
+        //      own export_index_file, PDF through the index
+        //      chain plus the in-process renderer.
+        //   2. The showroom walls (#10–#14, every zone) /
+        //      the index overview (#20 and the #21
+        //      relationships face): the wall's selection —
+        //      one card exports its one file, several
+        //      export one file each in wall display order
+        //      (wall_export).
+        //   3. Everywhere else: the open deck, as before.
+        // A running batch greys both buttons and names
+        // itself on the working kind's button.
+        let detail_index: Option<(Value, String, String, bool, String)> =
+            if self.page == Page::Index {
+                match self.index.stack.top() {
+                    IndexFrame::Detail(d)
+                        if d.view == IndexDetailView::Wall
+                            && d.snapshot.is_none()
+                            && d.compare.is_none() =>
+                    {
+                        let index = d.detail.get("index").cloned().unwrap_or_default();
+                        let mut name = s(&index, "name");
+                        if name.is_empty() {
+                            name = self
+                                .indexes
+                                .iter()
+                                .find(|x| s(x, "id") == d.index_id)
+                                .map(|x| s(x, "name"))
+                                .unwrap_or_default();
+                        }
+                        Some((
+                            index,
+                            d.index_id.clone(),
+                            d.branch.clone(),
+                            d.include_notes,
+                            name,
+                        ))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let wall_items: Vec<WallExportItem> = if detail_index.is_some() {
+            Vec::new()
+        } else if self.page == Page::Showroom
+            && matches!(self.showroom.stack.top(), SrFrame::Wall)
+        {
+            self.wall_export_decks()
+                .into_iter()
+                .map(WallExportItem::Deck)
+                .collect()
+        } else if self.page == Page::Index
+            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
+        {
+            self.wall_export_indexes()
+                .into_iter()
+                .map(|index| WallExportItem::Index {
+                    id: s(&index, "id"),
+                    name: s(&index, "name"),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let export_enabled = self.export_batch.is_none()
+            && (deck_open || !wall_items.is_empty() || detail_index.is_some());
+        let pdf_label = if matches!(&self.export_batch, Some(b) if b.kind == "pdf") {
+            "导出中…"
+        } else {
+            "导出 PDF"
+        };
+        let pptx_label = if matches!(&self.export_batch, Some(b) if b.kind == "pptx") {
+            "导出中…"
+        } else {
+            "导出 PPTX"
+        };
         if ChromeIcons
-            .tool(ui, ChromeIcon::Pdf, "导出 PDF", deck_open, false, true)
+            .tool(ui, ChromeIcon::Pdf, pdf_label, export_enabled, false, true)
             .clicked()
         {
-            let item = item.clone().unwrap();
-            self.export_showroom_pdf(&item, "slides", None);
+            if let Some((_, id, branch, include_notes, name)) = &detail_index {
+                let (id, branch, name) = (id.clone(), branch.clone(), name.clone());
+                self.export_index_bar_pdf(&id, &branch, *include_notes, &name);
+            } else if !wall_items.is_empty() {
+                self.wall_export(wall_items.clone(), "pdf");
+            } else {
+                let item = item.clone().unwrap();
+                self.export_showroom_pdf(&item, "slides", None);
+            }
         }
         if ChromeIcons
-            .tool(ui, ChromeIcon::Export, "导出 PPTX", deck_open, false, true)
+            .tool(ui, ChromeIcon::Export, pptx_label, export_enabled, false, true)
             .clicked()
         {
-            let item = item.clone().unwrap();
-            self.export_showroom_pptx(&item);
+            if let Some((index, _, _, _, _)) = &detail_index {
+                let index = index.clone();
+                self.export_index_file(&index, "personal");
+            } else if !wall_items.is_empty() {
+                self.wall_export(wall_items, "pptx");
+            } else {
+                let item = item.clone().unwrap();
+                self.export_showroom_pptx(&item);
+            }
         }
         tool_vsep(ui);
         if editing {
@@ -1342,10 +1914,9 @@ impl App {
         // user ruling 2026-11-30; see page_footer.)
         // Availability follows the prototype's syncBarState
         // table, adapted to the
-        // client's clipboard: the pastes light while either
-        // clipboard source can produce pages (the in-app
-        // clipboard holds pages, or a host is running — see
-        // has_clip above), copy lights on any copy
+        // client's clipboard: the pastes light while the
+        // in-app clipboard holds pages (see has_clip above),
+        // copy lights on any copy
         // target (it does not follow a group grey-out), cut
         // is wall-only (a showroom deck is not your source),
         // the combines need a wall multi-selection of two or
@@ -1450,40 +2021,38 @@ impl App {
                 ui,
                 ChromeIcon::Cut,
                 "剪切到 PPT 剪贴板",
-                !wall_targets.is_empty() || !entry_targets.is_empty() || unit_page_cut_ok,
+                !wall_targets.is_empty() || !entry_targets.is_empty() || unit_page_cut_reg_ok,
                 false,
                 true,
             )
             .clicked()
         {
             if !unit_page_targets.is_empty() {
-                // #31 page cut: only a draft / working shown
-                // version gives its pages up here — published
-                // history is a snapshot, and its pages leave
-                // only through a draft, so with a published
-                // selection the button explains instead of
-                // falling through to the whole-unit cut.
-                // Deferred cut (phase 2): the button
-                // REGISTERS the cut and stores the fragment;
-                // the pages stay in the draft (ghost-washed
-                // on both page faces) and the selection
-                // stands — the move itself lands when a
-                // paste consumes the record (phase 3).
-                if unit_page_cut_ok {
-                    let (uid, vid) = match self.content.stack.top() {
-                        ContentFrame::Unit(st) => (
-                            st.unit_id.clone(),
-                            unit_page_shown
-                                .as_ref()
-                                .map(|v| s(v, "id"))
-                                .unwrap_or_default(),
-                        ),
-                        _ => (String::new(), String::new()),
-                    };
-                    self.clip_register_pending_cut(&uid, &vid, &unit_page_targets);
-                } else {
-                    self.say("已发布版本的页面不能剪切（请在草稿中操作）");
-                }
+                // #31 page cut: REGISTERS the deferred cut
+                // and stores the fragment; the pages stay
+                // where they are (ghost-washed on both page
+                // faces) and the selection stands — the move
+                // itself lands when a paste consumes the
+                // record (phase 3). Any shown version may be
+                // the source since the internalclip fix
+                // (2026-12-02): for a published version the
+                // record names it as-is, and every landing
+                // resolves the move's source endpoint to its
+                // working draft first (move_editable_endpoint
+                // seeds it) — the sealed snapshot itself is
+                // never rewritten; its pages leave through
+                // the draft.
+                let (uid, vid) = match self.content.stack.top() {
+                    ContentFrame::Unit(st) => (
+                        st.unit_id.clone(),
+                        unit_page_shown
+                            .as_ref()
+                            .map(|v| s(v, "id"))
+                            .unwrap_or_default(),
+                    ),
+                    _ => (String::new(), String::new()),
+                };
+                self.clip_register_pending_cut(&uid, &vid, &unit_page_targets);
             } else if !entry_targets.is_empty() {
                 // Entry cut: the fragment lands in the
                 // clipboard first, then the entries leave the
@@ -2885,15 +3454,21 @@ impl App {
     /// the #31 page selection (phase 2): the fragment is
     /// stored and the PendingCut record stands; the
     /// source pages do not move until a paste consumes
-    /// the record (phase 3). Page selections only — the
-    /// wall's block cut keeps its button (and its
-    /// immediate trash semantics), and without a page
-    /// selection the chord does nothing and is not
-    /// consumed. The gates are paste_key's: first press
-    /// only with repeats ignored, no widget focus (a
-    /// focused TextEdit keeps Ctrl+X for its own text),
-    /// no modal dialog, follow-up prompt or pick in
-    /// flight. On a hit the press is consumed.
+    /// the record (phase 3). Any shown version may be the
+    /// source (internalclip fix 2026-12-02 — the record
+    /// names a published version as-is and the landings
+    /// resolve its endpoint to the working draft). With
+    /// no page selection the chord falls through to the
+    /// #30 wall's block selection (the same fix): the
+    /// keyboard twin of the bar's wall cut button, same
+    /// clip_copy_units immediate-trash semantics and the
+    /// same post-success multi clear. With neither, the
+    /// chord does nothing and is not consumed. The gates
+    /// are paste_key's: first press only with repeats
+    /// ignored, no widget focus (a focused TextEdit keeps
+    /// Ctrl+X for its own text), no modal dialog,
+    /// follow-up prompt or pick in flight. On a hit the
+    /// press is consumed.
     pub(super) fn cut_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -2932,18 +3507,27 @@ impl App {
         if self.pick.is_some() {
             return;
         }
-        let (targets, shown, editable) = self.unit_page_bar_ctx();
+        let (targets, shown, _) = self.unit_page_bar_ctx();
         if targets.is_empty() {
+            // #30 wall block selection (internalclip fix
+            // 2026-12-02): the bar button's wall arm, keyed —
+            // same store-then-trash call, and on success the
+            // same multi clear the button performs on the
+            // Wall frame (the anchor selection is the
+            // button's to leave standing too).
+            let wall = self.wall_bar_targets();
+            if wall.is_empty() {
+                return;
+            }
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
+            if self.clip_copy_units(&wall, true) {
+                if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
+                    w.multi.clear();
+                }
+            }
             return;
         }
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
-        if !editable {
-            // The button's published-version rule, same
-            // words: pages leave a published snapshot
-            // only through a draft.
-            self.say("已发布版本的页面不能剪切（请在草稿中操作）");
-            return;
-        }
         let prep = match self.content.stack.top() {
             ContentFrame::Unit(st) => Some((
                 st.unit_id.clone(),
@@ -2966,8 +3550,11 @@ impl App {
     /// standing pending cut (clip_store's rule: a fresh
     /// copy replaces the clipboard, so the cut record
     /// describing the old fragment retires with it).
-    /// Gates and consumption are cut_key's; page
-    /// selections only.
+    /// Gates and consumption are cut_key's. With no page
+    /// selection the chord falls through to the #30
+    /// wall's block selection (internalclip fix
+    /// 2026-12-02), the bar button's wall copy keyed —
+    /// no selection state changes on a copy.
     pub(super) fn copy_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -3008,6 +3595,15 @@ impl App {
         }
         let (targets, shown, _) = self.unit_page_bar_ctx();
         if targets.is_empty() {
+            // #30 wall block selection (internalclip fix
+            // 2026-12-02): the bar button's wall copy arm,
+            // keyed — same clip_copy_units call.
+            let wall = self.wall_bar_targets();
+            if wall.is_empty() {
+                return;
+            }
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
+            self.clip_copy_units(&wall, false);
             return;
         }
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
@@ -3216,6 +3812,32 @@ impl App {
         match self.index.stack.top() {
             IndexFrame::Detail(st) => st.more_action.is_some() || st.merge_dialog.is_some(),
             _ => false,
+        }
+    }
+
+    /// The #30 wall's effective block targets, resolved
+    /// exactly as deck_bar_actions resolves them for the
+    /// bar's copy / cut slots: the multi set when it is
+    /// non-empty, else the anchor selection as a one-block
+    /// set; empty on any other frame or page. The keyboard
+    /// twins of the wall copy / cut buttons (cut_key /
+    /// copy_key) read this so a chord acts on the same
+    /// selection the buttons would.
+    fn wall_bar_targets(&self) -> Vec<String> {
+        if self.page != Page::Content {
+            return Vec::new();
+        }
+        match self.content.stack.top() {
+            ContentFrame::Wall(w) => {
+                if !w.multi.is_empty() {
+                    w.multi.iter().cloned().collect()
+                } else if let Some(sel) = &w.selected {
+                    vec![sel.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -3575,7 +4197,7 @@ impl App {
         if !library_succeeded.is_empty() {
             self.reread_library();
         }
-        let failures = self.trash_add_many(&targets);
+        let (failures, trash_subs) = self.trash_add_many(&targets);
         let failed: std::collections::HashSet<&str> =
             failures.iter().map(|(t, _)| t.id.as_str()).collect();
         let succeeded: Vec<&DelTarget> = targets
@@ -3583,13 +4205,22 @@ impl App {
             .filter(|t| !failed.contains(t.id.as_str()))
             .collect();
         // Undo (Ctrl+Z): the batch records as ONE entry — the
-        // locally-held rows among the successes (organization
-        // showroom rows live on the server and drop out inside
-        // record_trash_undo).
+        // locally-held rows among the successes. A server
+        // deck's success names its materialized local copy
+        // (trash_add_many's substitutions), whose trash row
+        // is local like any other's; a pair with no local row
+        // still drops out inside record_trash_undo.
         if !succeeded.is_empty() {
             let pairs: Vec<(&str, &str)> = succeeded
                 .iter()
-                .map(|t| (t.kind, t.id.as_str()))
+                .map(|t| {
+                    let eff = trash_subs
+                        .iter()
+                        .find(|(org, _)| org == &t.id)
+                        .map(|(_, copy)| copy.as_str())
+                        .unwrap_or(t.id.as_str());
+                    (t.kind, eff)
+                })
                 .collect();
             let undo_label = if succeeded.len() == 1 {
                 format!("删除「{}」", succeeded[0].label)

@@ -616,21 +616,60 @@ impl App {
         }
         self.deck_title_edit = None;
         match rename {
-            StdTitleRename::Deck => match self.call_work(
-                "POST",
-                &format!("/v1/showroom/{item_id}/rename"),
-                Some(json!({ "name": name })),
-            ) {
-                Ok(_) => {
-                    self.msg = "已重命名".into();
-                    self.apply_deck_title(&item_id, &name);
-                    Some((item_id, name))
+            StdTitleRename::Deck => {
+                // A deck this library does not hold is a
+                // server deck: the rename lands on its
+                // materialized local copy (org-copy line,
+                // user ruling 2026-12-02) — the server
+                // original is never written — and the view
+                // switches to the copy (deck_switch_pending),
+                // so the user keeps working on the deck that
+                // carries the new name.
+                let mut rename_id = item_id.clone();
+                let mut switch_copy: Option<Value> = None;
+                let mut materialize_failed: Option<String> = None;
+                if self.local.is_some()
+                    && !self.local_showroom.iter().any(|x| s(x, "id") == item_id)
+                {
+                    match self.ensure_org_materialized(&item_id) {
+                        Ok(copy_id) if copy_id != item_id => {
+                            rename_id = copy_id;
+                            switch_copy = self
+                                .local_showroom
+                                .iter()
+                                .find(|x| s(x, "id") == copy_id)
+                                .cloned();
+                        }
+                        Ok(_) => {}
+                        Err(e) => materialize_failed = Some(e),
+                    }
                 }
-                Err(e) => {
+                if let Some(e) = materialize_failed {
                     self.msg = format!("重命名失败：{e}");
                     None
+                } else {
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/showroom/{rename_id}/rename"),
+                        Some(json!({ "name": name })),
+                    ) {
+                        Ok(_) => {
+                            self.msg = "已重命名".into();
+                            self.apply_deck_title(&rename_id, &name);
+                            if let Some(mut copy) = switch_copy {
+                                copy["title"] = json!(name);
+                                self.deck_switch_pending = Some(copy);
+                                self.refresh_local();
+                            }
+                            Some((item_id, name))
+                        }
+                        Err(e) => {
+                            self.msg = format!("重命名失败：{e}");
+                            None
+                        }
+                    }
                 }
-            },
+            }
             StdTitleRename::Index => match self.call_work(
                 "POST",
                 &format!("/v1/indexes/{item_id}/rename"),

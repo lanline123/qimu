@@ -857,11 +857,12 @@ impl App {
         let live_fetched = if self.conns.is_empty() {
             false
         } else if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
-            self.showroom_live = v
-                .get("items")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
+            self.showroom_live = self.org_unshadowed(
+                v.get("items")
+                    .and_then(|f| f.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             self.reconcile_cache_staleness();
             // Same failed-cover recovery as the named path
             // (refresh_org): drop empty placeholders so a cover

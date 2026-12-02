@@ -694,3 +694,38 @@
 	把 {n} 份演示移入文件夹	Move {n} decks into the folder
 	已把演示移入文件夹「{folder}」	Moved the deck into the folder “{folder}”
 	已把 {n} 份演示移入文件夹「{folder}」	Moved {n} decks into the folder “{folder}”
+	服务端未返回导出数据	The server returned no export data
+	{count} 个字没有覆盖字体（首个：{sample}）	{count} characters have no covering font (first: {sample})
+	这份索引有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。	This index has {count} characters with no covering font (first: {sample}); a text-layer export would lose those characters in the PDF. A raster-only export can continue instead: the layout stays the same, but the text will not be searchable or copyable.
+	已导出 {pages} 页（个人版）	Exported {pages} pages (personal edition)
+	导出中…	Exporting…
+	正在导出 {done}/{total}	Exporting {done}/{total}
+	已导出 {n} 份到「{dir}」	Exported {n} files to “{dir}”
+	导出完成：成功 {ok} 份，失败 {fail} 份（{list}）	Export finished: {ok} succeeded, {fail} failed ({list})
+	服务器不可达，请检查网络连接后重试	Server unreachable — check your network connection and try again
+	本地库未打开，无法为组织演示建立本地副本	The local library is not open, so no local copy can be made of the organization deck
+	这份演示的内容不在本机，联网打开一次后即可离线修改	This deck’s content is not on this machine yet — open it once while online and it can be edited offline afterwards
+	这份演示的本地缓存与正式版不一致，联网打开一次后即可离线修改	The local cache of this deck does not match its published version — open it once while online and it can be edited offline afterwards
+	这份演示没有可复制的页面	This deck has no pages to copy
+	本地副本建立失败：内容块数量不一致	Could not build the local copy: the content-block count does not match
+	本地副本建立失败：内容块版本缺失	Could not build the local copy: a content-block version is missing
+	本地副本建立失败：副本条目缺失	Could not build the local copy: the copy entry is missing
+	这份演示缺少来源索引，无法建立本地副本	This deck has no source index, so no local copy can be built
+	演示导出数据损坏，无法建立本地副本	The deck export data is damaged, so no local copy can be built
+	演示条目无效，无法建立本地副本	The deck entry is invalid, so no local copy can be built
+	该演示已在本机删除（原件在服务器上未动）	This deck was deleted on this machine (the original on the server is untouched)
+	移动失败：{e}	Move failed: {e}
+	已把索引移入文件夹「{folder}」	Moved the index into the folder “{folder}”
+	已把 {n} 份索引移入文件夹「{folder}」	Moved {n} indexes into the folder “{folder}”
+	把索引移入文件夹	Move the index into the folder
+	把 {n} 份索引移入文件夹	Move {n} indexes into the folder
+	已重排索引	Reordered the index
+	已重排 {n} 个索引	Reordered {n} indexes
+	重排索引	Reorder index
+	重排 {n} 个索引	Reorder {n} indexes
+	重排失败：{e}	Reorder failed: {e}
+	移动演示	Move the deck
+	移动 {n} 份演示	Move {n} decks
+	已移动 {n} 份演示	Moved {n} decks
+	从 PowerPoint / WPS 粘贴	Paste from PowerPoint / WPS
+	没有可粘贴的内容：先在启幕内复制页面，或通过「文件」菜单的「从 PowerPoint / WPS 粘贴」取回宿主中复制的页	Nothing to paste: copy pages inside Qimu first, or use File > Paste from PowerPoint / WPS to bring in pages copied in a host

@@ -40,6 +40,29 @@ impl App {
                                 self.act_import_ppt();
                                 ui.close();
                             }
+                            // The explicit EXTERNAL clipboard
+                            // entry (dual-channel separation
+                            // 2026-12-02): pages copied in
+                            // PowerPoint / WPS enter only when
+                            // the user names the host as the
+                            // source here — the gesture runs
+                            // the bridge capture and lands the
+                            // pages at the current surface,
+                            // exactly where Ctrl+V would land
+                            // an in-app paste. It sits beside
+                            // the import entry as its second
+                            // source (file / host clipboard):
+                            // the paste buttons' right-click
+                            // could not host it — a greyed
+                            // deck-bar button takes no
+                            // interaction at all, and the
+                            // in-app clipboard is empty in
+                            // exactly the case this entry
+                            // serves.
+                            if ui.button(tr("从 PowerPoint / WPS 粘贴")).clicked() {
+                                self.paste_dispatch_external();
+                                ui.close();
+                            }
                             ui.separator();
                             if self.user.is_some() {
                                 if ui.button(tr("退出登录")).clicked() {

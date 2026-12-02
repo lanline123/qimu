@@ -78,6 +78,20 @@ pub(super) struct ShowroomState {
     /// run by showroom_wall's housekeeping; the folder tree
     /// consumes the drop and retires it.
     pub(super) deck_press: Option<DeckPress>,
+    /// In-progress long-press drag of a card on the merged
+    /// 全部 wall (#10), toward an in-wall reorder (user
+    /// ruling 2026-12-02: #30's complete drag, wired to #10
+    /// as well): created by the zone card fns under the
+    /// "all" zone, run by showroom_wall's housekeeping, and
+    /// resolved against `order_rects` after the wall renders
+    /// — the content wall's press discipline, one wall over.
+    pub(super) order_press: Option<DeckOrderPress>,
+    /// (selection id, outer rect) of every card the merged
+    /// 全部 wall built this frame, in display order: the
+    /// reorder resolve's geometry, the way the content
+    /// wall's card_rects serve its own resolve. Rebuilt by
+    /// every showroom_wall render beside `frame_rects`.
+    pub(super) order_rects: Vec<(String, egui::Rect)>,
     pub(super) stack: NavStack<SrFrame>,
 }
 
@@ -99,6 +113,8 @@ impl Default for ShowroomState {
             multi: Vec::new(),
             frame_rects: Vec::new(),
             deck_press: None,
+            order_press: None,
+            order_rects: Vec::new(),
             stack: NavStack::new(SrFrame::Wall),
         }
     }
@@ -723,6 +739,13 @@ impl App {
             self.msg = "该条目暂不支持逐页查看".into();
             return;
         }
+        // A shadowed server item (org-copy line) is deleted
+        // on this machine — a stale reference (a message, a
+        // stale frame) must not resurrect it.
+        if self.org_shadowed.contains(item_id) {
+            self.msg = tr("该演示已在本机删除（原件在服务器上未动）").to_string();
+            return;
+        }
         if let Some(it) = self
             .showroom_live
             .iter()
@@ -784,6 +807,14 @@ impl App {
     /// index layer's own face, following latest) is only a
     /// fallback for item payloads that carry no resolved rows.
     pub(super) fn open_showroom_deck(&mut self, item: &Value) {
+        // A shadowed server item (org-copy line) is deleted
+        // on this machine — its local copy lives in the
+        // trash; the wall never hands this item out, and a
+        // stale caller gets the honest word instead.
+        if self.org_shadowed.contains(&s(item, "id")) {
+            self.msg = tr("该演示已在本机删除（原件在服务器上未动）").to_string();
+            return;
+        }
         self.showroom.stack.pop_to(0);
         self.push_showroom_deck(item);
     }
@@ -1365,6 +1396,19 @@ impl App {
             edited.resize(slot + 1, String::new());
         }
         edited[slot] = text.clone();
+        // A server deck's note lands on its local copy
+        // (org-copy line, user ruling 2026-12-02):
+        // materialize first; the merged save below then
+        // writes the copy's version through the version
+        // map. A deck that cannot be materialized fails
+        // exactly like a save failure — the buffer restores
+        // and the next commit point retries.
+        if let Err(e) = self.ensure_org_materialized(&s(&st.item, "id")) {
+            st.scripts.insert(vid, edited);
+            st.note_edit = Some(text);
+            self.msg = format!("讲稿保存失败：{e}");
+            return;
+        }
         match self.put_scripts_merged(&vid, &base, &edited) {
             Ok(merged) => {
                 st.scripts.insert(vid, merged);
@@ -1448,6 +1492,18 @@ impl App {
         if let Some(local) = &self.local {
             match local.assemble_showroom_deck(&s(&item, "id"), true) {
                 Some(Ok((bytes, _page_count))) => {
+                    // Export gate, taken at the write point: the
+                    // local assembly funnel is shared with the PDF
+                    // path, whose renderer tolerates what PowerPoint
+                    // rejects, so the structural verdict belongs
+                    // here, on the exact bytes about to be saved. A
+                    // refusal is final — no server fallback, the
+                    // server would assemble the same package from
+                    // the same pages.
+                    if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
+                        self.msg = format!("导出失败：{e}");
+                        return;
+                    }
                     if let Some(path) = rfd::FileDialog::new()
                         .set_file_name(format!("{}.pptx", s(&item, "title")))
                         .save_file()
@@ -1473,17 +1529,24 @@ impl App {
         ) {
             Ok(v) => {
                 if let Some(data) = v.get("data_base64").and_then(|x| x.as_str()) {
-                    if let (Ok(bytes), Some(path)) = (
-                        b64d(data),
-                        rfd::FileDialog::new()
+                    if let Ok(bytes) = b64d(data) {
+                        // Export gate, same write-point verdict as
+                        // the local path above: server-assembled
+                        // bytes are checked before they are saved.
+                        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
+                            self.msg = format!("导出失败：{e}");
+                            return;
+                        }
+                        if let Some(path) = rfd::FileDialog::new()
                             .set_file_name(format!("{}.pptx", s(&item, "title")))
-                            .save_file(),
-                    ) {
-                        // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
-                        self.msg = match std::fs::write(path, bytes) {
-                            Ok(()) => "已保存".into(),
-                            Err(e) => format!("保存失败：{e}"),
-                        };
+                            .save_file()
+                        {
+                            // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
+                            self.msg = match std::fs::write(path, bytes) {
+                                Ok(()) => "已保存".into(),
+                                Err(e) => format!("保存失败：{e}"),
+                            };
+                        }
                     }
                 }
             }
@@ -2816,9 +2879,26 @@ impl App {
         } else {
             title
         };
+        // A server deck's working order references server
+        // versions the local store does not hold: materialize
+        // the deck first (org-copy line, user ruling
+        // 2026-12-02), then the order resolves through the
+        // version map onto the copy's versions. A deck that
+        // cannot be materialized fails like the generator
+        // failing — the working order survives for a retry.
+        if let Err(e) = self.ensure_org_materialized(&s(&st.item, "id")) {
+            self.msg = format!("另存失败：{e}");
+            return;
+        }
         let pages: Vec<(String, usize)> = order
             .iter()
-            .map(|p| (p.version_id.clone(), p.slot))
+            .map(|p| {
+                (
+                    self.org_local_version(&p.version_id)
+                        .unwrap_or_else(|| p.version_id.clone()),
+                    p.slot,
+                )
+            })
             .collect();
         match local.save_reordered_showroom_copy(
             &format!("{title}（调序副本）"),
@@ -2889,6 +2969,19 @@ impl App {
         // Frame-state take-out, same pattern as content/index.
         // The deck view carries its own header (title + icon
         // actions); no "演示厅" heading above it (James 2026-11-15).
+        // A deck switch parked by a rename that landed on a
+        // materialized local copy (org-copy line, user ruling
+        // 2026-12-02): the deck frame on top still shows the
+        // server item — swap it for the copy's frame, so the
+        // user is looking at the deck that now carries their
+        // change. The server original stays untouched. A
+        // request whose deck frame is gone dies here.
+        if let Some(copy) = self.deck_switch_pending.take() {
+            if matches!(self.showroom.stack.top(), SrFrame::Deck(_)) {
+                self.showroom.stack.pop();
+                self.push_showroom_deck(&copy);
+            }
+        }
         // A view-page switch the deck bar parked while a view
         // frame was closing (deck_page_pending): it lands once
         // the deck frame is back on top — the closing frame's

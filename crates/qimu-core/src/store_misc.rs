@@ -177,6 +177,93 @@ impl Store {
         Ok(())
     }
 
+    /// Every index's overview seat (see IndexPosition).
+    pub fn snapshot_index_positions(&self) -> SResult<Vec<IndexPosition>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, seat FROM indexes_tbl")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(IndexPosition {
+                    id: r.get(0)?,
+                    seat: r.get(1)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Guarded seat restore (multi-open §4.5, the
+    /// `restore_unit_positions_checked` doctrine over seats):
+    /// `expect` is the post-reseat image the undo entry
+    /// recorded; inside the same transaction, every index
+    /// `expect` names that still exists must still sit at its
+    /// recorded seat — an index reseated since (in another
+    /// window on this library) refuses the whole restore and
+    /// writes nothing. Only seats are compared and written:
+    /// a rehome in between is not this restore's business
+    /// (and itself cleared the seat, which the comparison
+    /// reads as a divergence like any other seat change).
+    /// Indexes created since the snapshot are not in `expect`
+    /// and are never compared; indexes deleted since are
+    /// skipped, as the UPDATE itself skips them.
+    pub fn restore_index_positions_checked(
+        &self,
+        rows: &[IndexPosition],
+        expect: &[IndexPosition],
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let current = Self::index_positions_on(&tx)?;
+        let cur: std::collections::HashMap<&str, i64> = current
+            .iter()
+            .map(|p| (p.id.as_str(), p.seat))
+            .collect();
+        let mut diverged = 0usize;
+        for e in expect {
+            if let Some(c) = cur.get(e.id.as_str()) {
+                if *c != e.seat {
+                    diverged += 1;
+                }
+            }
+        }
+        if diverged > 0 {
+            return Err(format!(
+                "位置已在其他窗口发生变化（{diverged} 个索引的位置不同），撤销已取消，以免覆盖新的排序"
+            ));
+        }
+        for row in rows {
+            tx.execute(
+                "UPDATE indexes_tbl SET seat=?2 WHERE id=?1",
+                params![row.id, row.seat],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Every index's overview seat, read through `conn` (the
+    /// transaction-aware twin of `snapshot_index_positions`).
+    fn index_positions_on(conn: &Connection) -> SResult<Vec<IndexPosition>> {
+        let mut stmt = conn
+            .prepare("SELECT id, seat FROM indexes_tbl")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(IndexPosition {
+                    id: r.get(0)?,
+                    seat: r.get(1)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
     /// Every unit's wall position, read through `conn` (the
     /// transaction-aware twin of `snapshot_unit_positions`, so a
     /// guarded restore compares against the state inside its
@@ -205,10 +292,17 @@ impl Store {
             .ok_or_else(|| "版本不存在".to_string())
     }
 
-    /// The version `merge_unit_page_into` would extend for this
-    /// unit — the lead rendition's latest version — resolved by
-    /// the merge's own rule, so a pre-merge snapshot names
-    /// exactly the row the merge is about to touch.
+    /// The version a `merge_unit_page_into` pre-image must name
+    /// for this unit, resolved by the merge's own endpoint rule
+    /// so the snapshot names exactly the row the merge is about
+    /// to touch: the lead rendition's unnumbered working draft
+    /// when one exists (the merge extends it in place);
+    /// otherwise the latest version — a numbered draft head,
+    /// which the merge likewise extends in place, or the
+    /// published head, which the merge leaves untouched while
+    /// seeding a working draft from it (the snapshot then names
+    /// the head, and the merge's product is the seeded row the
+    /// undo deletes).
     pub fn snapshot_working_version(
         &self,
         unit_id: &str,
@@ -217,6 +311,9 @@ impl Store {
         let Some(rend) = rends.first() else {
             return Ok(None);
         };
+        if let Some(w) = self.working_version(&rend.id)? {
+            return Ok(Some(self.snapshot_version_row(&w.id)?));
+        }
         let Some(ver) = self.latest_version(&rend.id)? else {
             return Ok(None);
         };
@@ -429,15 +526,16 @@ impl Store {
     /// see snapshot_working_version); `post` is the draft the
     /// merge returned. When pre and post are the same row the
     /// merge extended a draft in place and the undo writes the
-    /// pre-image back; when they differ the merge born a new
-    /// draft and the undo deletes that row (the published
-    /// working version was never touched). Guards, all before
-    /// any write: the post row must still equal its snapshot
-    /// (a draft edited after the merge refuses — restoring
-    /// would silently discard that edit); a born draft must not
-    /// have gained bindings or tags; an in-place draft must not
-    /// have gained a binding onto the appended page; the source
-    /// must not have been re-created meanwhile.
+    /// pre-image back; when they differ the merge seeded a
+    /// working draft over the published head and extended that,
+    /// and the undo deletes the seeded row (the published head
+    /// was never touched). Guards, all before any write: the
+    /// post row must still equal its snapshot (a draft edited
+    /// after the merge refuses — restoring would silently
+    /// discard that edit); a seeded draft must not have gained
+    /// bindings or tags; an in-place draft must not have gained
+    /// a binding onto the appended page; the source must not
+    /// have been re-created meanwhile.
     pub fn undo_merge(
         &self,
         source: &UnitSnapshot,
@@ -472,7 +570,7 @@ impl Store {
             }
             let n = tx
                 .execute(
-                    "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status='draft'",
+                    "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status IN ('draft','working')",
                     params![
                         pre.id,
                         pre.fragment_hash,
@@ -868,11 +966,13 @@ impl Store {
     /// (Ctrl+Y): write the merge's product back — the target
     /// draft row returns to its `post` image (in place when the
     /// merge extended a draft, re-inserted verbatim when the
-    /// merge born it) — and dissolve the source unit again.
+    /// merge seeded it) — and dissolve the source unit again.
     /// Guards, all before any write: the target must still sit
     /// at its `pre` image (a draft edited after the undo
     /// refuses — re-applying would silently discard that edit);
-    /// a born draft's id must still be free; the resurrected
+    /// a seeded draft's id must still be free, and no other
+    /// working draft may have been born over the line meanwhile;
+    /// the resurrected
     /// source must still match its snapshot (an edit to it
     /// after the undo refuses — dissolving would destroy it);
     /// and the publish-pin guard the forward merge carries is
@@ -904,6 +1004,17 @@ impl Store {
             if Self::version_snap_on(&self.conn, &post.id)?.is_some() {
                 return Err("并入生成的草稿已重新存在，无法重做并入".into());
             }
+            // A re-inserted seeded draft must still be the
+            // rendition's only working row: a working draft born
+            // meanwhile (an unrelated edit seeded one) would
+            // leave two working surfaces over the line. (The
+            // post id is known free here, so any working row
+            // found is necessarily a different one.)
+            if post.status == "working"
+                && self.working_version(&post.rendition_id)?.is_some()
+            {
+                return Err("目标内容块已另有未定号草稿，无法重做并入".into());
+            }
         }
         if !Self::object_exists_on(&self.conn, "unit", &source.unit.id)? {
             return Err("源内容块已不存在，无法重做并入".into());
@@ -931,7 +1042,7 @@ impl Store {
         if pre.id == post.id {
             let n = tx
                 .execute(
-                    "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status='draft'",
+                    "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status IN ('draft','working')",
                     params![
                         post.id,
                         post.fragment_hash,
@@ -967,7 +1078,7 @@ impl Store {
                     post.scripts_json,
                     // Same resurrection rule as
                     // insert_unit_snapshot (in practice this
-                    // row is the merge-born draft: stamp 0).
+                    // row is the merge-seeded draft: stamp 0).
                     if post.status == "normal" || post.status == "recalled" {
                         post.created_ms
                     } else {

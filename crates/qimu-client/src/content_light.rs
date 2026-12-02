@@ -609,6 +609,16 @@ impl App {
         base: &[String],
         edited: &[String],
     ) -> Result<Vec<String>, String> {
+        // A server version whose deck was materialized into
+        // a local copy (org-copy line, user ruling
+        // 2026-12-02) writes its local counterpart instead:
+        // the caller's arrays and bookkeeping stay keyed on
+        // the version it knows — only the wire target
+        // changes, for the re-read and the PUT alike.
+        let wire_id = self
+            .org_local_version(version_id)
+            .unwrap_or_else(|| version_id.to_string());
+        let version_id = wire_id.as_str();
         let n = base.len().max(edited.len());
         let changed: Vec<usize> = (0..n)
             .filter(|&i| {
@@ -686,6 +696,19 @@ impl App {
             return;
         }
         edited[light.slot] = new_text;
+        // A deck-hosted light over a server deck files the
+        // note onto the deck's local copy (org-copy line):
+        // materialize first; the merged save below then
+        // writes the copy's version through the version
+        // map. A deck that cannot be materialized fails
+        // like a save failure — the buffer stays.
+        if let LightCtx::Deck { item } = &light.ctx {
+            let item_id = s(item, "id");
+            if let Err(e) = self.ensure_org_materialized(&item_id) {
+                self.msg = format!("讲稿保存失败：{e}");
+                return;
+            }
+        }
         match self.put_scripts_merged(&vid, &base, &edited) {
             Ok(merged) => {
                 let merged_v: Vec<Value> = merged

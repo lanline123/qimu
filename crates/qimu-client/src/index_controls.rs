@@ -627,6 +627,20 @@ impl App {
             return;
         }
         let id = &st.index_id;
+        // The Move arm's undo pre-image (user ruling
+        // 2026-12-02): the folder the index is leaving,
+        // captured before the call lands — after the success
+        // refresh, the detail would name the new folder.
+        // Only the Move arm files an entry; the captured
+        // previous folder travels to the success branch.
+        let move_filed_prev = match &pending {
+            IndexMoreAction::Move(new_folder) => {
+                let prev = s(&st.detail["index"], "folder_id");
+                let new = new_folder.clone().unwrap_or_default();
+                (prev != new).then_some(prev)
+            }
+            _ => None,
+        };
         let response = match &pending {
             IndexMoreAction::English(name) => self.call_work(
                 "POST",
@@ -689,6 +703,14 @@ impl App {
         match response {
             Ok(result) => {
                 self.refresh_all();
+                if let Some(prev) = &move_filed_prev {
+                    self.push_undo(
+                        tr("把索引移入文件夹").to_string(),
+                        UndoAction::IndexFolderFiled {
+                            entries: vec![(id.clone(), prev.clone())],
+                        },
+                    );
+                }
                 self.msg = format!("{} · {}", tr(title), tr("已完成"));
                 if matches!(pending, IndexMoreAction::English(_)) {
                     *action = Some(IndexDetailAction::OpenGraphTarget {
@@ -1042,13 +1064,26 @@ pub(super) fn partition_overview_indexes(
             buckets.push((key, label, vec![item.clone()]));
         }
     }
+    // Overview order inside one partition: the folder's
+    // main index first (the standing rule), then the manual
+    // seats (index overview drag reorder, user ruling
+    // 2026-12-02), the unseated (seat 0 — every index in a
+    // library that has never been reordered) behind them in
+    // list order. The sort is stable, so equal keys keep the
+    // incoming list order and an all-unseated library
+    // displays exactly as before seats existed.
     let sort_main_first = |list: &mut Vec<Value>| {
         list.sort_by_key(|item| {
             let id = s(item, "id");
             let fid = s(item, "folder_id");
-            !folders
-                .iter()
-                .any(|f| s(f, "id") == fid && s(f, "main_index_id") == id)
+            let seat = i(item, "seat");
+            (
+                !folders
+                    .iter()
+                    .any(|f| s(f, "id") == fid && s(f, "main_index_id") == id),
+                seat == 0,
+                seat,
+            )
         });
     };
     sort_main_first(&mut unpub);

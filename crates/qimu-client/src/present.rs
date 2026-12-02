@@ -2476,6 +2476,18 @@ impl App {
             edited.resize(slot + 1, String::new());
         }
         edited[slot] = new_text.clone();
+        // A server deck's script lands on its local copy
+        // (org-copy line, user ruling 2026-12-02):
+        // materialize first; the merged save below then
+        // writes the copy's version through the version
+        // map. A deck that cannot be materialized fails
+        // exactly like a save failure — the edited array
+        // stays in the view and the next focus loss retries.
+        if let Err(e) = self.ensure_org_materialized(&s(&st.item, "id")) {
+            st.scripts.insert(vid, edited);
+            self.msg = format!("讲稿保存失败：{e}");
+            return;
+        }
         match self.put_scripts_merged(&vid, &base, &edited) {
             Ok(merged) => {
                 st.scripts.insert(vid, merged);

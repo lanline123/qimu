@@ -200,20 +200,16 @@ pub(super) fn paste_log(step: &str, msg: &str) {
 /// hardening 2026-12-02): the capture runs on a worker
 /// thread, so the gesture that needed it returns at once
 /// and the frame poll re-runs the entry named here once the
-/// outcome is stashed for its take chain to consume. Each
-/// variant is one public paste entry, replayed with the
-/// arguments the original press carried.
+/// outcome is stashed for its take chain to consume. Since
+/// the dual-channel separation (2026-12-02) a capture can
+/// only be started by the EXPLICIT external entries, so
+/// only their gestures exist here — the internal entries
+/// (Ctrl+V, the deck-bar buttons, the index pastes) never
+/// capture and never arm a resume.
 pub(super) enum ClipResume {
-    /// Ctrl+V (clipboard.rs::paste_dispatch).
-    Dispatch,
-    /// The deck-bar paste buttons (clipboard.rs::clip_paste).
-    ButtonPaste(bool),
-    /// Paste into the open index at its seam landing
-    /// (index.rs::clip_paste_into_index).
-    IntoIndex(bool),
-    /// Paste into the open index at an explicit entry
-    /// position (index.rs::clip_paste_into_index_at).
-    IntoIndexAt(usize, bool),
+    /// The 文件 menu's 从 PowerPoint / WPS 粘贴
+    /// (clipboard.rs::paste_dispatch_external).
+    DispatchExternal,
     /// 「粘贴 PPT 页新建」 (content.rs::create_unit_from_paste).
     PasteNew,
 }
@@ -245,6 +241,27 @@ pub(super) enum ClipMiss {
     /// host the user actually copied in (batch10 merge of
     /// the WPS and paste-fix lines).
     NoSlides(String),
+    /// The internal channel found nothing: no fragment
+    /// stands in the in-app clipboard (dual-channel
+    /// separation 2026-12-02). Not a host miss — the line
+    /// names the two doors (copy inside the app, or the
+    /// explicit external entry) instead of borrowing a
+    /// host-shaped message for an in-app emptiness.
+    InAppEmpty,
+}
+
+/// Where a paste gesture lands, resolved from the current
+/// page (paste plan §2.4). Shared by the internal dispatch
+/// (Ctrl+V) and the external one (从 PowerPoint / WPS
+/// 粘贴), so both channels land in exactly the same seats.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PasteLanding {
+    Wall,
+    Unit,
+    IndexDetail,
+    IndexOverview,
+    DeckWall,
+    LocalWall { from_all: bool },
 }
 
 /// The ordered per-page fingerprints of a fragment: split
@@ -503,6 +520,16 @@ impl App {
     /// Store fragment bytes as the clipboard content. When
     /// `offer_to_powerpoint` is set, also publish them to the system
     /// clipboard through the bridge and report the outcome honestly.
+    /// Since the internalclip fix (2026-12-02) NO user copy / cut
+    /// entry passes true any more: an in-app copy is an in-app
+    /// act — it must not drive the host over COM, overwrite the
+    /// user's system clipboard, or stall on a busy host. The
+    /// offer branch stays as the machinery an explicit
+    /// publish-to-host entry would use; the capture re-store in
+    /// clip_take_external passes false like every other caller.
+    /// `source_type` is the sidecar's provenance vocabulary
+    /// ("in_app" for the app's own copy / cut entries, "host"
+    /// for the external channel's capture re-store).
     /// Store the in-app clipboard fragment + its sidecar.
     /// Returns true only when BOTH files actually landed —
     /// audit2 E-H1: cut operations used to proceed (trashing /
@@ -512,7 +539,13 @@ impl App {
     /// old content. Both writes are atomic (E-L1: the fragment
     /// used to be overwritten in place, the sidecar's result
     /// swallowed).
-    pub(super) fn clip_store(&mut self, bytes: &[u8], source: &str, offer_to_powerpoint: bool) -> bool {
+    pub(super) fn clip_store(
+        &mut self,
+        bytes: &[u8],
+        source: &str,
+        offer_to_powerpoint: bool,
+        source_type: &str,
+    ) -> bool {
         let pkg = match qimu_core::pptx::Package::load(bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -535,6 +568,7 @@ impl App {
         let meta = json!({
             "pages": pages,
             "source": source,
+            "source_type": source_type,
             "created_ms": qimu_core::auth::now_ms(),
         });
         if craft_atomic::atomic_write(
@@ -564,8 +598,6 @@ impl App {
         // Paste log P7: the store's verdict, success side.
         paste_log("clip_store", &format!("ok: {pages} pages stored"));
         if !offer_to_powerpoint {
-            self.clip_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
-            self.persist_clip_sequence();
             self.say(format!("已复制 {pages} 页到 PPT 剪贴板"));
             return true;
         }
@@ -586,67 +618,57 @@ impl App {
                 &[("pages", &pages.to_string()), ("e", &e)],
             )),
         }
-        // A Qimu copy is the newest user action even when publishing to
-        // the host is unavailable. Stamp AFTER publish because a successful
-        // host publish itself increments the Windows clipboard sequence.
-        self.clip_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
-            self.persist_clip_sequence();
         true
     }
 
-
-
-    /// Mirror the in-memory clipboard-sequence baseline into
-    /// the sidecar meta (`os_seq`), so the freshness verdict
-    /// survives an app restart (graft onto PR #4, main chat:
-    /// the PR kept the baseline in memory only and re-based
-    /// it to the current counter at startup, which missed
-    /// "copied in PowerPoint first, then opened Qimu"). The
-    /// stamp is best-effort: no fragment or no counter leaves
-    /// the meta untouched, and a stamp-less meta falls back
-    /// to the startup probe. Written through the same atomic
-    /// write as every other sidecar update.
-    fn persist_clip_sequence(&mut self) {
-        let Some(seq) = self.clip_sequence else {
-            return;
-        };
-        if let Some(meta) = self.ppt_clip.as_mut() {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("os_seq".to_string(), json!(seq));
-            }
-            let text = serde_json::to_string(meta).unwrap_or_default();
-            if craft_atomic::atomic_write(&clip_meta_path(), text.as_bytes()).is_ok() {
-                paste_log("clip_take", &format!("seq baseline persisted {seq}"));
-            }
+    /// The internal channel's take (dual-channel separation,
+    /// technical review adopted 2026-12-02): the in-app
+    /// fragment is the ONLY source this take knows — no
+    /// system-clipboard sequence probe, no format probe, no
+    /// bridge capture, no host attach. Zero bridge calls on
+    /// this path: an in-app paste lands, or honestly reports
+    /// the empty in-app clipboard, no matter what PowerPoint
+    /// / WPS — or any other application — has done to the
+    /// system clipboard since the copy. Pages copied in a
+    /// host reach the app only through the explicit external
+    /// entries (the 文件 menu's 从 PowerPoint / WPS 粘贴 and
+    /// the toolbar's 粘贴新建), whose take is
+    /// clip_take_external below.
+    pub(super) fn clip_take(&mut self) -> ClipTake {
+        paste_log(
+            "clip_take",
+            &format!("entry (internal) ppt_clip={}", self.ppt_clip.is_some()),
+        );
+        if self.ppt_clip.is_some() {
+            return self
+                .clip_take_in_app()
+                .unwrap_or(ClipTake::Empty(ClipMiss::InAppEmpty));
         }
+        ClipTake::Empty(ClipMiss::InAppEmpty)
     }
 
-    /// Choose between Qimu's persisted fragment and a newly changed
-    /// PowerPoint/WPS clipboard. The sequence probe is a cheap user32 read;
-    /// COM capture only runs when the external clipboard actually changed.
-    pub(super) fn clip_take(&mut self) -> ClipTake {
+    /// The external channel's take: run the bridge capture
+    /// and serve what IT yields. Entered only from the
+    /// explicit external entry (paste_dispatch_external);
+    /// the seqfix mid-capture generation guard and the
+    /// batch21-23 honest failure arms below are the pasterule
+    /// (2026-12-02 12:12) in its original home — inside this
+    /// channel a changed clipboard still voids the in-app
+    /// fragment for THIS gesture: the user asked for the
+    /// host's pages, so a capture miss fails honestly rather
+    /// than silently serving the fragment. The sequence
+    /// counter appears only here (the capture worker's end
+    /// sample and this guard), never in the internal channel.
+    pub(super) fn clip_take_external(&mut self) -> ClipTake {
         let armed = self.clip_cap_armed.take();
-        let current_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
         paste_log(
             "clip_take",
             &format!(
-                "entry ppt_clip={} seq={:?} baseline={:?} armed_resume={}",
+                "entry (external) ppt_clip={} armed_resume={}",
                 self.ppt_clip.is_some(),
-                current_sequence,
-                self.clip_sequence,
                 armed.is_some()
             ),
         );
-
-        // If the sequence did not change, Qimu's fragment is still the
-        // newest copy. On platforms without a sequence API, retain the
-        // established in-app-first behavior.
-        let system_unchanged = current_sequence
-            .map(|seq| self.clip_sequence == Some(seq))
-            .unwrap_or(true);
-        if self.ppt_clip.is_some() && system_unchanged {
-            return self.clip_take_in_app().unwrap_or(ClipTake::Empty(ClipMiss::NoHost));
-        }
 
         let outcome = match self.capture_gate(armed) {
             CaptureGate::Outcome(o) => o,
@@ -710,7 +732,7 @@ impl App {
                 match read {
                     Ok(bytes) => {
                         paste_log("clip_take", &format!("captured fragment read, {} bytes", bytes.len()));
-                        self.clip_store(&bytes, qimu_bridge::host_display_name(&host), false);
+                        self.clip_store(&bytes, qimu_bridge::host_display_name(&host), false, "host");
                         ClipTake::Bytes(bytes)
                     }
                     Err(e) => {
@@ -947,20 +969,15 @@ impl App {
         }
     }
 
-    /// Re-run the paste entry a landed capture belongs to:
-    /// its take chain consumes the stashed outcome at the
-    /// gate and proceeds exactly as a synchronous take would
-    /// have. A missing resume (no entry armed one) drops the
-    /// outcome unconsumed — the next gesture's gate hands it
-    /// over then.
+    /// Re-run the external entry a landed capture belongs
+    /// to: its take chain consumes the stashed outcome at
+    /// the gate and proceeds exactly as a synchronous take
+    /// would have. A missing resume (no entry armed one)
+    /// drops the outcome unconsumed — the next external
+    /// gesture's gate hands it over then.
     fn replay_clip_resume(&mut self, resume: Option<ClipResume>) {
         match resume {
-            Some(ClipResume::Dispatch) => self.paste_dispatch(),
-            Some(ClipResume::ButtonPaste(split)) => self.clip_paste(split),
-            Some(ClipResume::IntoIndex(split)) => self.clip_paste_into_index(split),
-            Some(ClipResume::IntoIndexAt(at, split)) => {
-                self.clip_paste_into_index_at(at, split)
-            }
+            Some(ClipResume::DispatchExternal) => self.paste_dispatch_external(),
             Some(ClipResume::PasteNew) => self.create_unit_from_paste(),
             None => {}
         }
@@ -1016,6 +1033,11 @@ impl App {
                 );
                 self.say(line);
             }
+            // The internal channel's own emptiness: name the
+            // doors, not a host.
+            ClipMiss::InAppEmpty => {
+                self.say(tr("没有可粘贴的内容：先在启幕内复制页面，或通过「文件」菜单的「从 PowerPoint / WPS 粘贴」取回宿主中复制的页"));
+            }
         }
     }
 
@@ -1042,6 +1064,41 @@ impl App {
             // A capture is in flight: the gesture resumes
             // through the poll; nothing to return yet.
             ClipTake::Pending => None,
+        }
+    }
+
+    /// The standing cut record's OWN fragment bytes, read
+    /// straight off disk — the degraded-landing twin of
+    /// move_pending_cut (internalclip fix 2026-12-02):
+    /// landings that cannot perform the record move (the
+    /// index faces, the #31 version seam) consume the
+    /// RECORDED fragment itself instead of re-running the
+    /// take arbitration, so a deferred cut's landing can
+    /// never be hijacked by whatever the system clipboard
+    /// did after the cut was registered. The invariant that
+    /// makes this sound: while a PendingCut record stands,
+    /// the fragment file IS the record's pages — every
+    /// clip_store retires the record, so the fragment can
+    /// only have been replaced together with the record.
+    /// The record is NOT consumed here (the index faces'
+    /// degrade-to-copy rule and the seam's copy treatment
+    /// both leave it standing); an unreadable fragment
+    /// fails honestly with the take's own line and the
+    /// record stands for a retry.
+    pub(super) fn clip_cut_fragment_bytes(&mut self) -> Option<Vec<u8>> {
+        match std::fs::read(clip_fragment_path()) {
+            Ok(bytes) => {
+                paste_log(
+                    "clip_take",
+                    &format!("cut fragment direct read {} bytes", bytes.len()),
+                );
+                Some(bytes)
+            }
+            Err(e) => {
+                paste_log("clip_take", &format!("cut fragment read FAILED: {e}"));
+                self.say(tr("粘贴失败：未能读取剪贴板内容"));
+                None
+            }
         }
     }
 
@@ -1351,56 +1408,37 @@ impl App {
         local.find_index_by_seq_fp(&seq_fp).map(|m| m.index_name)
     }
 
-    /// Ctrl+V landing dispatch (paste plan §2.4): the current
-    /// page decides the landing, and a page without one never
-    /// touches the clipboard at all (silent no-op — no capture
-    /// side effects on a page that cannot take a paste).
-    /// Source priority: the in-app fragment, then the bridge's
-    /// host capture (both inside clip_take), then
-    /// CF_HDROP files into the whole-deck import channel — the
-    /// file channel opens only where the plan gives it a
-    /// landing (#6 / #7, and the open index detail since the
-    /// B line, user ruling 2026-12-02: there the files' pages
-    /// become entries of the open index instead); on #101
-    /// and on the phase-2
-    /// showroom landings (the deck wall, the 我的 / 全部
-    /// walls) a file-only clipboard earns the plan's
-    /// redirect line. Ctrl+V is always the
-    /// per-page form (the whole-form stays on the deck-bar
-    /// button, the plan's pending-item ruling).
-    pub(super) fn paste_dispatch(&mut self) {
+    /// The landing the current page offers a paste gesture,
+    /// if any (paste plan §2.4) — resolved once here for
+    /// both paste dispatches, so the internal channel
+    /// (Ctrl+V) and the external one (从 PowerPoint / WPS
+    /// 粘贴) land in exactly the same seats. None = the
+    /// page has no landing: the gesture is a silent no-op
+    /// and never touches any clipboard at all.
+    fn paste_landing(&self) -> Option<PasteLanding> {
         // A view slot covering the current page owns the
         // surface (the plan's matrix: the hosted #211 / #212
         // never take a paste) — the wall behind it is not a
         // landing either.
         if self.seq_thumbs_here() || self.notes_here() {
-            return;
+            return None;
         }
-        #[derive(Clone, Copy, PartialEq)]
-        enum Landing {
-            Wall,
-            Unit,
-            IndexDetail,
-            IndexOverview,
-            DeckWall,
-            LocalWall { from_all: bool },
-        }
-        let landing = match self.page {
+        match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
                     // The block's own in-page deck views (its
                     // #211 / #212 faces) take no paste — only
                     // the detail's page wall does.
                     if st.deck_view != crate::content_detail::UnitDeckView::Detail {
-                        return;
+                        return None;
                     }
-                    Landing::Unit
+                    Some(PasteLanding::Unit)
                 }
-                ContentFrame::Wall(_) => Landing::Wall,
+                ContentFrame::Wall(_) => Some(PasteLanding::Wall),
             },
             Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(_) => Landing::IndexDetail,
-                IndexFrame::Overview(_) => Landing::IndexOverview,
+                IndexFrame::Detail(_) => Some(PasteLanding::IndexDetail),
+                IndexFrame::Overview(_) => Some(PasteLanding::IndexOverview),
             },
             Page::Showroom => {
                 // The 104 slot over a deck owns the surface
@@ -1408,28 +1446,51 @@ impl App {
                 // on close); pasting behind it would fight
                 // that fold-back.
                 if self.normal_here() {
-                    return;
+                    return None;
                 }
                 match self.showroom.stack.top() {
                     // The deck's page wall (phase 2): the
                     // fragment joins the working order.
-                    SrFrame::Deck(_) => Landing::DeckWall,
+                    SrFrame::Deck(_) => Some(PasteLanding::DeckWall),
                     SrFrame::Wall => match self.showroom.zone.as_str() {
                         // The 我的 wall: the fragment
                         // becomes a new local deck.
-                        "library" => Landing::LocalWall { from_all: false },
+                        "library" => Some(PasteLanding::LocalWall { from_all: false }),
                         // The 全部 wall follows 我的 (plan
                         // §3): same creation, the product
                         // homed in 我的 and the completion
                         // line names the destination.
-                        "all" => Landing::LocalWall { from_all: true },
+                        "all" => Some(PasteLanding::LocalWall { from_all: true }),
                         // The other zones are read walls of
                         // other people's decks: no landing.
-                        _ => return,
+                        _ => None,
                     },
                 }
             }
-            _ => return,
+            _ => None,
+        }
+    }
+
+    /// Ctrl+V landing dispatch (paste plan §2.4) — the
+    /// INTERNAL channel (dual-channel separation 2026-12-02):
+    /// this dispatch serves the in-app fragment only
+    /// (clip_take makes no bridge calls), then CF_HDROP
+    /// files into the whole-deck import channel — the file
+    /// channel opens only where the plan gives it a landing
+    /// (#6 / #7, and the open index detail since the B line,
+    /// user ruling 2026-12-02: there the files' pages become
+    /// entries of the open index instead); on #101 and on
+    /// the phase-2 showroom landings (the deck wall, the
+    /// 我的 / 全部 walls) a file-only clipboard earns the
+    /// plan's redirect line. Pages copied in PowerPoint /
+    /// WPS are no longer this dispatch's business: they
+    /// enter through the explicit external entry
+    /// (paste_dispatch_external). Ctrl+V is always the
+    /// per-page form (the whole-form stays on the deck-bar
+    /// button, the plan's pending-item ruling).
+    pub(super) fn paste_dispatch(&mut self) {
+        let Some(landing) = self.paste_landing() else {
+            return;
         };
         if !self.need_identity_local("粘贴") {
             return;
@@ -1442,12 +1503,12 @@ impl App {
             &format!(
                 "landing={} ppt_clip={}",
                 match landing {
-                    Landing::Wall => "Wall",
-                    Landing::Unit => "Unit",
-                    Landing::IndexDetail => "IndexDetail",
-                    Landing::IndexOverview => "IndexOverview",
-                    Landing::DeckWall => "DeckWall",
-                    Landing::LocalWall { .. } => "LocalWall",
+                    PasteLanding::Wall => "Wall",
+                    PasteLanding::Unit => "Unit",
+                    PasteLanding::IndexDetail => "IndexDetail",
+                    PasteLanding::IndexOverview => "IndexOverview",
+                    PasteLanding::DeckWall => "DeckWall",
+                    PasteLanding::LocalWall { .. } => "LocalWall",
                 },
                 self.ppt_clip.is_some()
             ),
@@ -1465,25 +1526,25 @@ impl App {
         // validate() is a silent None and this block is
         // inert — the ordinary flow below is untouched.
         match landing {
-            Landing::Wall => {
+            PasteLanding::Wall => {
                 if let Some(cut) = self.pending_cut_validate() {
                     self.move_cut_into_wall(cut, true);
                     return;
                 }
             }
-            Landing::Unit => {
+            PasteLanding::Unit => {
                 if let Some(cut) = self.pending_cut_validate() {
                     self.move_cut_into_unit_detail(cut);
                     return;
                 }
             }
-            Landing::IndexDetail => {
+            PasteLanding::IndexDetail => {
                 if let Some(cut) = self.pending_cut_validate() {
                     self.copy_cut_into_index_detail(&cut, true);
                     return;
                 }
             }
-            Landing::IndexOverview => {
+            PasteLanding::IndexOverview => {
                 if let Some(cut) = self.pending_cut_validate() {
                     self.copy_cut_into_index_overview(&cut, true);
                     return;
@@ -1491,26 +1552,24 @@ impl App {
             }
             _ => {}
         }
-        // Arm this gesture's resume, then take (paste
-        // hardening 2026-12-02): if the take starts a bridge
-        // capture, the poll replays paste_dispatch when it
-        // lands and this pass ends at the Pending arm.
-        self.clip_cap_armed = Some(ClipResume::Dispatch);
+        // The internal take never captures (dual-channel
+        // separation): no resume is armed and the take can
+        // never answer Pending.
         let nonce_before = self.toast_nonce;
         match self.clip_take() {
             ClipTake::Bytes(bytes) => match landing {
-                Landing::Wall => {
+                PasteLanding::Wall => {
                     // The keyboard dispatch ignores the created
                     // ids (the button route's focus step lives in
                     // clip_paste); the landing itself selects the
                     // seat and scrolls via scroll_to_unit.
                     self.paste_into_content_wall(&bytes);
                 }
-                Landing::Unit => self.paste_into_unit_detail(&bytes),
-                Landing::IndexDetail => self.clip_paste_into_index(true),
-                Landing::IndexOverview => self.paste_into_index_overview(&bytes, true),
-                Landing::DeckWall => self.paste_into_deck_wall(&bytes),
-                Landing::LocalWall { from_all } => {
+                PasteLanding::Unit => self.paste_into_unit_detail(&bytes),
+                PasteLanding::IndexDetail => self.clip_paste_into_index(true),
+                PasteLanding::IndexOverview => self.paste_into_index_overview(&bytes, true),
+                PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
+                PasteLanding::LocalWall { from_all } => {
                     self.paste_create_local_deck(&bytes, from_all)
                 }
             },
@@ -1529,14 +1588,14 @@ impl App {
                     return;
                 }
                 match landing {
-                    Landing::Wall => {
+                    PasteLanding::Wall => {
                         let folder = self.content.folder_filter.clone();
                         self.paste_import_files(files, folder);
                     }
-                    Landing::IndexOverview => {
+                    PasteLanding::IndexOverview => {
                         self.paste_import_files(files, None);
                     }
-                    Landing::IndexDetail => {
+                    PasteLanding::IndexDetail => {
                         // Whole-PPT files into the OPEN index
                         // (B line, user ruling 2026-12-02): the
                         // files' pages become entries of this
@@ -1545,11 +1604,76 @@ impl App {
                         // not the redirect below.
                         self.clip_insert_pptx_files_into_index(files);
                     }
-                    Landing::Unit | Landing::DeckWall | Landing::LocalWall { .. } => {
+                    PasteLanding::Unit | PasteLanding::DeckWall | PasteLanding::LocalWall { .. } => {
                         self.say("整份 PPT 请到页面或索引页粘贴");
                     }
                 }
             }
+        }
+    }
+
+    /// 从 PowerPoint / WPS 粘贴 (the 文件 menu entry): the
+    /// EXPLICIT external channel (dual-channel separation
+    /// 2026-12-02). The user named the host as the source,
+    /// so this gesture — together with the toolbar's
+    /// 粘贴新建, the pre-existing external entry — is the
+    /// only one that runs the bridge capture: it resolves
+    /// the same landing Ctrl+V would, takes through
+    /// clip_take_external (the capture, the seqfix guard
+    /// and the honest failure arms all live there), and
+    /// lands the captured pages exactly where an internal
+    /// paste would. Two deliberate differences from
+    /// paste_dispatch: a standing PendingCut is NOT
+    /// consulted (the record is an internal payload — an
+    /// explicit host paste must not consume it), and there
+    /// is no CF_HDROP fall-through (files are not host
+    /// pages; a capture miss is said as it stands).
+    pub(super) fn paste_dispatch_external(&mut self) {
+        let Some(landing) = self.paste_landing() else {
+            return;
+        };
+        if !self.need_identity_local("粘贴") {
+            return;
+        }
+        paste_log(
+            "paste_dispatch",
+            &format!(
+                "external landing={} ppt_clip={}",
+                match landing {
+                    PasteLanding::Wall => "Wall",
+                    PasteLanding::Unit => "Unit",
+                    PasteLanding::IndexDetail => "IndexDetail",
+                    PasteLanding::IndexOverview => "IndexOverview",
+                    PasteLanding::DeckWall => "DeckWall",
+                    PasteLanding::LocalWall { .. } => "LocalWall",
+                },
+                self.ppt_clip.is_some()
+            ),
+        );
+        // Arm this gesture's resume, then take: if the take
+        // starts a bridge capture, the poll replays this
+        // entry when it lands and this pass ends at the
+        // Pending arm.
+        self.clip_cap_armed = Some(ClipResume::DispatchExternal);
+        let nonce_before = self.toast_nonce;
+        match self.clip_take_external() {
+            ClipTake::Bytes(bytes) => match landing {
+                PasteLanding::Wall => {
+                    self.paste_into_content_wall(&bytes);
+                }
+                PasteLanding::Unit => self.paste_into_unit_detail(&bytes),
+                PasteLanding::IndexDetail => self.clip_paste_into_index(true),
+                PasteLanding::IndexOverview => self.paste_into_index_overview(&bytes, true),
+                PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
+                PasteLanding::LocalWall { from_all } => {
+                    self.paste_create_local_deck(&bytes, from_all)
+                }
+            },
+            ClipTake::Failed => self.say_take_failed_if_silent(nonce_before),
+            // A capture is in flight: the poll replays this
+            // entry when it lands.
+            ClipTake::Pending => {}
+            ClipTake::Empty(miss) => self.say_clip_miss(&miss),
         }
     }
 
@@ -1563,10 +1687,11 @@ impl App {
     /// 粘贴：逐页成块 (each clipboard page becomes its own block) or
     /// 整组成块 (all pages become one multi-page block).
     pub(super) fn clip_paste(&mut self, split_into_blocks: bool) {
-        // Paste log P5 + resume arming (paste hardening
-        // 2026-12-02): every branch below takes through
-        // clip_take / clip_source_bytes, so one arm at the
-        // entry covers all three landings of this button.
+        // Paste log P5: the buttons are an INTERNAL-channel
+        // entry (dual-channel separation 2026-12-02) — every
+        // branch below takes through clip_take /
+        // clip_source_bytes, which never capture, so no
+        // resume is armed here any more.
         paste_log(
             "clip_paste",
             &format!(
@@ -1574,7 +1699,6 @@ impl App {
                 self.ppt_clip.is_some()
             ),
         );
-        self.clip_cap_armed = Some(ClipResume::ButtonPaste(split_into_blocks));
         if !self.need_identity_local("粘贴") {
             return;
         }
@@ -2540,7 +2664,7 @@ impl App {
         };
         match self.clip_bytes_from_units(unit_ids) {
             Ok(bytes) => {
-                if !self.clip_store(&bytes, &label, true) {
+                if !self.clip_store(&bytes, &label, false, "in_app") {
                     return false;
                 }
                 if !cut {
@@ -2607,7 +2731,7 @@ impl App {
             Ok(v) => match v.get("data_base64").and_then(|x| x.as_str()) {
                 Some(data) => match b64d(data) {
                     Ok(bytes) => {
-                        self.clip_store(&bytes, &s(item, "title"), true);
+                        self.clip_store(&bytes, &s(item, "title"), false, "in_app");
                     }
                     Err(_) => self.msg = "复制失败：演示稿数据损坏".into(),
                 },
@@ -2622,7 +2746,7 @@ impl App {
         match self.version_fragment_bytes(version_id) {
             Ok(frag) => match self.clip_pick_pages(&frag, pages) {
                 Ok(picked) => {
-                    self.clip_store(&picked, source, true);
+                    self.clip_store(&picked, source, false, "in_app");
                 }
                 Err(e) => self.msg = format!("复制失败：{e}"),
             },
@@ -2631,13 +2755,20 @@ impl App {
     }
 
     /// Register a deferred cut over the selected pages
-    /// of a draft / working version (phase 2): the
-    /// pages' fragment lands on the clipboard exactly as
-    /// the old immediate cut stored it — every paste
-    /// path keeps working off the fragment — but the
-    /// source pages stay where they are; the PendingCut
-    /// record is the move's authority, and phase 3
-    /// performs the move when a paste consumes it.
+    /// of any shown version (phase 2; the source widened
+    /// to published versions by the internalclip fix
+    /// 2026-12-02): the pages' fragment lands on the
+    /// clipboard exactly as the old immediate cut stored
+    /// it — every paste path keeps working off the
+    /// fragment — but the source pages stay where they
+    /// are; the PendingCut record is the move's authority,
+    /// and phase 3 performs the move when a paste consumes
+    /// it. A published source is never rewritten: every
+    /// landing resolves the record's endpoint to the
+    /// working draft first (move_editable_endpoint seeds
+    /// it), so the pages leave through the draft and the
+    /// sealed snapshot keeps its own copy until the draft
+    /// is published over it.
     /// Registration replaces any standing record (its
     /// own clip_store retires the old one first).
     /// Returns whether the record stands.
@@ -2702,7 +2833,7 @@ impl App {
         };
         let binding_snapshot = pending_cut_binding_ids(&bindings, version_id, &slots);
         let source = self.unit_name(unit_id);
-        if !self.clip_store(&picked, &source, true) {
+        if !self.clip_store(&picked, &source, false, "in_app") {
             return false;
         }
         self.pending_cut_seq += 1;
@@ -2830,7 +2961,7 @@ impl App {
             .map(|v| v.len())
             .unwrap_or(0);
         let stored = match self.clip_pick_pages(&frag, pages) {
-            Ok(picked) => self.clip_store(&picked, &self.unit_name(unit_id), true),
+            Ok(picked) => self.clip_store(&picked, &self.unit_name(unit_id), false, "in_app"),
             Err(e) => {
                 self.msg = format!("剪切失败：{e}");
                 return;

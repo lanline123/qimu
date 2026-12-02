@@ -750,6 +750,17 @@ pub struct IndexRec {
     /// name and note are both double-click editable there, the
     /// same treatment folders got for the content page flow).
     pub note: String,
+    /// The index's manual seat inside its home folder group
+    /// (index overview drag reorder, user ruling 2026-12-02):
+    /// the overview sorts a folder partition main-index first,
+    /// then by seat, then by list order — 0 is "unseated" and
+    /// sinks to the partition's end in list order, so a
+    /// library that has never been reordered (every seat 0)
+    /// displays exactly as before. Seats are per-group:
+    /// `reseat_indexes` renumbers only the dragged batch's
+    /// group, and a rehome clears the seat (the index joins
+    /// its new group unseated, at its end).
+    pub seat: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1235,6 +1246,19 @@ pub struct UnitPosition {
     pub id: String,
     pub folder_id: Option<String>,
     pub sort: i64,
+}
+
+/// One index's overview seat (undo support). Seat-only,
+/// where UnitPosition carries home + seat: a reseat
+/// (`reseat_indexes`) renumbers the dragged batch's whole
+/// folder group but never rehomes, so the snapshot a reseat
+/// undo restores is exactly the seats — and a rehome another
+/// window performs in between (which itself clears the
+/// seat) is never rolled back by a seat restore.
+#[derive(Debug, Clone)]
+pub struct IndexPosition {
+    pub id: String,
+    pub seat: i64,
 }
 
 /// One version row, verbatim (undo support): every column of
@@ -1740,7 +1764,7 @@ CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT N
 CREATE TABLE IF NOT EXISTS version_renumbers(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, from_semver TEXT NOT NULL DEFAULT '', to_semver TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
 CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
-CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', seat INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', PRIMARY KEY(index_id, name));
 CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, merge_parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, name TEXT NOT NULL, commit_id TEXT NOT NULL, seq_fp TEXT NOT NULL DEFAULT '');
@@ -1854,6 +1878,7 @@ impl Store {
             ("folders", "color", "TEXT"),
             ("folders", "note", "TEXT NOT NULL DEFAULT ''"),
             ("indexes_tbl", "note", "TEXT NOT NULL DEFAULT ''"),
+            ("indexes_tbl", "seat", "INTEGER NOT NULL DEFAULT 0"),
             ("folders", "origin", "TEXT NOT NULL DEFAULT ''"),
             ("index_branches", "source_index_id", "TEXT"),
             ("index_branches", "source_branch", "TEXT"),
@@ -2111,11 +2136,12 @@ impl Store {
             scope: r.get(6)?,
             created_ms: r.get(7)?,
             note: r.get(8)?,
+            seat: r.get(9)?,
         })
     }
 
     const INDEX_COLS: &'static str =
-        "id, name, folder_id, group_id, maintainer, lifecycle, scope, created_ms, note";
+        "id, name, folder_id, group_id, maintainer, lifecycle, scope, created_ms, note, seat";
 
     pub fn rename_index(&self, id: &str, name: &str) -> SResult<()> {
         let n = self
@@ -2445,7 +2471,12 @@ impl Store {
         }
         if tx
             .execute(
-                "UPDATE indexes_tbl SET folder_id=?2 WHERE id=?1",
+                // The seat clears with the home change: a seat
+                // is only meaningful inside the group it was
+                // numbered in, so the index joins its new group
+                // unseated (at its end) until that group's next
+                // reseat renumbers it in.
+                "UPDATE indexes_tbl SET folder_id=?2, seat=0 WHERE id=?1",
                 params![id, folder_id],
             )
             .map_err(db_err)?
@@ -2459,6 +2490,84 @@ impl Store {
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)
+    }
+
+    /// Reseat a batch of indexes inside their shared home
+    /// folder group (index overview drag reorder, user ruling
+    /// 2026-12-02 — `move_units`' surgery narrowed to one
+    /// group, with no rehome): the batch, taken in the group's
+    /// current display sequence, is lifted out and reinserted
+    /// in front of `before_id` (None = the group's end; a
+    /// before_id inside the batch or outside the group seats
+    /// the batch at the end, move_units' caliber). The group's
+    /// members are then renumbered 1..n along the new order;
+    /// no other group's seats are touched, because the
+    /// overview reads seats only within a folder partition.
+    /// Every id must exist and share one home group — a
+    /// cross-folder batch is a rehome, not a reseat, and is
+    /// refused whole rather than half-applied.
+    ///
+    /// The group's display sequence is the overview's own
+    /// within-group order — seated members by seat, the
+    /// unseated in list order behind them — except the
+    /// main-index-first rule, which is a display overlay the
+    /// wall reapplies on every render and seats never encode:
+    /// dragging the main index records a seat like any other,
+    /// and the overlay still pins it to its group's head.
+    pub fn reseat_indexes(&self, ids: &[String], before_id: Option<&str>) -> SResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let all = self.list_indexes(None)?;
+        // Group key of an index: its home folder's id, "" for
+        // the folder-less root group (a dangling folder id is
+        // its own key — the overview partition groups it the
+        // same way).
+        let key_of = |i: &IndexRec| -> String { i.folder_id.clone().unwrap_or_default() };
+        let want: HashSet<&String> = ids.iter().collect();
+        if all.iter().filter(|i| want.contains(&i.id)).count() != want.len() {
+            return Err("要重排的索引不存在".into());
+        }
+        let first = all
+            .iter()
+            .find(|i| want.contains(&i.id))
+            .ok_or_else(|| "要重排的索引不存在".to_string())?;
+        let group = key_of(first);
+        // The group's current display sequence.
+        let mut members: Vec<&IndexRec> =
+            all.iter().filter(|i| key_of(i) == group).collect();
+        members.sort_by_key(|i| (i.seat == 0, i.seat));
+        // The batch in that same sequence (the caller's id
+        // order is not trusted — move_units' discipline).
+        let batch: Vec<String> = members
+            .iter()
+            .filter(|i| want.contains(&i.id))
+            .map(|i| i.id.clone())
+            .collect();
+        if batch.len() != want.len() {
+            // Every named index exists (checked above) but
+            // some live in another group: a cross-folder batch
+            // is a rehome, not a reseat.
+            return Err("只能在同一文件夹内重排索引".into());
+        }
+        let mut seq: Vec<String> = members.iter().map(|i| i.id.clone()).collect();
+        seq.retain(|x| !batch.contains(x));
+        let pos = before_id
+            .and_then(|b| seq.iter().position(|x| x == b))
+            .unwrap_or(seq.len());
+        for (off, id) in batch.iter().enumerate() {
+            seq.insert(pos + off, id.clone());
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for (idx, iid) in seq.iter().enumerate() {
+            tx.execute(
+                "UPDATE indexes_tbl SET seat=?2 WHERE id=?1",
+                params![iid, (idx + 1) as i64],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
     }
 
     pub fn create_english_index(

@@ -2263,17 +2263,21 @@ impl App {
         // The drop target under the pointer: Seam(home folder,
         // seat) — a seat of Some(id) inserts in front of that
         // card, None appends to the folder's group — or a merge
-        // target card.
+        // target card. The seam half of the resolution is the
+        // shared drag machine (drag::drag_seam_target — the
+        // index overview's drag calls the same function); the
+        // merge target is this wall's own and is checked first,
+        // against the hovered card.
         enum Drop {
             Seam(Option<String>, Option<String>),
             Merge(String),
         }
         let mut target: Option<Drop> = None;
-        if let Some((hid, hfolder, hrect)) = w
+        if let Some((hid, hrect)) = w
             .card_rects
             .iter()
             .find(|(_, _, r)| r.contains(pos))
-            .map(|(id, f, r)| (id.clone(), f.clone(), *r))
+            .map(|(id, _, r)| (id.clone(), *r))
         {
             // Merge eligibility (user ruling 2026-11-25): a
             // lone, fully split single-page source dropped on a
@@ -2302,120 +2306,31 @@ impl App {
                     ui.painter().add(shape);
                 }
                 target = Some(Drop::Merge(hid));
-            } else if pos.x < hrect.center().x {
-                target = Some(Drop::Seam(hfolder, Some(hid)));
-            } else {
-                // After the hovered card: seat in front of its
-                // successor in the same folder group, or at the
-                // group's end.
-                let next = w
-                    .card_rects
-                    .iter()
-                    .skip_while(|(id, _, _)| id != &hid)
-                    .nth(1)
-                    .filter(|(_, f, _)| *f == hfolder)
-                    .map(|(id, _, _)| id.clone());
-                target = Some(Drop::Seam(hfolder, next));
-            }
-        } else if let Some((bfolder, _)) = w
-            .block_rects
-            .iter()
-            .find(|(_, r)| r.contains(pos))
-            .map(|(f, r)| (f.clone(), *r))
-        {
-            // Inside a folder's block but not on a card:
-            // append to that block's folder.
-            target = Some(Drop::Seam(bfolder, None));
-        } else if !w.block_rects.is_empty() {
-            // Above the first block / below the last one: seat
-            // at the nearest block's edge.
-            let first = w.block_rects[0].clone();
-            let last = w.block_rects[w.block_rects.len() - 1].clone();
-            if pos.y < first.1.top() {
-                let before = w
-                    .card_rects
-                    .iter()
-                    .find(|(_, f, _)| *f == first.0)
-                    .map(|(id, _, _)| id.clone());
-                target = Some(Drop::Seam(first.0, before));
-            } else {
-                target = Some(Drop::Seam(last.0, None));
             }
         }
+        if target.is_none() {
+            target = drag_seam_target(&w.card_rects, &w.block_rects, pos, None)
+                .map(|(folder, before)| Drop::Seam(folder, before));
+        }
         // Seam feedback, in the folder drag's language: a 2pt
-        // accent line in the gap at the seat.
+        // accent line in the gap at the seat (the shared
+        // drag::paint_drag_seam).
         if let Some(Drop::Seam(folder, before)) = &target {
-            let accent = egui::Stroke::new(2.0, palette_color(ACCENT));
-            match before {
-                Some(bid) => {
-                    if let Some((_, _, r)) = w.card_rects.iter().find(|(id, _, _)| id == bid) {
-                        let x = (r.left() - 6.0).max(clip.left() + 1.0);
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(x, r.top() + 2.0),
-                                egui::pos2(x, r.bottom() - 2.0),
-                            ],
-                            accent,
-                        );
-                    }
-                }
-                None => {
-                    // Append: after the folder's last card on
-                    // its row, under the last row when the row
-                    // is full, or the empty placeholder's frame
-                    // when the folder holds no cards.
-                    let last_in = w
-                        .card_rects
-                        .iter()
-                        .filter(|(_, f, _)| f == folder)
-                        .last()
-                        .map(|(id, f, r)| (id.clone(), f.clone(), *r));
-                    if let Some((_, _, r)) = last_in {
-                        if r.right() + 12.0 < clip.right() {
-                            let x = r.right() + 6.0;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(x, r.top() + 2.0),
-                                    egui::pos2(x, r.bottom() - 2.0),
-                                ],
-                                accent,
-                            );
-                        } else {
-                            let y = r.bottom() + 6.0;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(clip.left() + 4.0, y),
-                                    egui::pos2(clip.right() - 4.0, y),
-                                ],
-                                accent,
-                            );
-                        }
-                    } else if let Some((_, r)) =
-                        w.empty_rects.iter().find(|(f, _)| f == folder)
-                    {
-                        ui.painter().rect_stroke(
-                            *r,
-                            6.0,
-                            egui::Stroke::new(1.0, palette_color(ACCENT)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-            }
+            paint_drag_seam(
+                ui.painter(),
+                &w.card_rects,
+                &w.empty_rects,
+                clip,
+                folder,
+                before,
+            );
         }
         // The ghost, painted last so it floats over the wall —
         // the folder ghost's language: transparent, accent
         // outline and text only, wearing the pressed card's
         // size and grip, clamped into the wall. A multi-card
         // drag says how many cards are travelling.
-        let mut top_left = pos - press.grab;
-        top_left.x = top_left
-            .x
-            .clamp(clip.left(), (clip.right() - press.size.x).max(clip.left()));
-        top_left.y = top_left
-            .y
-            .clamp(clip.top(), (clip.bottom() - press.size.y).max(clip.top()));
-        let ghost = egui::Rect::from_min_size(top_left, press.size);
+        let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
         paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
         // Perform the drop on release.
         if ui.input(|i| i.pointer.any_released()) {

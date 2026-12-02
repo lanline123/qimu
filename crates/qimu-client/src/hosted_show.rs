@@ -602,7 +602,41 @@ impl EmbeddedFullEditor {
         let saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>> =
             std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let ui_locale = deckcraft_ui_locale();
-        let (mut app, damage) = Self::build(name, bytes, &saves, ui_locale)?;
+        let (app, damage) = Self::build(name, bytes, &saves, ui_locale)?;
+        Self::finish(app, damage, saves, ui_locale, from)
+    }
+
+    /// The editor open's start (editor async phase 1, design
+    /// ~/workspace/qimu-editorasync §8): the deck bytes were
+    /// base64-encoded on the open worker, so the guest is
+    /// built from the pre-encoded payload and this thread
+    /// spends nothing on encoding — `bytes_len` is the raw
+    /// byte count, carried only for the build perf line.
+    /// Everything after the build is start's own tail.
+    pub fn start_preencoded(
+        name: &str,
+        encoded: &str,
+        bytes_len: usize,
+        from: usize,
+    ) -> Result<Self, String> {
+        let saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ui_locale = deckcraft_ui_locale();
+        let (app, damage) =
+            Self::build_preencoded(name, encoded, bytes_len, &saves, ui_locale)?;
+        Self::finish(app, damage, saves, ui_locale, from)
+    }
+
+    /// The shared tail of both starts: embedded-full mode's
+    /// view defaults (normal view, notes pane open) and the
+    /// opening slide jump, then the shell around the guest.
+    fn finish(
+        mut app: SlideApp,
+        damage: DamageNote,
+        saves: std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>>,
+        ui_locale: UiLocale,
+        from: usize,
+    ) -> Result<Self, String> {
         app.ui.view = ViewMode::Normal;
         app.ui.presenter_view = false;
         app.ui.notes = true;
@@ -652,20 +686,65 @@ impl EmbeddedFullEditor {
                 Ok(())
             },
         ));
-        // Segment timings (106 open diagnosis, 2026-12-02):
-        // the editor's UI-thread start splits into app
-        // construction / base64 / the guest's own parse, one
-        // perf-log line at the end of build (and one on the
-        // parse's failure), so client-perf.log shows which
-        // segment a slow open spent itself in. Timing only —
-        // the construction sequence is unchanged.
+        let t_b64 = std::time::Instant::now();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let base64_ms = t_b64.elapsed().as_millis();
+        Self::build_open(name, data, bytes.len(), base64_ms, services)
+    }
+
+    /// The open's build variant (editor async phase 1): the
+    /// payload arrives already base64-encoded from the open
+    /// worker, so there is no encode step on this thread —
+    /// the services assembly is build's own, and the shared
+    /// tail runs with base64_ms = 0 (the cost is logged on
+    /// the worker as editor.encode).
+    fn build_preencoded(
+        name: &str,
+        encoded: &str,
+        bytes_len: usize,
+        saves: &std::rc::Rc<std::cell::RefCell<Vec<HostSaveRequest>>>,
+        ui_locale: UiLocale,
+    ) -> Result<(SlideApp, DamageNote), String> {
+        let queue = saves.clone();
+        let mut services = Services::default();
+        services.ui_locale = ui_locale;
+        services.audio_out = std::env::var_os("QIMU_NO_AUDIO")
+            .is_none()
+            .then(|| Box::new(crate::hosted_audio::CpalOut::default()) as Box<dyn deckcraft_media::AudioOut>);
+        services.host_save = Some(Box::new(
+            move |name: &str, bytes: &[u8], save_as: bool| {
+                queue.borrow_mut().push(HostSaveRequest {
+                    name: name.to_string(),
+                    bytes: bytes.to_vec(),
+                    save_as,
+                });
+                Ok(())
+            },
+        ));
+        Self::build_open(name, encoded.to_string(), bytes_len, 0, services)
+    }
+
+    /// The shared tail of both builds: construct the guest
+    /// and run the memory-only byte load over the encoded
+    /// payload. Segment timings (106 open diagnosis,
+    /// 2026-12-02): the editor's UI-thread start splits into
+    /// app construction / base64 / the guest's own parse, one
+    /// perf-log line at the end (and one on the parse's
+    /// failure), so client-perf.log shows which segment a
+    /// slow open spent itself in. On the preencoded path
+    /// base64_ms is 0 — the encoding happened on the open
+    /// worker and is logged there as editor.encode.
+    fn build_open(
+        name: &str,
+        data: String,
+        bytes_len: usize,
+        base64_ms: u128,
+        services: Services,
+    ) -> Result<(SlideApp, DamageNote), String> {
         let t_new = std::time::Instant::now();
         let mut app = SlideApp::new(Session::new(), services);
         let app_new_ms = t_new.elapsed().as_millis();
         app.embedded_full = true;
-        let t_b64 = std::time::Instant::now();
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let base64_ms = t_b64.elapsed().as_millis();
         let t_open = std::time::Instant::now();
         let opened = match app
             .session
@@ -675,7 +754,7 @@ impl EmbeddedFullEditor {
             Err(e) => {
                 crate::perf_log(&format!(
                     "editor.build bytes={} app_new_ms={} base64_ms={} open_bytes FAILED after {}ms: {}",
-                    bytes.len(),
+                    bytes_len,
                     app_new_ms,
                     base64_ms,
                     t_open.elapsed().as_millis(),
@@ -686,7 +765,7 @@ impl EmbeddedFullEditor {
         };
         crate::perf_log(&format!(
             "editor.build bytes={} app_new_ms={} base64_ms={} open_bytes_ms={}",
-            bytes.len(),
+            bytes_len,
             app_new_ms,
             base64_ms,
             t_open.elapsed().as_millis()
