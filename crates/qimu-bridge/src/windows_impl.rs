@@ -35,6 +35,7 @@ extern "system" {
     fn CloseClipboard() -> i32;
     fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn GetClipboardSequenceNumber() -> u32;
 }
 
 #[link(name = "shell32")]
@@ -362,6 +363,11 @@ fn log_status_change(st: &BridgeStatus) {
 }
 
 impl PowerPointBridge for WindowsBridge {
+    fn clipboard_sequence_number(&self) -> Option<u32> {
+        // This is a user32 counter read: no clipboard lock, COM call, or host probe.
+        Some(unsafe { GetClipboardSequenceNumber() })
+    }
+
     fn status(&self) -> BridgeStatus {
         let _com = ComGuard::new();
         let st = match active_host() {

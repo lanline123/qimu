@@ -464,6 +464,7 @@ impl App {
         // Paste log P7: the store's verdict, success side.
         paste_log("clip_store", &format!("ok: {pages} pages stored"));
         if !offer_to_powerpoint {
+            self.clip_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
             self.say(format!("已复制 {pages} 页到 PPT 剪贴板"));
             return true;
         }
@@ -484,61 +485,68 @@ impl App {
                 &[("pages", &pages.to_string()), ("e", &e)],
             )),
         }
+        // A Qimu copy is the newest user action even when publishing to
+        // the host is unavailable. Stamp AFTER publish because a successful
+        // host publish itself increments the Windows clipboard sequence.
+        self.clip_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
         true
     }
 
 
-    /// Take the fragment source: the in-app clipboard first,
-    /// adopting whatever the running host (PowerPoint or WPS) last
-    /// put on the system clipboard when the in-app clipboard is
-    /// empty (the same capture path 粘贴新建 uses; a capture is
-    /// stored into the in-app clipboard the moment it lands).
+    /// Choose between Qimu's persisted fragment and a newly changed
+    /// PowerPoint/WPS clipboard. The sequence probe is a cheap user32 read;
+    /// COM capture only runs when the external clipboard actually changed.
     pub(super) fn clip_take(&mut self) -> ClipTake {
-        // The resume this gesture armed (set by its entry
-        // just before the take chain): taken here at entry,
-        // so it is consumed by — and only by — this take,
-        // whether or not the bridge leg ends up needing it.
         let armed = self.clip_cap_armed.take();
-        // Paste log (pastefix2b): the take's entry state —
-        // which source leg it will walk and whether a resume
-        // was armed — read against the outcome lines below.
+        let current_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
         paste_log(
             "clip_take",
             &format!(
-                "entry ppt_clip={} armed_resume={}",
+                "entry ppt_clip={} seq={:?} baseline={:?} armed_resume={}",
                 self.ppt_clip.is_some(),
+                current_sequence,
+                self.clip_sequence,
                 armed.is_some()
             ),
         );
-        if self.ppt_clip.is_some() {
-            // The badge says the clipboard holds pages; if the
-            // fragment behind it cannot be read, say exactly that
-            // (audit L1) instead of falling through to the
-            // bridge capture and ending at "剪贴板是空的" —
-            // a message that contradicts the badge.
-            match std::fs::read(clip_fragment_path()) {
-                Ok(bytes) => {
-                    paste_log(
-                        "clip_take",
-                        &format!("in-app fragment hit, {} bytes", bytes.len()),
-                    );
-                    return ClipTake::Bytes(bytes);
-                }
-                Err(e) => {
-                    paste_log("clip_take", &format!("in-app fragment read err: {e}"));
-                    self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
-                    return ClipTake::Failed;
-                }
-            }
+
+        // If the sequence did not change, Qimu's fragment is still the
+        // newest copy. On platforms without a sequence API, retain the
+        // established in-app-first behavior.
+        let system_unchanged = current_sequence
+            .map(|seq| self.clip_sequence == Some(seq))
+            .unwrap_or(true);
+        if self.ppt_clip.is_some() && system_unchanged {
+            return self.clip_take_in_app().unwrap_or(ClipTake::Empty(ClipMiss::NoHost));
         }
-        // The bridge leg runs OFF the UI thread (paste
-        // hardening 2026-12-02): the gate either hands over a
-        // landed capture's outcome or starts / reports the
-        // worker and stops this gesture at Pending.
+
         let outcome = match self.capture_gate(armed) {
             CaptureGate::Outcome(o) => o,
             CaptureGate::Pending => return ClipTake::Pending,
         };
+
+        // A clipboard may change while the COM worker is running. Never
+        // accept a capture from a generation different from the one that
+        // triggered it; leave the baseline untouched so the next paste can
+        // retry against the new generation.
+        let capture_sequence = self.clip_cap_sequence.take();
+        let after_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
+        if capture_sequence.is_some() && after_sequence.is_some()
+            && capture_sequence != after_sequence
+        {
+            if let Ok(qimu_bridge::CaptureOutcome::Captured(path, _)) = &outcome {
+                let _ = std::fs::remove_file(path);
+            }
+            paste_log(
+                "clip_take",
+                &format!("clipboard changed during capture: started={capture_sequence:?} now={after_sequence:?}; discard capture"),
+            );
+            return self.clip_take_in_app().unwrap_or_else(|| {
+                self.say("系统剪贴板在读取期间发生变化，请重试粘贴");
+                ClipTake::Failed
+            });
+        }
+
         match outcome {
             Ok(qimu_bridge::CaptureOutcome::Captured(path, host)) => {
                 paste_log(
@@ -546,51 +554,67 @@ impl App {
                     &format!("capture outcome Captured host={host} path={}", path.display()),
                 );
                 let read = std::fs::read(&path);
-                // Audit2 E-L2: the capture file is a one-shot temp
-                // in the OS temp dir; it used to stay there forever.
                 let _ = std::fs::remove_file(&path);
                 match read {
                     Ok(bytes) => {
-                        paste_log(
-                            "clip_take",
-                            &format!("captured fragment read, {} bytes", bytes.len()),
-                        );
-                        // The source label names the capturing host
-                        // (the bridge reports it): a WPS capture is
-                        // labelled WPS, so derived names read
-                        // 「WPS 剪贴板…」 just like PowerPoint's.
-                        self.clip_store(
-                            &bytes,
-                            qimu_bridge::host_display_name(&host),
-                            false,
-                        );
+                        paste_log("clip_take", &format!("captured fragment read, {} bytes", bytes.len()));
+                        self.clip_store(&bytes, qimu_bridge::host_display_name(&host), false);
                         ClipTake::Bytes(bytes)
                     }
                     Err(e) => {
-                        paste_log("clip_take", &format!("captured fragment read err: {e}"));
+                        paste_log("clip_take", &format!("captured fragment read err: {e}; keeping in-app fragment"));
                         self.say(craft_i18n::fmt(
                             tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
                             &[("e", &e.to_string())],
                         ));
-                        ClipTake::Failed
+                        self.clip_take_in_app().unwrap_or(ClipTake::Failed)
                     }
                 }
             }
             Ok(qimu_bridge::CaptureOutcome::NoHost) => {
-                paste_log("clip_take", "capture outcome NoHost");
-                ClipTake::Empty(ClipMiss::NoHost)
+                paste_log("clip_take", "capture outcome NoHost; adopting sequence and using in-app fallback");
+                self.clip_sequence = after_sequence;
+                self.clip_take_in_app().unwrap_or(ClipTake::Empty(ClipMiss::NoHost))
             }
             Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
-                paste_log("clip_take", &format!("capture outcome NoSlides host={host}"));
-                ClipTake::Empty(ClipMiss::NoSlides(host))
+                paste_log("clip_take", &format!("capture outcome NoSlides host={host}; adopting sequence and using in-app fallback"));
+                self.clip_sequence = after_sequence;
+                self.clip_take_in_app().unwrap_or(ClipTake::Empty(ClipMiss::NoSlides(host)))
             }
             Err(e) => {
-                paste_log("clip_take", &format!("capture outcome Err: {e}"));
-                self.say(craft_i18n::fmt(
-                    tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
-                    &[("e", &e)],
-                ));
-                ClipTake::Failed
+                paste_log("clip_take", &format!("capture outcome Err: {e}; keeping sequence baseline and trying in-app fragment"));
+                // Do not adopt the changed sequence on a COM error: the next
+                // paste retries host capture instead of masking a copied page.
+                self.clip_take_in_app().unwrap_or_else(|| {
+                    self.say(craft_i18n::fmt(
+                        tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
+                        &[("e", &e)],
+                    ));
+                    ClipTake::Failed
+                })
+            }
+        }
+    }
+
+    /// Read the persisted in-app clipboard as a fallback only.
+    /// None means there is no in-app clipboard; Some(Failed)
+    /// means its badge exists but its fragment file is unreadable.
+    fn clip_take_in_app(&mut self) -> Option<ClipTake> {
+        if self.ppt_clip.is_none() {
+            return None;
+        }
+        match std::fs::read(clip_fragment_path()) {
+            Ok(bytes) => {
+                paste_log(
+                    "clip_take",
+                    &format!("in-app fallback hit, {} bytes", bytes.len()),
+                );
+                Some(ClipTake::Bytes(bytes))
+            }
+            Err(e) => {
+                paste_log("clip_take", &format!("in-app fallback read err: {e}"));
+                self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
+                Some(ClipTake::Failed)
             }
         }
     }
@@ -629,6 +653,7 @@ impl App {
         });
         self.clip_cap_rx = Some(rx);
         self.clip_cap_started = Some(std::time::Instant::now());
+        self.clip_cap_sequence = qimu_bridge::platform_bridge().clipboard_sequence_number();
         self.clip_cap_resume = resume;
         paste_log("capture_gate", "capture worker started");
         CaptureGate::Pending
@@ -668,6 +693,7 @@ impl App {
                     self.clip_cap_rx = None;
                     self.clip_cap_started = None;
                     self.clip_cap_resume = None;
+                    self.clip_cap_sequence = None;
                     paste_log("poll", "capture TIMEOUT after 8s; worker abandoned");
                     self.say(craft_i18n::fmt(
                         tr("从 {host} 取页超时，粘贴已取消（请确认 {host} 没有弹窗待处理后重试）"),
