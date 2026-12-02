@@ -55,6 +55,10 @@ pub(super) enum IndexDetailAction {
     /// Arm (Some) or cancel (None) the insert strip's two-way
     /// choice at a position (paste plan §2.3).
     ArmInsertChoice(Option<usize>),
+    /// Activate an insertion seam without entering page-pick
+    /// mode: clicking the strip body pins the paste landing;
+    /// the circular + remains the explicit page-library picker.
+    ActivateSeam(usize),
     /// 重选页面 (prototype #idxRePickBtn, restored as a real
     /// feature by user ruling 2026-11-27): re-pick the pages of
     /// the one selected entry through the insert pick channel
@@ -3443,6 +3447,14 @@ impl App {
                         }
                     }
                 }
+                Some(IndexDetailAction::ActivateSeam(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                        st.pinned_seam = Some(at);
+                        st.entry_anchor = None;
+                        st.entry_sel.clear();
+                    }
+                }
                 Some(IndexDetailAction::RePick(pos)) => {
                     self.pick = Some(PickState::Insert {
                         index_name: self.current_index_name(),
@@ -4110,28 +4122,14 @@ impl App {
                 st.confirm_remove_entry = None;
             }
         }
-        // Insert strip (paste plan §2.3): with in-app
-        // clipboard pages waiting, a strip click no longer
-        // commits to the page-library pick at once — it arms
-        // the strip's two-way choice in place （从页面库选 /
-        // 粘贴剪贴板页到此位）, rendered in the strip's own
-        // 28px row until the user picks or cancels. With an
-        // empty clipboard the strip keeps its original
-        // one-click behavior. (Only the in-app clipboard arms
-        // the choice: probing the bridge capture would grab
-        // PowerPoint's clipboard as a side effect of a mere
-        // strip click.)
-        // Pinned seam (B line, user ruling 2026-12-02 — the
-        // #30 wall's pinned seam carried to this wall): a
-        // strip click also pins its position (the dispatch
-        // arms set it); the pinned strip paints its affordance
-        // active without hover, and position-less insertions
-        // (paste, whole-PPT files) land there until the pin
-        // is spent by a commit or retired by Esc / a blank
-        // click. The armed choice gains a third way out — the
-        // whole-PPT file choice — the file counterpart of the
-        // clipboard-pages choice.
-        let has_clip = self.ppt_clip.is_some();
+        // Insert strip: the circular + is the page-library
+        // picker; the surrounding strip is a paste landing
+        // activation only. Keeping the hit targets separate is
+        // important: clicking a seam must never accidentally
+        // launch page selection (or vice versa).
+        // Pinned seam (B line, user ruling 2026-12-02): the
+        // strip stays lit and position-less paste lands here
+        // until a commit or explicit retirement.
         let insert_bar = |ui: &mut egui::Ui,
                           at: usize,
                           action: &mut Option<IndexDetailAction>,
@@ -4172,14 +4170,27 @@ impl App {
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
             paint_insert_affordance(ui, rect, resp.hovered() || pinned);
-            if resp.clicked() {
-                *action = Some(if has_clip {
-                    IndexDetailAction::ArmInsertChoice(Some(at))
-                } else {
-                    IndexDetailAction::Insert(at)
-                });
+            // The circular + is a distinct hit target. It alone
+            // enters #30 page-pick mode; the surrounding strip
+            // only activates this seam for paste / other landing
+            // operations (user's #20.1.1 interaction ruling).
+            let plus_center = egui::pos2(rect.center().x, rect.center().y);
+            let plus_rect = egui::Rect::from_center_size(
+                plus_center,
+                egui::vec2(24.0, 24.0),
+            );
+            let plus = ui.interact(
+                plus_rect,
+                ui.id().with(("index-insert-plus", at)),
+                egui::Sense::click(),
+            );
+            if plus.clicked() {
+                *action = Some(IndexDetailAction::Insert(at));
+            } else if resp.clicked() {
+                *action = Some(IndexDetailAction::ActivateSeam(at));
             }
-            resp.on_hover_text("插入条目");
+            plus.on_hover_text("从页面库选择并插入");
+            resp.on_hover_text("激活插入位置；可粘贴到此处");
             rect
         };
         // Card rects of this frame (display order) and every
