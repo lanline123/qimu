@@ -3043,7 +3043,7 @@ impl App {
                             pos,
                             press.grab,
                             press.size,
-                            ui.ctx().screen_rect(),
+                            ghost_painter.clip_rect(),
                         );
                         paint_drag_ghost_on(&ghost_painter, ghost, &press.title, 1);
                     }
