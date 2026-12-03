@@ -1567,15 +1567,31 @@ mod numbering_atomicity_tests {
             b2.wait();
             store2.insert_version_at_seam("r1", Some("v100"), &frag_b, "tester")
         });
-        let (ra, _) = t1.join().unwrap().expect("first seam insert must succeed");
-        let (rb, _) = t2.join().unwrap().expect("second seam insert must succeed");
-        assert_ne!(ra.semver, rb.semver, "one number was minted twice");
+        let _ = t1.join().unwrap().expect("first seam insert must succeed");
+        let _ = t2.join().unwrap().expect("second seam insert must succeed");
+        // The stored line is the verdict: each insert
+        // takes the seam number and pushes the version
+        // holding it up one, so two serialized inserts
+        // at one seam leave four distinct numbers. (The
+        // two calls' RETURNED numbers may coincide —
+        // the later cascade renumbers the earlier
+        // seam-born version — so they prove nothing
+        // either way.)
         let check = Store::open(&root).unwrap();
         let versions = check.list_versions("r1").unwrap();
+        assert_eq!(versions.len(), 4);
         let mut numbers: Vec<String> = versions.iter().map(|v| v.semver.clone()).collect();
         numbers.sort();
-        numbers.dedup();
-        assert_eq!(numbers.len(), 4, "duplicated or lost numbers: {numbers:?}");
+        assert_eq!(
+            numbers,
+            vec![
+                "1.0.0".to_string(),
+                "1.1.0".to_string(),
+                "1.2.0".to_string(),
+                "1.3.0".to_string()
+            ],
+            "the serialized cascades must land 1.0.0-1.3.0 exactly"
+        );
         assert_eq!(parked_count(&check), 0);
         drop(check);
         std::fs::remove_dir_all(root).unwrap();
