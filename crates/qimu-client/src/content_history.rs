@@ -130,9 +130,12 @@ fn hist_version_lang(version: &Value, row_lang: &str) -> String {
     }
 }
 
-/// One numbered card's sort keys on the mixed version
-/// wall, in the wall's display order: exactly the keys
-/// unit_history_ui's flat sort compares (SemVer newest
+/// One card's sort keys on the mixed version wall, in
+/// the wall's display order: exactly the keys
+/// unit_history_ui's flat sort compares (drafts first —
+/// drafts carry no number since the 2026-12-03 ruling and
+/// stand ahead of every numbered card, ordered among
+/// themselves by the chain below — then SemVer newest
 /// first, then the version's own language in global
 /// priority order, then creation time newest first, then
 /// id). Built once per frame alongside the flat sequence
@@ -145,18 +148,37 @@ struct HistFlatNum {
     semver: qimu_core::semver::SemVer,
     lang_idx: usize,
     created_ms: i64,
+    draft: bool,
 }
 
 /// The wall comparator over flat entries — the same key
 /// chain as unit_history_ui's sort_by, shared so the
 /// renumber simulation below can never drift from the
-/// rendered order.
+/// rendered order. The draft rank leads: an unnumbered
+/// draft precedes every numbered card (working cards are
+/// pushed ahead of the whole sequence separately, so the
+/// wall reads working / drafts / published-by-number).
 fn hist_flat_cmp(a: &HistFlatNum, b: &HistFlatNum) -> std::cmp::Ordering {
-    b.semver
-        .cmp(&a.semver)
+    b.draft
+        .cmp(&a.draft)
+        .then_with(|| b.semver.cmp(&a.semver))
         .then_with(|| a.lang_idx.cmp(&b.lang_idx))
         .then_with(|| b.created_ms.cmp(&a.created_ms))
         .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Whether the dragged card (by key) is a draft row of
+/// `versions` — the seam gates' shared test in
+/// hist_drag_resolve. The working card is not a draft for
+/// this purpose: its edge drop is the 定号插入， a
+/// different landing that stays open.
+fn drag_is_draft(drag_key: &str, versions: &[Value]) -> bool {
+    drag_key != "working"
+        && versions
+            .iter()
+            .find(|v| s(v, "id") == drag_key)
+            .map(|v| s(v, "status") == "draft")
+            .unwrap_or(false)
 }
 
 /// Pick the new version number for a seam-drop
@@ -515,9 +537,11 @@ impl App {
             self.hist_mark_layer(ui, st, ctx, &rows, versions, acts);
         }
         // The flat card sequence: (line index, card key,
-        // the version object of a numbered card). Working
-        // cards first in rendition order; the numbered
-        // cards then sort by the ruling's key chain.
+        // the version object of a version card). Working
+        // cards first in rendition order; the remaining
+        // cards then sort by the ruling's key chain —
+        // drafts (unnumbered since 2026-12-03) ahead of the
+        // published cards, published by number.
         // Binding-collapsed versions file no card (see
         // hist_collapsed_versions).
         let mut flat: Vec<(usize, String, Option<Value>)> = Vec::new();
@@ -548,8 +572,13 @@ impl App {
                     .position(|c| c == &code)
                     .unwrap_or(usize::MAX)
             };
-            semver(b)
-                .cmp(&semver(a))
+            // Drafts first (they carry no number since
+            // 2026-12-03): the draft rank leads the chain,
+            // exactly as in hist_flat_cmp.
+            let draft = |v: &Value| s(v, "status") == "draft";
+            draft(b)
+                .cmp(&draft(a))
+                .then_with(|| semver(b).cmp(&semver(a)))
                 .then_with(|| lang_idx(*ia, a).cmp(&lang_idx(*ib, b)))
                 .then_with(|| i(b, "created_ms").cmp(&i(a, "created_ms")))
                 .then_with(|| s(a, "id").cmp(&s(b, "id")))
@@ -575,6 +604,7 @@ impl App {
                         .unwrap_or(usize::MAX)
                 },
                 created_ms: i(v, "created_ms"),
+                draft: s(v, "status") == "draft",
             })
             .collect();
         flat.extend(numbered.into_iter().map(|(idx, v)| {
@@ -1366,7 +1396,7 @@ impl App {
         // Card border (user ruling 2026-11-27, superseding
         // 2026-11-26): a constant 1.5px in every state; a
         // state may change the border's COLOUR only, and no
-        // outer ring is painted. Numbered drafts wear the
+        // outer ring is painted. Drafts wear the
         // prototype's amber DASHED frame (.draftv) and
         // rejected cards the rose dashed frame (.pubrej):
         // a dashed card's frame stroke stays transparent at
@@ -1399,7 +1429,17 @@ impl App {
                     .renum_edit
                     .as_ref()
                     .is_some_and(|(id, _)| *id == vid);
-                let semver_label = format!("v{}", s(version, "semver"));
+                // Drafts carry no number (user ruling
+                // 2026-12-03): the head's big chip takes the
+                // working card's own form — 未定号 — instead
+                // of a "v" over an empty number; the 草稿
+                // badge and the amber dashed frame below
+                // stay as they were.
+                let semver_label = if is_draft {
+                    tr("未定号").to_string()
+                } else {
+                    format!("v{}", s(version, "semver"))
+                };
                 let bigver_w = {
                     let g = ui.painter().layout_no_wrap(
                         semver_label.clone(),
@@ -1771,15 +1811,25 @@ impl App {
                             if pub_resp.clicked() {
                                 let added =
                                     added_pages(version, ctx.head_normal.as_ref());
+                                // The dialog's numbering
+                                // base: the line's published
+                                // head, else 0.0.0 — the
+                                // draft's own row carries no
+                                // number to fall back to
+                                // (drafts are unnumbered
+                                // since 2026-12-03), and
+                                // core's publish base chain
+                                // starts at 0.0.0 on a line
+                                // with no numbered row.
                                 let base_semver = ctx
                                     .head_normal
                                     .as_ref()
                                     .map(|v| s(v, "semver"))
                                     .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| s(version, "semver"));
+                                    .unwrap_or_else(|| "0.0.0".to_string());
                                 acts.push(DetailAct::OpenDraftPublish(DraftPublishState {
                                     unit_id: st.unit_id.clone(),
-                                    kind: DraftPublishKind::Numbered {
+                                    kind: DraftPublishKind::Draft {
                                         version_id: vid.clone(),
                                         added,
                                     },
@@ -2704,7 +2754,13 @@ impl App {
                         1.0,
                     );
                     let _ = tkey;
-                } else if tkey != "working" {
+                } else if tkey != "working" && !drag_is_draft(&drag_key, versions) {
+                    // No seam for a draft drag: a draft has
+                    // no number to reposition (drafts are
+                    // unnumbered since 2026-12-03 and their
+                    // wall order is by creation) — the seam
+                    // visual stays dark, matching the
+                    // settlement below, which lands nothing.
                     let before = pos.x < trect.center().x;
                     let x = if before { trect.left() - 6.0 } else { trect.right() + 6.0 };
                     ui.painter().line_segment(
@@ -2792,10 +2848,17 @@ impl App {
                         _ => None,
                     };
                     (
-                        format!(
-                            "v{}",
-                            version.as_ref().map(|v| s(v, "semver")).unwrap_or_default()
-                        ),
+                        // A draft's ghost chip takes the
+                        // unnumbered form too (drafts carry
+                        // no number since 2026-12-03).
+                        if status == "draft" {
+                            tr("未定号").to_string()
+                        } else {
+                            format!(
+                                "v{}",
+                                version.as_ref().map(|v| s(v, "semver")).unwrap_or_default()
+                            )
+                        },
                         if is_using {
                             ACCENT
                         } else {
@@ -2962,7 +3025,14 @@ impl App {
                                 });
                             }
                         }
-                    } else if tkey != "working" {
+                    } else if tkey != "working" && !drag_is_draft(&drag_key, versions) {
+                        // (A draft card's edge drop lands
+                        // nothing: drafts are unnumbered
+                        // since 2026-12-03 — no number to
+                        // give, and the draft group's order
+                        // is by creation. Its CENTRE drop
+                        // above still merges / binds, with
+                        // formalize-on-involvement.)
                         // Seam reposition (user ruling
                         // 2026-12-03 11:00, superseding the
                         // same morning's 甲 ruling): a
@@ -3407,6 +3477,36 @@ fn vh_btn_primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Wall order under the unnumbered-draft model (user
+    // ruling 2026-12-03): drafts stand ahead of every
+    // numbered card, newest first among themselves; the
+    // published cards follow by number, newest first —
+    // the chain hist_flat_cmp shares with the wall sort.
+    #[test]
+    fn wall_order_puts_drafts_first_then_published_by_number() {
+        let entry = |id: &str, semver: &str, created_ms: i64, draft: bool| HistFlatNum {
+            id: id.to_string(),
+            semver: qimu_core::semver::SemVer::parse(semver)
+                .unwrap_or(qimu_core::semver::SemVer::new(0, 0, 0)),
+            lang_idx: 0,
+            created_ms,
+            draft,
+        };
+        let mut wall = vec![
+            entry("pub-low", "1.0.0", 500, false),
+            entry("draft-old", "", 100, true),
+            entry("pub-high", "2.0.0", 400, false),
+            entry("draft-new", "", 300, true),
+            entry("pub-mid", "1.5.0", 200, false),
+        ];
+        wall.sort_by(hist_flat_cmp);
+        let order: Vec<&str> = wall.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["draft-new", "draft-old", "pub-high", "pub-mid", "pub-low"]
+        );
+    }
 
     #[test]
     fn history_card_stacks_head_thumbs_caption_vertically() {

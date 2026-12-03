@@ -1799,7 +1799,7 @@ fn versions_cmd(ctx: &LibCtx, out: &Out, cmd: VersionsCmd) -> Result<i32, String
         }
         VersionsCmd::PublishDraft { id, note, bump } => {
             let note = note.as_deref().filter(|s| !s.is_empty());
-            let v = store.publish_draft(&id, note, ctx.author(), bump.as_deref())?;
+            let v = store.publish_draft(&id, note, ctx.author(), bump.as_deref(), None)?;
             out.data(&val(&v), format!("已发布 {} · v{}", v.id, v.semver));
         }
         VersionsCmd::PublishWorking { id, note, bump } => {

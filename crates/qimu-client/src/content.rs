@@ -3121,6 +3121,160 @@ impl App {
         true
     }
 
+    /// The mixed-language split branch of a card drag
+    /// (user ruling 2026-12-03): ask the store to split
+    /// the source group by language — shared lines born
+    /// as new numbered drafts of the target, foreign
+    /// lines bound by reference to the target group's
+    /// anchor line (split out into new blocks of their
+    /// own first, where they shared a unit with a shared
+    /// line) — see Store::drag_mix_bind_unit. Returns true
+    /// when the gesture landed here; false declines to
+    /// the caller's merge, which is also where an
+    /// unavailable route lands, so the standing behavior
+    /// is preserved byte for byte. The undo is ONE
+    /// composite entry (UndoAction::DragMixBind): the
+    /// dissolved units' pre-images are taken before the
+    /// call — every member of the source's binding group,
+    /// since the store decides which of them dissolve —
+    /// and the created drafts' and split-out units'
+    /// post-images after it; if any image is unavailable
+    /// the gesture still lands, it simply records no undo
+    /// entry (the merge's discipline).
+    pub(super) fn card_drag_mix_bind(
+        &mut self,
+        source: &str,
+        target: &str,
+        target_name: &str,
+        w: &mut WallState,
+    ) -> bool {
+        let Some(local) = self.local.clone() else {
+            return false;
+        };
+        // Pre-images of the whole source group, taken
+        // before the call dissolves any of it.
+        let group_ids = local.binding_group_unit_ids(source);
+        let mut pre_images: Vec<UnitSnapshot> = Vec::new();
+        let mut pre_complete = !group_ids.is_empty();
+        for id in &group_ids {
+            match local.undo_snapshot_unit(id) {
+                Some(s) => pre_images.push(s),
+                None => {
+                    pre_complete = false;
+                    break;
+                }
+            }
+        }
+        let Ok(v) = self.call_work(
+            "POST",
+            &format!("/v1/units/{target}/drag-mix-bind"),
+            Some(json!({ "source_id": source })),
+        ) else {
+            return false;
+        };
+        if v.get("landed").and_then(|b| b.as_bool()) != Some(true) {
+            return false;
+        }
+        let created_version_ids: Vec<String> = v
+            .get("created_versions")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|ver| s(ver, "id"))
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let created_unit_ids: Vec<String> = v
+            .get("created_units")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|u| s(u, "unit_id"))
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dissolved_ids: Vec<String> = v
+            .get("dissolved_unit_ids")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let added_bindings: Vec<PageBindingRec> = v
+            .get("created_bindings")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|b| serde_json::from_value(b.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let n_drafts = created_version_ids.len();
+        let n_bound_pages = added_bindings.len();
+        // Post-images: the created drafts' rows and the
+        // split-out units, verbatim.
+        let mut created_versions: Vec<VersionRowSnap> = Vec::new();
+        let mut created_units: Vec<UnitSnapshot> = Vec::new();
+        let mut post_complete = true;
+        for id in &created_version_ids {
+            match local.undo_snapshot_version(id) {
+                Some(s) => created_versions.push(s),
+                None => {
+                    post_complete = false;
+                    break;
+                }
+            }
+        }
+        if post_complete {
+            for id in &created_unit_ids {
+                match local.undo_snapshot_unit(id) {
+                    Some(s) => created_units.push(s),
+                    None => {
+                        post_complete = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if pre_complete && post_complete {
+            let dissolved: Vec<UnitSnapshot> = pre_images
+                .into_iter()
+                .filter(|s| dissolved_ids.contains(&s.unit.id))
+                .collect();
+            if dissolved.len() == dissolved_ids.len() {
+                self.push_undo(
+                    format!("合并并绑定到《{target_name}》"),
+                    UndoAction::DragMixBind {
+                        target_id: target.to_string(),
+                        dissolved,
+                        created_versions,
+                        created_units,
+                        added_bindings,
+                    },
+                );
+            }
+        }
+        self.msg = format!(
+            "已按语言分流到《{target_name}》（并入 {n_drafts} 条线为草稿、绑定 {n_bound_pages} 页）"
+        );
+        // The dissolved units are gone: prune them from
+        // the selection so the deck bar never counts a
+        // dissolved card (the merge's discipline, per
+        // unit).
+        for id in &dissolved_ids {
+            w.multi.retain(|x| x != id);
+            if w.selected.as_deref() == Some(id.as_str()) {
+                w.selected = None;
+            }
+        }
+        self.changed(Change::Units);
+        true
+    }
+
     /// Perform a card drag's merge: the source unit's pages
     /// are born as NEW numbered drafts of the target — one
     /// per source language line, each stamped with its own
@@ -3152,6 +3306,18 @@ impl App {
         // unavailable) falls through to the merge below,
         // unchanged.
         if self.card_drag_bind(source, target, &target_name) {
+            return;
+        }
+        // Mixed-language split next (user ruling
+        // 2026-12-03): a source group carrying both a
+        // shared language line and a foreign one splits —
+        // shared lines merge as drafts, foreign lines bind
+        // (split out into new blocks first where they
+        // shared a unit with a shared line) — see
+        // card_drag_mix_bind. A decline (or the route being
+        // unavailable) falls through to the merge below,
+        // unchanged.
+        if self.card_drag_mix_bind(source, target, &target_name, w) {
             return;
         }
         // Undo snapshot (Ctrl+Z): the source unit's full

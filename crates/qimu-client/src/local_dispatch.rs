@@ -204,6 +204,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "units", _, "merge-page"])
             | ("POST", ["v1", "units", _, "merge-new-draft"])
             | ("POST", ["v1", "units", _, "drag-bind"])
+            | ("POST", ["v1", "units", _, "drag-mix-bind"])
             | ("POST", ["v1", "pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
@@ -924,6 +925,31 @@ impl LocalStore {
                     )?;
                     Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
                 }
+                ("POST", ["v1", "units", id, "drag-mix-bind"]) => {
+                    // Card drag onto a card, the mixed-language
+                    // split branch (user ruling 2026-12-03):
+                    // a source group carrying both a shared
+                    // language line and a foreign one splits —
+                    // shared lines are born as new drafts of
+                    // this unit, foreign lines bind by
+                    // reference (split out into new blocks
+                    // first where they shared a unit with a
+                    // shared line) — see
+                    // Store::drag_mix_bind_unit. The store
+                    // decides and reports landed=false for
+                    // every decline, on which the client falls
+                    // back to the merge-new-draft arm above.
+                    // Local-dispatch only, like the drag-bind
+                    // arm: the gesture is gated on a local
+                    // identity, so no server route carries it.
+                    let store = self.store.lock().unwrap();
+                    let outcome = store.drag_mix_bind_unit(
+                        id,
+                        &str_field(&body, "source_id").unwrap_or_default(),
+                        &self.owner.display_name,
+                    )?;
+                    Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
+                }
                 ("POST", ["v1", "pages", "merge-preview"]) => {
                     // Page-entity merge confirmation data
                     // (fingerprint phase 2, design §5.5): both
@@ -1020,25 +1046,48 @@ impl LocalStore {
                         &str_field(&body, "form").unwrap_or_else(|| "标准".to_string()),
                         &str_field(&body, "lang").unwrap_or_else(|| "zh".to_string()),
                     )?;
-                    let latest = store.latest_version(&rend.id)?;
+                    // The next number bases on the highest
+                    // NUMBERED row (next_number_base): the
+                    // line's newest row may be an unnumbered
+                    // draft (drafts carry no number since
+                    // 2026-12-03), whose empty semver the old
+                    // latest-based computation failed to
+                    // parse.
+                    let base = store.next_number_base(&rend.id)?;
                     let inc = match str_field(&body, "bump").as_deref() {
                         Some("major") => qimu_core::Increment::Major,
                         Some("patch") => qimu_core::Increment::Patch,
                         _ => qimu_core::Increment::Minor,
                     };
-                    let next = match latest {
+                    let next = match base {
                         Some(v) => qimu_core::SemVer::parse(&v.semver)?.bumped(inc),
                         None => qimu_core::SemVer::new(1, 0, 0),
                     };
-                    let ver = store.insert_version(
-                        &rend.id,
-                        next,
-                        basis,
-                        &self.owner.display_name,
-                        &str_field(&body, "note").unwrap_or_default(),
-                        &frag,
-                        &str_field(&body, "status").unwrap_or_else(|| "normal".to_string()),
-                    )?;
+                    let status =
+                        str_field(&body, "status").unwrap_or_else(|| "normal".to_string());
+                    let ver = if status == "draft" {
+                        // A draft birth is UNNUMBERED (user
+                        // ruling 2026-12-03): the computed
+                        // next number is not reserved for it;
+                        // it takes a number only at publish.
+                        store.insert_unnumbered_draft(
+                            &rend.id,
+                            basis,
+                            &self.owner.display_name,
+                            &str_field(&body, "note").unwrap_or_default(),
+                            &frag,
+                        )?
+                    } else {
+                        store.insert_version(
+                            &rend.id,
+                            next,
+                            basis,
+                            &self.owner.display_name,
+                            &str_field(&body, "note").unwrap_or_default(),
+                            &frag,
+                            &status,
+                        )?
+                    };
                     Ok(serde_json::to_value(&ver).unwrap_or(Value::Null))
                 }
                 ("GET", ["v1", "units", id, "page-bindings"]) => {
@@ -1160,6 +1209,12 @@ impl LocalStore {
                     // publish_draft_version): drafts only; the
                     // card's inline publish input may carry a
                     // note that replaces the draft's stored one.
+                    // The number is assigned HERE (drafts are
+                    // unnumbered since 2026-12-03): the bump
+                    // segment, or the binding counterpart's
+                    // number when the body carries
+                    // match_version_id (binding same-number,
+                    // the formalize-on-involvement path).
                     let store = self.store.lock().unwrap();
                     store
                         .get_version(id)
@@ -1169,11 +1224,14 @@ impl LocalStore {
                         .and_then(|v| v.as_str())
                         .filter(|n| !n.trim().is_empty());
                     let bump = body.get("bump").and_then(|v| v.as_str());
+                    let match_version_id =
+                        body.get("match_version_id").and_then(|v| v.as_str());
                     let ver = store.publish_draft(
                         id,
                         note,
                         &self.owner.display_name,
                         bump,
+                        match_version_id,
                     )?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
@@ -1796,13 +1854,18 @@ impl LocalStore {
                     } else {
                         unit.current_revision
                     };
-                    let latest = store.latest_version(&rend.id)?;
+                    // Number base: the highest NUMBERED row
+                    // (next_number_base) — an unnumbered
+                    // draft at the line's head has no number
+                    // to parse (drafts are unnumbered since
+                    // 2026-12-03).
+                    let base = store.next_number_base(&rend.id)?;
                     let inc = match str_field(&body, "bump").as_deref() {
                         Some("major") => qimu_core::Increment::Major,
                         Some("patch") => qimu_core::Increment::Patch,
                         _ => qimu_core::Increment::Minor,
                     };
-                    let next = match latest {
+                    let next = match base {
                         Some(v) => qimu_core::SemVer::parse(&v.semver)?.bumped(inc),
                         None => qimu_core::SemVer::new(1, 0, 0),
                     };

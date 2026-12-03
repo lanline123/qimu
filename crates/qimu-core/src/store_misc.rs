@@ -1320,6 +1320,277 @@ impl Store {
         Ok(())
     }
 
+    /// Undo a `drag_mix_bind_unit` (the #30 mixed-language
+    /// card-drag split, user ruling 2026-12-03): ONE entry
+    /// reversing all three effects — the merge drafts born
+    /// in the target are deleted, the split-out foreign
+    /// blocks are deleted whole, the binding rows the
+    /// gesture wrote are deleted, and every unit the
+    /// gesture dissolved is resurrected from its pre-image.
+    /// Guards, all before any write, inside the one
+    /// transaction: every created draft must still equal
+    /// its snapshot and carry no reference (the
+    /// `undo_merge_new_draft` discipline, verbatim); every
+    /// split-out unit must still equal its post-image
+    /// (`unit_snapshot_intact`) and carry no reference the
+    /// gesture itself did not write — a later binding onto
+    /// its pages, a tag, or a live showroom pin refuses,
+    /// because deleting the block would silently strand
+    /// it; every dissolved unit's ids (and its versions')
+    /// must still be free for the resurrection. The
+    /// gesture's own binding rows are deleted FIRST among
+    /// the writes, so the rows that remain afterwards are
+    /// exactly the pre-gesture state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn undo_drag_mix_bind(
+        &self,
+        dissolved: &[UnitSnapshot],
+        created_versions: &[VersionRowSnap],
+        created_units: &[UnitSnapshot],
+        added_bindings: &[PageBindingRec],
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in created_versions {
+            let cur = Self::version_snap_on(&tx, &row.id)?.ok_or(
+                "分流并入生成的草稿已不存在，无法撤回分流".to_string(),
+            )?;
+            if !Self::version_snap_same(&cur, row) {
+                return Err(
+                    "分流并入生成的草稿在之后又被修改，无法撤回分流；请先处理草稿的后续修改"
+                        .into(),
+                );
+            }
+            let refs: i64 = tx
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if refs > 0 {
+                return Err(
+                    "分流并入生成的草稿已被引用（页面绑定或标签），无法撤回分流".into(),
+                );
+            }
+        }
+        for snap in created_units {
+            if !self.unit_snapshot_intact(snap)? {
+                return Err(
+                    "拆分出的内容块在之后已被修改，无法撤回分流；请先处理该内容块的后续修改"
+                        .into(),
+                );
+            }
+            // References the gesture itself wrote (its
+            // pairing rows, named in added_bindings) are
+            // the gesture's own product and no obstacle;
+            // anything else addressed at the block's
+            // versions is later work the delete would
+            // strand.
+            let own: i64 = added_bindings
+                .iter()
+                .filter(|b| {
+                    snap.versions.iter().any(|v| {
+                        v.id == b.from_version_id || v.id == b.to_version_id
+                    })
+                })
+                .count() as i64;
+            let mut refs: i64 = 0;
+            for v in &snap.versions {
+                let n: i64 = tx
+                    .query_row(
+                        "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                        params![v.id],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                refs += n;
+                let pinned_live: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
+                        params![v.id],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                if pinned_live > 0 {
+                    return Err(
+                        "拆分出的内容块的版本正被演示厅条目钉为正式版，无法撤回分流；请先更新该条目的演示推送或将其下架"
+                            .into(),
+                    );
+                }
+            }
+            if refs > own {
+                return Err(
+                    "拆分出的内容块已被引用（页面绑定或标签），无法撤回分流".into(),
+                );
+            }
+        }
+        for snap in dissolved {
+            if Self::object_exists_on(&tx, "unit", &snap.unit.id)? {
+                return Err("被分流消解的内容块已重新存在，无法撤回分流".into());
+            }
+            for v in &snap.versions {
+                if Self::object_exists_on(&tx, "version", &v.id)? {
+                    return Err("被分流消解的内容块的版本已重新存在，无法撤回分流".into());
+                }
+            }
+        }
+        for b in added_bindings {
+            tx.execute("DELETE FROM page_bindings WHERE id=?1", params![b.id])
+                .map_err(db_err)?;
+        }
+        for row in created_versions {
+            tx.execute("DELETE FROM versions WHERE id=?1", params![row.id])
+                .map_err(db_err)?;
+        }
+        for snap in created_units {
+            Self::delete_unit_rows(&tx, &snap.unit.id)?;
+        }
+        for snap in dissolved {
+            Self::insert_unit_snapshot(&tx, snap)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a `drag_mix_bind_unit` that
+    /// `undo_drag_mix_bind` reversed (Ctrl+Y): re-insert
+    /// the created draft rows and the split-out units
+    /// verbatim, re-write the gesture's binding rows
+    /// verbatim, and dissolve the source units again.
+    /// Guards mirror `redo_merge_new_draft`'s: every
+    /// created row's id must still be free; every
+    /// resurrected source must still match its snapshot
+    /// (an edit after the undo refuses — dissolving would
+    /// destroy it); and the publish-pin guard is
+    /// re-checked per dissolving unit, since a version
+    /// could have been pinned while the source lived
+    /// again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn redo_drag_mix_bind(
+        &self,
+        dissolved: &[UnitSnapshot],
+        created_versions: &[VersionRowSnap],
+        created_units: &[UnitSnapshot],
+        added_bindings: &[PageBindingRec],
+    ) -> SResult<()> {
+        for row in created_versions {
+            if Self::version_snap_on(&self.conn, &row.id)?.is_some() {
+                return Err("分流并入生成的草稿已重新存在，无法重做分流".into());
+            }
+        }
+        for snap in created_units {
+            if Self::object_exists_on(&self.conn, "unit", &snap.unit.id)? {
+                return Err("拆分出的内容块已重新存在，无法重做分流".into());
+            }
+            for v in &snap.versions {
+                if Self::object_exists_on(&self.conn, "version", &v.id)? {
+                    return Err("拆分出的内容块的版本已重新存在，无法重做分流".into());
+                }
+            }
+        }
+        for b in added_bindings {
+            let n: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM page_bindings WHERE id=?1",
+                    params![b.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if n > 0 {
+                return Err("分流写下的绑定已重新存在，无法重做分流".into());
+            }
+        }
+        for snap in dissolved {
+            if !Self::object_exists_on(&self.conn, "unit", &snap.unit.id)? {
+                return Err("被分流消解的内容块已不存在，无法重做分流".into());
+            }
+            if !self.unit_snapshot_intact(snap)? {
+                return Err(
+                    "被分流消解的内容块在撤回后已被修改，无法重做分流；重做会丢失这些修改"
+                        .into(),
+                );
+            }
+            let pinned_live: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
+                    params![snap.unit.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if pinned_live > 0 {
+                return Err(
+                    "该内容块的版本正被演示厅条目钉为正式版，不能重做分流；请先更新该条目的演示推送或将其下架"
+                        .into(),
+                );
+            }
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        // The draft rows return verbatim (redo_merge_new_
+        // draft's re-insert, same column set and the same
+        // published-stamp rule).
+        for row in created_versions {
+            tx.execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                params![
+                    row.id,
+                    row.rendition_id,
+                    row.semver,
+                    row.major,
+                    row.minor,
+                    row.patch,
+                    row.basis_revision,
+                    row.author,
+                    row.note,
+                    row.created_ms,
+                    row.fragment_hash,
+                    row.page_count,
+                    row.pages_json,
+                    row.text_all,
+                    row.status,
+                    row.scripts_json,
+                    if row.status == "normal" || row.status == "recalled" {
+                        row.created_ms
+                    } else {
+                        0
+                    },
+                    row.lang.clone()
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for snap in created_units {
+            Self::insert_unit_snapshot(&tx, snap)?;
+        }
+        for b in added_bindings {
+            tx.execute(
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    b.id,
+                    b.unit_id,
+                    b.from_version_id,
+                    b.from_slot,
+                    b.to_version_id,
+                    b.to_slot,
+                    b.kind,
+                    b.author,
+                    b.created_ms,
+                    b.from_page_id,
+                    b.to_page_id,
+                    b.lang,
+                    b.sort
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for snap in dissolved {
+            Self::delete_unit_rows(&tx, &snap.unit.id)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
     /// The full undo capture of ONE version for the
     /// version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same

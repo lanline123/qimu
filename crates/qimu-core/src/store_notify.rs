@@ -1086,11 +1086,14 @@ impl Store {
         // `latest_version` structurally skips working rows —
         // and is itself the landing row: the page joins the
         // draft the user is actually editing. Otherwise the
-        // head decides: a numbered draft head is extended in
-        // place; a published head is never touched — a working
-        // draft is seeded from it at landing time (after every
-        // check below has passed, so a refused merge writes
-        // nothing) and the page lands there. The extended
+        // head decides: a draft head (possible only when the
+        // line has no published version — drafts are
+        // unnumbered and sink below every published row in
+        // list order) is extended in place; a published head
+        // is never touched — a working draft is seeded from
+        // it at landing time (after every check below has
+        // passed, so a refused merge writes nothing) and the
+        // page lands there. The extended
         // sequence is built from `base` in all three cases: the
         // landing row itself in the first two, the published
         // head in the third (the seed is a verbatim copy of it).
@@ -1179,41 +1182,37 @@ impl Store {
         Ok(draft)
     }
 
-    /// Merge a whole unit into NEW numbered drafts of
-    /// another unit (content-wall card drag onto a card,
-    /// user ruling 2026-12-02 — the drag's landing half,
-    /// superseding `merge_unit_page_into`'s for this
-    /// gesture): EVERY language line of the source is born
-    /// as its own fresh numbered draft (status "draft") in
-    /// the target's lead rendition — one draft for each
-    /// rendition's latest version, and one more for each
-    /// rendition's unnumbered working draft, whose pages
-    /// merge in under the same ruling as a draft of their
-    /// own — and the source unit then dissolves, exactly
-    /// as in the single-page merge. No source page is left
-    /// behind with the dissolved unit (user ruling
-    /// 2026-12-03, option A: a multi-line source used to
-    /// land only its lead line and lose the rest). Each
-    /// draft is restamped with ITS source version's
-    /// language (see `stamp_merged_draft_lang`): a draft
-    /// never takes the landing rendition's birth language
-    /// for a language it did not bring (the 2026-12-03
-    /// lost-language bug — the birth used to stamp the
-    /// target rendition's language and the source's was
-    /// never read).
+    /// Merge a whole unit into NEW drafts of another unit
+    /// (content-wall card drag onto a card, user ruling
+    /// 2026-12-02 — the drag's landing half, superseding
+    /// `merge_unit_page_into`'s for this gesture): EVERY
+    /// language line of the source is born as its own fresh
+    /// draft (status "draft") in the target's lead
+    /// rendition — one draft for each rendition's latest
+    /// version, and one more for each rendition's
+    /// unnumbered working draft, whose pages merge in under
+    /// the same ruling as a draft of their own — and the
+    /// source unit then dissolves, exactly as in the
+    /// single-page merge. No source page is left behind
+    /// with the dissolved unit (user ruling 2026-12-03,
+    /// option A: a multi-line source used to land only its
+    /// lead line and lose the rest). Each draft is
+    /// restamped with ITS source version's language (see
+    /// `stamp_merged_draft_lang`): a draft never takes the
+    /// landing rendition's birth language for a language it
+    /// did not bring (the 2026-12-03 lost-language bug —
+    /// the birth used to stamp the target rendition's
+    /// language and the source's was never read).
     /// Nothing the target already holds is touched: no
     /// existing version is extended, seeded over or
-    /// renumbered — each new draft takes the line's next
-    /// free number above its newest numbered version (the
-    /// publish path's candidate rule: the head's minor
-    /// bump, bumped again while the number is taken; a
-    /// line with no numbered version starts at 1.0.0,
-    /// import's first-version number), and
-    /// `insert_version_from_pages`' birth position puts
-    /// it at the head of the display line. An unnumbered
-    /// working draft the target may hold is left exactly
-    /// as it stands — the numbered drafts are born beside
-    /// it, never over it.
+    /// renumbered — and the new drafts are born UNNUMBERED
+    /// (drafts carry no number, user ruling 2026-12-03):
+    /// no number is reserved at birth; each draft takes
+    /// its number only when it is published. The birth
+    /// position puts each draft at the head of the display
+    /// line. An unnumbered working draft the target may
+    /// hold is left exactly as it stands — the drafts are
+    /// born beside it, never over it.
     /// Source resolution and guards widen
     /// `merge_unit_page_into`'s discipline from one line
     /// to every line: each merged version must be fully
@@ -1336,47 +1335,30 @@ impl Store {
         let tgt_unit = self.get_unit(target_id)?;
         let tgt_rends = self.list_renditions(&tgt_unit.id)?;
         let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
-        // --- birth one numbered draft per source line.
-        // Each takes the target line's next free number
-        // above its then-newest numbered version (a
-        // numbered draft head counts — it is the line's
-        // head), so the drafts land in source-line order
-        // under ascending numbers; a line with no numbered
-        // version starts at 1.0.0. The basis revision
-        // follows the seam birth's rule: the line head's,
-        // or the unit's current revision when the line has
-        // no numbered version to take it from.
+        // --- birth one unnumbered draft per source line.
+        // Drafts carry no number (user ruling 2026-12-03):
+        // nothing is reserved at birth, so the drafts land
+        // in source-line order by birth position alone. The
+        // basis revision follows the seam birth's rule: the
+        // line head's (any head — a basis is meaningful on
+        // an unnumbered row too), or the unit's current
+        // revision when the line has no version at all.
         let note = format!("由《{}》拖入新建的草稿", src_unit.name);
         let mut created: Vec<VersionRec> = Vec::with_capacity(lines.len());
         for line in &lines {
-            let (semver, basis_revision) = match self.latest_version(&tgt_rend.id)? {
-                Some(head) => {
-                    let base = SemVer::parse(&head.semver)
-                        .map_err(|_| "目标内容块的版本编号无效".to_string())?;
-                    let mut cand = base.bumped(crate::semver::Increment::Minor);
-                    let mut guard = 0;
-                    while self.check_semver_free(&tgt_rend.id, cand, None).is_err() {
-                        cand = cand.bumped(crate::semver::Increment::Minor);
-                        guard += 1;
-                        if guard > 10000 {
-                            return Err("版本号分配失败".into());
-                        }
-                    }
-                    (cand, head.basis_revision)
-                }
-                None => (SemVer::new(1, 0, 0), tgt_unit.current_revision),
+            let basis_revision = match self.latest_version(&tgt_rend.id)? {
+                Some(head) => head.basis_revision,
+                None => tgt_unit.current_revision,
             };
-            let draft = self.insert_version_from_pages(
+            let draft = self.insert_draft_from_pages(
                 &tgt_rend.id,
-                semver,
                 basis_revision,
                 author,
                 &note,
-                "draft",
                 &line.pages,
                 &line.texts,
                 &line.scripts,
-                Some(&line.frag_bytes),
+                &line.frag_bytes,
             )?;
             let draft = self.stamp_merged_draft_lang(&draft, &line.lang)?;
             created.push(draft);
@@ -1386,12 +1368,492 @@ impl Store {
         Ok(created)
     }
 
+    /// Mixed-language card-drag split (#30 card onto
+    /// card, user ruling 2026-12-03): the composite the
+    /// pure direct bind (`drag_bind_unit`) and the
+    /// standing merge (`merge_unit_into_new_draft`) each
+    /// cover half of. When the dragged card's binding
+    /// GROUP carries BOTH a language the target group
+    /// speaks (a shared line) and a language it does not
+    /// (a foreign line), one drop splits by language:
+    /// every shared line is born as a new numbered draft
+    /// of the dropped-on target — the merge's per-line
+    /// birth, verbatim discipline — and every foreign
+    /// line is bound by reference to the target group's
+    /// highest-priority-language line — the direct bind's
+    /// pairing, verbatim discipline. A foreign line that
+    /// shares its unit with a shared line cannot stay
+    /// behind: its unit dissolves with the merge half, so
+    /// the line is first split OUT into a new block of
+    /// its own — a new unit whose first version is born
+    /// formally published (status "normal", number
+    /// 1.0.0, the import first-version number) referencing
+    /// the SAME page entities, in its source unit's home,
+    /// under its source unit's name. The published version
+    /// it came from is never edited in place (the
+    /// published-version red line): its page sequence is
+    /// read, never rewritten, and the unit's dissolution
+    /// removes its row exactly the way the standing
+    /// merge's does. A foreign line whose unit carries no
+    /// shared line needs no new home — it binds in place,
+    /// exactly as in `drag_bind_unit`.
+    ///
+    /// The premise (the single-card yardstick, resolved
+    /// per language LINE — one rendition's published
+    /// surface): every unit of both binding groups stands
+    /// untrashed and holds at least one published version;
+    /// NO rendition of any of them holds more than one
+    /// published version (a line with a version stack is
+    /// the "which version would it bind" ambiguity the
+    /// ruling excludes, and it declines the whole
+    /// gesture); every published version is fully split
+    /// and every one of its pages entity-backed. Drafts of
+    /// either form neither count nor take part — on the
+    /// target side, and on a source unit that stays. But
+    /// a source unit the gesture will DISSOLVE must hold
+    /// no page-bearing draft or working version: the
+    /// standing merge would carry such a line along as a
+    /// draft of its own, this gesture cannot bind or
+    /// merge a draft line, and dissolving would silently
+    /// drop it — so the gesture declines and the merge,
+    /// which preserves it, runs instead. The publish-pin
+    /// guard runs up front for every unit the gesture
+    /// will dissolve (the merge's SQL, verbatim): a
+    /// pinned source declines, so the fallback merge
+    /// reports the guard in its own words rather than the
+    /// gesture half-landing around it. Index pins on a
+    /// dissolving unit's versions take the dissolution
+    /// machine's standing disposition, exactly as in the
+    /// merge: `delete_unit_permanent` does not gate on
+    /// them, and the entries' read paths resolve or fall
+    /// back as they already do. A gesture whose source
+    /// side is not genuinely mixed (no shared line, or no
+    /// foreign line) declines too — those are the pure
+    /// bind's and the plain merge's cases, settled before
+    /// and after this call in the client's order.
+    ///
+    /// Atomicity: everything is validated and every
+    /// fragment assembled BEFORE the first write; the
+    /// write phase then runs inside one transaction on
+    /// the store's connection — the standing write
+    /// entries join it (`delete_unit_permanent`'s own
+    /// autocommit check takes its shared-handle branch) —
+    /// so a failure mid-gesture rolls the whole gesture
+    /// back instead of half-landing it. The undo is one
+    /// composite entry (`undo_drag_mix_bind`): the
+    /// dissolved units' pre-images, the created drafts'
+    /// and split-out units' post-images, and the binding
+    /// rows this call wrote.
+    pub fn drag_mix_bind_unit(
+        &self,
+        target_id: &str,
+        source_id: &str,
+        author: &str,
+    ) -> SResult<DragMixBindOutcome> {
+        let declined = DragMixBindOutcome {
+            landed: false,
+            anchor_unit_id: String::new(),
+            anchor_version_id: String::new(),
+            created_versions: Vec::new(),
+            created_units: Vec::new(),
+            dissolved_unit_ids: Vec::new(),
+            created_bindings: Vec::new(),
+        };
+        if target_id == source_id {
+            return Err("不能把内容块拖到它自己上".into());
+        }
+        self.get_unit(target_id)?;
+        self.get_unit(source_id)?;
+        let src_group = self.binding_group_units(source_id)?;
+        let tgt_group = self.binding_group_units(target_id)?;
+        let same_group = src_group.len() == tgt_group.len()
+            && src_group.iter().all(|u| tgt_group.contains(u));
+        if same_group {
+            // One group: the pure bind earlier in the
+            // settlement order owns the re-pairing.
+            return Ok(declined);
+        }
+        // ---- premise + line inventory (no writes) ----
+        // One language line of one unit: its rendition's
+        // ONE published version, the version's resolved
+        // language, and the owning unit's row (a split-out
+        // birth inherits its home from it).
+        struct MixLine {
+            unit: UnitRec,
+            rendition_id: String,
+            form: String,
+            rend_lang: String,
+            version: VersionRec,
+            lang: String,
+        }
+        let trashed_units = self.trashed_ids("unit")?;
+        let mut combined: Vec<String> = Vec::new();
+        for u in src_group.iter().chain(tgt_group.iter()) {
+            if !combined.contains(u) {
+                combined.push(u.clone());
+            }
+        }
+        let mut lines: Vec<MixLine> = Vec::new();
+        for u in &combined {
+            if trashed_units.contains(u) {
+                return Ok(declined);
+            }
+            let unit = self.get_unit(u)?;
+            let mut unit_lines = 0usize;
+            for rend in self.list_renditions(u)? {
+                let normals: Vec<VersionRec> = self
+                    .list_versions(&rend.id)?
+                    .into_iter()
+                    .filter(|v| v.status == "normal")
+                    .collect();
+                if normals.len() > 1 {
+                    return Ok(declined);
+                }
+                if let Some(ver) = normals.into_iter().next() {
+                    if ver.pages.is_empty() || ver.fragment_hash.is_empty() {
+                        return Ok(declined);
+                    }
+                    for page in &ver.pages {
+                        if page.id.is_empty() || self.get_page(&page.id)?.is_none() {
+                            return Ok(declined);
+                        }
+                    }
+                    unit_lines += 1;
+                    lines.push(MixLine {
+                        unit: unit.clone(),
+                        rendition_id: rend.id.clone(),
+                        form: rend.form.clone(),
+                        rend_lang: rend.lang.clone(),
+                        lang: self.binding_lang_of(&ver.id),
+                        version: ver,
+                    });
+                }
+            }
+            if unit_lines == 0 {
+                return Ok(declined);
+            }
+        }
+        let tgt_langs: HashSet<&str> = lines
+            .iter()
+            .filter(|l| tgt_group.contains(&l.unit.id))
+            .map(|l| l.lang.as_str())
+            .collect();
+        let shared: Vec<&MixLine> = lines
+            .iter()
+            .filter(|l| {
+                src_group.contains(&l.unit.id) && tgt_langs.contains(l.lang.as_str())
+            })
+            .collect();
+        let foreign: Vec<&MixLine> = lines
+            .iter()
+            .filter(|l| {
+                src_group.contains(&l.unit.id) && !tgt_langs.contains(l.lang.as_str())
+            })
+            .collect();
+        if shared.is_empty() || foreign.is_empty() {
+            return Ok(declined);
+        }
+        // The units the gesture dissolves: source units
+        // owning at least one shared line, in group order.
+        let mut dissolve: Vec<String> = Vec::new();
+        for l in &shared {
+            if !dissolve.contains(&l.unit.id) {
+                dissolve.push(l.unit.id.clone());
+            }
+        }
+        // Dissolution guards, up front (both decline — see
+        // the header): no page-bearing draft/working line
+        // rides a dissolving unit, and the merge's
+        // publish-pin guard must pass for it.
+        for u in &dissolve {
+            for rend in self.list_renditions(u)? {
+                for ver in self.list_versions(&rend.id)? {
+                    if (ver.status == "draft" || ver.status == "working")
+                        && !ver.pages.is_empty()
+                    {
+                        return Ok(declined);
+                    }
+                }
+            }
+            let pinned_live: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
+                    params![u],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if pinned_live > 0 {
+                return Ok(declined);
+            }
+        }
+        // The anchor line: the target group's
+        // highest-priority language (the configured list's
+        // order); the dropped-on unit wins a tie, then
+        // unit id, then rendition id — the direct bind's
+        // determinism, one level down (lines, not units).
+        let codes = self.configured_lang_codes();
+        let rank = |lang: &str| codes.iter().position(|c| c == lang).unwrap_or(usize::MAX);
+        let mut anchor: Option<&MixLine> = None;
+        for cand in lines.iter().filter(|l| tgt_group.contains(&l.unit.id)) {
+            let better = match anchor {
+                None => true,
+                Some(cur) => {
+                    let (rc, ru) = (rank(&cand.lang), rank(&cur.lang));
+                    rc < ru
+                        || (rc == ru
+                            && ((cand.unit.id == target_id && cur.unit.id != target_id)
+                                || ((cand.unit.id == target_id)
+                                    == (cur.unit.id == target_id)
+                                    && (cand.unit.id < cur.unit.id
+                                        || (cand.unit.id == cur.unit.id
+                                            && cand.rendition_id < cur.rendition_id)))))
+                }
+            };
+            if better {
+                anchor = Some(cand);
+            }
+        }
+        let anchor = anchor.ok_or("目标内容块暂无版本")?;
+        let anchor_unit = anchor.unit.id.clone();
+        let anchor_ver = anchor.version.clone();
+        let anchor_last = anchor_ver.pages.len() as i64 - 1;
+        // The target's lead rendition — the merge births'
+        // landing line (the merge's own resolution).
+        let tgt_unit = self.get_unit(target_id)?;
+        let tgt_rends = self.list_renditions(&tgt_unit.id)?;
+        let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
+        // ---- build phase (no writes): every fragment ----
+        // Per-page texts, the merge's computation: the
+        // search text of a born version comes from its own
+        // page packages, read here while nothing has moved.
+        let line_texts = |ver: &VersionRec| -> SResult<Option<Vec<String>>> {
+            let pkgs = self.version_page_packages(ver)?;
+            if pkgs.len() != ver.pages.len() {
+                return Ok(None);
+            }
+            let mut texts: Vec<String> = Vec::with_capacity(pkgs.len());
+            for pkg in &pkgs {
+                let slide_refs = crate::pptx::slides(pkg)?;
+                let first = slide_refs.first().ok_or("页面组包缺少幻灯片")?;
+                let xml = pkg.get_text(&first.part)?;
+                texts.push(slide_full_text(&xml));
+            }
+            Ok(Some(texts))
+        };
+        // One merge birth per shared line: the draft's
+        // fragment assembled from the line version's own
+        // page packages, exactly as the merge assembles it.
+        struct MergeBirth {
+            pages: Vec<PageInfo>,
+            texts: Vec<String>,
+            scripts: Vec<String>,
+            frag_bytes: Vec<u8>,
+            lang: String,
+            unit_name: String,
+        }
+        let mut merge_births: Vec<MergeBirth> = Vec::new();
+        for l in &shared {
+            let Some(texts) = line_texts(&l.version)? else {
+                // The merge errors on an incomplete
+                // package set; the composite declines so
+                // the merge's own wording reaches the user.
+                return Ok(declined);
+            };
+            let pkgs = self.version_page_packages(&l.version)?;
+            let frag = crate::assemble::assemble(&pkgs)?;
+            let mut scripts: Vec<String> = l.version.scripts.clone();
+            scripts.resize(l.version.pages.len(), String::new());
+            merge_births.push(MergeBirth {
+                pages: l.version.pages.clone(),
+                texts,
+                scripts,
+                frag_bytes: frag.to_bytes()?,
+                lang: l.lang.clone(),
+                unit_name: l.unit.name.clone(),
+            });
+        }
+        // One split birth per foreign line of a DISSOLVING
+        // unit (foreign lines of staying units bind in
+        // place and need no birth). The born version's
+        // page sequence is the source version's own, so
+        // its fragment is the source version's stored
+        // bytes, reused verbatim — nothing is reassembled
+        // and nothing in the source version is rewritten.
+        struct SplitBirth {
+            pages: Vec<PageInfo>,
+            texts: Vec<String>,
+            scripts: Vec<String>,
+            frag_bytes: Vec<u8>,
+            lang: String,
+            form: String,
+            rend_lang: String,
+            basis_revision: i64,
+            unit: UnitRec,
+        }
+        let mut split_births: Vec<SplitBirth> = Vec::new();
+        for l in &foreign {
+            if !dissolve.contains(&l.unit.id) {
+                continue;
+            }
+            let Some(texts) = line_texts(&l.version)? else {
+                return Ok(declined);
+            };
+            let frag_bytes = self.version_fragment_bytes(&l.version)?;
+            let mut scripts: Vec<String> = l.version.scripts.clone();
+            scripts.resize(l.version.pages.len(), String::new());
+            split_births.push(SplitBirth {
+                pages: l.version.pages.clone(),
+                texts,
+                scripts,
+                frag_bytes,
+                lang: l.lang.clone(),
+                form: l.form.clone(),
+                rend_lang: l.rend_lang.clone(),
+                basis_revision: l.version.basis_revision,
+                unit: l.unit.clone(),
+            });
+        }
+        // Rows that already stand under the anchor: the
+        // pairing below re-adds idempotently, so only a
+        // tuple absent here counts as created (the direct
+        // bind's undo discipline).
+        let existing: HashSet<(String, i64, String, i64)> = self
+            .list_page_bindings(&anchor_unit)?
+            .into_iter()
+            .map(|b| (b.from_version_id, b.from_slot, b.to_version_id, b.to_slot))
+            .collect();
+        // ---- write phase: one transaction ----
+        // Every standing entry below runs on this
+        // connection and joins the transaction; any error
+        // drops it and rolls the whole gesture back.
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let mut created_versions: Vec<VersionRec> = Vec::new();
+        for b in &merge_births {
+            // The merge half follows the merge's own
+            // birth discipline (drafts carry no number —
+            // user ruling 2026-12-03, the same rewrite
+            // `merge_unit_into_new_draft` received): the
+            // basis revision is the line head's (any
+            // head), or the unit's current revision when
+            // the line has no version at all; a number is
+            // assigned only when the draft is published.
+            let basis_revision = match self.latest_version(&tgt_rend.id)? {
+                Some(head) => head.basis_revision,
+                None => tgt_unit.current_revision,
+            };
+            let note = format!("由《{}》拖入新建的草稿", b.unit_name);
+            let draft = self.insert_draft_from_pages(
+                &tgt_rend.id,
+                basis_revision,
+                author,
+                &note,
+                &b.pages,
+                &b.texts,
+                &b.scripts,
+                &b.frag_bytes,
+            )?;
+            let draft = self.stamp_merged_draft_lang(&draft, &b.lang)?;
+            created_versions.push(draft);
+        }
+        let mut created_units: Vec<DragMixBindCreatedUnit> = Vec::new();
+        let mut split_version_ids: Vec<String> = Vec::new();
+        for b in &split_births {
+            let nu = self.create_unit(
+                &b.unit.name,
+                b.unit.folder_id.as_deref(),
+                &b.unit.group_id,
+                &b.unit.maintainer,
+                &b.lang,
+                &b.unit.description,
+            )?;
+            let nr = self.get_or_create_rendition(&nu.id, &b.form, &b.rend_lang)?;
+            let note = format!("由《{}》拖入拆分", b.unit.name);
+            let ver = self.insert_version_from_pages(
+                &nr.id,
+                SemVer::new(1, 0, 0),
+                b.basis_revision,
+                author,
+                &note,
+                "normal",
+                &b.pages,
+                &b.texts,
+                &b.scripts,
+                Some(&b.frag_bytes),
+            )?;
+            // The birth stamps the new rendition's birth
+            // language; the line's RESOLVED language is
+            // the foreign line's own (a stamp override on
+            // the source version outranks its rendition's
+            // birth language there, so it does here) —
+            // restamped with the merge draft's discipline.
+            let ver = self.stamp_merged_draft_lang(&ver, &b.lang)?;
+            split_version_ids.push(ver.id.clone());
+            created_units.push(DragMixBindCreatedUnit {
+                unit_id: nu.id,
+                version_id: ver.id,
+            });
+        }
+        // The pairing: every foreign line's pages against
+        // the anchor line's sequence in order, excess onto
+        // the anchor's last page — the direct bind's plan,
+        // with split-out lines addressing their new
+        // version and staying lines their standing one.
+        let mut created_bindings: Vec<PageBindingRec> = Vec::new();
+        let mut split_cursor = 0usize;
+        for l in &foreign {
+            let to_ver = if dissolve.contains(&l.unit.id) {
+                let id = split_version_ids[split_cursor].clone();
+                split_cursor += 1;
+                id
+            } else {
+                l.version.id.clone()
+            };
+            for (i, page) in l.version.pages.iter().enumerate() {
+                let from_slot = (i as i64).min(anchor_last);
+                let rec = self.add_cross_page_binding(
+                    &anchor_unit,
+                    &anchor_ver.id,
+                    from_slot,
+                    &to_ver,
+                    i as i64,
+                    &page.id,
+                    author,
+                )?;
+                if !existing.contains(&(
+                    rec.from_version_id.clone(),
+                    rec.from_slot,
+                    rec.to_version_id.clone(),
+                    rec.to_slot,
+                )) {
+                    created_bindings.push(rec);
+                }
+            }
+        }
+        // Dissolve last: the merge's own machine, pin
+        // guard and all (re-checked inside, under the
+        // transaction's view).
+        for u in &dissolve {
+            self.delete_unit_permanent(u)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(DragMixBindOutcome {
+            landed: true,
+            anchor_unit_id: anchor_unit,
+            anchor_version_id: anchor_ver.id.clone(),
+            created_versions,
+            created_units,
+            dissolved_unit_ids: dissolve,
+            created_bindings,
+        })
+    }
+
     /// Restamp a just-born merge draft with its source
     /// version's resolved language. The birth itself
     /// stamps the landing rendition's birth language
-    /// (every from-pages birth does —
-    /// `insert_version_from_pages` is shared with the
-    /// import births and stays exactly as it is); the
+    /// (every from-pages birth does — the shared hashed
+    /// insert behind `insert_draft_from_pages` is the
+    /// same body the import births use); the
     /// merge's draft must speak its SOURCE's language
     /// instead. `set_version_language` is the marking
     /// entry and refuses a language the configured list

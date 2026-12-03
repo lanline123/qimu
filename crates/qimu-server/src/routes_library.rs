@@ -876,13 +876,18 @@ pub(crate) async fn publish(
             req.lang.as_deref().unwrap_or("zh"),
         )
         .map_err(bad)?;
-    let latest = store.latest_version(&rend.id).map_err(bad)?;
+    // The next number bases on the highest NUMBERED row
+    // (next_number_base): the line's newest row may be an
+    // unnumbered draft (drafts carry no number since
+    // 2026-12-03), whose empty semver the old latest-based
+    // computation failed to parse.
+    let base = store.next_number_base(&rend.id).map_err(bad)?;
     let inc = match req.bump.as_deref() {
         Some("major") => Increment::Major,
         Some("patch") => Increment::Patch,
         _ => Increment::Minor,
     };
-    let next = match latest {
+    let next = match base {
         Some(v) => SemVer::parse(&v.semver).map_err(bad)?.bumped(inc),
         None => SemVer::new(1, 0, 0),
     };
@@ -891,17 +896,33 @@ pub(crate) async fn publish(
     if !matches!(status, "normal" | "draft") {
         return Err(bad(format!("未知的版本状态：{status}")));
     }
-    let ver = store
-        .insert_version(
-            &rend.id,
-            next,
-            basis,
-            &user.display_name,
-            req.note.as_deref().unwrap_or(""),
-            &frag,
-            status,
-        )
-        .map_err(bad)?;
+    let ver = if status == "draft" {
+        // A draft birth is UNNUMBERED (user ruling
+        // 2026-12-03): the computed next number is not
+        // reserved for it; it takes a number only at
+        // publish.
+        store
+            .insert_unnumbered_draft(
+                &rend.id,
+                basis,
+                &user.display_name,
+                req.note.as_deref().unwrap_or(""),
+                &frag,
+            )
+            .map_err(bad)?
+    } else {
+        store
+            .insert_version(
+                &rend.id,
+                next,
+                basis,
+                &user.display_name,
+                req.note.as_deref().unwrap_or(""),
+                &frag,
+                status,
+            )
+            .map_err(bad)?
+    };
     Ok(Json(json!(ver)))
 }
 
@@ -926,10 +947,16 @@ pub(crate) async fn recall_version(
 pub(crate) struct PublishDraftReq {
     note: Option<String>,
     bump: Option<String>,
+    // Binding same-number: the binding counterpart whose
+    // number this draft takes verbatim at publish.
+    match_version_id: Option<String>,
 }
 
-/// POST /v1/versions/:id/publish-draft — publish a numbered
-/// draft above the current normal head using the selected segment.
+/// POST /v1/versions/:id/publish-draft — publish a draft,
+/// assigning its number at publish time (drafts are
+/// unnumbered since 2026-12-03): the selected segment
+/// above the current normal head, or the binding
+/// counterpart's number when match_version_id is carried.
 pub(crate) async fn publish_draft_version(
     State(st): State<St>,
     headers: HeaderMap,
@@ -946,13 +973,19 @@ pub(crate) async fn publish_draft_version(
     let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
     drop(store);
     need_cap(&st, &user, &unit.group_id, "publish")?;
-    let (note, bump) = body
-        .map(|Json(req)| (req.note, req.bump))
-        .unwrap_or((None, None));
+    let (note, bump, match_version_id) = body
+        .map(|Json(req)| (req.note, req.bump, req.match_version_id))
+        .unwrap_or((None, None, None));
     let note = note.filter(|n| !n.trim().is_empty());
     let store = st.store.lock().unwrap();
     let ver = store
-        .publish_draft(&id, note.as_deref(), &user.display_name, bump.as_deref())
+        .publish_draft(
+            &id,
+            note.as_deref(),
+            &user.display_name,
+            bump.as_deref(),
+            match_version_id.as_deref(),
+        )
         .map_err(bad)?;
     Ok(Json(json!({ "version": ver })))
 }

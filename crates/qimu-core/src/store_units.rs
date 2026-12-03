@@ -444,7 +444,61 @@ impl Store {
         status: &str,
         scripts_override: Option<&[String]>,
     ) -> SResult<VersionRec> {
-        self.check_semver_free(rendition_id, semver, None)?;
+        self.insert_version_maybe_numbered(
+            rendition_id,
+            Some(semver),
+            basis_revision,
+            author,
+            note,
+            fragment,
+            status,
+            scripts_override,
+        )
+    }
+
+    /// Insert an UNNUMBERED draft version from a fragment PPTX
+    /// (drafts carry no number, user ruling 2026-12-03): the row
+    /// is born with the empty-number encoding (semver '', parts
+    /// -1) the working draft already uses, status "draft"; the
+    /// number is assigned only when the draft is published
+    /// (`publish_draft`). No uniqueness check applies — there
+    /// is no number to collide, and any number of drafts may
+    /// coexist on one line.
+    pub fn insert_unnumbered_draft(
+        &self,
+        rendition_id: &str,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        fragment: &[u8],
+    ) -> SResult<VersionRec> {
+        self.insert_version_maybe_numbered(
+            rendition_id,
+            None,
+            basis_revision,
+            author,
+            note,
+            fragment,
+            "draft",
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_version_maybe_numbered(
+        &self,
+        rendition_id: &str,
+        semver: Option<SemVer>,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        fragment: &[u8],
+        status: &str,
+        scripts_override: Option<&[String]>,
+    ) -> SResult<VersionRec> {
+        if let Some(sv) = semver {
+            self.check_semver_free(rendition_id, sv, None)?;
+        }
         let pkg = Package::load(fragment)?;
         let slide_refs = crate::pptx::slides(&pkg)?;
         let mut pages = Vec::new();
@@ -526,10 +580,10 @@ impl Store {
                 params![
                     id,
                     rendition_id,
-                    semver.to_string(),
-                    semver_part(semver.major),
-                    semver_part(semver.minor),
-                    semver_part(semver.patch),
+                    semver.map(|s| s.to_string()).unwrap_or_default(),
+                    semver.map(|s| semver_part(s.major)).unwrap_or(-1),
+                    semver.map(|s| semver_part(s.minor)).unwrap_or(-1),
+                    semver.map(|s| semver_part(s.patch)).unwrap_or(-1),
                     basis_revision,
                     author,
                     note,
@@ -600,11 +654,47 @@ impl Store {
         };
         self.insert_version_from_pages_hashed(
             rendition_id,
-            semver,
+            Some(semver),
             basis_revision,
             author,
             note,
             status,
+            pages,
+            texts,
+            scripts,
+            hash,
+        )
+    }
+
+    /// Insert an UNNUMBERED draft version from a page-reference
+    /// sequence (drafts carry no number, user ruling
+    /// 2026-12-03): same byte contract as
+    /// `insert_version_from_pages` — the caller supplies the
+    /// materialized fragment — but the row is born with the
+    /// empty-number encoding (semver '', parts -1) and status
+    /// "draft"; the number is assigned only at `publish_draft`.
+    /// This is the birth every draft-producing path uses
+    /// (block merges, cross-language page moves, …).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_draft_from_pages(
+        &self,
+        rendition_id: &str,
+        basis_revision: i64,
+        author: &str,
+        note: &str,
+        pages: &[PageInfo],
+        texts: &[String],
+        scripts: &[String],
+        fragment: &[u8],
+    ) -> SResult<VersionRec> {
+        let hash = self.file_put(fragment)?;
+        self.insert_version_from_pages_hashed(
+            rendition_id,
+            None,
+            basis_revision,
+            author,
+            note,
+            "draft",
             pages,
             texts,
             scripts,
@@ -648,7 +738,7 @@ impl Store {
     ) -> SResult<VersionRec> {
         self.insert_version_from_pages_hashed(
             rendition_id,
-            semver,
+            Some(semver),
             basis_revision,
             author,
             note,
@@ -660,15 +750,18 @@ impl Store {
         )
     }
 
-    /// The shared insert body behind `insert_version_from_pages`
-    /// and `insert_pending_version_from_pages`: the reference
-    /// sequence checks and the row write, with the fragment hash
-    /// already decided by the entry point.
+    /// The shared insert body behind `insert_version_from_pages`,
+    /// `insert_pending_version_from_pages` and
+    /// `insert_draft_from_pages`: the reference sequence checks
+    /// and the row write, with the fragment hash already decided
+    /// by the entry point. A `None` number writes the
+    /// empty-number encoding and skips the uniqueness check —
+    /// only unnumbered-draft births pass `None`.
     #[allow(clippy::too_many_arguments)]
     fn insert_version_from_pages_hashed(
         &self,
         rendition_id: &str,
-        semver: SemVer,
+        semver: Option<SemVer>,
         basis_revision: i64,
         author: &str,
         note: &str,
@@ -691,7 +784,9 @@ impl Store {
         if pages.iter().any(|p| p.id.is_empty()) {
             return Err("页引用缺少实体 id，版本未写入".into());
         }
-        self.check_semver_free(rendition_id, semver, None)?;
+        if let Some(sv) = semver {
+            self.check_semver_free(rendition_id, sv, None)?;
+        }
         let id = new_id("ver");
         let line_pos = self.birth_line_pos(rendition_id)?;
         // Born-published stamp, same rule as
@@ -708,10 +803,10 @@ impl Store {
                 params![
                     id,
                     rendition_id,
-                    semver.to_string(),
-                    semver_part(semver.major),
-                    semver_part(semver.minor),
-                    semver_part(semver.patch),
+                    semver.map(|s| s.to_string()).unwrap_or_default(),
+                    semver.map(|s| semver_part(s.major)).unwrap_or(-1),
+                    semver.map(|s| semver_part(s.minor)).unwrap_or(-1),
+                    semver.map(|s| semver_part(s.patch)).unwrap_or(-1),
                     basis_revision,
                     author,
                     note,
@@ -2159,9 +2254,14 @@ impl Store {
     /// rebuilds it. Governance edits (page drags on a published
     /// version, binds, script edits) land on this row; publish
     /// converts it in place, so everything addressed at the row
-    /// survives numbering. Refused while a NUMBERED draft is the
-    /// head — that draft is the working copy then, and a second
-    /// working surface would fork the edit stream.
+    /// survives numbering. Refused while the line's latest row
+    /// is not a published version: with no published head the
+    /// newest draft is the line's only work surface (it
+    /// formalizes through its own publish path). Parked drafts
+    /// do NOT block seeding once a published head exists —
+    /// drafts are unnumbered parked artifacts (2026-12-03), no
+    /// longer head claimants the way a preallocated number
+    /// used to make them.
     pub fn seed_working_draft(&self, rendition_id: &str, author: &str) -> SResult<VersionRec> {
         if let Some(w) = self.working_version(rendition_id)? {
             return Ok(w);
@@ -2212,6 +2312,112 @@ impl Store {
         self.get_version(&id)
     }
 
+    /// The number a publish assigns to an unnumbered row
+    /// (working draft or draft — drafts carry no number since
+    /// the 2026-12-03 ruling, so EVERY formalization numbers
+    /// here, through this one rule shared by
+    /// `publish_working_draft` and `publish_draft`).
+    ///
+    /// Bump mode: the base is the line's head normal number,
+    /// else the highest numbered non-working row's number,
+    /// else 0.0.0; the candidate is the base bumped by the
+    /// selected segment (default minor), skipping numbers any
+    /// row of the rendition already holds.
+    ///
+    /// Matched mode (`match_version_id`, binding same-number):
+    /// the number is the counterpart's, verbatim — no bump, no
+    /// skip-ahead. The only same-rendition holder the gate
+    /// admits is the counterpart itself; a counterpart without
+    /// a number is refused (the caller formalizes the
+    /// counterpart first and retries).
+    fn publish_number(
+        &self,
+        rend_id: &str,
+        versions: &[VersionRec],
+        bump: Option<&str>,
+        match_version_id: Option<&str>,
+        self_id: &str,
+    ) -> SResult<SemVer> {
+        let inc = match bump {
+            Some(value) => parse_increment(value)?,
+            None => crate::semver::Increment::Minor,
+        };
+        if let Some(partner_id) = match_version_id {
+            let partner = self.get_version(partner_id)?;
+            if partner.semver.is_empty() {
+                return Err("绑定对偶尚未定号，无法同号定稿".into());
+            }
+            let cand = SemVer::parse(&partner.semver)?;
+            let holders: Vec<String> = self
+                .conn
+                .prepare(
+                    "SELECT id FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id<>?5",
+                )
+                .map_err(db_err)?
+                .query_map(
+                    params![
+                        rend_id,
+                        semver_part(cand.major),
+                        semver_part(cand.minor),
+                        semver_part(cand.patch),
+                        self_id,
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(db_err)?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(db_err)?;
+            if holders.iter().any(|h| h != partner_id) {
+                return Err(format!("该形态版本已存在版本号 {cand}，不能重复使用"));
+            }
+            return Ok(cand);
+        }
+        let base_sv = versions
+            .iter()
+            .find(|v| v.status == "normal")
+            .map(|v| v.semver.clone())
+            .or_else(|| {
+                versions
+                    .iter()
+                    .find(|v| v.status != "working" && !v.semver.is_empty())
+                    .map(|v| v.semver.clone())
+            })
+            .and_then(|s| SemVer::parse(&s).ok())
+            .unwrap_or(SemVer::new(0, 0, 0));
+        let mut cand = base_sv.bumped(inc);
+        // The candidate must be free across ALL rows of the
+        // rendition.
+        let mut guard = 0;
+        while self.check_semver_free(rend_id, cand, Some(self_id)).is_err() {
+            cand = cand.bumped(inc);
+            guard += 1;
+            if guard > 10000 {
+                return Err("版本号分配失败".into());
+            }
+        }
+        Ok(cand)
+    }
+
+    /// The base row for an endpoint's "next number" preview /
+    /// assignment: the highest NUMBERED normal-or-draft row of
+    /// the rendition, in list order. Since drafts are
+    /// unnumbered (2026-12-03), this is in practice the highest
+    /// published row; it exists so number computations never
+    /// parse an unnumbered row's empty semver (the old
+    /// `latest_version`-based computation broke exactly there
+    /// once a line's newest row was an unnumbered draft).
+    pub fn next_number_base(
+        &self,
+        rendition_id: &str,
+    ) -> SResult<Option<VersionRec>> {
+        Ok(self
+            .list_versions(rendition_id)?
+            .into_iter()
+            .find(|v| {
+                (v.status == "normal" || v.status == "draft") && !v.semver.is_empty()
+            }))
+    }
+
     /// Publish the unnumbered working draft: the SAME row takes
     /// the selected number and turns normal. An empty note takes
     /// the prototype's default text with the count of pages the
@@ -2257,65 +2463,13 @@ impl Store {
             }
             None => ver.pages.len(),
         };
-        let inc = match bump {
-            Some(value) => parse_increment(value)?,
-            None => crate::semver::Increment::Minor,
-        };
-        let base_sv = head_normal
-            .map(|v| v.semver.clone())
-            .or_else(|| {
-                versions
-                    .iter()
-                    .find(|v| v.status != "working")
-                    .map(|v| v.semver.clone())
-            })
-            .and_then(|s| SemVer::parse(&s).ok())
-            .unwrap_or(SemVer::new(0, 0, 0));
-        let mut cand = base_sv.bumped(inc);
-        if let Some(partner_id) = match_version_id {
-            // Matched mode (binding same-number): the number
-            // is the counterpart's, verbatim — no bump, no
-            // skip-ahead. The only same-rendition holder the
-            // gate admits is the counterpart itself.
-            let partner = self.get_version(partner_id)?;
-            if partner.semver.is_empty() {
-                return Err("绑定对偶尚未定号，无法同号定稿".into());
-            }
-            cand = SemVer::parse(&partner.semver)?;
-            let holders: Vec<String> = self
-                .conn
-                .prepare(
-                    "SELECT id FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id<>?5",
-                )
-                .map_err(db_err)?
-                .query_map(
-                    params![
-                        rend_id,
-                        semver_part(cand.major),
-                        semver_part(cand.minor),
-                        semver_part(cand.patch),
-                        version_id,
-                    ],
-                    |r| r.get::<_, String>(0),
-                )
-                .map_err(db_err)?
-                .collect::<Result<Vec<String>, _>>()
-                .map_err(db_err)?;
-            if holders.iter().any(|h| h != partner_id) {
-                return Err(format!("该形态版本已存在版本号 {cand}，不能重复使用"));
-            }
-        } else {
-            // The candidate must be free across ALL rows of the
-            // rendition (a numbered draft may already hold it).
-            let mut guard = 0;
-            while self.check_semver_free(&rend_id, cand, None).is_err() {
-                cand = cand.bumped(inc);
-                guard += 1;
-                if guard > 10000 {
-                    return Err("版本号分配失败".into());
-                }
-            }
-        }
+        let cand = self.publish_number(
+            &rend_id,
+            &versions,
+            bump,
+            match_version_id,
+            version_id,
+        )?;
         let note_final = if note.trim().is_empty() {
             format!("草稿发布为正式最新版本（新增 {} 页）", added)
         } else {
@@ -2345,89 +2499,95 @@ impl Store {
         self.get_version(version_id)
     }
 
-    /// Publish a numbered draft. Old callers omit `bump` and keep
-    /// the preallocated number; the #101 dialog always selects a
-    /// segment and publishes above the current normal head.
+    /// Publish a draft. Drafts carry no number (user ruling
+    /// 2026-12-03), so the row takes its number HERE, at
+    /// publish time, by the one rule both draft forms publish
+    /// by (`publish_number`): the selected segment bumped over
+    /// the line's published head — or, with `match_version_id`,
+    /// the binding counterpart's number verbatim (binding
+    /// same-number, the formalize-on-involvement path). The
+    /// old keep-the-preallocated-number path is gone with the
+    /// preallocation itself; a publish-time assignment is not
+    /// a renumber, so no ledger row is written (same as
+    /// `publish_working_draft`). The `author` is accepted for
+    /// signature symmetry with the other publish entries; the
+    /// row keeps its birth author.
     pub fn publish_draft(
         &self,
         version_id: &str,
         note: Option<&str>,
-        author: &str,
+        _author: &str,
         bump: Option<&str>,
+        match_version_id: Option<&str>,
     ) -> SResult<VersionRec> {
         let ver = self.get_version(version_id)?;
         if ver.status != "draft" {
             return Err("只有草稿版本可以发布".into());
         }
-        let Some(bump) = bump else {
-            match note {
-                Some(n) => {
-                    // First publish of the draft: stamp the
-                    // publish moment alongside the status flip.
-                    self.conn
-                        .execute(
-                            "UPDATE versions SET status='normal', note=?2, published_ms=?3 WHERE id=?1",
-                            params![version_id, n, now_ms()],
-                        )
-                        .map_err(db_err)?;
-                }
-                None => self.set_version_status(version_id, "normal")?,
-            }
-            return self.get_version(version_id);
-        };
-        let inc = parse_increment(bump)?;
         let rend_id = ver.rendition_id.clone();
         let versions = self.list_versions(&rend_id)?;
-        let base = versions
-            .iter()
-            .find(|v| v.status == "normal")
-            .map(|v| v.semver.clone())
-            .unwrap_or_else(|| ver.semver.clone());
-        let mut cand = SemVer::parse(&base)
-            .map_err(|_| "当前版本编号无效".to_string())?
-            .bumped(inc);
-        let mut guard = 0;
-        while self.check_semver_free(&rend_id, cand, Some(version_id)).is_err() {
-            cand = cand.bumped(inc);
-            guard += 1;
-            if guard > 10000 {
-                return Err("版本号分配失败".into());
-            }
-        }
+        let cand = self.publish_number(
+            &rend_id,
+            &versions,
+            bump,
+            match_version_id,
+            version_id,
+        )?;
         let note_final = note
             .map(|n| n.trim().to_string())
             .unwrap_or_else(|| ver.note.clone());
         let line_pos = self.birth_line_pos(&rend_id)?;
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        tx.execute(
-            "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, line_pos=?7, published_ms=?8 WHERE id=?1",
-            params![
-                version_id,
-                cand.to_string(),
-                semver_part(cand.major),
-                semver_part(cand.minor),
-                semver_part(cand.patch),
-                note_final,
-                line_pos,
-                now_ms()
-            ],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                new_id("rnm"),
-                version_id,
-                ver.semver,
-                cand.to_string(),
-                "草稿发布时选择版本类型",
-                author,
-                now_ms()
-            ],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status='normal', note=?6, line_pos=?7, published_ms=?8 WHERE id=?1",
+                params![
+                    version_id,
+                    cand.to_string(),
+                    semver_part(cand.major),
+                    semver_part(cand.minor),
+                    semver_part(cand.patch),
+                    note_final,
+                    line_pos,
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
         self.get_version(version_id)
+    }
+
+    /// The numbering anchor for a seam insertion whose named
+    /// base carries no number (an unnumbered draft — drafts
+    /// carry no number since the 2026-12-03 ruling): the
+    /// inserted number is the nearest OLDER numbered row's
+    /// minor bump; when no older numbered row exists, the seam
+    /// sits above the whole numbered line and the inserted
+    /// number is the line's highest number bumped (1.0.0 on a
+    /// numberless line). `line` is in display order (newest
+    /// first) and `k` is the base's index — rows after `k` are
+    /// displayed older. The callers' cascades skip unnumbered
+    /// rows, so the shifted chain stays monotonic from this
+    /// anchor.
+    fn seam_insert_number(&self, line: &[VersionRec], k: usize) -> SResult<SemVer> {
+        for v in line[k + 1..].iter() {
+            if !v.semver.is_empty() {
+                return Ok(SemVer::parse(&v.semver)
+                    .map_err(|_| "版本线编号无效".to_string())?
+                    .bumped(crate::semver::Increment::Minor));
+            }
+        }
+        let mut best: Option<SemVer> = None;
+        for v in line.iter() {
+            if let Ok(sv) = SemVer::parse(&v.semver) {
+                best = Some(match best {
+                    Some(b) if b >= sv => b,
+                    _ => sv,
+                });
+            }
+        }
+        Ok(match best {
+            Some(b) => b.bumped(crate::semver::Increment::Minor),
+            None => SemVer::new(1, 0, 0),
+        })
     }
 
     /// 定号插入： convert the unnumbered working draft into a
@@ -2460,12 +2620,25 @@ impl Store {
         let Some(k) = line.iter().position(|v| v.id == base.id) else {
             return Err("插入基点不在版本线内".into());
         };
-        let base_sv = SemVer::parse(&base.semver)
-            .map_err(|_| "基点版本编号无效".to_string())?;
-        let inserted = base_sv.bumped(crate::semver::Increment::Minor);
+        let inserted = if base.semver.is_empty() {
+            // An unnumbered draft as the drop base (drafts
+            // carry no number since 2026-12-03): the inserted
+            // number anchors on the nearest older numbered row
+            // instead of failing (see seam_insert_number).
+            self.seam_insert_number(&line, k)?
+        } else {
+            SemVer::parse(&base.semver)
+                .map_err(|_| "基点版本编号无效".to_string())?
+                .bumped(crate::semver::Increment::Minor)
+        };
         let mut last = inserted;
         let mut plan: Vec<(String, SemVer, SemVer)> = Vec::new();
         for v in line[..k].iter().rev() {
+            // Unnumbered rows (drafts) hold no number and
+            // never shift.
+            if v.semver.is_empty() {
+                continue;
+            }
             let from = SemVer::parse(&v.semver)
                 .map_err(|_| "版本线编号无效".to_string())?;
             let mut nv = from.bumped(crate::semver::Increment::Minor);
@@ -2607,26 +2780,51 @@ impl Store {
                     return Err("缝位基点无效".into());
                 }
                 let k = line.iter().position(|v| v.id == base.id).unwrap_or(0);
-                (k, base.semver.clone(), base.semver.clone())
+                let note_name = if base.semver.is_empty() {
+                    "未定号草稿".to_string()
+                } else {
+                    base.semver.clone()
+                };
+                (k, base.semver.clone(), note_name)
             }
             None => (line.len(), line[line.len() - 1].semver.clone(), String::new()),
         };
-        let base_sv = SemVer::parse(&base_semver)
-            .map_err(|_| "基点版本编号无效".to_string())?;
         // The numbering plan (insert_working_at's cascade):
         // at a base, the new number is the base's minor bump
         // and the versions displayed newer than the base
         // (line[..k]) shift; at the tail the new version
         // takes the oldest's number and the whole line
-        // (line[..len]) shifts up over it.
+        // (line[..len]) shifts up over it. An UNNUMBERED base
+        // (a draft — drafts carry no number since 2026-12-03)
+        // anchors on the nearest older numbered row instead
+        // (see seam_insert_number), and the tail takes the
+        // oldest NUMBERED row's number: unnumbered drafts may
+        // sit at the tail now and hold no number to take.
         let inserted = if base_version_id.is_some() {
-            base_sv.bumped(crate::semver::Increment::Minor)
+            if base_semver.is_empty() {
+                self.seam_insert_number(&line, k)?
+            } else {
+                SemVer::parse(&base_semver)
+                    .map_err(|_| "基点版本编号无效".to_string())?
+                    .bumped(crate::semver::Increment::Minor)
+            }
         } else {
-            base_sv
+            let tail = line
+                .iter()
+                .rev()
+                .find(|v| !v.semver.is_empty())
+                .ok_or_else(|| "版本线尚无带号版本，无法在缝位新建版本".to_string())?;
+            SemVer::parse(&tail.semver)
+                .map_err(|_| "基点版本编号无效".to_string())?
         };
         let mut last = inserted;
         let mut plan: Vec<(String, SemVer, SemVer)> = Vec::new();
         for v in line[..k].iter().rev() {
+            // Unnumbered rows (drafts) hold no number and
+            // never shift.
+            if v.semver.is_empty() {
+                continue;
+            }
             let from = SemVer::parse(&v.semver)
                 .map_err(|_| "版本线编号无效".to_string())?;
             let mut nv = from.bumped(crate::semver::Increment::Minor);
@@ -2798,10 +2996,14 @@ impl Store {
         ))
     }
 
-    /// The rendition's numbered versions in DISPLAY order: the
+    /// The rendition's line versions in DISPLAY order: the
     /// user's arranged order when any row carries a line
-    /// position, else the stock semver order. The working
-    /// draft is not part of the line (its card always leads).
+    /// position, else the stock semver order. Drafts are line
+    /// members like any other row — unnumbered since
+    /// 2026-12-03, they hold a display slot but no number (in
+    /// the stock order they sink below every numbered row).
+    /// The working draft is not part of the line (its card
+    /// always leads).
     pub fn version_line_order(&self, rendition_id: &str) -> SResult<Vec<VersionRec>> {
         let mut versions: Vec<VersionRec> = self
             .list_versions(rendition_id)?
@@ -2840,9 +3042,14 @@ impl Store {
         Ok(())
     }
 
-    /// Reorder numbered versions and reassign the existing semver
-    /// pool in descending display order. IDs and content stay put;
+    /// Reorder versions and reassign the existing semver pool
+    /// in descending display order. IDs and content stay put;
     /// every changed number is recorded in the renumber ledger.
+    /// The pool holds NUMBERED rows only (drafts carry no
+    /// number since 2026-12-03): numbers are reassigned among
+    /// the numbered rows in display order, while unnumbered
+    /// rows keep their display slot (the line_pos write covers
+    /// every row) and stay unnumbered.
     pub fn reorder_versions_recorded(
         &self,
         rendition_id: &str,
@@ -2864,16 +3071,25 @@ impl Store {
         }
         let mut pool: Vec<SemVer> = current
             .iter()
+            .filter(|v| !v.semver.is_empty())
             .map(|v| SemVer::parse(&v.semver))
             .collect::<Result<_, _>>()?;
         pool.sort_by(|a, b| b.cmp(a));
+        let mut pool = pool.into_iter();
         let mut plan = Vec::new();
-        for (id, to) in version_ids.iter().zip(pool) {
-            let from = current
+        for id in version_ids.iter() {
+            let row = current
                 .iter()
                 .find(|v| &v.id == id)
-                .map(|v| SemVer::parse(&v.semver))
-                .ok_or_else(|| "版本线编号无效".to_string())??;
+                .ok_or_else(|| "版本线编号无效".to_string())?;
+            if row.semver.is_empty() {
+                continue;
+            }
+            let from = SemVer::parse(&row.semver)
+                .map_err(|_| "版本线编号无效".to_string())?;
+            let to = pool
+                .next()
+                .ok_or_else(|| "版本线编号无效".to_string())?;
             if from != to {
                 plan.push((id.clone(), from, to));
             }
@@ -3252,9 +3468,9 @@ impl Store {
     /// - The target line is the unit's rendition of the SAME
     ///   form in the target language: an existing line is
     ///   reused — its working draft, seeded from its head when
-    ///   it has none (a numbered draft head serves as the
-    ///   working surface when seeding is refused for exactly
-    ///   that reason) — and a second line of one form ×
+    ///   it has none (when seeding is refused because the line
+    ///   has no published head, the newest draft serves as the
+    ///   working surface) — and a second line of one form ×
     ///   language is never born here; without a line, one is
     ///   created with a working draft holding exactly the
     ///   moved pages (seed_working_draft's row shape).
@@ -3265,10 +3481,10 @@ impl Store {
     ///   itself speak the target language: a working draft
     ///   follows the language of the version it was seeded
     ///   from, so a surface holding ANOTHER language never
-    ///   absorbs the pages — they birth a new NUMBERED draft
-    ///   stamped with the target language in the same line
-    ///   instead (decision point 5), neither mixed into the
-    ///   foreign-language draft nor refused.
+    ///   absorbs the pages — they birth a new (unnumbered)
+    ///   draft stamped with the target language in the same
+    ///   line instead (decision point 5), neither mixed into
+    ///   the foreign-language draft nor refused.
     /// - A DRAFT / WORKING source gives its pages up (a move,
     ///   through the governed `remove_draft_pages`, bindings
     ///   remapped by its discipline); a PUBLISHED source keeps
@@ -3407,58 +3623,35 @@ impl Store {
         // working draft follows its seed source's language,
         // so a surface holding ANOTHER language must not
         // absorb them. On conflict the pages birth a new
-        // NUMBERED draft in the target line instead; its
-        // number and basis are planned here, still in the
-        // pre-mutation phase, by the merge-born draft's rule
-        // (the next free minor above the line's newest
-        // numbered version; a line without one starts at
-        // 1.0.0 on the unit's current revision). The birth
-        // goes through insert_version_from_pages, whose
-        // birth stamp is the rendition's lang — and this
-        // line's birth language IS the target.
-        let conflict_birth: Option<(SemVer, i64)> =
-            match (&existing, &existing_surface) {
-                (Some(r), Some(w)) => {
-                    let surface_lang = if w.lang.is_empty() {
-                        &r.lang
-                    } else {
-                        &w.lang
+        // draft in the target line instead; only its basis
+        // is planned here, still in the pre-mutation phase —
+        // drafts carry no number (user ruling 2026-12-03),
+        // so there is nothing to reserve: the basis is the
+        // target line's latest row's basis (any head,
+        // numbered or not), or the unit's current revision
+        // on an empty line. The birth goes through
+        // insert_draft_from_pages, whose birth stamp is the
+        // rendition's lang — and this line's birth language
+        // IS the target.
+        let conflict_birth: Option<i64> = match (&existing, &existing_surface) {
+            (Some(r), Some(w)) => {
+                let surface_lang = if w.lang.is_empty() {
+                    &r.lang
+                } else {
+                    &w.lang
+                };
+                if surface_lang == &target {
+                    None
+                } else {
+                    let basis = match self.latest_version(&r.id)? {
+                        Some(head) => head.basis_revision,
+                        None => self.get_unit(unit_id)?.current_revision,
                     };
-                    if surface_lang == &target {
-                        None
-                    } else {
-                        let plan = match self.latest_version(&r.id)? {
-                            Some(head) => {
-                                let base = SemVer::parse(&head.semver)
-                                    .map_err(|_| {
-                                        "目标语言版本线编号无效".to_string()
-                                    })?;
-                                let mut cand =
-                                    base.bumped(crate::semver::Increment::Minor);
-                                let mut guard = 0;
-                                while self
-                                    .check_semver_free(&r.id, cand, None)
-                                    .is_err()
-                                {
-                                    cand = cand
-                                        .bumped(crate::semver::Increment::Minor);
-                                    guard += 1;
-                                    if guard > 10000 {
-                                        return Err("版本号分配失败".into());
-                                    }
-                                }
-                                (cand, head.basis_revision)
-                            }
-                            None => (
-                                SemVer::new(1, 0, 0),
-                                self.get_unit(unit_id)?.current_revision,
-                            ),
-                        };
-                        Some(plan)
-                    }
+                    Some(basis)
                 }
-                _ => None,
-            };
+            }
+            _ => None,
+        };
         // Mutations, in an order whose every step was
         // pre-validated above: a move takes the pages out of
         // the source first (the remove path re-checks the same
@@ -3474,7 +3667,7 @@ impl Store {
                 .insert_draft_pages(&w.id, w.pages.len(), &frag_bytes)
                 .map(|v| (r.id.clone(), v)),
             (Some(r), Some(_)) => {
-                let (semver, basis_revision) =
+                let basis_revision =
                     conflict_birth.expect("conflict implies a birth plan");
                 let texts: Vec<String> = moved_pkgs
                     .iter()
@@ -3487,17 +3680,15 @@ impl Store {
                             .unwrap_or_default()
                     })
                     .collect();
-                self.insert_version_from_pages(
+                self.insert_draft_from_pages(
                     &r.id,
-                    semver,
                     basis_revision,
                     author,
                     "标记语言迁入的页（目标线草稿为异语言，另起草稿）",
-                    "draft",
                     &moved_pages,
                     &texts,
                     &moved_scripts,
-                    Some(&frag_bytes),
+                    &frag_bytes,
                 )
                 .map(|v| (r.id.clone(), v))
             }
@@ -4135,7 +4326,7 @@ impl Store {
     /// membership is recomputed from the standing rows on
     /// every call, exactly like the collapse set, so a
     /// group is never a stored fact that can go stale.
-    fn binding_group_units(&self, seed: &str) -> SResult<Vec<String>> {
+    pub(crate) fn binding_group_units(&self, seed: &str) -> SResult<Vec<String>> {
         let mut group: Vec<String> = vec![seed.to_string()];
         let mut seen: HashSet<String> = group.iter().cloned().collect();
         let mut frontier: Vec<String> = vec![seed.to_string()];
@@ -4380,6 +4571,18 @@ impl Store {
             anchor_version_id: anchor_ver.id.clone(),
             created,
         })
+    }
+
+    /// The binding group of one unit, for callers outside
+    /// the store's binding section (the mixed card-drag
+    /// split in `store_notify` and the client's undo
+    /// pre-image capture, which must snapshot every member
+    /// of the dragged card's group before the gesture
+    /// lands): the seed unit first, then every unit joined
+    /// to it by page-binding rows — see
+    /// `binding_group_units`.
+    pub fn binding_group_of(&self, unit_id: &str) -> SResult<Vec<String>> {
+        self.binding_group_units(unit_id)
     }
 
     pub fn list_page_bindings(&self, unit_id: &str) -> SResult<Vec<PageBindingRec>> {

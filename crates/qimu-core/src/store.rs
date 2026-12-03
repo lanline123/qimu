@@ -665,6 +665,55 @@ pub struct DragBindOutcome {
     pub created: Vec<PageBindingRec>,
 }
 
+/// One block the mixed card-drag split borned (see
+/// `DragMixBindOutcome`): the split-out foreign line's new
+/// unit and its first (formally published) version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DragMixBindCreatedUnit {
+    pub unit_id: String,
+    pub version_id: String,
+}
+
+/// The outcome of `Store::drag_mix_bind_unit` (#30
+/// card-drag mixed-language split, user ruling
+/// 2026-12-03): `landed` says the drop split — the source
+/// side's shared language lines were born as new numbered
+/// drafts of the target and its foreign lines were bound
+/// by reference (split out into new blocks first where
+/// they shared a unit with a shared line). False is a
+/// DECLINE — the single-card premise was not met, the
+/// source side was not genuinely mixed, or a guard the
+/// merge carries refused — and the caller falls back to
+/// the standing card-drag merge untouched (which then
+/// reports its own guards verbatim). On a landing,
+/// `anchor_unit_id` / `anchor_version_id` name the target
+/// group's highest-priority-language line the foreign
+/// pages paired against; `created_versions` are the merge
+/// drafts born in the dropped-on target unit;
+/// `created_units` are the split-out foreign blocks;
+/// `dissolved_unit_ids` are the source units the gesture
+/// consumed; `created_bindings` carries ONLY the binding
+/// rows this call actually wrote (idempotent re-adds of
+/// rows that already stood are excluded), so an undo built
+/// on this outcome never deletes a row that predates the
+/// drag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DragMixBindOutcome {
+    pub landed: bool,
+    #[serde(default)]
+    pub anchor_unit_id: String,
+    #[serde(default)]
+    pub anchor_version_id: String,
+    #[serde(default)]
+    pub created_versions: Vec<VersionRec>,
+    #[serde(default)]
+    pub created_units: Vec<DragMixBindCreatedUnit>,
+    #[serde(default)]
+    pub dissolved_unit_ids: Vec<String>,
+    #[serde(default)]
+    pub created_bindings: Vec<PageBindingRec>,
+}
+
 /// One page of a deck whose import is still splitting (lazy
 /// import, user ruling 2026-11-25): the wrapper unit presenting
 /// the page from the moment the deck was opened, and whether the
@@ -2137,6 +2186,24 @@ impl Store {
         );
         let _ = conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_versions_rendition_semver ON versions(rendition_id, major, minor, patch);",
+        );
+        // Drafts carry no number (user ruling 2026-12-03):
+        // stock rows born under the old model — drafts that
+        // reserved a number at birth — are stripped to the
+        // empty-number encoding (semver '', parts -1, the
+        // working draft's shape) in place; status, line_pos
+        // and every other field stay. The strip is safe
+        // because nothing references a draft BY number:
+        // index/showroom pins hold version ids and only ever
+        // land on published rows (status never regresses to
+        // draft), follow-latest and the in-use derivation are
+        // status-gated to normal rows, and the renumber
+        // ledger is a by-id history that keeps its old
+        // from/to strings as the audit trail of the old
+        // model. Idempotent: rows already unnumbered do not
+        // match the WHERE.
+        let _ = conn.execute_batch(
+            "UPDATE versions SET semver='', major=-1, minor=-1, patch=-1 WHERE status='draft' AND (semver<>'' OR major<>-1 OR minor<>-1 OR patch<>-1);",
         );
         // Sessions rebuild (org-model G1): guest sessions carry a
         // NULL user_id, which the original `user_id TEXT NOT NULL`
@@ -4081,6 +4148,19 @@ mod version_management_tests {
             .unwrap();
     }
 
+    /// An unnumbered draft row in the canonical encoding
+    /// (semver '', parts -1/-1/-1) — the only shape a draft
+    /// is born in since the 2026-12-03 ruling.
+    fn insert_unnumbered(store: &Store, id: &str, rendition_id: &str) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES(?1,?2,'',-1,-1,-1,1,'tester','original',1,'',0,'[]','draft','zh')",
+                params![id, rendition_id],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn working_publish_uses_selected_segment_and_removes_the_draft() {
         for (bump, expected) in [
@@ -4103,21 +4183,118 @@ mod version_management_tests {
         }
     }
 
+    // Drafts take their number at publish (user ruling
+    // 2026-12-03): the fixture's draft row still carries a
+    // legacy reserved number (9.0.0, inserted directly, as
+    // pre-migration stock inside an already-open store) —
+    // the publish must IGNORE it and number by the bump
+    // rule over the normal head, and a publish-time
+    // assignment writes NO renumber ledger row (it is not
+    // a renumber; the old keep-number path and its ledger
+    // row are gone with the reservation itself).
     #[test]
-    fn numbered_draft_publishes_above_the_normal_head() {
+    fn draft_publishes_above_the_normal_head_numbered_at_publish() {
         let (store, root) = store();
         insert_version(&store, "head", "r1", "2.3.4", "normal");
         insert_version(&store, "draft", "r1", "9.0.0", "draft");
         let published = store
-            .publish_draft("draft", Some(""), "tester", Some("patch"))
+            .publish_draft("draft", Some(""), "tester", Some("patch"), None)
             .unwrap();
         assert_eq!(published.id, "draft");
         assert_eq!(published.semver, "2.3.5");
         assert_eq!(published.status, "normal");
         let ledger = store.list_renumbers("draft").unwrap();
-        assert_eq!(ledger.len(), 1);
-        assert_eq!(ledger[0].from_semver, "9.0.0");
-        assert_eq!(ledger[0].to_semver, "2.3.5");
+        assert_eq!(ledger.len(), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Migration (Store::open): a stock draft row carrying a
+    // reserved number is stripped to the empty-number
+    // encoding in place — status and identity untouched —
+    // and afterwards publishes by the ordinary bump rule.
+    #[test]
+    fn legacy_numbered_draft_is_stripped_on_open_and_publishes() {
+        let (store, root) = store();
+        insert_version(&store, "head", "r1", "2.3.4", "normal");
+        insert_version(&store, "draft", "r1", "9.0.0", "draft");
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        let draft = store.get_version("draft").unwrap();
+        assert_eq!(draft.status, "draft");
+        assert_eq!(draft.semver, "");
+        let published = store
+            .publish_draft("draft", Some(""), "tester", Some("minor"), None)
+            .unwrap();
+        assert_eq!(published.semver, "2.4.0");
+        assert_eq!(published.status, "normal");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Two unnumbered drafts coexist on one line (no number
+    // to collide at birth), and each takes its number only
+    // at publish — sequentially, never colliding.
+    #[test]
+    fn two_unnumbered_drafts_coexist_and_publish_in_turn() {
+        let (store, root) = store();
+        insert_version(&store, "head", "r1", "2.3.4", "normal");
+        insert_unnumbered(&store, "draft-a", "r1");
+        insert_unnumbered(&store, "draft-b", "r1");
+        let drafts: Vec<_> = store
+            .list_versions("r1")
+            .unwrap()
+            .into_iter()
+            .filter(|v| v.status == "draft")
+            .collect();
+        assert_eq!(drafts.len(), 2);
+        assert!(drafts.iter().all(|v| v.semver.is_empty()));
+        let first = store
+            .publish_draft("draft-a", Some(""), "tester", Some("minor"), None)
+            .unwrap();
+        assert_eq!(first.semver, "2.4.0");
+        let second = store
+            .publish_draft("draft-b", Some(""), "tester", Some("minor"), None)
+            .unwrap();
+        assert_eq!(second.semver, "2.5.0");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Binding same-number for the parked draft form (user
+    // ruling 2026-12-03, completed by the unnumbered-draft
+    // ruling): a draft formalized against a numbered
+    // counterpart through publish_draft's matched path
+    // takes the counterpart's number verbatim.
+    #[test]
+    fn draft_matched_publish_takes_the_counterparts_number() {
+        let (store, root) = store();
+        insert_version_lang(&store, "head", "r1", "2.3.4", "normal", "zh");
+        insert_version_lang(&store, "partner", "r1", "2.0.0", "normal", "en");
+        insert_unnumbered(&store, "draft", "r1");
+        let published = store
+            .publish_draft("draft", Some(""), "tester", None, Some("partner"))
+            .unwrap();
+        assert_eq!(published.semver, "2.0.0");
+        assert_eq!(published.status, "normal");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The matched gate's other side, for the draft form: a
+    // number also held by a version that is NOT the
+    // counterpart still refuses.
+    #[test]
+    fn draft_matched_publish_refuses_third_party_holders() {
+        let (store, root) = store();
+        insert_version_lang(&store, "holder", "r1", "2.0.0", "normal", "zh");
+        insert_version_lang(&store, "partner", "r1", "2.0.0", "normal", "en");
+        insert_unnumbered(&store, "draft", "r1");
+        assert!(
+            store
+                .publish_draft("draft", Some(""), "tester", None, Some("partner"))
+                .is_err()
+        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

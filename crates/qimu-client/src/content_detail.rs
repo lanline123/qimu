@@ -802,6 +802,36 @@ pub(super) fn settle_unit_mine_edit(st: &mut UnitState, slot: usize) {
     }
 }
 
+/// The formalize bump for a draft of the detail's unit,
+/// shared by both draft forms' formalize paths (drafts
+/// are unnumbered since 2026-12-03, so one rule serves
+/// both): "major" when the rendition line holding the
+/// version carries no numbered (published) version yet —
+/// the publish then bases on 0.0.0 and lands at 1.0.0,
+/// the receiving-birth precedent — else "minor", the
+/// publish dialog's default. (The working form's finder
+/// used to read the row's version list for emptiness;
+/// with drafts unnumbered, "no published row on the
+/// line" is the same statement in the new model.)
+fn formalize_bump(detail: &Value, version_id: &str) -> &'static str {
+    rendition_rows(detail)
+        .iter()
+        .find(|r| {
+            r.working
+                .as_ref()
+                .is_some_and(|w| s(w, "id") == version_id)
+                || r.versions.iter().any(|v| s(v, "id") == version_id)
+        })
+        .map(|r| {
+            if r.versions.iter().any(|v| s(v, "status") == "normal") {
+                "minor"
+            } else {
+                "major"
+            }
+        })
+        .unwrap_or("minor")
+}
+
 /// One version object inside a detail payload, wherever it
 /// rides: a rendition's numbered versions, its working
 /// draft, or its latest pointer (the same version can ride
@@ -1455,7 +1485,7 @@ impl App {
                         ) {
                             Ok(resp) => {
                                 // Mirror state: the published thing
-                                // IS the numbered draft, so its own
+                                // IS the draft head, so its own
                                 // handler toast applies (@3901).
                                 let semver = resp
                                     .get("version")
@@ -3748,27 +3778,22 @@ impl App {
     /// valid), and only then does the gesture land. Drafts
     /// the gesture does not touch are never formalized.
     /// BOTH draft forms count (scope ruling 2026-12-03
-    /// 10:36): the unnumbered working draft takes its
-    /// number through the standing publish-working channel,
-    /// and a NUMBERED draft (status "draft") formalizes
-    /// through its own publish-draft channel WITHOUT a
-    /// bump — core's keep-the-preallocated-number form, so
-    /// the number it was born with simply turns normal (the
-    /// dialog's renumbering publish is a different,
-    /// deliberate act and never happens here). Returns
-    /// whether the caller may proceed: a version that is
-    /// not a draft needs nothing and passes; a failed
-    /// publish refuses the gesture with its own toast,
-    /// before anything else has moved. The formalization
-    /// itself records NO undo entry — publishing is not
-    /// undoable anywhere in this app, and the gesture's own
-    /// undo (bindings removal, the merge inverse) restores
-    /// page content while the version keeps the number it
-    /// took. The working form's bump follows the two
-    /// standing precedents: a line holding no numbered
-    /// version yet bases on 0.0.0, where the receiving-birth
-    /// publish takes "major" (1.0.0); otherwise the publish
-    /// dialog's default "minor".
+    /// 10:36): the working draft takes its number through
+    /// the standing publish-working channel, and a parked
+    /// draft (status "draft") through its own publish-draft
+    /// channel. Since the unnumbered-draft ruling
+    /// (2026-12-03), BOTH forms are unnumbered, so both
+    /// take their number at this publish, by the same bump
+    /// (see formalize_bump): there is no preallocated
+    /// number left to keep. Returns whether the caller may
+    /// proceed: a version that is not a draft needs
+    /// nothing and passes; a failed publish refuses the
+    /// gesture with its own toast, before anything else
+    /// has moved. The formalization itself records NO undo
+    /// entry — publishing is not undoable anywhere in this
+    /// app, and the gesture's own undo (bindings removal,
+    /// the merge inverse) restores page content while the
+    /// version keeps the number it took.
     pub(super) fn formalize_working_version(
         &mut self,
         unit_id: &str,
@@ -3787,14 +3812,14 @@ impl App {
         };
         let status = s(version, "status");
         if status == "draft" {
-            // Numbered draft: its own channel, no bump —
-            // the preallocated number is kept verbatim and
-            // only the status flips to normal (the empty
-            // note leaves the draft's stored note standing).
+            // Parked draft: publish-draft WITH the shared
+            // formalize bump (the empty note leaves the
+            // draft's stored note standing).
+            let bump = formalize_bump(&detail, version_id);
             return match self.call_work(
                 "POST",
                 &format!("/v1/versions/{version_id}/publish-draft"),
-                Some(json!({ "note": "" })),
+                Some(json!({ "note": "", "bump": bump })),
             ) {
                 Ok(_) => true,
                 Err(e) => {
@@ -3806,15 +3831,7 @@ impl App {
         if status != "working" {
             return true;
         }
-        let bump = rendition_rows(&detail)
-            .iter()
-            .find(|r| {
-                r.working
-                    .as_ref()
-                    .is_some_and(|w| s(w, "id") == version_id)
-            })
-            .map(|r| if r.versions.is_empty() { "major" } else { "minor" })
-            .unwrap_or("minor");
+        let bump = formalize_bump(&detail, version_id);
         match self.call_work(
             "POST",
             &format!("/v1/versions/{version_id}/publish-working"),
@@ -3833,26 +3850,29 @@ impl App {
     /// formalize_working_version. When a BINDING gesture
     /// (never a merge or a move — those keep the standing
     /// helper) catches a draft, the draft formalizes in
-    /// place exactly as there, with one difference: an
-    /// UNNUMBERED working draft whose binding counterpart
-    /// already carries a number takes the COUNTERPART's
-    /// number verbatim (core's matched publish) instead of
-    /// bumping, so the bound pair shares one number while
-    /// the binding stands. A NUMBERED draft keeps its
-    /// preallocated number — the same-number rule speaks to
-    /// the unnumbered form; renumbering a numbered draft is
-    /// the renumber ledger's deliberate act, never a
-    /// gesture side effect. `partner` names the counterpart
-    /// version (its unit may differ — cross-block binding);
-    /// `partner_number` lets a caller that has JUST
-    /// formalized the counterpart within this same gesture
-    /// pass the number it took, since the open frame's
-    /// cached detail would still show the counterpart
-    /// unnumbered. Returns the number the version carries
-    /// afterwards ("" when it carries none — not a draft,
-    /// or unverifiable), or None when a publish failed: the
-    /// failure toast is already spoken and the gesture must
-    /// stop, exactly as with formalize_working_version.
+    /// place exactly as there, with one difference: a draft
+    /// whose binding counterpart already carries a number
+    /// takes the COUNTERPART's number verbatim (core's
+    /// matched publish) instead of bumping, so the bound
+    /// pair shares one number while the binding stands.
+    /// Since the unnumbered-draft ruling (2026-12-03) BOTH
+    /// draft forms are unnumbered, so the matched path now
+    /// serves the parked draft (publish-draft with
+    /// match_version_id) exactly as it serves the working
+    /// draft; a pair of still-unnumbered drafts resolves
+    /// like a pair of working drafts — the side formalized
+    /// first bumps, the second matches it. `partner` names
+    /// the counterpart version (its unit may differ —
+    /// cross-block binding); `partner_number` lets a caller
+    /// that has JUST formalized the counterpart within this
+    /// same gesture pass the number it took, since the open
+    /// frame's cached detail would still show the
+    /// counterpart unnumbered. Returns the number the
+    /// version carries afterwards ("" when it carries none
+    /// — not a draft, or unverifiable), or None when a
+    /// publish failed: the failure toast is already spoken
+    /// and the gesture must stop, exactly as with
+    /// formalize_working_version.
     pub(super) fn formalize_bind_version(
         &mut self,
         unit_id: &str,
@@ -3869,33 +3889,18 @@ impl App {
             return Some(String::new());
         };
         let status = s(version, "status");
-        if status == "draft" {
-            // Numbered draft: publish-draft keeps the
-            // preallocated number; same-number does not
-            // reach it.
-            return match self.call_work(
-                "POST",
-                &format!("/v1/versions/{version_id}/publish-draft"),
-                Some(json!({ "note": "" })),
-            ) {
-                Ok(_) => Some(s(version, "semver")),
-                Err(e) => {
-                    self.say(format!("草稿转正失败：{e}（动作未执行）"));
-                    None
-                }
-            };
-        }
-        if status != "working" {
+        if status != "draft" && status != "working" {
             return Some(s(version, "semver"));
         }
-        // Working draft: resolve the counterpart's number —
-        // the caller's fresh override first, else the
-        // counterpart's own row as its store reports it now
-        // (a published or numbered-draft counterpart lends
-        // its number; a still-unnumbered one lends nothing,
-        // and this draft takes the standing bump — the
+        // Resolve the counterpart's number — the caller's
+        // fresh override first, else the counterpart's own
+        // row as its store reports it now. Only a PUBLISHED
+        // counterpart lends its number: drafts are
+        // unnumbered (2026-12-03) and have none to lend, so
+        // a still-unnumbered counterpart lends nothing and
+        // this draft takes the standing bump — the
         // counterpart, formalized after it in the same
-        // gesture, then matches THIS number in turn).
+        // gesture, then matches THIS number in turn.
         let match_num: Option<String> = partner_number
             .filter(|n| !n.is_empty())
             .map(str::to_string)
@@ -3905,16 +3910,25 @@ impl App {
                 let pv = find_version(&p_detail, p_vid)?;
                 let pst = s(pv, "status");
                 let num = s(pv, "semver");
-                if (pst == "normal" || pst == "draft") && !num.is_empty() {
+                if pst == "normal" && !num.is_empty() {
                     Some(num)
                 } else {
                     None
                 }
             });
+        // The draft's own publish channel: publish-draft for
+        // the parked form, publish-working for the working
+        // form — both accept the matched number the same
+        // way since the unnumbered-draft ruling.
+        let route = if status == "draft" {
+            format!("/v1/versions/{version_id}/publish-draft")
+        } else {
+            format!("/v1/versions/{version_id}/publish-working")
+        };
         if let (Some((_, p_vid)), Some(_)) = (partner, &match_num) {
             return match self.call_work(
                 "POST",
-                &format!("/v1/versions/{version_id}/publish-working"),
+                &route,
                 Some(json!({ "note": "", "match_version_id": p_vid })),
             ) {
                 Ok(resp) => Some(
@@ -3928,18 +3942,10 @@ impl App {
                 }
             };
         }
-        let bump = rendition_rows(&detail)
-            .iter()
-            .find(|r| {
-                r.working
-                    .as_ref()
-                    .is_some_and(|w| s(w, "id") == version_id)
-            })
-            .map(|r| if r.versions.is_empty() { "major" } else { "minor" })
-            .unwrap_or("minor");
+        let bump = formalize_bump(&detail, version_id);
         match self.call_work(
             "POST",
-            &format!("/v1/versions/{version_id}/publish-working"),
+            &route,
             Some(json!({ "note": "", "bump": bump })),
         ) {
             Ok(resp) => Some(

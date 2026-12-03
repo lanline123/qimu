@@ -71,7 +71,10 @@ pub(crate) enum DraftPublishKind {
         head_is_draft: bool,
         added: usize,
     },
-    Numbered {
+    // A parked draft (unnumbered since the 2026-12-03
+    // ruling — the variant's old "Numbered" name described
+    // the preallocated-number model that no longer exists).
+    Draft {
         version_id: String,
         added: usize,
     },
@@ -1405,7 +1408,7 @@ impl App {
                     added,
                     bump: bump.to_string(),
                 },
-                DraftPublishKind::Numbered { version_id, added } => DetailAct::PublishDraft {
+                DraftPublishKind::Draft { version_id, added } => DetailAct::PublishDraft {
                     version_id,
                     note,
                     added,
