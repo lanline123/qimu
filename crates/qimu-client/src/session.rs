@@ -1067,6 +1067,13 @@ impl App {
         // will be dropped by the generation check).
         self.session_gen = self.session_gen.wrapping_add(1);
         self.msg_pull_state = CallState::Idle;
+        // Async P2-A: content-write fill-in contexts belong
+        // to the old identity too. Queued writes of the old
+        // generation are dropped unexecuted by the lane pump
+        // and in-flight landings are voided by the generation
+        // check — clearing the table here is what retires
+        // their Pending locks with the context.
+        self.content_write_ctx.clear();
         // Credential drafts typed for the previous context.
         self.password.clear();
         self.add_pass.clear();

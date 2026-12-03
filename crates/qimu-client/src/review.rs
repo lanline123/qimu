@@ -1295,6 +1295,11 @@ impl App {
         let mut open = true;
         let mut confirmed = false;
         let mut close = false;
+        // Async P2-A: while a TM content write for this
+        // dialog's unit is in flight, the confirm stands
+        // locked (the tri-state's disabled face) — the
+        // in-flight write's landing speaks for the gesture.
+        let write_pending = self.content_write_pending(&state.unit_id);
         let preview = qimu_core::SemVer::parse(&state.base_semver)
             .ok()
             .map(|base| {
@@ -1372,7 +1377,11 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if btn_primary(ui, "确认发布").clicked() {
+                        if ui
+                            .add_enabled_ui(!write_pending, |ui| btn_primary(ui, "确认发布"))
+                            .inner
+                            .clicked()
+                        {
                             confirmed = true;
                         }
                         if btn_weak(ui, "取消").clicked() {

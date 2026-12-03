@@ -112,7 +112,7 @@ use content_detail::{
     my_note_key, page_desc, page_note, page_title, rendition_rows, resolve_priority_lang,
     resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
     store_my_note, unit_note_shown, unit_notes_payload, unit_page_is_selected,
-    unit_page_note_click, unit_page_targets, unit_versions, DetailAct,
+    unit_page_note_click, unit_page_targets, unit_versions, ContentWriteCtx, DetailAct,
     RendRow, UnitDeckView, UnitState, UnitVersion, UnitVisualSel,
 };
 use content_light::{light_pages_of, BindCardHit, LightCtx, LightPage, LightState};
@@ -652,6 +652,13 @@ struct App {
     /// `pull_notifications` every cycle, and the in-flight pull
     /// serves those beats instead of stacking a second one.
     msg_pull_state: CallState<()>,
+    /// In-flight TM content writes (async P2-A): TM token →
+    /// fill-in context for the #31 publish/insert chains'
+    /// remote landings. An entry naming a unit IS that unit's
+    /// Pending state — its publish/insert controls lock while
+    /// any entry names it; the entry retires when its event
+    /// lands (or is voided at the drain's door).
+    content_write_ctx: std::collections::HashMap<u64, ContentWriteCtx>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -1320,6 +1327,7 @@ impl App {
             msg_filter: None,
             msg_pull_since: 0,
             msg_pull_state: CallState::Idle,
+            content_write_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),

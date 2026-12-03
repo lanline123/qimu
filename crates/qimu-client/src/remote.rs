@@ -93,6 +93,36 @@ pub(super) enum RemoteKind {
     MessagesPull,
     /// messages 拉取 second leg: the local mirror merge write.
     MessagesMerge,
+    /// Content writes (async P2-A): the #31 publish/insert
+    /// chains' legs, one kind per landing shape. Only the
+    /// genuinely remote landing rides here — a server-owned
+    /// block whose detail was read through REST; held blocks
+    /// keep the synchronous local path (see content_detail.rs).
+    /// The seed legs chain: their fill-in submits the second
+    /// leg on the same unit lane.
+    ContentSeedPublish,
+    ContentPublishWorking,
+    ContentPublishDraftHead,
+    ContentSeedInsert,
+    ContentInsertAt,
+    ContentInsertDragged,
+}
+
+/// Whether a kind is one of the content-write legs (P2-A):
+/// their fill-in context rides `App::content_write_ctx`,
+/// keyed by token, and is taken out at the drain's door —
+/// before the generation check, so a voided landing still
+/// cleans its context up.
+pub(super) fn is_content_write_kind(kind: RemoteKind) -> bool {
+    matches!(
+        kind,
+        RemoteKind::ContentSeedPublish
+            | RemoteKind::ContentPublishWorking
+            | RemoteKind::ContentPublishDraftHead
+            | RemoteKind::ContentSeedInsert
+            | RemoteKind::ContentInsertAt
+            | RemoteKind::ContentInsertDragged
+    )
 }
 
 /// One landed task result, as dispatched to its surface.
@@ -641,6 +671,16 @@ impl App {
     /// feeds it (only for real knocks), then the surface's
     /// fill-in handler runs.
     fn handle_remote_event(&mut self, ev: RemoteEvent) {
+        // A content write's fill-in context (P2-A) is taken
+        // out here, BEFORE the generation check: a landing the
+        // check below voids must still retire its context, or
+        // the unit's controls would stay locked on a write
+        // that will never land.
+        let content_ctx = if is_content_write_kind(ev.kind) {
+            self.content_write_ctx.remove(&ev.token)
+        } else {
+            None
+        };
         if ev.session_gen != self.session_gen {
             perf_log(&format!(
                 "remote drop token={} kind={:?} gen={} (current {})",
@@ -675,6 +715,14 @@ impl App {
         match ev.kind {
             RemoteKind::MessagesPull => self.on_notifications_pulled(ev.outcome),
             RemoteKind::MessagesMerge => self.on_notifications_merged(ev.outcome),
+            RemoteKind::ContentSeedPublish
+            | RemoteKind::ContentPublishWorking
+            | RemoteKind::ContentPublishDraftHead
+            | RemoteKind::ContentSeedInsert
+            | RemoteKind::ContentInsertAt
+            | RemoteKind::ContentInsertDragged => {
+                self.on_content_write_landed(ev.kind, ev.outcome, content_ctx)
+            }
         }
     }
 }
