@@ -23,6 +23,17 @@ jobs:
     steps:
       - name: Install base tools
         run: |
+          # The security pocket's default host (security.ubuntu.com)
+          # is unreachable from some runner placements (AWS EC2) and
+          # apt then hangs with no timeout — the first container run
+          # sat in this step for 36+ minutes. Same remedy as
+          # check-rust.yml: point the security pocket at the same
+          # regional archive mirror the main pockets use. (The
+          # container runs as root, so no sudo here.)
+          MAIN_MIRROR=$(grep -rhoE 'https?://[a-z0-9.-]*archive\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | head -n 1)
+          if [ -n "$MAIN_MIRROR" ]; then
+            sed -i "s|https\?://security\.ubuntu\.com|$MAIN_MIRROR|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          fi
           apt-get update
           apt-get install -y curl build-essential pkg-config ca-certificates
 
