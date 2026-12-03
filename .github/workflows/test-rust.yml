@@ -9,6 +9,8 @@
 #
 # 口径：
 # - 失败必须让 job 红：不用 continue-on-error、不吞失败。
+#   --no-fail-fast 只是一轮内把全部目标跑完以便一次看清
+#   失败清单，任一目标红则整步仍以非零码退出、job 照红。
 # - 与 check-rust 同工具链（1.95）、同 staging profile、同
 #   submodules 口径；字体口径同为系统字体、无字体门。
 # - client 的测试二进制在 Linux 上链接 GUI 栈（eframe 的
@@ -65,13 +67,13 @@ jobs:
 
       # 主体：core 的集成测试（tests/ 17 个文件）+ 单元测试。
       - name: Cargo test (qimu-core)
-        run: cargo test --profile staging -p qimu-core
+        run: cargo test --profile staging --no-fail-fast -p qimu-core
 
       # 非 GUI 的其余自有 crate：服务端 / CLI / 渲染 / 桥（非
       # Windows 目标是 StubBridge）/ 授权中心。
       - name: Cargo test (server / cli / render / bridge / license-center)
-        run: cargo test --profile staging -p qimu-server -p qimu-cli -p qimu-render -p qimu-bridge -p qimu-license-center
+        run: cargo test --profile staging --no-fail-fast -p qimu-server -p qimu-cli -p qimu-render -p qimu-bridge -p qimu-license-center
 
       # GUI 客户端：测试二进制只链接不启窗，单元测试真跑。
       - name: Cargo test (qimu-client)
-        run: cargo test --profile staging -p qimu-client
+        run: cargo test --profile staging --no-fail-fast -p qimu-client
