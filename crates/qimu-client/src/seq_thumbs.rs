@@ -455,12 +455,23 @@ impl App {
                                                 page.slot + 1
                                             )
                                         });
+                                    // Shorter cards on this wall
+                                    // (user order 2026-12-03): the
+                                    // tile box is 0.72 of the full
+                                    // 16:9 height and the slide is
+                                    // fitted into it whole (the
+                                    // framed_fit variant) — card
+                                    // total drops from 165 to
+                                    // about 122 at the 280 column
+                                    // width, the page itself is
+                                    // never cropped.
                                     let response = self
-                                        .thumb_response_art_framed(
+                                        .thumb_response_art_framed_fit(
                                             ui,
                                             &page.version_id,
                                             page.slot,
                                             inner_w,
+                                            inner_w * 9.0 / 16.0 * 0.72,
                                             &format!(
                                                 "{} / {}",
                                                 idx + 1,
