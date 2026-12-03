@@ -301,19 +301,18 @@ impl App {
                             && self.require_org_online("新建群组")
                         {
                             let name = self.new_team_name.clone();
-                            match self.call(
+                            self.org_write_submit(
+                                OrgChannel::Rest,
                                 "POST",
-                                "/v1/custom-groups",
-                                Some(json!({ "name": name })),
-                            ) {
-                                Ok(_) => {
-                                    self.new_team_name.clear();
-                                    self.team_create_open = false;
-                                    self.msg = "群组已创建".into();
-                                    self.refresh_all();
-                                }
-                                Err(e) => self.msg = format!("建组失败：{e}"),
-                            }
+                                "/v1/custom-groups".to_string(),
+                                Some(json!({ "name": name.clone() })),
+                                OrgWriteCtx::new("showroom:teams")
+                                    .plain("群组已创建")
+                                    .refresh(OrgRefresh::All)
+                                    .err_prefix("建组失败：")
+                                    .shape(OrgShape::TeamCreate)
+                                    .clear(OrgField::TeamName, name),
+                            );
                         }
                         if ui.button("取消").clicked() {
                             self.team_create_open = false;
@@ -708,10 +707,18 @@ impl App {
         // before the local mapping below does the filing
         // anyway — the copy rule's "never blocked by an
         // unreachable server" applied to the light case.
-        let server = if self.org_online() {
-            self.call_work(
+        // Async P2-C: the attempt rides the TM work lane
+        // for this item; its landing runs the same two
+        // branches the synchronous seat ran on the call's
+        // return (see `OrgShape::PlazaFolder` in
+        // org_write.rs — success patches the server row and
+        // retires the local mapping, any failure files
+        // locally instead).
+        if self.org_online() {
+            self.org_write_submit(
+                OrgChannel::Work,
                 "POST",
-                &format!("/v1/showroom/{item_id}/folder"),
+                format!("/v1/showroom/{item_id}/folder"),
                 Some(json!({
                     "folder_id": if folder_id.is_empty() {
                         Value::Null
@@ -719,45 +726,15 @@ impl App {
                         json!(folder_id)
                     },
                 })),
-            )
+                OrgWriteCtx::new(&format!("showroom-item:{item_id}")).shape(
+                    OrgShape::PlazaFolder {
+                        item_id: item_id.to_string(),
+                        folder_id: folder_id.to_string(),
+                    },
+                ),
+            );
         } else {
-            Err(String::new())
-        };
-        if server.is_ok() {
-            if let Some(item) = self
-                .showroom_live
-                .iter_mut()
-                .find(|x| s(x, "id") == item_id)
-            {
-                item["folder_id"] = if folder_id.is_empty() {
-                    Value::Null
-                } else {
-                    json!(folder_id)
-                };
-            }
-            // The local mapping is the pre-column fallback; the server
-            // answer supersedes it, so drop any stale entry rather than
-            // leave a value that would resurface if the item ever lost
-            // its folder server-side.
-            if self.plaza_item_folders.remove(item_id).is_some() {
-                save_client_settings(json!({
-                    "plaza_item_folders": self.plaza_item_folders.clone(),
-                }));
-            }
-            return;
-        }
-        let changed = if folder_id.is_empty() {
-            self.plaza_item_folders.remove(item_id).is_some()
-        } else {
-            self.plaza_item_folders
-                .insert(item_id.to_string(), folder_id.to_string())
-                .as_deref()
-                != Some(folder_id)
-        };
-        if changed {
-            save_client_settings(json!({
-                "plaza_item_folders": self.plaza_item_folders.clone(),
-            }));
+            self.plaza_folder_apply_local(item_id, folder_id);
         }
     }
 

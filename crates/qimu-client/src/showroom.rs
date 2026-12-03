@@ -3809,26 +3809,28 @@ impl App {
             .cloned()
         {
             let sid = s(&share, "id");
-            match self.call("POST", &format!("/v1/shares/{sid}/accept"), Some(json!({}))) {
-                Ok(_) => {
-                    self.msg = "已保存到我的库".into();
-                    self.refresh_all();
-                }
-                Err(e) => self.msg = format!("保存失败：{e}"),
-            }
+            self.org_write_submit(
+                OrgChannel::Rest,
+                "POST",
+                format!("/v1/shares/{sid}/accept"),
+                Some(json!({})),
+                OrgWriteCtx::new("library:save")
+                    .plain("已保存到我的库")
+                    .refresh(OrgRefresh::All)
+                    .err_prefix("保存失败："),
+            );
             return;
         }
-        match self.call(
+        self.org_write_submit(
+            OrgChannel::Rest,
             "POST",
-            "/v1/library",
+            "/v1/library".to_string(),
             Some(json!({ "item_kind": "showroom", "item_id": item_id })),
-        ) {
-            Ok(_) => {
-                self.msg = "已保存到我的库".into();
-                self.refresh_all();
-            }
-            Err(e) => self.msg = format!("保存失败：{e}"),
-        }
+            OrgWriteCtx::new("library:save")
+                .plain("已保存到我的库")
+                .refresh(OrgRefresh::All)
+                .err_prefix("保存失败："),
+        );
     }
 
     pub(super) fn showroom_body(&mut self, ui: &mut egui::Ui) {

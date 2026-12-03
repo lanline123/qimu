@@ -1147,9 +1147,15 @@ impl App {
                 // reaches this server POST.
                 ShareMode::Lan => unreachable!(),
             };
-            match self.call(
+            // Async P2-C: the POST rides the TM; the dialog
+            // closes on the gesture exactly as it closed on
+            // the synchronous call's return, and the landing
+            // (`share_created_landed`) speaks the verdict —
+            // the code dialog or the plain sent line.
+            self.org_write_submit(
+                OrgChannel::Rest,
                 "POST",
-                "/v1/shares",
+                "/v1/shares".to_string(),
                 Some(json!({
                     "item_kind": item_kind,
                     "item_id": state.item_id,
@@ -1158,29 +1164,34 @@ impl App {
                     "note": state.note.trim(),
                     "valid_days": state.valid_days,
                 })),
-            ) {
-                Ok(response) => {
-                    // Every server share carries a code
-                    // (share-code ruling 2026-11-30): show it
-                    // in its own dialog so the sender can hand
-                    // it over. An older server answers without
-                    // one — fall back to the plain toast.
-                    let code = s(&response, "code");
-                    if code.is_empty() {
-                        self.msg = "分享已发送".into();
-                    } else {
-                        self.share_sent_dialog = Some(ShareSentState {
-                            code,
-                            valid_days: state.valid_days,
-                            group: state.mode == ShareMode::Group,
-                        });
-                    }
-                }
-                Err(error) => self.msg = format!("分享失败：{error}"),
-            }
+                OrgWriteCtx::new("share:create")
+                    .err_prefix("分享失败：")
+                    .shape(OrgShape::ShareCreate {
+                        valid_days: state.valid_days,
+                        group: state.mode == ShareMode::Group,
+                    }),
+            );
             return;
         }
         self.share_dialog = Some(state);
+    }
+
+    /// The share creation's landing (async P2-C): every
+    /// server share carries a code (share-code ruling
+    /// 2026-11-30) — show it in its own dialog so the sender
+    /// can hand it over. An older server answers without
+    /// one — fall back to the plain toast.
+    pub(super) fn share_created_landed(&mut self, response: &Value, valid_days: i64, group: bool) {
+        let code = s(response, "code");
+        if code.is_empty() {
+            self.msg = "分享已发送".into();
+        } else {
+            self.share_sent_dialog = Some(ShareSentState {
+                code,
+                valid_days,
+                group,
+            });
+        }
     }
 
     /// Open the merged fetch dialog (prototype 粘贴链接 +
@@ -2178,28 +2189,35 @@ Err(error) => {
             } else {
                 state.new_folder.trim().to_string()
             };
-            let result = match &state.share_id {
-                Some(share_id) => self.call(
+            // Async P2-C: the POST rides the TM; the dialog
+            // closes on the gesture as it closed on the
+            // synchronous call's return, and the landing
+            // speaks the verdict (see `OrgShape::PullSave`).
+            let ctx = OrgWriteCtx::new("library:save")
+                .refresh(OrgRefresh::All)
+                .err_prefix("保存失败：")
+                .shape(OrgShape::PullSave {
+                    folder: folder.clone(),
+                });
+            match &state.share_id {
+                Some(share_id) => self.org_write_submit(
+                    OrgChannel::Rest,
                     "POST",
-                    &format!("/v1/shares/{share_id}/accept"),
+                    format!("/v1/shares/{share_id}/accept"),
                     Some(json!({ "folder": folder })),
+                    ctx,
                 ),
-                None => self.call(
+                None => self.org_write_submit(
+                    OrgChannel::Rest,
                     "POST",
-                    "/v1/library",
+                    "/v1/library".to_string(),
                     Some(json!({
                         "item_kind": state.item_kind,
                         "item_id": state.item_id,
                         "folder": folder,
                     })),
+                    ctx,
                 ),
-            };
-            match result {
-                Ok(_) => {
-                    self.msg = format!("已保存到「{folder}」（引用 · 跟随来源）");
-                    self.refresh_all();
-                }
-                Err(error) => self.msg = format!("保存失败：{error}"),
             }
             return;
         }
@@ -2585,23 +2603,21 @@ Err(error) => {
         }
         if create_folder {
             let name = state.new_folder.trim().to_string();
-            match self.call_work(
+            // Async P2-C: the creation rides the TM work
+            // lane; the dialog stays open and the landing
+            // writes back into it (the new folder selected,
+            // the name cleared, the folder rows re-read —
+            // see `push_dialog_folder_created`), or parks
+            // the failure in the dialog's inline error.
+            self.org_write_submit(
+                OrgChannel::WorkAny,
                 "POST",
-                "/v1/folders",
+                "/v1/folders".to_string(),
                 Some(json!({ "name": name, "scope": "showroom" })),
-            ) {
-                Ok(v) => {
-                    state.folder_id = s(&v, "id");
-                    state.new_folder.clear();
-                    state.error = None;
-                    if let Ok(list) = self.call_work("GET", "/v1/folders?scope=showroom", None) {
-                        state.folders = showroom_folders_flat(
-                            list["folders"].as_array().map(Vec::as_slice).unwrap_or_default(),
-                        );
-                    }
-                }
-                Err(e) => state.error = Some(format!("新建文件夹失败：{e}")),
-            }
+                OrgWriteCtx::new("folders:showroom").shape(OrgShape::PushFolderCreate {
+                    index_id: state.index_id.clone(),
+                }),
+            );
             self.push_dialog = Some(state);
             return;
         }
@@ -2624,5 +2640,50 @@ Err(error) => {
             return;
         }
         self.push_dialog = Some(state);
+    }
+
+    /// The push dialog's folder-creation landing (async
+    /// P2-C): the created folder becomes the dialog's
+    /// selection and the name editor clears — written back
+    /// only while the dialog for the same index is still
+    /// open; a dialog the user closed meanwhile lets the
+    /// landing die quietly (the folder exists server-side
+    /// either way and the next open reads it fresh).
+    pub(super) fn push_dialog_folder_created(&mut self, index_id: &str, v: &Value) {
+        if let Some(state) = self
+            .push_dialog
+            .as_mut()
+            .filter(|state| state.index_id == index_id)
+        {
+            state.folder_id = s(v, "id");
+            state.new_folder.clear();
+            state.error = None;
+        }
+    }
+
+    /// The folder creation's failure landing: the
+    /// synchronous seat parked the failure in the dialog's
+    /// inline error (the modal covers the status bar), and
+    /// so does the fill-in.
+    pub(super) fn push_dialog_folder_failed(&mut self, index_id: &str, error: &str) {
+        if let Some(state) = self
+            .push_dialog
+            .as_mut()
+            .filter(|state| state.index_id == index_id)
+        {
+            state.error = Some(format!("新建文件夹失败：{error}"));
+        }
+    }
+
+    /// The folder-list re-read landing after a creation
+    /// (async P2-C): replace the open dialog's folder rows
+    /// with the re-read tree, flattened exactly as the
+    /// dialog's open built them.
+    pub(super) fn push_dialog_folders_refreshed(&mut self, v: &Value) {
+        if let Some(state) = self.push_dialog.as_mut() {
+            state.folders = showroom_folders_flat(
+                v["folders"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            );
+        }
     }
 }

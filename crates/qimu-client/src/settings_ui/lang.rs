@@ -18,52 +18,22 @@ pub(crate) fn parse_languages_list(raw: &str) -> Vec<String> {
 }
 
 impl App {
-    /// The language manager's read (language priority, user
-    /// ruling 2026-12-02): the organization server's list
-    /// while a session is attached, the local library's own
-    /// list otherwise — the one-list-per-store channel rule
-    /// #105's add-language already follows. Refreshes the
-    /// manager's working copy, the in-use code set and the
-    /// shared loaded options in one pass.
-    fn lang_mgmt_reload(&mut self) {
-        let v = if self.token.is_some() {
-            self.call("GET", "/v1/settings/languages", None)
-        } else {
-            self.call_work("GET", "/v1/settings/languages", None)
-        };
-        if let Ok(v) = v {
-            self.apply_languages_payload(&v);
-            if let Some(arr) = v.get("languages").and_then(|x| x.as_array()) {
-                self.settings.lang_mgmt = Some(
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect(),
-                );
-            }
-            self.settings.lang_mgmt_used = v
-                .get("used_codes")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
-    }
-
-    /// The first-read door of `lang_mgmt_reload` (async
-    /// P1-B): the settings page's entry read rides the TM —
-    /// same channel choice (the server's list while a
-    /// session is attached, the local library's otherwise),
-    /// with the fill-in applying the payload exactly as
-    /// the synchronous version did. The save path keeps
-    /// the synchronous reload: its re-read is the write's
-    /// own verification tail (P2 territory). While a read
-    /// is in flight — or in the short pause after a
-    /// failure — re-entry submits nothing: the synchronous
-    /// version retried on every frame of a dead server,
-    /// which is precisely the freeze this line removes.
+    /// The first-read door of the language manager's read
+    /// (async P1-B): the settings page's entry read rides
+    /// the TM — the channel choice is the one-list-per-store
+    /// rule (the organization server's list while a session
+    /// is attached, the local library's own list otherwise),
+    /// with the fill-in applying the payload exactly as the
+    /// synchronous read did (the manager's working copy, the
+    /// in-use code set and the shared loaded options in one
+    /// pass). The save path's verification re-read rides the
+    /// TM too since P2-C (a fresh, unmerged read submitted
+    /// from the write's landing — see `lang_mgmt_save`).
+    /// While a read is in flight — or in the short pause
+    /// after a failure — re-entry submits nothing: the
+    /// synchronous version retried on every frame of a dead
+    /// server, which is precisely the freeze this line
+    /// removes.
     fn lang_mgmt_reload_async(&mut self) {
         if matches!(self.settings.lang_mgmt_state, CallState::Pending { .. }) {
             return;
@@ -112,26 +82,44 @@ impl App {
     /// role — and the card must show the truth, not the
     /// intent).
     fn lang_mgmt_save(&mut self, names: Vec<String>) {
-        let put = if self.token.is_some() {
-            self.call(
-                "PUT",
-                "/v1/settings/languages",
-                Some(json!({ "languages": names })),
-            )
-        } else {
-            self.call_work(
-                "PUT",
-                "/v1/settings/languages",
-                Some(json!({ "languages": names })),
-            )
-        };
-        match put {
-            Ok(_) => self.lang_mgmt_reload(),
-            Err(e) => {
-                self.msg = e;
-                self.lang_mgmt_reload();
-            }
+        // Async P2-C: the PUT rides the TM on the save's own
+        // channel choice (the server's list while a session
+        // token stands, the local library's otherwise — the
+        // work-any submit, whose guard is `call_work`'s own
+        // both-absent refusal), and the verification re-read
+        // that used to be this seat's synchronous tail now
+        // lands through the `SettingsLanguages` fill-in (see
+        // `OrgShape::LangMgmtSave` in org_write.rs: both
+        // outcomes re-read, a failure also speaks).
+        let work_route = self.token.is_none();
+        if work_route && self.local.is_none() && self.active.is_none() {
+            // The architecture wall in its own words — the
+            // synchronous `call_work`'s verdict for a claimed
+            // write with no library open and no connection:
+            // the save is refused on the spot, and the
+            // standing list's re-read lands nothing.
+            self.msg = tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string();
+            let _ = self.remote_submit_read_fresh(
+                RemoteKind::SettingsLanguages,
+                "settings",
+                "/v1/settings/languages".to_string(),
+                true,
+            );
+            return;
         }
+        let channel = if work_route {
+            OrgChannel::WorkAny
+        } else {
+            OrgChannel::Rest
+        };
+        self.org_write_submit(
+            channel,
+            "PUT",
+            "/v1/settings/languages".to_string(),
+            Some(json!({ "languages": names })),
+            OrgWriteCtx::new("settings:languages")
+                .shape(OrgShape::LangMgmtSave { work_route }),
+        );
     }
 
     /// 设置 → 外观与语言 → 内容语言管理 (language priority,
@@ -406,14 +394,13 @@ impl App {
         });
 
         if save_langs && self.require_org_online("保存内容语言") {
-            match self.call(
+            self.org_write_submit(
+                OrgChannel::Rest,
                 "PUT",
-                "/v1/settings/languages",
+                "/v1/settings/languages".to_string(),
                 Some(json!({ "languages": langs })),
-            ) {
-                Ok(_) => self.refresh_all(),
-                Err(e) => self.msg = e,
-            }
+                OrgWriteCtx::new("settings:languages").refresh(OrgRefresh::All),
+            );
         }
     }
 
@@ -561,19 +548,21 @@ impl App {
                     if !self.settings.ai_key.is_empty() {
                         body["api_key"] = json!(self.settings.ai_key);
                     }
-                    match self.call("PUT", "/v1/settings/ai", Some(body)) {
-                        Ok(_) => {
-                            if !self.settings.ai_key.is_empty() {
-                                self.settings.ai_has_key = true;
-                                self.settings.ai_key.clear();
-                            }
-                            if let Ok(st) = self.call("GET", "/v1/ai/status", None) {
-                                self.ai_status = Some(st);
-                            }
-                            self.say("AI 设置已保存");
-                        }
-                        Err(e) => self.msg = e,
+                    let key_sent = !self.settings.ai_key.is_empty();
+                    let key_snap = self.settings.ai_key.clone();
+                    let mut ai_ctx = OrgWriteCtx::new("settings:ai")
+                        .say("AI 设置已保存")
+                        .shape(OrgShape::AiSave { key_sent });
+                    if key_sent {
+                        ai_ctx = ai_ctx.clear(OrgField::AiKey, key_snap);
                     }
+                    self.org_write_submit(
+                        OrgChannel::Rest,
+                        "PUT",
+                        "/v1/settings/ai".to_string(),
+                        Some(body),
+                        ai_ctx,
+                    );
                 }
             }
         });
@@ -650,14 +639,13 @@ impl App {
                             Some(json!({ "src": a, "dst": b }))
                         })
                         .collect();
-                    match self.call(
+                    self.org_write_submit(
+                        OrgChannel::Rest,
                         "PUT",
-                        "/v1/settings/glossary",
+                        "/v1/settings/glossary".to_string(),
                         Some(json!({ "pairs": pairs })),
-                    ) {
-                        Ok(_) => self.say("术语表已保存"),
-                        Err(e) => self.msg = e,
-                    }
+                        OrgWriteCtx::new("settings:glossary").say("术语表已保存"),
+                    );
                 }
             } else {
                 ui.add_enabled(

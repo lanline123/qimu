@@ -152,20 +152,18 @@ impl App {
                         .map(|(k, v)| (k.clone(), json!(*v)))
                         .collect(),
                 );
-                match self.call(
+                self.org_write_submit(
+                    OrgChannel::Rest,
                     "PUT",
-                    "/v1/settings/enterprise",
+                    "/v1/settings/enterprise".to_string(),
                     Some(json!({
                         "subscribed": self.settings.ent_subscribed,
                         "features": features
                     })),
-                ) {
-                    Ok(_) => {
-                        self.reread_enterprise_status();
-                        self.say("企业订阅设置已保存");
-                    }
-                    Err(e) => self.msg = e,
-                }
+                    OrgWriteCtx::new("settings:enterprise")
+                        .say("企业订阅设置已保存")
+                        .refresh(OrgRefresh::EntStatus),
+                );
             }
         });
 
@@ -178,7 +176,7 @@ impl App {
     /// server-only: these paths match no local dispatch arm,
     /// so `call` falls through to the organization server,
     /// which super-gates every one of them.
-    fn pd_admin_reload(&mut self) {
+    pub(crate) fn pd_admin_reload(&mut self) {
         // Async P1-B: both reads ride the TM; the fill-in
         // applies them (a products failure still lands in
         // the note, the folders read stays silent, as
@@ -314,23 +312,23 @@ impl App {
                         } else {
                             json!(folder)
                         };
-                        match self.call(
+                        let new_name_snap = self.settings.pd_admin_new_name.clone();
+                        let new_intro_snap = self.settings.pd_admin_new_intro.clone();
+                        self.org_write_submit(
+                            OrgChannel::Rest,
                             "POST",
-                            "/v1/admin/products",
+                            "/v1/admin/products".to_string(),
                             Some(json!({
                                 "name": self.settings.pd_admin_new_name.clone(),
                                 "intro": self.settings.pd_admin_new_intro.clone(),
                                 "folder_id": folder_val,
                             })),
-                        ) {
-                            Ok(_) => {
-                                self.settings.pd_admin_new_name.clear();
-                                self.settings.pd_admin_new_intro.clear();
-                                self.pd_admin_reload();
-                                self.say("下发产品已创建");
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                            OrgWriteCtx::new("pd-admin")
+                                .say("下发产品已创建")
+                                .refresh(OrgRefresh::PdReload)
+                                .clear(OrgField::PdNewName, new_name_snap)
+                                .clear(OrgField::PdNewIntro, new_intro_snap),
+                        );
                     }
                 }
             });
@@ -355,20 +353,19 @@ impl App {
                     if self.settings.pd_admin_folder_name.trim().is_empty() {
                         self.msg = "文件夹名称不能为空".to_string();
                     } else {
-                        match self.call(
+                        let folder_name_snap = self.settings.pd_admin_folder_name.clone();
+                        self.org_write_submit(
+                            OrgChannel::Rest,
                             "POST",
-                            "/v1/admin/product-folders",
+                            "/v1/admin/product-folders".to_string(),
                             Some(json!({
                                 "name": self.settings.pd_admin_folder_name.clone(),
                             })),
-                        ) {
-                            Ok(_) => {
-                                self.settings.pd_admin_folder_name.clear();
-                                self.pd_admin_reload();
-                                self.say("下发文件夹已创建");
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                            OrgWriteCtx::new("pd-admin")
+                                .say("下发文件夹已创建")
+                                .refresh(OrgRefresh::PdReload)
+                                .clear(OrgField::PdFolderName, folder_name_snap),
+                        );
                     }
                 }
             });
@@ -382,17 +379,15 @@ impl App {
                             && self.require_org_online("删除下发文件夹")
                         {
                             self.settings.pd_admin_confirm.clear();
-                            match self.call(
+                            self.org_write_submit(
+                                OrgChannel::Rest,
                                 "POST",
-                                &format!("/v1/admin/product-folders/{fid}/delete"),
+                                format!("/v1/admin/product-folders/{fid}/delete"),
                                 None,
-                            ) {
-                                Ok(_) => {
-                                    self.pd_admin_reload();
-                                    self.say("下发文件夹已删除（其中产品已移出分组）");
-                                }
-                                Err(e) => self.msg = e,
-                            }
+                                OrgWriteCtx::new("pd-admin")
+                                    .say("下发文件夹已删除（其中产品已移出分组）")
+                                    .refresh(OrgRefresh::PdReload),
+                            );
                         }
                     } else if ui.button(tr("删除")).clicked() {
                         self.settings.pd_admin_confirm = key;
@@ -462,32 +457,28 @@ impl App {
                     if on {
                         if ui.button(tr("下架")).clicked() && self.require_org_online("下架产品")
                         {
-                            match self.call(
+                            self.org_write_submit(
+                                OrgChannel::Rest,
                                 "POST",
-                                &format!("/v1/admin/products/{pid}/shelf"),
+                                format!("/v1/admin/products/{pid}/shelf"),
                                 Some(json!({ "on": false })),
-                            ) {
-                                Ok(_) => {
-                                    self.pd_admin_reload();
-                                    self.say("产品已下架，不再下发");
-                                }
-                                Err(e) => self.msg = e,
-                            }
+                                OrgWriteCtx::new("pd-admin")
+                                    .say("产品已下架，不再下发")
+                                    .refresh(OrgRefresh::PdReload),
+                            );
                         }
                     } else if btn_primary(ui, tr("重新上架")).clicked()
                         && self.require_org_online("上架产品")
                     {
-                        match self.call(
+                        self.org_write_submit(
+                            OrgChannel::Rest,
                             "POST",
-                            &format!("/v1/admin/products/{pid}/shelf"),
+                            format!("/v1/admin/products/{pid}/shelf"),
                             Some(json!({ "on": true })),
-                        ) {
-                            Ok(_) => {
-                                self.pd_admin_reload();
-                                self.say("产品已重新上架");
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                            OrgWriteCtx::new("pd-admin")
+                                .say("产品已重新上架")
+                                .refresh(OrgRefresh::PdReload),
+                        );
                     }
                     if self.settings.pd_admin_edit_id == pid {
                         if ui.button(tr("收起编辑")).clicked() {
@@ -515,17 +506,15 @@ impl App {
                             && self.require_org_online("删除下发产品")
                         {
                             self.settings.pd_admin_confirm.clear();
-                            match self.call(
+                            self.org_write_submit(
+                                OrgChannel::Rest,
                                 "POST",
-                                &format!("/v1/admin/products/{pid}/delete"),
+                                format!("/v1/admin/products/{pid}/delete"),
                                 None,
-                            ) {
-                                Ok(_) => {
-                                    self.pd_admin_reload();
-                                    self.say("下发产品已删除");
-                                }
-                                Err(e) => self.msg = e,
-                            }
+                                OrgWriteCtx::new("pd-admin")
+                                    .say("下发产品已删除")
+                                    .refresh(OrgRefresh::PdReload),
+                            );
                         }
                     } else if ui.button(tr("删除")).clicked() {
                         self.settings.pd_admin_confirm = pid.clone();
@@ -578,22 +567,20 @@ impl App {
                                 } else {
                                     json!(folder)
                                 };
-                                match self.call(
+                                self.org_write_submit(
+                                    OrgChannel::Rest,
                                     "PATCH",
-                                    &format!("/v1/admin/products/{pid}"),
+                                    format!("/v1/admin/products/{pid}"),
                                     Some(json!({
                                         "name": self.settings.pd_admin_edit_name.clone(),
                                         "intro": self.settings.pd_admin_edit_intro.clone(),
                                         "folder_id": folder_val,
                                     })),
-                                ) {
-                                    Ok(_) => {
-                                        self.settings.pd_admin_edit_id.clear();
-                                        self.pd_admin_reload();
-                                        self.say("下发产品已更新");
-                                    }
-                                    Err(e) => self.msg = e,
-                                }
+                                    OrgWriteCtx::new("pd-admin")
+                                        .say("下发产品已更新")
+                                        .refresh(OrgRefresh::PdReload)
+                                        .clear(OrgField::PdEditId, pid.clone()),
+                                );
                             }
                         }
                     });
@@ -629,17 +616,15 @@ impl App {
                             if ui.button(tr("删除")).clicked()
                                 && self.require_org_online("删除下发产品材料")
                             {
-                                match self.call(
+                                self.org_write_submit(
+                                    OrgChannel::Rest,
                                     "POST",
-                                    &format!("/v1/admin/products/{pid}/materials/{mid}/delete"),
+                                    format!("/v1/admin/products/{pid}/materials/{mid}/delete"),
                                     None,
-                                ) {
-                                    Ok(_) => {
-                                        self.pd_admin_reload();
-                                        self.say("材料已删除");
-                                    }
-                                    Err(e) => self.msg = e,
-                                }
+                                    OrgWriteCtx::new("pd-admin")
+                                        .say("材料已删除")
+                                        .refresh(OrgRefresh::PdReload),
+                                );
                             }
                         });
                     }
@@ -717,19 +702,19 @@ impl App {
                                 "url": refr,
                             }),
                         };
-                        match self.call(
+                        let mat_title_snap = self.settings.pd_admin_mat_title.clone();
+                        let mat_ref_snap = self.settings.pd_admin_mat_ref.clone();
+                        self.org_write_submit(
+                            OrgChannel::Rest,
                             "POST",
-                            &format!("/v1/admin/products/{pid}/materials"),
+                            format!("/v1/admin/products/{pid}/materials"),
                             Some(body),
-                        ) {
-                            Ok(_) => {
-                                self.settings.pd_admin_mat_title.clear();
-                                self.settings.pd_admin_mat_ref.clear();
-                                self.pd_admin_reload();
-                                self.say("材料已添加");
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                            OrgWriteCtx::new("pd-admin")
+                                .say("材料已添加")
+                                .refresh(OrgRefresh::PdReload)
+                                .clear(OrgField::MatTitle, mat_title_snap)
+                                .clear(OrgField::MatRef, mat_ref_snap),
+                        );
                     }
                 }
                 ui.add_space(8.0);

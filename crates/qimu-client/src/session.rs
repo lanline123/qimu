@@ -1084,6 +1084,10 @@ impl App {
         // as the content writes above (their Pending locks
         // must not outlive the context that armed them).
         self.index_submit_ctx.clear();
+        // Async P2-C: org/showroom and review write contexts
+        // belong to the old identity under the same rule.
+        self.org_write_ctx.clear();
+        self.review_write_ctx.clear();
         // Credential drafts typed for the previous context.
         self.password.clear();
         self.add_pass.clear();

@@ -570,10 +570,13 @@ impl App {
 
         if save_clicked {
             let fields: Value = json!(self.settings.profile);
-            match self.call("PUT", "/v1/me/profile", Some(json!({ "fields": fields }))) {
-                Ok(_) => self.say("个人资料已保存"),
-                Err(e) => self.msg = e,
-            }
+            self.org_write_submit(
+                OrgChannel::Rest,
+                "PUT",
+                "/v1/me/profile".to_string(),
+                Some(json!({ "fields": fields })),
+                OrgWriteCtx::new("settings:me").say("个人资料已保存"),
+            );
         }
 
         ui.add_space(12.0);
@@ -627,25 +630,24 @@ impl App {
                         } else if self.settings.pw_new != self.settings.pw_new2 {
                             self.settings.pw_status = "两次输入的新密码不一致".into();
                         } else {
-                            match self.call(
+                            let pw_old_snap = self.settings.pw_old.clone();
+                            let pw_new_snap = self.settings.pw_new.clone();
+                            let pw_new2_snap = self.settings.pw_new2.clone();
+                            self.org_write_submit(
+                                OrgChannel::Rest,
                                 "POST",
-                                "/v1/me/password",
+                                "/v1/me/password".to_string(),
                                 Some(json!({
                                     "current_password": self.settings.pw_old,
                                     "new_password": self.settings.pw_new,
                                 })),
-                            ) {
-                                Ok(_) => {
-                                    self.settings.pw_old.clear();
-                                    self.settings.pw_new.clear();
-                                    self.settings.pw_new2.clear();
-                                    self.settings.pw_status = "密码已修改".into();
-                                    self.say("密码已修改");
-                                }
-                                Err(e) => {
-                                    self.settings.pw_status = format!("修改失败：{e}");
-                                }
-                            }
+                                OrgWriteCtx::new("settings:me")
+                                    .say("密码已修改")
+                                    .shape(OrgShape::Password)
+                                    .clear(OrgField::PwOld, pw_old_snap)
+                                    .clear(OrgField::PwNew, pw_new_snap)
+                                    .clear(OrgField::PwNew2, pw_new2_snap),
+                            );
                         }
                     }
                     if !self.settings.pw_status.is_empty() {

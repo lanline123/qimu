@@ -240,6 +240,37 @@ pub(super) enum RemoteKind {
     /// serialize in submission order, other indexes proceed
     /// concurrently.
     IndexSubmit,
+    /// Organization / showroom writes (async P2-C): the org
+    /// structure, settings, review-adjacent and showroom
+    /// surfaces' genuinely remote writes, one generic kind per
+    /// channel — the landing shape rides in the fill-in
+    /// context (`App::org_write_ctx`, see org_write.rs), the
+    /// kind only names the road the write travelled: a pure
+    /// REST write (the synchronous seat was `App::call`) or a
+    /// local-first work write (`App::call_work`).
+    OrgRestWrite,
+    OrgWorkWrite,
+    /// Review writes (async P2-C): one review decision or a
+    /// submission withdrawal on the approval surfaces. The
+    /// landing shape rides `App::review_write_ctx` (see
+    /// review.rs); the showroom item and the submission are
+    /// different resources with different verdict lines, so
+    /// they keep separate kinds.
+    ReviewShowroomAct,
+    ReviewSubmissionAct,
+    ReviewWithdraw,
+    /// The AI settings save's silent status re-read (async
+    /// P2-C): the synchronous save chained a quiet
+    /// GET /v1/ai/status whose only effect was refreshing
+    /// `App::ai_status` — unlike the 「刷新状态」 button's
+    /// read (`SettingsAiStatus`), its landing never speaks.
+    SettingsAiStatusSilent,
+    /// The push dialog's folder-list re-read after a folder
+    /// creation landed (async P2-C): the creation is an
+    /// `OrgWorkWrite`; this work GET refreshes the open
+    /// dialog's folder rows, its failure swallowed exactly as
+    /// the synchronous chain's `if let Ok` swallowed it.
+    OrgPushFolders,
 }
 
 /// Whether a kind is one of the content-write legs (P2-A):
@@ -265,6 +296,26 @@ pub(super) fn is_content_write_kind(kind: RemoteKind) -> bool {
 /// writes (see `is_content_write_kind`).
 pub(super) fn is_index_submit_kind(kind: RemoteKind) -> bool {
     matches!(kind, RemoteKind::IndexSubmit)
+}
+
+/// Whether a kind is one of the org/showroom writes (P2-C):
+/// their fill-in context rides `App::org_write_ctx`, taken
+/// out at the drain's door under the same rule as the
+/// content writes (see `is_content_write_kind`).
+pub(super) fn is_org_write_kind(kind: RemoteKind) -> bool {
+    matches!(kind, RemoteKind::OrgRestWrite | RemoteKind::OrgWorkWrite)
+}
+
+/// Whether a kind is one of the review writes (P2-C): their
+/// fill-in context rides `App::review_write_ctx`, taken out
+/// at the drain's door under the same rule.
+pub(super) fn is_review_write_kind(kind: RemoteKind) -> bool {
+    matches!(
+        kind,
+        RemoteKind::ReviewShowroomAct
+            | RemoteKind::ReviewSubmissionAct
+            | RemoteKind::ReviewWithdraw
+    )
 }
 
 /// One landed task result, as dispatched to its surface.
@@ -765,6 +816,124 @@ impl App {
         SubmitResult::Flight(token)
     }
 
+    /// Submit a work write (local-first semantics) through
+    /// the TM under `call_work`'s own submission guard
+    /// (async P2-C): `remote_submit_work` refuses whenever no
+    /// connection is active, but a work write's lawful
+    /// landings include the local library answering on its
+    /// own — the standalone language-list save is the rider
+    /// that needs exactly that (its synchronous seat chose
+    /// `call_work` precisely because no session may be
+    /// attached). Refusal therefore requires BOTH stores
+    /// absent, mirroring `remote_submit_work_get`; every
+    /// other rule is the work write's own (per-resource lane,
+    /// no backoff gate, no retry).
+    pub(super) fn remote_submit_work_any(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        method: &str,
+        path: String,
+        body: Option<Value>,
+    ) -> SubmitResult {
+        if self.local.is_none() && self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no local library and no active connection".into(),
+            ));
+        }
+        let snap = self.route_snap();
+        let token = self.remote.alloc_token();
+        perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={} {method} {path}",
+            snap.session_gen
+        ));
+        let qw = QueuedWrite {
+            token,
+            snap,
+            req: CallReq::Work {
+                method: method.to_string(),
+                path,
+                body,
+            },
+            kind,
+            res_key: res_key.to_string(),
+        };
+        self.remote
+            .write_lanes
+            .entry(res_key.to_string())
+            .or_default()
+            .queue
+            .push_back(qw);
+        self.pump_write_lane(res_key);
+        SubmitResult::Flight(token)
+    }
+
+    /// Submit a GET through the TM WITHOUT the in-flight
+    /// merging of `remote_submit_get` (async P2-C): a write's
+    /// own verification re-read must observe the world after
+    /// its write, never share a flight that was opened before
+    /// it — the language save's re-read is the rider (its
+    /// synchronous seat re-read unconditionally). Guards and
+    /// the backoff gate mirror `remote_submit_get` (with the
+    /// work route's both-absent refusal when `work` is set);
+    /// staleness stays the surface's business, as with the
+    /// query channel.
+    pub(super) fn remote_submit_read_fresh(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        path: String,
+        work: bool,
+    ) -> SubmitResult {
+        if work {
+            if self.local.is_none() && self.active.is_none() {
+                return SubmitResult::Refused(CallFail::Transport(
+                    "remote: no local library and no active connection".into(),
+                ));
+            }
+        } else if self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no active connection".into(),
+            ));
+        }
+        if self.org_cooldown_active() {
+            return SubmitResult::Gated(CallFail::Transport(format!(
+                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
+            )));
+        }
+        let snap = self.route_snap();
+        let token = self.remote.alloc_token();
+        self.remote.flights.insert(
+            token,
+            Flight {
+                session_gen: snap.session_gen,
+                res_key: res_key.to_string(),
+                is_write: false,
+                get_key: None,
+                waiters: vec![(kind, res_key.to_string())],
+            },
+        );
+        perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={} GET(fresh) {path}",
+            snap.session_gen
+        ));
+        let req = if work {
+            CallReq::Work {
+                method: "GET".to_string(),
+                path,
+                body: None,
+            }
+        } else {
+            CallReq::Rest {
+                method: "GET".to_string(),
+                path,
+                body: None,
+            }
+        };
+        self.remote.spawn_flight(token, snap, req);
+        SubmitResult::Flight(token)
+    }
+
     /// Submit a local-first GET (call_work semantics) through
     /// the TM, with the same in-flight merging as
     /// `remote_submit_get` — the dedup key carries a `work:`
@@ -1012,6 +1181,18 @@ impl App {
         } else {
             None
         };
+        // The org/showroom and review writes' contexts (P2-C)
+        // retire under the same rule.
+        let org_ctx = if is_org_write_kind(ev.kind) {
+            self.org_write_ctx.remove(&ev.token)
+        } else {
+            None
+        };
+        let review_ctx = if is_review_write_kind(ev.kind) {
+            self.review_write_ctx.remove(&ev.token)
+        } else {
+            None
+        };
         if ev.session_gen != self.session_gen {
             perf_log(&format!(
                 "remote drop token={} kind={:?} gen={} (current {})",
@@ -1164,6 +1345,23 @@ impl App {
             }
             RemoteKind::IndexSubmit => {
                 self.on_index_submit_landed(ev.outcome, index_ctx)
+            }
+            // Org/showroom writes (async P2-C): one fill-in in
+            // org_write.rs carries every landing shape; the
+            // two silent read-backs land beside it.
+            RemoteKind::OrgRestWrite | RemoteKind::OrgWorkWrite => {
+                self.on_org_write_landed(ev.kind, ev.outcome, org_ctx)
+            }
+            RemoteKind::SettingsAiStatusSilent => {
+                self.on_ai_status_silent_landed(ev.outcome)
+            }
+            RemoteKind::OrgPushFolders => self.on_push_folders_landed(ev.outcome),
+            // Review writes (async P2-C): the fill-in lives in
+            // review.rs beside the acts it completes.
+            RemoteKind::ReviewShowroomAct
+            | RemoteKind::ReviewSubmissionAct
+            | RemoteKind::ReviewWithdraw => {
+                self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
         }
     }

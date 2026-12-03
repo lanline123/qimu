@@ -88,6 +88,7 @@ mod library_discovery;
 mod local_dispatch;
 mod local_store;
 mod org_copy;
+mod org_write;
 mod modal_kit;
 use present::*;
 use prototype_dialogs::{
@@ -121,6 +122,7 @@ use drag::*;
 use ext_open::*;
 use fonts::*;
 use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx};
+use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use index_lineage::IndexGraphs;
 use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
@@ -675,6 +677,19 @@ struct App {
     /// retires when its event lands (or is voided at the
     /// drain's door).
     index_submit_ctx: std::collections::HashMap<u64, IndexSubmitCtx>,
+    /// In-flight TM org/showroom writes (async P2-C): TM
+    /// token → fill-in context for the organization, settings
+    /// and showroom surfaces' remote landings (see
+    /// org_write.rs). An entry naming a resource lane is
+    /// that resource's write Pending state; the entry retires
+    /// when its event lands (or is voided at the drain's
+    /// door).
+    org_write_ctx: std::collections::HashMap<u64, OrgWriteCtx>,
+    /// In-flight TM review writes (async P2-C): TM token →
+    /// fill-in context for the approval acts and the
+    /// submission withdrawal (see review.rs). Same Pending
+    /// discipline as the org writes.
+    review_write_ctx: std::collections::HashMap<u64, ReviewWriteCtx>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -1346,6 +1361,8 @@ impl App {
             sweep_flights: SweepFlights::default(),
             content_write_ctx: std::collections::HashMap::new(),
             index_submit_ctx: std::collections::HashMap::new(),
+            org_write_ctx: std::collections::HashMap::new(),
+            review_write_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),

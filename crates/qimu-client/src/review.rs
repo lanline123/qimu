@@ -102,40 +102,234 @@ pub(crate) struct DraftPublishState {
     pub(super) note: String,
     pub(super) focus: bool,
 }
+/// What a review write's success settles beyond its
+/// verdict line (async P2-C): the synchronous acts returned
+/// a bool and each caller settled its own surface — the
+/// detail frames popped, the queue's rejection draft
+/// cleared. The landing now runs in the fill-in, so the
+/// settlement rides in the context and is applied only
+/// when the frame it names is still the one on top.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReviewAfter {
+    None,
+    PopDetail,
+    PopSubmission,
+    ClearSubReject,
+}
+
+/// Fill-in context for one TM review write (async P2-C,
+/// DESIGN ~/workspace/qimu-async/DESIGN.md §2/§5-P2):
+/// everything the landing handler needs that the
+/// synchronous acts read off their own stack. One entry
+/// lives in `App::review_write_ctx` per in-flight (or
+/// lane-queued) write, keyed by the TM token; the entry
+/// retires when its event lands (or is voided at the
+/// drain's door).
+pub(super) struct ReviewWriteCtx {
+    pub(super) target_id: String,
+    /// Submission-family writes (a submission's review, a
+    /// submission's withdrawal) share the `submission:{id}`
+    /// lane; showroom decisions ride `showroom-item:{id}`.
+    pub(super) submission: bool,
+    pub(super) started: std::time::Instant,
+    /// The success line, word for word as the synchronous
+    /// seat spoke it. None for the silent wall act, whose
+    /// synchronous seat discarded the result entirely.
+    pub(super) ok_text: Option<String>,
+    /// Failure-line prefix: `审批失败：` for the acts,
+    /// `撤回失败：` for the withdrawal.
+    pub(super) err_prefix: &'static str,
+    pub(super) after: ReviewAfter,
+    /// The showroom wall's one-click approve: its
+    /// synchronous seat ignored the outcome and refreshed
+    /// unconditionally — the landing does exactly that and
+    /// nothing else.
+    pub(super) silent: bool,
+    /// The acts invalidate the handled-records snapshot on
+    /// success; the withdrawal never did.
+    pub(super) records: bool,
+}
+
 impl App {
+    /// Whether a review-family write for this target is in
+    /// flight (or queued on its lane): while one is, a
+    /// second decision for the same target is refused at
+    /// the act — its premise (the standing pending row)
+    /// settles with the first landing, which speaks for
+    /// both. The overdue bound is the standing 150 s rule.
+    fn review_write_in_flight(&self, submission: bool, target_id: &str) -> bool {
+        self.review_write_ctx.values().any(|c| {
+            c.submission == submission
+                && c.target_id == target_id
+                && c.started.elapsed() < std::time::Duration::from_secs(150)
+        })
+    }
+
+    /// Send one review write on the TM (async P2-C): the
+    /// target's lane serializes its writes in submission
+    /// order. On a submission-point refusal nothing has
+    /// queued — the landing runs on the spot with the
+    /// refusal as its failure, in the synchronous failure's
+    /// own words.
+    fn review_write_submit(
+        &mut self,
+        kind: RemoteKind,
+        method: &str,
+        path: String,
+        body: Option<Value>,
+        ctx: ReviewWriteCtx,
+    ) {
+        let lane = if ctx.submission {
+            format!("submission:{}", ctx.target_id)
+        } else {
+            format!("showroom-item:{}", ctx.target_id)
+        };
+        match self.remote_submit_rest(kind, &lane, method, path, body) {
+            SubmitResult::Flight(token) => {
+                self.review_write_ctx.insert(token, ctx);
+            }
+            SubmitResult::Gated(f) | SubmitResult::Refused(f) => {
+                self.on_review_write_landed(kind, Err(f), Some(ctx));
+            }
+        }
+    }
+
+    /// Fill-in for a review write (async P2-C): the
+    /// synchronous landing, replayed against the landed
+    /// outcome — same verdict line, same records
+    /// invalidation, same refresh, and the caller's
+    /// settlement (frame pop / draft clear) applied only
+    /// when the surface it names is still the standing one.
+    pub(super) fn on_review_write_landed(
+        &mut self,
+        _kind: RemoteKind,
+        outcome: Result<Value, CallFail>,
+        ctx: Option<ReviewWriteCtx>,
+    ) {
+        // A missing context means the identity context was
+        // reset under the flight (its landing is void by the
+        // generation check's own rule); nothing lands.
+        let Some(ctx) = ctx else { return };
+        if ctx.silent {
+            self.refresh_all();
+            return;
+        }
+        match outcome {
+            Ok(_) => {
+                if let Some(text) = &ctx.ok_text {
+                    self.msg = text.clone();
+                }
+                if ctx.records {
+                    self.review.records_loaded = false;
+                }
+                self.refresh_all();
+                match ctx.after {
+                    ReviewAfter::None => {}
+                    ReviewAfter::PopDetail => {
+                        if matches!(self.review.stack.top(),
+                            ReviewFrame::Detail(d) if d.item_id == ctx.target_id)
+                        {
+                            self.review.stack.pop();
+                        }
+                    }
+                    ReviewAfter::PopSubmission => {
+                        if matches!(self.review.stack.top(),
+                            ReviewFrame::Submission(d) if d.sub_id == ctx.target_id)
+                        {
+                            self.review.stack.pop();
+                        }
+                    }
+                    ReviewAfter::ClearSubReject => {
+                        if self
+                            .sub_reject
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == ctx.target_id)
+                        {
+                            self.sub_reject = None;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.msg = format!("{}{}", ctx.err_prefix, e.into_string());
+            }
+        }
+    }
+
     /// One review decision against the server's manual approval
     /// flow. Rejection requires a reason (server-enforced).
-    pub(super) fn review_act(&mut self, item_id: &str, state: &str, note: &str) -> bool {
+    /// Async P2-C: the gates stay on this seat and speak as
+    /// before; the POST rides the TM and its verdict lands
+    /// in `on_review_write_landed`.
+    pub(super) fn review_act(
+        &mut self,
+        item_id: &str,
+        state: &str,
+        note: &str,
+        after: ReviewAfter,
+    ) {
         if !self.require_org_online("审批演示厅投稿") {
-            return false;
+            return;
         }
         if !self.need_identity("审批演示厅投稿") {
-            return false;
+            return;
+        }
+        if self.review_write_in_flight(false, item_id) {
+            return;
         }
         let mut body = json!({ "state": state });
         if !note.is_empty() {
             body["note"] = json!(note);
         }
-        match self.call(
+        let ctx = ReviewWriteCtx {
+            target_id: item_id.to_string(),
+            submission: false,
+            started: std::time::Instant::now(),
+            ok_text: Some(if state == "live" {
+                "已通过".into()
+            } else {
+                "已驳回".into()
+            }),
+            err_prefix: "审批失败：",
+            after,
+            silent: false,
+            records: true,
+        };
+        self.review_write_submit(
+            RemoteKind::ReviewShowroomAct,
             "POST",
-            &format!("/v1/showroom/{item_id}/review"),
+            format!("/v1/showroom/{item_id}/review"),
             Some(body),
-        ) {
-            Ok(_) => {
-                self.msg = if state == "live" {
-                    "已通过".into()
-                } else {
-                    "已驳回".into()
-                };
-                self.review.records_loaded = false;
-                self.refresh_all();
-                true
-            }
-            Err(e) => {
-                self.msg = format!("审批失败：{e}");
-                false
-            }
+            ctx,
+        );
+    }
+
+    /// The showroom wall's one-click approve (async P2-C):
+    /// the synchronous seat discarded the call's result and
+    /// refreshed unconditionally, with no gate beyond the
+    /// button's own identity check — the TM act keeps
+    /// exactly that shape (see `ReviewWriteCtx::silent`).
+    pub(super) fn review_act_silent(&mut self, item_id: &str) {
+        if self.review_write_in_flight(false, item_id) {
+            return;
         }
+        let ctx = ReviewWriteCtx {
+            target_id: item_id.to_string(),
+            submission: false,
+            started: std::time::Instant::now(),
+            ok_text: None,
+            err_prefix: "",
+            after: ReviewAfter::None,
+            silent: true,
+            records: false,
+        };
+        self.review_write_submit(
+            RemoteKind::ReviewShowroomAct,
+            "POST",
+            format!("/v1/showroom/{item_id}/review"),
+            Some(json!({ "state": "live" })),
+            ctx,
+        );
     }
 
     /// One review decision on a P3 submission. Approval runs the
@@ -143,38 +337,74 @@ impl App {
     /// back once the content has actually landed (or rolled back,
     /// leaving the submission pending with the reason recorded).
     /// Rejection requires a reason (server-enforced, returned to
-    /// the submitter verbatim).
-    pub(super) fn review_submission_act(&mut self, sub_id: &str, state: &str, note: &str) -> bool {
+    /// the submitter verbatim). Async P2-C: as `review_act`.
+    pub(super) fn review_submission_act(
+        &mut self,
+        sub_id: &str,
+        state: &str,
+        note: &str,
+        after: ReviewAfter,
+    ) {
         if !self.require_org_online("审批演示厅投稿") {
-            return false;
+            return;
         }
         if !self.need_identity("审批演示厅投稿") {
-            return false;
+            return;
+        }
+        if self.review_write_in_flight(true, sub_id) {
+            return;
         }
         let mut body = json!({ "state": state });
         if !note.is_empty() {
             body["note"] = json!(note);
         }
-        match self.call(
+        let ctx = ReviewWriteCtx {
+            target_id: sub_id.to_string(),
+            submission: true,
+            started: std::time::Instant::now(),
+            ok_text: Some(if state == "live" {
+                "已通过并落地".into()
+            } else {
+                "已驳回".into()
+            }),
+            err_prefix: "审批失败：",
+            after,
+            silent: false,
+            records: true,
+        };
+        self.review_write_submit(
+            RemoteKind::ReviewSubmissionAct,
             "POST",
-            &format!("/v1/submissions/{sub_id}/review"),
+            format!("/v1/submissions/{sub_id}/review"),
             Some(body),
-        ) {
-            Ok(_) => {
-                self.msg = if state == "live" {
-                    "已通过并落地".into()
-                } else {
-                    "已驳回".into()
-                };
-                self.review.records_loaded = false;
-                self.refresh_all();
-                true
-            }
-            Err(e) => {
-                self.msg = format!("审批失败：{e}");
-                false
-            }
-        }
+            ctx,
+        );
+    }
+
+    /// Withdraw one of my submissions (async P2-C,
+    /// handed over from the P2-B line: the DELETE belongs
+    /// to the submission lifecycle and this surface owns
+    /// it). Rides the submission's own lane behind any
+    /// in-flight decision for it — both are deliberate
+    /// gestures and the lane keeps their order.
+    pub(super) fn submission_withdraw(&mut self, sub_id: &str) {
+        let ctx = ReviewWriteCtx {
+            target_id: sub_id.to_string(),
+            submission: true,
+            started: std::time::Instant::now(),
+            ok_text: Some("已撤回".into()),
+            err_prefix: "撤回失败：",
+            after: ReviewAfter::None,
+            silent: false,
+            records: false,
+        };
+        self.review_write_submit(
+            RemoteKind::ReviewWithdraw,
+            "DELETE",
+            format!("/v1/submissions/{sub_id}"),
+            None,
+            ctx,
+        );
     }
 
     /// Handled records = approved + rejected items that carry a
@@ -430,15 +660,7 @@ impl App {
             ui.add_space(8.0);
         }
         if let Some(id) = withdraw {
-            match self.call("DELETE", &format!("/v1/submissions/{id}"), None) {
-                Ok(_) => {
-                    self.msg = "已撤回".into();
-                    self.refresh_all();
-                }
-                Err(e) => {
-                    self.msg = format!("撤回失败：{e}");
-                }
-            }
+            self.submission_withdraw(&id);
         }
         if goto_showroom {
             self.page = Page::Showroom;
@@ -717,12 +939,14 @@ impl App {
                 }));
             }
             if let Some(sid) = approve_sub {
-                self.review_submission_act(&sid, "live", "");
+                self.review_submission_act(&sid, "live", "", ReviewAfter::None);
             }
             if let Some((sid, note)) = confirm_sub_reject {
-                if self.review_submission_act(&sid, "rejected", &note) {
-                    reject_draft = None;
-                }
+                // Async P2-C: the draft clears in the act's
+                // landing on success (ReviewAfter::ClearSubReject);
+                // the local draft bookkeeping below only mirrors
+                // this frame's own editing state.
+                self.review_submission_act(&sid, "rejected", &note, ReviewAfter::ClearSubReject);
             }
             if cancel_sub_reject {
                 reject_draft = None;
@@ -795,7 +1019,7 @@ impl App {
             }
         }
         if let Some(iid) = approve {
-            self.review_act(&iid, "live", "");
+            self.review_act(&iid, "live", "", ReviewAfter::None);
         }
         if let Some((iid, reject)) = open_detail {
             self.review
@@ -1033,16 +1257,16 @@ impl App {
                 d.reject_open = false;
             }
         }
-        if approve && self.review_act(&item_id, "live", "") {
-            self.review.stack.pop();
+        if approve {
+            self.review_act(&item_id, "live", "", ReviewAfter::PopDetail);
         }
         if confirm_reject {
             let note = match self.review.stack.top() {
                 ReviewFrame::Detail(d) => d.reject_text.trim().to_string(),
                 _ => String::new(),
             };
-            if !note.is_empty() && self.review_act(&item_id, "rejected", &note) {
-                self.review.stack.pop();
+            if !note.is_empty() {
+                self.review_act(&item_id, "rejected", &note, ReviewAfter::PopDetail);
             }
         }
         if go_back {
@@ -1383,16 +1607,21 @@ impl App {
                 d.reject_open = false;
             }
         }
-        if approve && self.review_submission_act(&sub_id, "live", "") {
-            self.review.stack.pop();
+        if approve {
+            self.review_submission_act(&sub_id, "live", "", ReviewAfter::PopSubmission);
         }
         if confirm_reject {
             let note = match self.review.stack.top() {
                 ReviewFrame::Submission(d) => d.reject_text.trim().to_string(),
                 _ => String::new(),
             };
-            if !note.is_empty() && self.review_submission_act(&sub_id, "rejected", &note) {
-                self.review.stack.pop();
+            if !note.is_empty() {
+                self.review_submission_act(
+                    &sub_id,
+                    "rejected",
+                    &note,
+                    ReviewAfter::PopSubmission,
+                );
             }
         }
         if go_back {

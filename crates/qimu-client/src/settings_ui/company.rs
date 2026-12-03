@@ -211,11 +211,13 @@ impl App {
                     && self.require_org_online("保存公司资料")
                 {
                     let fields: Value = json!(self.settings.company);
-                    match self.call("PUT", "/v1/company-profile", Some(json!({ "fields": fields })))
-                    {
-                        Ok(_) => self.say("公司公共资料已保存"),
-                        Err(e) => self.msg = e,
-                    }
+                    self.org_write_submit(
+                        OrgChannel::Rest,
+                        "PUT",
+                        "/v1/company-profile".to_string(),
+                        Some(json!({ "fields": fields })),
+                        OrgWriteCtx::new("settings:company").say("公司公共资料已保存"),
+                    );
                 }
             }
         });

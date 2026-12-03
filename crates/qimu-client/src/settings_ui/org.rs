@@ -188,17 +188,15 @@ impl App {
                     .clicked()
                         && self.require_org_online("重命名部门")
                     {
-                        match self.call(
+                        self.org_write_submit(
+                            OrgChannel::Rest,
                             "POST",
-                            &format!("/v1/org/departments/{sel_id}/rename"),
+                            format!("/v1/org/departments/{sel_id}/rename"),
                             Some(json!({ "name": self.settings.dept_rename.trim() })),
-                        ) {
-                            Ok(_) => {
-                                self.say("部门已重命名");
-                                self.refresh_all();
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                            OrgWriteCtx::new("org:departments")
+                                .say("部门已重命名")
+                                .refresh(OrgRefresh::All),
+                        );
                     }
                 });
                 ui.add_space(6.0);
@@ -226,14 +224,17 @@ impl App {
                         }),
                         None => json!({ "name": self.settings.dept_name.trim() }),
                     };
-                    match self.call("POST", "/v1/org/departments", Some(body)) {
-                        Ok(_) => {
-                            self.settings.dept_name.clear();
-                            self.say("部门已添加");
-                            self.refresh_all();
-                        }
-                        Err(e) => self.msg = e,
-                    }
+                    let dept_name_snap = self.settings.dept_name.clone();
+                    self.org_write_submit(
+                        OrgChannel::Rest,
+                        "POST",
+                        "/v1/org/departments".to_string(),
+                        Some(body),
+                        OrgWriteCtx::new("org:departments")
+                            .say("部门已添加")
+                            .refresh(OrgRefresh::All)
+                            .clear(OrgField::DeptName, dept_name_snap),
+                    );
                 }
             });
         });
@@ -329,21 +330,19 @@ impl App {
             if let Some((uid, next_disabled)) = toggle_disable {
                 if self.require_org_online(if next_disabled { "停用账号" } else { "启用账号" })
                 {
-                    match self.call(
+                    self.org_write_submit(
+                        OrgChannel::Rest,
                         "POST",
-                        &format!("/v1/org/users/{uid}/disable"),
+                        format!("/v1/org/users/{uid}/disable"),
                         Some(json!({ "disabled": next_disabled })),
-                    ) {
-                        Ok(_) => {
-                            self.say(if next_disabled {
+                        OrgWriteCtx::new("org:users")
+                            .say(if next_disabled {
                                 "账号已停用"
                             } else {
                                 "账号已启用"
-                            });
-                            self.refresh_all();
-                        }
-                        Err(e) => self.msg = e,
-                    }
+                            })
+                            .refresh(OrgRefresh::All),
+                    );
                 }
             }
             if let Some(u) = begin_edit_user {
@@ -407,21 +406,19 @@ impl App {
                                 } else {
                                     json!(self.settings.edit_user_dept)
                                 };
-                                match self.call(
+                                self.org_write_submit(
+                                    OrgChannel::Rest,
                                     "POST",
-                                    &format!("/v1/org/users/{uid}/update"),
+                                    format!("/v1/org/users/{uid}/update"),
                                     Some(json!({
                                         "dept_id": dept_arg,
                                         "role": self.settings.edit_user_role,
                                     })),
-                                ) {
-                                    Ok(_) => {
-                                        self.settings.edit_user_id.clear();
-                                        self.say("成员部门与角色已更新");
-                                        self.refresh_all();
-                                    }
-                                    Err(e) => self.msg = e,
-                                }
+                                    OrgWriteCtx::new("org:users")
+                                        .say("成员部门与角色已更新")
+                                        .refresh(OrgRefresh::All)
+                                        .clear(OrgField::EditUserId, uid.clone()),
+                                );
                             }
                             if btn_weak(ui, "取消").clicked() {
                                 self.settings.edit_user_id.clear();
@@ -525,9 +522,13 @@ impl App {
                     } else {
                         json!(self.settings.user_dept_pick)
                     };
-                    match self.call(
+                    let name_snap = self.settings.user_name.clone();
+                    let display_snap = self.settings.user_display.clone();
+                    let password_snap = self.settings.user_password.clone();
+                    self.org_write_submit(
+                        OrgChannel::Rest,
                         "POST",
-                        "/v1/org/users",
+                        "/v1/org/users".to_string(),
                         Some(json!({
                             "username": self.settings.user_name.trim(),
                             "display_name": self.settings.user_display.trim(),
@@ -535,16 +536,13 @@ impl App {
                             "dept_id": dept_arg,
                             "role": if is_super { self.settings.user_role_pick.as_str() } else { "member" },
                         })),
-                    ) {
-                        Ok(_) => {
-                            self.settings.user_name.clear();
-                            self.settings.user_display.clear();
-                            self.settings.user_password.clear();
-                            self.say("账号已创建");
-                            self.refresh_all();
-                        }
-                        Err(e) => self.msg = e,
-                    }
+                        OrgWriteCtx::new("org:users")
+                            .say("账号已创建")
+                            .refresh(OrgRefresh::All)
+                            .clear(OrgField::UserName, name_snap)
+                            .clear(OrgField::UserDisplay, display_snap)
+                            .clear(OrgField::UserPassword, password_snap),
+                    );
                 }
             }
         });
@@ -633,18 +631,17 @@ impl App {
                     .clicked()
                         && self.require_org_online("添加内容组")
                     {
-                        match self.call(
+                        let group_name_snap = self.settings.group_name.clone();
+                        self.org_write_submit(
+                            OrgChannel::Rest,
                             "POST",
-                            "/v1/groups",
+                            "/v1/groups".to_string(),
                             Some(json!({ "name": self.settings.group_name.trim() })),
-                        ) {
-                            Ok(_) => {
-                                self.settings.group_name.clear();
-                                self.say("内容组已添加");
-                                self.refresh_all();
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                            OrgWriteCtx::new("org:groups")
+                                .say("内容组已添加")
+                                .refresh(OrgRefresh::All)
+                                .clear(OrgField::GroupName, group_name_snap),
+                        );
                     }
                 });
             }
@@ -793,22 +790,20 @@ impl App {
                     .clicked()
                         && self.require_org_online("添加授权")
                     {
-                        match self.call(
+                        self.org_write_submit(
+                            OrgChannel::Rest,
                             "POST",
-                            "/v1/grants",
+                            "/v1/grants".to_string(),
                             Some(json!({
                                 "group_id": self.settings.grant_group,
                                 "subject_type": self.settings.grant_subject_type,
                                 "subject_id": self.settings.grant_subject_id,
                                 "capability": self.settings.grant_capability,
                             })),
-                        ) {
-                            Ok(_) => {
-                                self.say("已添加授权");
-                                self.settings.grants_loaded = false;
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                            OrgWriteCtx::new("org:grants")
+                                .say("已添加授权")
+                                .refresh(OrgRefresh::GrantsFlag),
+                        );
                     }
                 });
             }

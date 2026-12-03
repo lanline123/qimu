@@ -70,7 +70,12 @@ impl App {
                                 ));
                             }
                             if ui.button("通过").clicked() && self.need_identity("审批演示厅投稿") {
-                                self.review_submission_act(&s(&sub, "id"), "live", "");
+                                self.review_submission_act(
+                                    &s(&sub, "id"),
+                                    "live",
+                                    "",
+                                    ReviewAfter::None,
+                                );
                             }
                             if ui.button("驳回").clicked() {
                                 // Rejection needs a reason — continue
@@ -107,12 +112,11 @@ impl App {
                             );
                             if ui.button("通过").clicked() && self.need_identity("审批演示厅投稿")
                             {
-                                let _ = self.call(
-                                    "POST",
-                                    &format!("/v1/showroom/{}/review", s(&item, "id")),
-                                    Some(json!({ "state": "live" })),
-                                );
-                                self.refresh_all();
+                                // Async P2-C: the silent act —
+                                // its landing refreshes
+                                // unconditionally, as this
+                                // seat's discarded call did.
+                                self.review_act_silent(&s(&item, "id"));
                             }
                             if ui.button("驳回").clicked() {
                                 // A rejection now requires a reason

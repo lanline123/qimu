@@ -690,19 +690,19 @@ impl App {
                 if btn_primary(ui, tr("保存全局与投稿设置")).clicked()
                     && self.require_org_online("保存投稿设置")
                 {
-                    match self.call(
+                    self.org_write_submit(
+                        OrgChannel::Rest,
                         "PUT",
-                        "/v1/settings/submissions",
+                        "/v1/settings/submissions".to_string(),
                         Some(json!({
                             "pending_ttl_days": self.settings.sub_ttl_days,
                             "self_maint_enabled": self.settings.pub_self_maint,
                             "default_publish_mode": self.settings.pub_default_mode,
                             "minor_edit_mode": self.settings.pub_minor_mode,
                         })),
-                    ) {
-                        Ok(_) => self.say("全局高级功能与投稿设置已保存"),
-                        Err(e) => self.msg = e,
-                    }
+                        OrgWriteCtx::new("settings:submissions")
+                            .say("全局高级功能与投稿设置已保存"),
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -759,21 +759,15 @@ impl App {
             if btn_default(ui, tr("立即备份服务器一次")).clicked()
                 && self.require_org_online("立即备份服务器")
             {
-                match self.call("POST", "/v1/admin/backup", Some(json!({}))) {
-                    Ok(v) => {
-                        let path = s(&v, "path");
-                        let files = i(&v, "files");
-                        self.settings.server_backup_info = Some(json!({
-                            "host_name": s(&v, "host_name"),
-                            "data_dir": self.settings.server_backup_info.as_ref().map(|x| s(x, "data_dir")).unwrap_or_default(),
-                            "last_at_ms": i(&v, "at_ms"),
-                            "last_path": path,
-                            "last_files": files,
-                        }));
-                        self.say("服务器备份已完成");
-                    }
-                    Err(e) => self.msg = e,
-                }
+                self.org_write_submit(
+                    OrgChannel::Rest,
+                    "POST",
+                    "/v1/admin/backup".to_string(),
+                    Some(json!({})),
+                    OrgWriteCtx::new("settings:backup")
+                        .say("服务器备份已完成")
+                        .shape(OrgShape::Backup),
+                );
             }
         });
 
@@ -846,29 +840,23 @@ impl App {
                     && self.require_org_online("保存缓存策略")
                 {
                     let allowed = next_mode != "forbid";
-                    match self.call(
+                    self.org_write_submit(
+                        OrgChannel::Rest,
                         "PUT",
-                        "/v1/settings/cache-policy",
+                        "/v1/settings/cache-policy".to_string(),
                         Some(json!({
                             "allowed": allowed,
                             "mode": next_mode,
                             "max_mb": max_mb
                         })),
-                    ) {
-                        Ok(_) => {
-                            self.cache_policy = json!({
-                                "allowed": allowed,
-                                "mode": next_mode,
-                                "max_mb": max_mb
-                            });
-                            if !allowed && self.cache_auto {
-                                self.cache_auto = false;
-                                save_client_settings(json!({ "auto_cache": false }));
-                            }
-                            self.say("离线缓存策略已保存");
-                        }
-                        Err(e) => self.msg = e,
-                    }
+                        OrgWriteCtx::new("settings:cache-policy")
+                            .say("离线缓存策略已保存")
+                            .shape(OrgShape::CachePolicy {
+                                allowed,
+                                mode: next_mode.clone(),
+                                max_mb,
+                            }),
+                    );
                 } else if changed_cap {
                     self.cache_policy["max_mb"] = json!(max_mb);
                 }

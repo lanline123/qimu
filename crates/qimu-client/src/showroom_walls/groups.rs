@@ -72,17 +72,16 @@ impl App {
                             && self.require_org_online("添加成员")
                         {
                             let pick = self.team_member_pick.clone();
-                            match self.call(
+                            self.org_write_submit(
+                                OrgChannel::Rest,
                                 "POST",
-                                &format!("/v1/custom-groups/{gid}/members"),
+                                format!("/v1/custom-groups/{gid}/members"),
                                 Some(json!({ "user_id": pick })),
-                            ) {
-                                Ok(_) => {
-                                    self.msg = "成员已加入".into();
-                                    self.refresh_all();
-                                }
-                                Err(e) => self.msg = format!("加成员失败：{e}"),
-                            }
+                                OrgWriteCtx::new(&format!("custom-group:{gid}"))
+                                    .plain("成员已加入")
+                                    .refresh(OrgRefresh::All)
+                                    .err_prefix("加成员失败："),
+                            );
                         }
                     });
                 }
