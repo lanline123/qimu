@@ -1176,7 +1176,7 @@ impl App {
                 anchor, selected, ..
             }) => {
                 if selected.is_empty() {
-                    anchor.clone()
+                    anchor.iter().cloned().collect()
                 } else {
                     selected.clone()
                 }

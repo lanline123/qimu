@@ -1807,7 +1807,7 @@ impl App {
                             st.selected_working_card = working_card;
                             st.selected_version = select_version_id.clone();
                             st.selected_rendition =
-                                Some(ctx.row.rendition_id.clone());
+                                Some(s(version, "rendition_id"));
                             st.deck_view = UnitDeckView::Thumbnails;
                         } else {
                             let v = version.clone();
