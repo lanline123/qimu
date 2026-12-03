@@ -855,6 +855,10 @@ fn split_slide_at(
         }
         let defined: BTreeSet<String> = kept_rels.iter().map(|r| r.0.clone()).collect();
         prune_unresolved_refs(&mut frag_pres, &defined);
+        // A list whose entries all pruned away (the source deck's
+        // handout master is never part of a fragment) must not
+        // survive as an empty element — see drop_empty_id_lists.
+        drop_empty_id_lists(&mut frag_pres);
         strip_empty_ref_attrs(&mut frag_pres);
         parts.insert(PRESENTATION.to_string(), serialize_xml(&frag_pres));
         parts.insert(
@@ -944,6 +948,7 @@ pub fn reassemble(fragments: &[Package]) -> PptxResult<Package> {
     if let Some(lst) = pres_root.child_mut(Local("sldIdLst")) {
         lst.children = sld_elements.into_iter().map(Node::El).collect();
     }
+    drop_empty_id_lists(&mut pres_root);
     strip_empty_ref_attrs(&mut pres_root);
     parts.insert(PRESENTATION.to_string(), serialize_xml(&pres_root));
 
@@ -1106,6 +1111,42 @@ pub(crate) fn prune_unresolved_refs(el: &mut El, defined: &BTreeSet<String>) {
     });
 }
 
+/// Drop bookkeeping list elements (`*IdLst`) that the pruning
+/// above left with no element child at all. A list that still
+/// stands in presentation.xml declares the master it names; when
+/// every entry was pruned because the master part is not carried
+/// (the handout master of a WPS-authored source deck: assembly
+/// never carries handout parts, so the base template's
+/// `handoutMasterIdLst` loses its only entry), the empty element
+/// is NOT a dangling reference — no check keyed on references can
+/// see it — but PowerPoint reads it as "the declared handout
+/// master is missing", fails its load validation and repairs the
+/// deck by synthesizing a master. Healthy decks simply omit the
+/// element, so an emptied list is removed whole. The same holds
+/// for `notesMasterIdLst` when a deck's notes master is not
+/// carried. The two lists a finished deck must always hold —
+/// `sldMasterIdLst` and `sldIdLst` — are never dropped here: if
+/// one of those is empty the deck is broken in a way this sweep
+/// must not paper over (and the `p14:` section lists, also named
+/// `sldIdLst`, are rebuilt and partition-checked separately).
+pub(crate) fn drop_empty_id_lists(el: &mut El) {
+    for node in el.children.iter_mut() {
+        if let Node::El(child) = node {
+            drop_empty_id_lists(child);
+        }
+    }
+    el.children.retain(|node| {
+        let Node::El(child) = node else {
+            return true;
+        };
+        let local = local_name(&child.name);
+        !(local.ends_with("IdLst")
+            && local != "sldIdLst"
+            && local != "sldMasterIdLst"
+            && child.elements().next().is_none())
+    });
+}
+
 /// Remove empty `r:*` attributes from the tree, keeping every
 /// element: the residue PowerPoint/WPS leave behind when a linked
 /// object or action is deleted (`r:id=""` and kin). An empty
@@ -1143,6 +1184,11 @@ pub(crate) fn strip_empty_ref_attrs(el: &mut El) {
 ///   every slide must appear in exactly one section. Assembly
 ///   once rewrote only the base fragment's sections, leaving
 ///   imported slides in no section at all.
+/// * No bookkeeping list (`*IdLst`) may stand empty: the list
+///   declares a master, and an empty declaration is a missing
+///   master to a strict reader even though nothing references
+///   it. Assembly's pruning once emptied the base deck's
+///   `handoutMasterIdLst` that way and shipped the shell.
 ///
 /// These checks live in the export gate only, NOT in
 /// `structural_errors`: that check is the import safety net's as
@@ -1285,7 +1331,44 @@ fn export_metadata_errors(pkg: &Package) -> Vec<String> {
             ));
         }
     }
+
+    // ---- no empty bookkeeping lists ----
+    // A `*IdLst` element with no entries declares a master the
+    // package does not carry. It is not a dangling reference (it
+    // references nothing at all), so no reference check can see
+    // it — but PowerPoint reads the declaration as a missing
+    // master, fails the deck at load and repairs it by
+    // synthesizing one (a WPS source deck's handout master list,
+    // emptied when assembly pruned its entry, is the case that
+    // shipped). The assembly exits drop emptied lists; this gate
+    // is the net for every other route to the export boundary.
+    let mut empty_lists: Vec<String> = Vec::new();
+    collect_empty_id_lists(&pres_root, &mut empty_lists);
+    for name in empty_lists {
+        errors.push(format!(
+            "presentation.xml 的 {name} 是空元素：列表已声明却没有任何条目，严格阅读器会判定其声明的母版缺失并要求修复"
+        ));
+    }
     errors
+}
+
+/// Qualified names of `*IdLst` elements in the tree that hold no
+/// element child — the export-gate counterpart of
+/// `drop_empty_id_lists`, with the same exclusions (the
+/// always-required `sldIdLst` / `sldMasterIdLst`: an empty one of
+/// those is a different defect, not a phantom declaration).
+fn collect_empty_id_lists(el: &El, out: &mut Vec<String>) {
+    for child in el.elements() {
+        let local = local_name(&child.name);
+        if local.ends_with("IdLst")
+            && local != "sldIdLst"
+            && local != "sldMasterIdLst"
+            && child.elements().next().is_none()
+        {
+            out.push(child.name.clone());
+        }
+        collect_empty_id_lists(child, out);
+    }
 }
 
 /// The export gate: the finished deck bytes, exactly as they
@@ -1542,6 +1625,46 @@ mod tests {
             page_loose_fingerprint(&pa, "ppt/slides/slide1.xml"),
             page_loose_fingerprint(&pb, "ppt/slides/slide1.xml")
         );
+    }
+
+    #[test]
+    fn drop_empty_id_lists_removes_shells_only() {
+        // Both spellings of an empty list (self-closed and
+        // open/close pair) are shells; the populated list and the
+        // two always-required lists must survive untouched.
+        let xml = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:notesMasterIdLst/><p:handoutMasterIdLst></p:handoutMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId3"/></p:sldIdLst></p:presentation>"#;
+        let mut root = parse_xml(xml, PRESENTATION).unwrap();
+        drop_empty_id_lists(&mut root);
+        let out = String::from_utf8(serialize_xml(&root)).unwrap();
+        assert!(!out.contains("notesMasterIdLst"), "shell kept: {out}");
+        assert!(!out.contains("handoutMasterIdLst"), "shell kept: {out}");
+        assert!(out.contains("sldMasterIdLst"), "required list lost: {out}");
+        assert!(out.contains("sldIdLst"), "required list lost: {out}");
+
+        let xml = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:handoutMasterIdLst><p:handoutMasterId r:id="rId2"/></p:handoutMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId3"/></p:sldIdLst></p:presentation>"#;
+        let mut root = parse_xml(xml, PRESENTATION).unwrap();
+        drop_empty_id_lists(&mut root);
+        let out = String::from_utf8(serialize_xml(&root)).unwrap();
+        assert!(
+            out.contains("handoutMasterId"),
+            "populated list dropped: {out}"
+        );
+    }
+
+    #[test]
+    fn empty_id_lists_fail_the_export_gate() {
+        let xml = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:handoutMasterIdLst/><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
+        let pkg = pkg_with_presentation(xml);
+        let errs = export_metadata_errors(&pkg);
+        assert!(
+            errs.iter().any(|e| e.contains("handoutMasterIdLst")),
+            "gate missed the empty handout list: {errs:?}"
+        );
+        // The same deck without the shell is clean.
+        let xml = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
+        let pkg = pkg_with_presentation(xml);
+        let errs = export_metadata_errors(&pkg);
+        assert!(errs.is_empty(), "false positives: {errs:?}");
     }
 
     #[test]

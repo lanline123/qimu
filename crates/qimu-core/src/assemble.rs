@@ -21,8 +21,8 @@
 //! boundaries live in the manifest alone.
 
 use crate::pptx::{
-    described_part, parse_rels, parse_xml, prune_unresolved_refs, rels_xml, resolve_target,
-    serialize_xml, slides, strip_empty_ref_attrs, Package,
+    described_part, drop_empty_id_lists, parse_rels, parse_xml, prune_unresolved_refs, rels_xml,
+    resolve_target, serialize_xml, slides, strip_empty_ref_attrs, Package,
 };
 use craft_xml::{El, Local, Node};
 use std::collections::BTreeMap;
@@ -356,6 +356,14 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     let defined: std::collections::BTreeSet<String> =
         rel_items.iter().map(|r| r.0.clone()).collect();
     prune_unresolved_refs(&mut pres_root, &defined);
+    // The prune above can empty a bookkeeping list whose master
+    // assembly never carries — the base deck's handout master is
+    // the standing case (a WPS source's handoutMasterIdLst loses
+    // its only entry here). The empty element declares a master
+    // the package does not hold, and PowerPoint repairs the deck
+    // over exactly that; healthy decks omit the element, so an
+    // emptied list is dropped whole (see drop_empty_id_lists).
+    drop_empty_id_lists(&mut pres_root);
     strip_empty_ref_attrs(&mut pres_root);
 
     out.parts
@@ -1192,6 +1200,111 @@ mod tests {
         // and the merged deck itself splits/reassembles cleanly
         let report = crate::pptx::split_reassemble_verify(&merged).unwrap();
         assert!(report.ok);
+    }
+
+    /// A minimal one-slide deck in the shape of a WPS-authored
+    /// source: its presentation declares a handout master (a part
+    /// assembly never carries). Splitting must drop the handout
+    /// list whole — an emptied `<p:handoutMasterIdLst/>` left
+    /// standing is what PowerPoint repairs assembled decks over.
+    fn wps_handout_deck() -> Package {
+        let raw: Vec<(&str, &str)> = vec![
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/><Override PartName="/ppt/handoutMasters/handoutMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.handoutMaster+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/presentation.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:handoutMasterIdLst><p:handoutMasterId r:id="rId2"/></p:handoutMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId3"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/handoutMaster" Target="handoutMasters/handoutMaster1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree/></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideMasters/slideMaster1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree/></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>"#,
+            ),
+            (
+                "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" type="blank"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"#,
+            ),
+            (
+                "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/theme/theme1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri Light"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/></a:minorFont></a:fontScheme><a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle/></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#,
+            ),
+            (
+                "ppt/handoutMasters/handoutMaster1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:handoutMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree/></p:cSld></p:handoutMaster>"#,
+            ),
+            (
+                "ppt/handoutMasters/_rels/handoutMaster1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>"#,
+            ),
+        ];
+        let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (name, text) in raw {
+            parts.insert(name.to_string(), text.as_bytes().to_vec());
+        }
+        Package { parts }
+    }
+
+    #[test]
+    fn handout_master_list_does_not_survive_assembly_empty() {
+        let pkg = wps_handout_deck();
+        let frags = split(&pkg).unwrap();
+        assert_eq!(frags.len(), 1);
+        // Split never carries the handout master part; its list
+        // must be gone from the fragment, not standing empty.
+        let frag_pres = frags[0].get_text(PRESENTATION).unwrap();
+        assert!(
+            !frag_pres.contains("handoutMasterIdLst"),
+            "fragment keeps an empty handout list: {frag_pres}"
+        );
+        let merged = assemble(&frags).unwrap();
+        let pres = merged.get_text(PRESENTATION).unwrap();
+        assert!(
+            !pres.contains("handoutMasterIdLst"),
+            "assembled deck keeps an empty handout list: {pres}"
+        );
+        let errs = structural_errors(&merged);
+        assert!(errs.is_empty(), "structural errors: {errs:?}");
+        // And the finished bytes pass the export gate, empty-list
+        // check included.
+        crate::pptx::check_exportable(&merged.to_bytes().unwrap()).unwrap();
     }
 
     #[test]
