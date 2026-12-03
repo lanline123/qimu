@@ -1530,6 +1530,79 @@ pub struct UnitSnapshot {
     pub trash_rows: Vec<TrashRec>,
 }
 
+/// One index entry the absorb route of a dual-route merge
+/// re-pointed at the surviving module (merge reference
+/// rebind, user model ruling 2026-12-03): when a module is
+/// absorbed, references pinned to its versions must release
+/// the dissolved module and re-bind to the survivor
+/// explicitly — never dangle, never merely fall back at
+/// resolution time. The migration lands as a NEW commit on
+/// the entry's branch (the index's own write discipline);
+/// the record names the branch heads on both sides of the
+/// migration plus the entry verbatim before / after, so the
+/// merge's composite undo can roll the head back and the
+/// redo can point it forward again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexEntryRebind {
+    pub index_id: String,
+    pub branch: String,
+    /// The branch head the migration commit was built on.
+    pub old_head: String,
+    /// The commit the migration created.
+    pub new_commit: String,
+    /// The entry's position in the branch head's entry list.
+    pub position: usize,
+    pub old_entry: IndexEntry,
+    pub new_entry: IndexEntry,
+}
+
+/// One saved-assembly entry the absorb route re-pointed at
+/// the surviving module: assemblies hold their entry list
+/// as one JSON column (no commit history), so the record is
+/// the position plus the entry verbatim before / after.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssemblyEntryRebind {
+    pub assembly_id: String,
+    pub position: usize,
+    pub old_entry: IndexEntry,
+    pub new_entry: IndexEntry,
+}
+
+/// One showroom pin the absorb route re-pointed at the
+/// absorbed version's born row: the pin keeps its item and
+/// position; only the version it pins changes. (A pin a
+/// LIVE item holds refuses the merge outright — the
+/// publish-pin guard — so only non-live pins ever migrate.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShowroomPinRebind {
+    pub showroom_id: String,
+    pub pos: i64,
+    pub old_version_id: String,
+    pub new_version_id: String,
+}
+
+/// Every reference the absorb route of ONE dual-route
+/// merge re-pointed at the surviving module — the merge's
+/// return beside the created versions / renditions, and
+/// the composite undo / redo's rebind image: undoing the
+/// merge rolls each of these back to its old target, the
+/// redo re-points them, under the same snapshot guards as
+/// the version rows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MergeRebinds {
+    pub index_entries: Vec<IndexEntryRebind>,
+    pub assembly_entries: Vec<AssemblyEntryRebind>,
+    pub showroom_pins: Vec<ShowroomPinRebind>,
+}
+
+impl MergeRebinds {
+    pub fn is_empty(&self) -> bool {
+        self.index_entries.is_empty()
+            && self.assembly_entries.is_empty()
+            && self.showroom_pins.is_empty()
+    }
+}
+
 /// One folder's tree position (undo support): parent and
 /// `sort` seat within its sidebar scope. `move_folder`
 /// renumbers only its own scope, so a scope-wide snapshot of
@@ -3599,7 +3672,12 @@ impl Store {
     /// entry) stores the empty fingerprint instead of
     /// propagating: seq bookkeeping must never fail the write
     /// that moved the head.
-    fn refresh_branch_seq(&self, index_id: &str, branch: &str) -> SResult<()> {
+    // pub(crate): the merge-rebind undo / redo (store_misc)
+    // moves a branch head in place inside its own
+    // transaction and refreshes the fingerprint once the
+    // transaction has committed and the world it resolves
+    // against stands restored.
+    pub(crate) fn refresh_branch_seq(&self, index_id: &str, branch: &str) -> SResult<()> {
         let (seq_fp, count) = match self.branch_head(index_id, branch)? {
             Some(head) => match self.commit_page_fps(&head) {
                 Ok(fps) => (seq_fp_of_fps(&fps), fps.len() as i64),

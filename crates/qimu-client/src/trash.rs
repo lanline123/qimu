@@ -168,12 +168,18 @@ pub(super) enum UndoAction {
     /// route created (`created_renditions`, each only
     /// once it stands empty) and resurrects the
     /// dissolved source unit. `created` is the undo's
-    /// guard image, as in MergeNewDraft.
+    /// guard image, as in MergeNewDraft. `rebinds` is
+    /// the absorb route's reference migration (index /
+    /// assembly entries and showroom pins re-pointed at
+    /// the surviving module): the undo rolls each one
+    /// back to the dissolved source, the redo re-points
+    /// them, under core's guards.
     MergeDualRoute {
         target_id: String,
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
         created_renditions: Vec<RenditionRec>,
+        rebinds: MergeRebinds,
     },
     /// Version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same
@@ -444,6 +450,7 @@ pub(super) enum RedoAction {
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
         created_renditions: Vec<RenditionRec>,
+        rebinds: MergeRebinds,
     },
     /// Version-card merge: re-apply — the target endpoint
     /// returns to its post-merge row and the source version
@@ -1121,6 +1128,7 @@ impl App {
                 source,
                 created,
                 created_renditions,
+                rebinds,
             } => match &self.local {
                 Some(local) => {
                     // Redo capture: the undo entry itself
@@ -1139,9 +1147,10 @@ impl App {
                             source: source.clone(),
                             created: created.clone(),
                             created_renditions: created_renditions.clone(),
+                            rebinds: rebinds.clone(),
                         },
                     };
-                    match local.undo_merge_dual_route(&source, &created, &created_renditions) {
+                    match local.undo_merge_dual_route(&source, &created, &created_renditions, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -2117,6 +2126,7 @@ impl App {
                 source,
                 created,
                 created_renditions,
+                rebinds,
             } => match &self.local {
                 Some(local) => {
                     // Counter-capture: the resurrected
@@ -2135,9 +2145,10 @@ impl App {
                             source: src,
                             created: created.clone(),
                             created_renditions: created_renditions.clone(),
+                            rebinds: rebinds.clone(),
                         }
                     });
-                    match local.redo_merge_dual_route(&source, &created, &created_renditions) {
+                    match local.redo_merge_dual_route(&source, &created, &created_renditions, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,

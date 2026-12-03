@@ -1408,17 +1408,29 @@ impl Store {
     /// the target already speaks produces exactly the
     /// drafts `merge_unit_into_new_draft` produces.
     /// Returns the created versions (drafts and absorbed
-    /// versions together, in source-line order) and the
+    /// versions together, in source-line order), the
     /// renditions the absorb route had to create (the
     /// undo needs them: a created rendition is the
     /// absorbed version's home, and it goes only with
-    /// the undo that empties it).
+    /// the undo that empties it) and the reference
+    /// rebinds the absorb route performed: references
+    /// pinned to an absorbed version — index entries,
+    /// saved-assembly entries, non-live showroom pins —
+    /// are re-pointed at the born row in the surviving
+    /// module BEFORE the source dissolves (user model
+    /// ruling 2026-12-03: a reference releases the
+    /// dissolved module and re-binds to the survivor
+    /// explicitly; it never dangles and never merely
+    /// falls back at resolution time). The draft route
+    /// performs no rebinds — its landing is an
+    /// unpublished draft, which no reference may be
+    /// re-pinned to.
     pub fn merge_unit_dual_route(
         &self,
         target_id: &str,
         source_id: &str,
         author: &str,
-    ) -> SResult<(Vec<VersionRec>, Vec<RenditionRec>)> {
+    ) -> SResult<(Vec<VersionRec>, Vec<RenditionRec>, MergeRebinds)> {
         if target_id == source_id {
             return Err("不能把内容块并入它自己".into());
         }
@@ -1443,6 +1455,8 @@ impl Store {
             semver: Option<SemVer>,
             form: String,
             working: bool,
+            version_id: String,
+            rendition_id: String,
         }
         let mut lines: Vec<DualLine> = Vec::new();
         for rend in &src_rends {
@@ -1504,6 +1518,8 @@ impl Store {
                     semver: SemVer::parse(&ver.semver).ok(),
                     form: rend.form.clone(),
                     working,
+                    version_id: ver.id.clone(),
+                    rendition_id: rend.id.clone(),
                 });
             }
         }
@@ -1553,6 +1569,10 @@ impl Store {
         let absorb_note = format!("由《{}》拖入并入的正式版本", src_unit.name);
         let mut created: Vec<VersionRec> = Vec::with_capacity(lines.len());
         let mut created_rends: Vec<RenditionRec> = Vec::new();
+        // The absorb route's landings, for the reference
+        // migration below: (source rendition, source
+        // version, born version) per absorbed line.
+        let mut absorbed: Vec<(String, String, VersionRec)> = Vec::new();
         for line in &lines {
             // The routing judgment: absorb is for a
             // PUBLISHED line (status normal, carrying its
@@ -1635,11 +1655,249 @@ impl Store {
                 Some(&line.frag_bytes),
             )?;
             let born = self.stamp_merged_draft_lang(&born, &line.lang)?;
+            absorbed.push((
+                line.rendition_id.clone(),
+                line.version_id.clone(),
+                born.clone(),
+            ));
             created.push(born);
         }
+        // --- rebind references pinned to the absorbed
+        // versions onto their born rows in the target,
+        // BEFORE the source dissolves (user model ruling
+        // 2026-12-03): an index entry, a saved-assembly
+        // entry or a non-live showroom pin that named a
+        // source version must release the dissolved
+        // module and re-bind to the survivor explicitly —
+        // after the dissolve there would be nothing left
+        // to migrate, only dangling references resolving
+        // to nothing.
+        let rebinds = self.migrate_absorbed_refs(&absorbed, target_id, author)?;
         // --- dissolve the source (its page entities stay) ---
         self.delete_unit_permanent(source_id)?;
-        Ok((created, created_rends))
+        Ok((created, created_rends, rebinds))
+    }
+
+    /// The absorb route's reference migration: re-point
+    /// every reference pinned to an absorbed source
+    /// version at the version born for it in the target.
+    /// Three reference kinds, one mapping rule (see
+    /// `rebind_entry_for_absorb` for the entry form):
+    ///
+    /// - index entries, on EVERY branch head of every
+    ///   index: a branch whose head entries change gets
+    ///   ONE new commit carrying all its migrated entries
+    ///   (the index's own write discipline — history is
+    ///   never rewritten, the head moves forward);
+    /// - saved-assembly entries (one JSON column, rewritten
+    ///   in place);
+    /// - showroom pins naming an absorbed version, except
+    ///   a LIVE item's (a live pin refused the merge up
+    ///   front, so none can exist here; the state check is
+    ///   belt-and-braces).
+    ///
+    /// Entries pinned to a NON-candidate version of an
+    /// absorbed line (an older version of the line — the
+    /// merge carries only the line's head) have no born
+    /// counterpart and are NOT migrated; entries on lines
+    /// that took the draft route are not migrated either
+    /// (the draft route's landing is unpublished). Both
+    /// are standing gaps recorded in this line's audit,
+    /// not silent choices.
+    fn migrate_absorbed_refs(
+        &self,
+        absorbed: &[(String, String, VersionRec)],
+        target_id: &str,
+        author: &str,
+    ) -> SResult<MergeRebinds> {
+        let mut out = MergeRebinds::default();
+        if absorbed.is_empty() {
+            return Ok(out);
+        }
+        // Index entries: every branch head of every index.
+        let indexes = self.list_indexes(None)?;
+        for index in &indexes {
+            for branch in self.list_branches(&index.id)? {
+                let Some(head_id) = self.branch_head(&index.id, &branch)? else {
+                    continue;
+                };
+                let head = self.get_commit(&head_id)?;
+                let mut entries = head.entries.clone();
+                let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
+                for (pos, entry) in entries.iter().enumerate() {
+                    if let Some(new_entry) =
+                        Self::rebind_entry_for_absorb(entry, absorbed, target_id)
+                    {
+                        hits.push((pos, entry.clone(), new_entry));
+                    }
+                }
+                if hits.is_empty() {
+                    continue;
+                }
+                for (pos, _, new_entry) in &hits {
+                    entries[*pos] = new_entry.clone();
+                }
+                let commit = self.create_commit(
+                    &index.id,
+                    &branch,
+                    author,
+                    "模块并入改绑：条目改指存活模块",
+                    entries,
+                )?;
+                // Record the entries as COMMITTED (the
+                // commit path may have stamped a language
+                // onto an unstamped entry): the undo
+                // compares against what the head now holds.
+                for (pos, old_entry, _) in hits {
+                    out.index_entries.push(IndexEntryRebind {
+                        index_id: index.id.clone(),
+                        branch: branch.clone(),
+                        old_head: head_id.clone(),
+                        new_commit: commit.id.clone(),
+                        position: pos,
+                        old_entry,
+                        new_entry: commit.entries[pos].clone(),
+                    });
+                }
+            }
+        }
+        // Saved assemblies: the same entry rule over the
+        // one JSON column, rewritten in place when any
+        // entry moves.
+        let asm_rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, entries_json FROM assemblies")
+                .map_err(db_err)?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        };
+        for (asm_id, entries_json) in &asm_rows {
+            let mut entries: Vec<IndexEntry> =
+                serde_json::from_str(entries_json).unwrap_or_default();
+            let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
+            for (pos, entry) in entries.iter().enumerate() {
+                if let Some(new_entry) =
+                    Self::rebind_entry_for_absorb(entry, absorbed, target_id)
+                {
+                    hits.push((pos, entry.clone(), new_entry));
+                }
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            for (pos, _, new_entry) in &hits {
+                entries[*pos] = new_entry.clone();
+            }
+            self.conn
+                .execute(
+                    "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
+                    params![asm_id, serde_json::to_string(&entries).unwrap_or_default()],
+                )
+                .map_err(db_err)?;
+            for (pos, old_entry, new_entry) in hits {
+                out.assembly_entries.push(AssemblyEntryRebind {
+                    assembly_id: asm_id.clone(),
+                    position: pos,
+                    old_entry,
+                    new_entry,
+                });
+            }
+        }
+        // Showroom pins naming an absorbed version.
+        for (_, src_ver_id, born) in absorbed {
+            let pin_rows: Vec<(String, i64, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT p.showroom_id, p.pos, s.state FROM showroom_pins p \
+                         JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1",
+                    )
+                    .map_err(db_err)?;
+                let mapped = stmt
+                    .query_map(params![src_ver_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(db_err)?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+            };
+            for (showroom_id, pos, state) in pin_rows {
+                if state == "live" {
+                    // A live pin refuses the merge up
+                    // front; one reaching here is not this
+                    // gesture's to move.
+                    continue;
+                }
+                let n = self
+                    .conn
+                    .execute(
+                        "UPDATE showroom_pins SET version_id=?3 \
+                         WHERE showroom_id=?1 AND pos=?2 AND version_id=?4",
+                        params![showroom_id, pos, born.id, src_ver_id],
+                    )
+                    .map_err(db_err)?;
+                if n == 1 {
+                    out.showroom_pins.push(ShowroomPinRebind {
+                        showroom_id,
+                        pos,
+                        old_version_id: src_ver_id.clone(),
+                        new_version_id: born.id.clone(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entry form of the absorb rebind: an entry
+    /// standing on an absorbed line's rendition moves to
+    /// the born version's home — the surviving module and
+    /// its (form, language) rendition. A Locked entry
+    /// pinned to the absorbed version itself re-pins to
+    /// the born row (same pages, same position: the born
+    /// version's page sequence is the source's verbatim,
+    /// so excerpt slots and page positions carry over
+    /// unchanged) and its substitution anchor follows the
+    /// born row's number (the number the absorb kept, or
+    /// the bumped one when the kept number was taken).
+    /// A follow-latest entry re-points at the born row's
+    /// rendition — it follows the line, and the line's
+    /// home is the target now. Anything else (another
+    /// line's entry, a Locked entry pinned to a
+    /// non-candidate version of the line) does not move.
+    fn rebind_entry_for_absorb(
+        entry: &IndexEntry,
+        absorbed: &[(String, String, VersionRec)],
+        target_id: &str,
+    ) -> Option<IndexEntry> {
+        let (src_ver_id, born) = absorbed
+            .iter()
+            .find(|(rend_id, _, _)| rend_id == &entry.rendition_id.0)
+            .map(|(_, ver_id, born)| (ver_id, born))?;
+        let mut next = entry.clone();
+        next.unit_id = crate::model::Id(target_id.to_string());
+        next.rendition_id = crate::model::Id(born.rendition_id.clone());
+        match &entry.policy {
+            crate::model::EntryPolicy::FollowLatest => Some(next),
+            crate::model::EntryPolicy::Locked { version_id } => {
+                if version_id.0 != *src_ver_id {
+                    return None;
+                }
+                next.policy = crate::model::EntryPolicy::Locked {
+                    version_id: crate::model::Id(born.id.clone()),
+                };
+                next.locked_semver = Some(born.semver.clone());
+                Some(next)
+            }
+        }
     }
 
     /// Restamp a just-born merge draft with its source

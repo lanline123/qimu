@@ -307,7 +307,7 @@ fn pure_foreign_line_absorbs_as_formal_version_keeping_number() {
     let tgt_rends_before = store.list_renditions(&tgt_id).unwrap().len();
 
     let snap = store.snapshot_unit(&src_id).unwrap();
-    let (created, created_rends) = store
+    let (created, created_rends, rebinds) = store
         .merge_unit_dual_route(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1, "one line, one created version");
@@ -349,7 +349,7 @@ fn pure_foreign_line_absorbs_as_formal_version_keeping_number() {
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends)
+        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_ok());
     assert!(store.get_version(&src_ver_id).is_ok());
@@ -364,7 +364,7 @@ fn pure_foreign_line_absorbs_as_formal_version_keeping_number() {
     // version back with the same ids and number, source
     // dissolved again.
     store
-        .redo_merge_dual_route(&snap, &created_snaps, &created_rends)
+        .redo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_err());
     let back = store.get_version(&absorbed.id).unwrap();
@@ -416,7 +416,7 @@ fn mixed_source_routes_each_line_and_one_undo_reverses_both() {
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
 
     let snap = store.snapshot_unit(&src_id).unwrap();
-    let (created, created_rends) = store
+    let (created, created_rends, rebinds) = store
         .merge_unit_dual_route(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2, "one birth per source line");
@@ -446,7 +446,7 @@ fn mixed_source_routes_each_line_and_one_undo_reverses_both() {
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends)
+        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_ok());
     assert!(store.get_version(&zh_ver_id).is_ok());
@@ -457,7 +457,7 @@ fn mixed_source_routes_each_line_and_one_undo_reverses_both() {
 
     // Redo re-applies both halves.
     store
-        .redo_merge_dual_route(&snap, &created_snaps, &created_rends)
+        .redo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_err());
     let draft_back = store.get_version(&draft.id).unwrap();
@@ -481,7 +481,7 @@ fn same_language_drag_is_the_draft_route_verbatim() {
     let (tgt_id, tgt_rend_id, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
 
-    let (created, created_rends) = store
+    let (created, created_rends, _rebinds) = store
         .merge_unit_dual_route(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1);
@@ -518,7 +518,7 @@ fn working_draft_of_foreign_line_stays_a_draft() {
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
 
     let snap = store.snapshot_unit(&src_id).unwrap();
-    let (created, created_rends) = store
+    let (created, created_rends, rebinds) = store
         .merge_unit_dual_route(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(
@@ -545,7 +545,7 @@ fn working_draft_of_foreign_line_stays_a_draft() {
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends)
+        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     let back = store.working_version(&src_rend_id).unwrap();
     assert_eq!(back.map(|w| w.id), Some(working.id.clone()));

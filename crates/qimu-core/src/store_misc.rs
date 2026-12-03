@@ -1340,11 +1340,21 @@ impl Store {
     /// stands empty: one that gained other versions
     /// since the merge keeps them, and its row — the
     /// redo finds it again and reuses it.
+    /// The absorb route's reference rebinds roll back
+    /// inside the same transaction (see
+    /// `rebinds_apply_on`): each migrated branch head
+    /// returns to the commit the migration was built on
+    /// (the migration commit itself stays in history,
+    /// unreferenced), each migrated assembly entry and
+    /// showroom pin returns to the source version it
+    /// named — all under the guard that none of them has
+    /// been touched since the merge.
     pub fn undo_merge_dual_route(
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
         created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
     ) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for row in created {
@@ -1379,6 +1389,13 @@ impl Store {
                 );
             }
         }
+        // The reference rebinds roll back before the
+        // created rows go: their guards (branch heads
+        // still on the migration commits, migrated
+        // entries and pins untouched since) run inside
+        // this transaction, so a refusal leaves the
+        // whole undo unapplied.
+        let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, false)?;
         for row in created {
             tx.execute("DELETE FROM versions WHERE id=?1", params![row.id])
                 .map_err(db_err)?;
@@ -1406,6 +1423,13 @@ impl Store {
         }
         Self::insert_unit_snapshot(&tx, source)?;
         tx.commit().map_err(db_err)?;
+        // The rolled-back heads' sequence fingerprints
+        // follow (best-effort bookkeeping, refreshed now
+        // that the source stands resurrected and the
+        // restored heads resolve against it).
+        for (index_id, branch) in &rebind_branches {
+            let _ = self.refresh_branch_seq(index_id, branch);
+        }
         Ok(())
     }
 
@@ -1423,11 +1447,20 @@ impl Store {
     /// the publish-pin guard the forward merge carries
     /// is re-checked, since a version could have been
     /// pinned while the source lived again.
+    /// The absorb route's reference rebinds re-apply
+    /// inside the same transaction: the migration
+    /// commits still stand in history, so each migrated
+    /// branch head points forward at its migration
+    /// commit again, and each migrated assembly entry
+    /// and showroom pin names the born version again —
+    /// under the guard that the undo's restored state
+    /// still stands untouched.
     pub fn redo_merge_dual_route(
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
         created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
     ) -> SResult<()> {
         for row in created {
             if Self::version_snap_on(&self.conn, &row.id)?.is_some() {
@@ -1512,9 +1545,158 @@ impl Store {
             )
             .map_err(db_err)?;
         }
+        // The reference rebinds re-apply while the born
+        // rows stand restored and before the source
+        // dissolves again (their guards run inside this
+        // transaction: a refusal leaves the whole redo
+        // unapplied).
+        let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, true)?;
         Self::delete_unit_rows(&tx, &source.unit.id)?;
         tx.commit().map_err(db_err)?;
+        for (index_id, branch) in &rebind_branches {
+            let _ = self.refresh_branch_seq(index_id, branch);
+        }
         Ok(())
+    }
+
+    /// Apply one direction of a dual-route merge's
+    /// reference rebinds on a caller-provided connection
+    /// (the undo / redo transaction): `forward = false`
+    /// rolls each migration back to its pre-merge target,
+    /// `forward = true` re-points each reference at the
+    /// surviving module's born row. Every guard is the
+    /// snapshot discipline the version rows follow —
+    /// the world must still equal the image the direction
+    /// expects (a branch head still on the commit the
+    /// direction starts from, a migrated assembly entry
+    /// or showroom pin untouched since), else the whole
+    /// gesture refuses and the caller's transaction rolls
+    /// back. Returns the (index, branch) pairs whose
+    /// heads moved, for the caller's post-commit sequence
+    /// fingerprint refresh.
+    fn rebinds_apply_on(
+        conn: &Connection,
+        rebinds: &MergeRebinds,
+        forward: bool,
+    ) -> SResult<Vec<(String, String)>> {
+        let mut branches: Vec<(String, String)> = Vec::new();
+        // Index branch heads: records sharing an (index,
+        // branch) share the migration commit — group them
+        // so each head is checked and moved once.
+        let mut groups: Vec<(&IndexEntryRebind, Vec<&IndexEntryRebind>)> = Vec::new();
+        for rec in &rebinds.index_entries {
+            match groups
+                .iter_mut()
+                .find(|(head, _)| head.index_id == rec.index_id && head.branch == rec.branch)
+            {
+                Some((_, members)) => members.push(rec),
+                None => groups.push((rec, vec![rec])),
+            }
+        }
+        for (head_rec, _) in &groups {
+            let (want_head, set_head) = if forward {
+                (head_rec.old_head.as_str(), head_rec.new_commit.as_str())
+            } else {
+                (head_rec.new_commit.as_str(), head_rec.old_head.as_str())
+            };
+            let cur: Option<String> = conn
+                .query_row(
+                    "SELECT head_commit FROM index_branches WHERE index_id=?1 AND name=?2",
+                    params![head_rec.index_id, head_rec.branch],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?
+                .flatten();
+            if cur.as_deref() != Some(want_head) {
+                return Err(if forward {
+                    "索引在撤回并入后又有修改，无法重做并入".into()
+                } else {
+                    "索引在并入后又有修改，无法撤回并入".into()
+                });
+            }
+            conn.execute(
+                "UPDATE index_branches SET head_commit=?3 WHERE index_id=?1 AND name=?2",
+                params![head_rec.index_id, head_rec.branch, set_head],
+            )
+            .map_err(db_err)?;
+            branches.push((head_rec.index_id.clone(), head_rec.branch.clone()));
+        }
+        // Saved assemblies: the migrated positions must
+        // still hold the entries the direction starts
+        // from; they are rewritten in place.
+        let mut asm_groups: Vec<(&AssemblyEntryRebind, Vec<&AssemblyEntryRebind>)> = Vec::new();
+        for rec in &rebinds.assembly_entries {
+            match asm_groups
+                .iter_mut()
+                .find(|(head, _)| head.assembly_id == rec.assembly_id)
+            {
+                Some((_, members)) => members.push(rec),
+                None => asm_groups.push((rec, vec![rec])),
+            }
+        }
+        for (head_rec, members) in &asm_groups {
+            let json: String = conn
+                .query_row(
+                    "SELECT entries_json FROM assemblies WHERE id=?1",
+                    params![head_rec.assembly_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let mut entries: Vec<IndexEntry> =
+                serde_json::from_str(&json).unwrap_or_default();
+            for rec in members {
+                let (want, set) = if forward {
+                    (&rec.old_entry, &rec.new_entry)
+                } else {
+                    (&rec.new_entry, &rec.old_entry)
+                };
+                match entries.get(rec.position) {
+                    Some(cur) if cur == want => {
+                        entries[rec.position] = set.clone();
+                    }
+                    _ => {
+                        return Err(if forward {
+                            "组装条目在撤回并入后又有修改，无法重做并入".into()
+                        } else {
+                            "组装条目在并入后又有修改，无法撤回并入".into()
+                        });
+                    }
+                }
+            }
+            conn.execute(
+                "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
+                params![
+                    head_rec.assembly_id,
+                    serde_json::to_string(&entries).unwrap_or_default()
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        // Showroom pins: the row must still name the
+        // version the direction starts from.
+        for rec in &rebinds.showroom_pins {
+            let (want, set) = if forward {
+                (rec.old_version_id.as_str(), rec.new_version_id.as_str())
+            } else {
+                (rec.new_version_id.as_str(), rec.old_version_id.as_str())
+            };
+            let n = conn
+                .execute(
+                    "UPDATE showroom_pins SET version_id=?3 \
+                     WHERE showroom_id=?1 AND pos=?2 AND version_id=?4",
+                    params![rec.showroom_id, rec.pos, set, want],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err(if forward {
+                    "演示钉版在撤回并入后又有修改，无法重做并入".into()
+                } else {
+                    "演示钉版在并入后又有修改，无法撤回并入".into()
+                });
+            }
+        }
+        Ok(branches)
     }
 
     /// The full undo capture of ONE version for the

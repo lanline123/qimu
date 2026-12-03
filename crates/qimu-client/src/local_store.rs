@@ -24,8 +24,8 @@ use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    PageBindingRec, RenditionRec, Store, TrashRec, UnitPosition, UnitSnapshot, UserRec,
-    VerTagRec, VersionLineSnap, VersionRowSnap,
+    MergeRebinds, PageBindingRec, RenditionRec, Store, TrashRec, UnitPosition, UnitSnapshot,
+    UserRec, VerTagRec, VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -950,9 +950,10 @@ impl LocalStore {
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
         created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.undo_merge_dual_route(source, created, created_renditions)
+        store.undo_merge_dual_route(source, created, created_renditions, rebinds)
     }
 
     pub fn redo_merge_dual_route(
@@ -960,9 +961,10 @@ impl LocalStore {
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
         created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.redo_merge_dual_route(source, created, created_renditions)
+        store.redo_merge_dual_route(source, created, created_renditions, rebinds)
     }
 
     /// One rendition row by id (the dual-route merge's

@@ -924,14 +924,20 @@ impl LocalStore {
                     // Local-dispatch only, like the
                     // merge-new-draft arm.
                     let store = self.store.lock().unwrap();
-                    let (vers, rends) = store.merge_unit_dual_route(
+                    let (vers, rends, rebinds) = store.merge_unit_dual_route(
                         id,
                         &str_field(&body, "source_id").unwrap_or_default(),
                         &self.owner.display_name,
                     )?;
                     Ok(json!({
                         "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
-                        "renditions": serde_json::to_value(&rends).unwrap_or(Value::Null)
+                        "renditions": serde_json::to_value(&rends).unwrap_or(Value::Null),
+                        // The absorb route's reference
+                        // rebinds (index / assembly entries
+                        // and showroom pins re-pointed at
+                        // the surviving module), for the
+                        // undo capture.
+                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
                     }))
                 }
                 ("POST", ["v1", "pages", "merge-preview"]) => {

@@ -3144,6 +3144,16 @@ impl App {
                         .iter()
                         .filter_map(|id| local.undo_snapshot_rendition(id))
                         .collect();
+                    // The absorb route's reference rebinds
+                    // (the store migrated every reference
+                    // pinned to an absorbed version onto
+                    // the surviving module): the undo entry
+                    // carries them so the one Ctrl+Z rolls
+                    // the migration back with the merge.
+                    let rebinds: MergeRebinds = v
+                        .get("rebinds")
+                        .and_then(|r| serde_json::from_value(r.clone()).ok())
+                        .unwrap_or_default();
                     if !created_ids.is_empty()
                         && created_snaps.len() == created_ids.len()
                         && created_rends.len() == created_rend_ids.len()
@@ -3155,6 +3165,7 @@ impl App {
                                 source: src_snap,
                                 created: created_snaps,
                                 created_renditions: created_rends,
+                                rebinds,
                             },
                         );
                     }
