@@ -30,6 +30,11 @@ impl App {
         // frame (language code); the epilogue swaps the
         // stage to that language's version.
         let mut set_main: Option<String> = None;
+        // The module whose split-out button was clicked
+        // this frame (language code + display name); the
+        // epilogue runs the split and pushes the composite
+        // undo entry.
+        let mut split_out: Option<(String, String)> = None;
         // A drag-bind drop on the stage / own module: applied
         // directly in the epilogue, WITHOUT the move-bind
         // confirm the click path keeps (drag-bind design §六,
@@ -405,6 +410,42 @@ impl App {
             modules.sort_by_key(|m| if bound_of(m) { 0 } else { 1 });
             modules.retain(|m| bound_of(m) || holds_published(m));
         }
+        // The block's language-line count under the
+        // effective-language caliber (each version's own
+        // stamp, else its rendition's birth language, else
+        // Chinese — the core's `binding_lang_of`), read
+        // from the frame detail when the light is framed;
+        // an unframed light falls back to the rail's own
+        // evidence (the stage's line plus one per rendered
+        // module). The split-out button's enabled state
+        // reads it: a block down to one line has nothing to
+        // split out — the button greys with the reason, and
+        // the core refuses the same case behind it.
+        let split_line_count = match top_unit {
+            Some(st) => {
+                let mut codes: Vec<String> = Vec::new();
+                for row in rendition_rows(&st.detail) {
+                    for v in row.working.iter().chain(row.versions.iter()) {
+                        let own = lang_code_of(&s(v, "lang"));
+                        let code = if !own.is_empty() {
+                            own
+                        } else {
+                            let rc = lang_code_of(&row.lang);
+                            if rc.is_empty() {
+                                "zh".to_string()
+                            } else {
+                                rc
+                            }
+                        };
+                        if !codes.contains(&code) {
+                            codes.push(code);
+                        }
+                    }
+                }
+                codes.len()
+            }
+            None => modules.len() + 1,
+        };
         // The drag state at render time: an armed press
         // suppresses the cards' click-bind (the release that
         // ends a drag must not also read as a click — the
@@ -1626,6 +1667,43 @@ impl App {
                                                     ui.ctx().request_repaint_after(
                                                         std::time::Duration::from_secs_f64(window),
                                                     );
+                                                }
+                                                // Split-out (user ruling
+                                                // 2026-12-03): this
+                                                // module's whole
+                                                // language line becomes
+                                                // a module of its own.
+                                                // Added last in the
+                                                // right-to-left row, so
+                                                // the visual order reads
+                                                // 拆出, +, 切换. Greyed
+                                                // with its reason when
+                                                // the block is down to
+                                                // one language line.
+                                                let can_split = matches!(
+                                                    light.ctx,
+                                                    LightCtx::Unit
+                                                ) && split_line_count >= 2;
+                                                if ChromeIcons
+                                                    .tool_with_tip(
+                                                        ui,
+                                                        ChromeIcon::Split,
+                                                        "拆出",
+                                                        if can_split {
+                                                            "拆出为独立模块"
+                                                        } else {
+                                                            "只剩一种语言，无法拆出"
+                                                        },
+                                                        can_split,
+                                                        false,
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    split_out = Some((
+                                                        module.code.clone(),
+                                                        module.name.clone(),
+                                                    ));
                                                 }
                                             },
                                         );
@@ -2913,6 +2991,9 @@ impl App {
         if let Some(code) = set_main {
             self.apply_main_swap(&mut light, &code);
         }
+        if let Some((code, display_name)) = split_out {
+            self.split_out_module(&mut light, &code, &display_name, &unit_name);
+        }
         if let Some((lang, lang_name)) = bind31_jump {
             // Jump to the #31 bind pick (user ruling
             // 2026-12-01): the light is stashed whole in the
@@ -2981,6 +3062,89 @@ impl App {
             }
         }
         Some(Overlay::Light(light))
+    }
+
+    /// The #105 split-out gesture (user ruling 2026-12-03):
+    /// the clicked language module's whole line becomes a
+    /// module of its own, named 《{原名}·{语言显名}》, born
+    /// in the source's folder. The write goes through the
+    /// local dispatch like every #105 write (the split is a
+    /// local-library write — #105's module data is read
+    /// from the local store, so what is split is always
+    /// the local module, never a server original); the
+    /// response's split record becomes the composite undo
+    /// entry verbatim, so one Ctrl+Z merges the line back.
+    pub(crate) fn split_out_module(
+        &mut self,
+        light: &mut LightState,
+        code: &str,
+        display_name: &str,
+        unit_name: &str,
+    ) {
+        if !matches!(light.ctx, LightCtx::Unit) {
+            return;
+        }
+        if !self.need_identity_local("拆出模块") {
+            return;
+        }
+        let unit_id = light.unit_id.clone();
+        // The source module's name: the frame's when the
+        // light is framed, else the local store's own unit
+        // record (an unframed Unit light still names its
+        // unit there).
+        let base_name = if !unit_name.is_empty() {
+            unit_name.to_string()
+        } else {
+            match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
+                Ok(detail) => s(&detail["unit"], "name"),
+                Err(_) => String::new(),
+            }
+        };
+        if base_name.is_empty() {
+            self.msg("拆出失败：读取模块信息失败".to_string());
+            return;
+        }
+        let new_name = format!("{base_name}·{display_name}");
+        match self.call_work(
+            "POST",
+            &format!("/v1/units/{unit_id}/split-out-line"),
+            Some(json!({ "lang": code, "name": new_name })),
+        ) {
+            Ok(resp) => {
+                match serde_json::from_value::<SplitOutRecord>(
+                    resp.get("record").cloned().unwrap_or(Value::Null),
+                ) {
+                    Ok(record) => {
+                        self.push_undo(
+                            format!("拆出模块《{new_name}》"),
+                            UndoAction::SplitOutLine { record },
+                        );
+                        self.msg(format!("已拆出为独立模块《{new_name}》"));
+                    }
+                    Err(_) => {
+                        // The split is committed; only the
+                        // undo record failed to decode. Say
+                        // so plainly rather than reporting a
+                        // failure that did not happen.
+                        self.msg(format!(
+                            "已拆出为独立模块《{new_name}》（撤销记录读取失败，本次拆出不可撤销）"
+                        ));
+                    }
+                }
+                self.refresh_light_bindings(light);
+                let framed = match self.content.stack.top() {
+                    ContentFrame::Unit(st) => st.unit_id == unit_id,
+                    _ => false,
+                };
+                if framed {
+                    self.reload_unit_detail(&unit_id);
+                }
+                self.changed(Change::Units);
+            }
+            Err(e) => {
+                self.msg(format!("拆出失败：{e}"));
+            }
+        }
     }
 
     pub(crate) fn open_light_editor(&mut self) {

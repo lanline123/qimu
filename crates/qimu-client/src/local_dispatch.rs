@@ -206,6 +206,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "units", _, "merge-page"])
             | ("POST", ["v1", "units", _, "merge-new-draft"])
             | ("POST", ["v1", "units", _, "merge-dual-route"])
+            | ("POST", ["v1", "units", _, "split-out-line"])
             | ("POST", ["v1", "pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
@@ -938,6 +939,40 @@ impl LocalStore {
                         // the surviving module), for the
                         // undo capture.
                         "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
+                    }))
+                }
+                ("POST", ["v1", "units", id, "split-out-line"]) => {
+                    // Split one language line out of this
+                    // unit into a NEW unit of its own (user
+                    // ruling 2026-12-03, the mirror of
+                    // merge-dual-route): the whole line —
+                    // published versions, parked drafts, and
+                    // the working draft when its language is
+                    // the leaving one — moves with ids,
+                    // numbers and language stamps intact;
+                    // index / assembly entries, use_sel and
+                    // language mounts follow the versions
+                    // they name. The store runs the whole
+                    // split as one transaction. The response
+                    // carries the new unit plus the full
+                    // split record, which the client's undo
+                    // entry holds verbatim for the composite
+                    // Ctrl+Z. Local-dispatch only, like the
+                    // merge arms: #105's data is read from
+                    // the local store, so a server-original
+                    // unit never reaches this arm unmediated
+                    // (the standing materialize rule — local
+                    // writes land on the local copy, never
+                    // back on a server original).
+                    let store = self.store.lock().unwrap();
+                    let record = store.split_out_language_line(
+                        id,
+                        &str_field(&body, "lang").unwrap_or_default(),
+                        &str_field(&body, "name").unwrap_or_default(),
+                    )?;
+                    Ok(json!({
+                        "unit": serde_json::to_value(&record.new_unit).unwrap_or(Value::Null),
+                        "record": serde_json::to_value(&record).unwrap_or(Value::Null)
                     }))
                 }
                 ("POST", ["v1", "pages", "merge-preview"]) => {

@@ -125,7 +125,8 @@ use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
     FolderDeleteSnapshot, FolderPosition, IndexGraph, IndexPosition, MergeRebinds, PageBindingRec,
-    RenditionRec, TrashRec, UnitPosition, UnitSnapshot, VerTagRec, VersionLineSnap, VersionRowSnap,
+    RenditionRec, SplitOutRecord, TrashRec, UnitPosition, UnitSnapshot, VerTagRec,
+    VersionLineSnap, VersionRowSnap,
 };
 use refresh::*;
 use review::*;

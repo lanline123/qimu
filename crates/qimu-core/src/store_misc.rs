@@ -1699,6 +1699,532 @@ impl Store {
         Ok(branches)
     }
 
+    // ---------- language-line split-out undo / redo ----------
+    //
+    // The split (`split_out_language_line`, store_notify)
+    // moves a whole language line into a newborn module;
+    // these two are its composite undo / redo, under the
+    // dual-route merge undo's guard discipline: every
+    // recorded after image must still match the live row,
+    // or the operation refuses rather than rolling back
+    // over newer work.
+
+    /// The `version_use_sel` rows naming any of
+    /// `version_ids`, in stored order — the capture both
+    /// the split and its undo / redo compare and restore.
+    fn use_sel_rows_on(
+        conn: &Connection,
+        version_ids: &HashSet<String>,
+    ) -> SResult<Vec<UseSelSnap>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT unit_id, rendition_id, version_id FROM version_use_sel ORDER BY rowid",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(UseSelSnap {
+                    unit_id: r.get(0)?,
+                    rendition_id: r.get(1)?,
+                    version_id: r.get(2)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| version_ids.contains(&r.version_id))
+            .collect())
+    }
+
+    pub(crate) fn use_sel_rows_for_versions(
+        &self,
+        version_ids: &HashSet<String>,
+    ) -> SResult<Vec<UseSelSnap>> {
+        Self::use_sel_rows_on(&self.conn, version_ids)
+    }
+
+    /// The `version_lang_mounts` rows naming any of
+    /// `version_ids`, in stored order.
+    fn lang_mount_rows_on(
+        conn: &Connection,
+        version_ids: &HashSet<String>,
+    ) -> SResult<Vec<LangMountSnap>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT unit_id, version_id, lang, state, updated_ms FROM version_lang_mounts ORDER BY rowid",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LangMountSnap {
+                    unit_id: r.get(0)?,
+                    version_id: r.get(1)?,
+                    lang: r.get(2)?,
+                    state: r.get(3)?,
+                    updated_ms: r.get(4)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| version_ids.contains(&r.version_id))
+            .collect())
+    }
+
+    pub(crate) fn lang_mount_rows_for_versions(
+        &self,
+        version_ids: &HashSet<String>,
+    ) -> SResult<Vec<LangMountSnap>> {
+        Self::lang_mount_rows_on(&self.conn, version_ids)
+    }
+
+    fn use_sel_sets_same(a: &[UseSelSnap], b: &[UseSelSnap]) -> bool {
+        let mut a: Vec<UseSelSnap> = a.to_vec();
+        let mut b: Vec<UseSelSnap> = b.to_vec();
+        let key = |r: &UseSelSnap| {
+            (
+                r.unit_id.clone(),
+                r.rendition_id.clone(),
+                r.version_id.clone(),
+            )
+        };
+        a.sort_by_key(|r| key(r));
+        b.sort_by_key(|r| key(r));
+        a == b
+    }
+
+    fn lang_mount_sets_same(a: &[LangMountSnap], b: &[LangMountSnap]) -> bool {
+        let mut a: Vec<LangMountSnap> = a.to_vec();
+        let mut b: Vec<LangMountSnap> = b.to_vec();
+        let key = |r: &LangMountSnap| {
+            (
+                r.unit_id.clone(),
+                r.version_id.clone(),
+                r.lang.clone(),
+                r.state.clone(),
+                r.updated_ms,
+            )
+        };
+        a.sort_by_key(|r| key(r));
+        b.sort_by_key(|r| key(r));
+        a == b
+    }
+
+    fn unit_rec_same(a: &UnitRec, b: &UnitRec) -> bool {
+        a.id == b.id
+            && a.name == b.name
+            && a.folder_id == b.folder_id
+            && a.group_id == b.group_id
+            && a.maintainer == b.maintainer
+            && a.lead_lang == b.lead_lang
+            && a.description == b.description
+            && a.current_revision == b.current_revision
+            && a.created_ms == b.created_ms
+            && a.sort == b.sort
+    }
+
+    /// Replace the use_sel / mount rows naming the moved
+    /// versions with the given image (undo passes the
+    /// before image, redo the after image). The caller has
+    /// already verified the live rows equal the opposite
+    /// image, so the delete + insert is an exact swap.
+    fn split_restore_small_rows(
+        tx: &Connection,
+        moving_ids: &HashSet<String>,
+        use_sel: &[UseSelSnap],
+        mounts: &[LangMountSnap],
+    ) -> SResult<()> {
+        for vid in moving_ids {
+            tx.execute(
+                "DELETE FROM version_use_sel WHERE version_id=?1",
+                params![vid.as_str()],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM version_lang_mounts WHERE version_id=?1",
+                params![vid.as_str()],
+            )
+            .map_err(db_err)?;
+        }
+        for row in use_sel {
+            tx.execute(
+                "INSERT INTO version_use_sel(unit_id, rendition_id, version_id) VALUES(?1,?2,?3)",
+                params![row.unit_id, row.rendition_id, row.version_id],
+            )
+            .map_err(db_err)?;
+        }
+        for row in mounts {
+            tx.execute(
+                "INSERT INTO version_lang_mounts(unit_id, version_id, lang, state, updated_ms) VALUES(?1,?2,?3,?4,?5)",
+                params![row.unit_id, row.version_id, row.lang, row.state, row.updated_ms],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Restore (undo) or re-apply (redo) the recorded
+    /// entry rows of one entries table: each live string
+    /// must still equal the image it is leaving (`expect`)
+    /// and is replaced by the other image (`write`). The
+    /// guarded update makes a drifted row fail the whole
+    /// operation instead of being overwritten.
+    fn split_swap_entry_rows(
+        tx: &Connection,
+        table: &str,
+        snaps: &[IndexEntriesSnap],
+        undo: bool,
+    ) -> SResult<()> {
+        for snap in snaps {
+            let (expect, write) = if undo {
+                (&snap.after, &snap.before)
+            } else {
+                (&snap.before, &snap.after)
+            };
+            let n = tx
+                .execute(
+                    &format!(
+                        "UPDATE {table} SET entries_json=?3 WHERE id=?1 AND entries_json=?2"
+                    ),
+                    params![snap.commit_id, expect, write],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err(
+                    "拆出涉及的索引条目已被后续修改，无法撤回或重做拆出；请先处理其后续修改"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Undo one language-line split-out (Ctrl+Z): the new
+    /// module dissolves and every moved version, record
+    /// and reference returns to the source module, exactly
+    /// as the split found them. Guards (the dual-route
+    /// discipline): the new module's row must still equal
+    /// the recorded birth row; it must hold nothing the
+    /// split did not put there (no extra versions,
+    /// renditions, attachments, or a trash row); every
+    /// moved version must still equal its after image;
+    /// and every re-pointed small record and entry row
+    /// must still equal its after image.
+    pub fn undo_split_out_language_line(
+        &self,
+        record: &SplitOutRecord,
+    ) -> SResult<()> {
+        let new_id = record.new_unit.id.as_str();
+        let moving_ids: HashSet<String> = record
+            .moved_versions
+            .iter()
+            .map(|m| m.after.id.clone())
+            .collect();
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let cur_unit = self.get_unit(new_id).map_err(|_| {
+            "拆出的模块已不存在，无法撤回拆出".to_string()
+        })?;
+        if !Self::unit_rec_same(&cur_unit, &record.new_unit) {
+            return Err(
+                "拆出的模块在拆出后又被修改，无法撤回拆出；请先处理其后续修改".into(),
+            );
+        }
+        // Nothing new may have landed in the new module.
+        let mut known_rends: HashSet<String> = HashSet::new();
+        for r in record
+            .created_renditions
+            .iter()
+            .chain(record.rehomed_renditions.iter())
+        {
+            known_rends.insert(r.id.clone());
+        }
+        let mut stmt = tx
+            .prepare("SELECT id FROM renditions WHERE unit_id=?1")
+            .map_err(db_err)?;
+        let rend_ids = stmt
+            .query_map(params![new_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        for rid in &rend_ids {
+            if !known_rends.contains(rid) {
+                return Err(
+                    "拆出的模块在拆出后新增了版本形态，无法撤回拆出；请先处理其后续修改"
+                        .into(),
+                );
+            }
+        }
+        let mut stmt = tx
+            .prepare(
+                "SELECT v.id FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id=?1",
+            )
+            .map_err(db_err)?;
+        let ver_ids = stmt
+            .query_map(params![new_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        for vid in &ver_ids {
+            if !moving_ids.contains(vid) {
+                return Err(
+                    "拆出的模块在拆出后新增了版本，无法撤回拆出；请先处理其后续修改"
+                        .into(),
+                );
+            }
+        }
+        let extras: i64 = tx
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM attachments WHERE parent_type='unit' AND parent_id=?1) + (SELECT COUNT(*) FROM trash_items WHERE kind='unit' AND object_id=?1)",
+                params![new_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if extras > 0 {
+            return Err(
+                "拆出的模块在拆出后已被使用（附件或回收站记录），无法撤回拆出；请先处理其后续修改"
+                    .into(),
+            );
+        }
+        // Every moved version must still equal its after
+        // image.
+        for mv in &record.moved_versions {
+            let cur = Self::version_snap_on(&tx, &mv.after.id)?
+                .ok_or("拆出的版本已不存在，无法撤回拆出".to_string())?;
+            if !Self::version_snap_same(&cur, &mv.after) {
+                return Err(
+                    "拆出的版本在拆出后又被修改，无法撤回拆出；请先处理其后续修改"
+                        .into(),
+                );
+            }
+        }
+        // The re-pointed small records must still equal
+        // their after images.
+        if !Self::use_sel_sets_same(
+            &Self::use_sel_rows_on(&tx, &moving_ids)?,
+            &record.use_sel_after,
+        ) || !Self::lang_mount_sets_same(
+            &Self::lang_mount_rows_on(&tx, &moving_ids)?,
+            &record.mounts_after,
+        ) {
+            return Err(
+                "拆出的版本记录在拆出后又被修改，无法撤回拆出；请先处理其后续修改"
+                    .into(),
+            );
+        }
+        for mv in &record.bindings_moved {
+            let cur: Option<String> = tx
+                .query_row(
+                    "SELECT unit_id FROM page_bindings WHERE id=?1",
+                    params![mv.binding_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if cur.as_deref() != Some(mv.to_unit_id.as_str()) {
+                return Err(
+                    "拆出涉及的页面绑定在拆出后又被修改，无法撤回拆出；请先处理其后续修改"
+                        .into(),
+                );
+            }
+        }
+        // --- restore, references first ---
+        Self::split_swap_entry_rows(&tx, "index_commits", &record.entries, true)?;
+        Self::split_swap_entry_rows(&tx, "assemblies", &record.assemblies, true)?;
+        for mv in &record.bindings_moved {
+            tx.execute(
+                "UPDATE page_bindings SET unit_id=?2 WHERE id=?1",
+                params![mv.binding_id, mv.from_unit_id],
+            )
+            .map_err(db_err)?;
+        }
+        Self::split_restore_small_rows(
+            &tx,
+            &moving_ids,
+            &record.use_sel_before,
+            &record.mounts_before,
+        )?;
+        for mv in &record.moved_versions {
+            if mv.before.rendition_id != mv.after.rendition_id {
+                tx.execute(
+                    "UPDATE versions SET rendition_id=?2 WHERE id=?1",
+                    params![mv.before.id, mv.before.rendition_id],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        // Re-homed renditions return to the source; the
+        // split-created ones go once they stand empty (the
+        // DELETE's own guard), and the dissolution below
+        // verifies none are left.
+        for rend in &record.rehomed_renditions {
+            let n = tx
+                .execute(
+                    "UPDATE renditions SET unit_id=?2 WHERE id=?1 AND unit_id=?3",
+                    params![rend.id, record.source_unit_id, new_id],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err("拆出的形态已不在新模块名下，无法撤回拆出".into());
+            }
+        }
+        for rend in &record.created_renditions {
+            tx.execute(
+                "DELETE FROM renditions WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM versions WHERE rendition_id=?1)",
+                params![rend.id],
+            )
+            .map_err(db_err)?;
+        }
+        let left: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM renditions WHERE unit_id=?1",
+                params![new_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if left > 0 {
+            return Err("拆出的模块仍有形态未还原，无法撤回拆出".into());
+        }
+        tx.execute("DELETE FROM units WHERE id=?1", params![new_id])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a split-out that `undo_split_out_language_line`
+    /// reversed (Ctrl+Y): the new module is reborn with its
+    /// recorded row, its created renditions are re-created,
+    /// the re-homed renditions flip back, and every moved
+    /// version, small record and entry returns to its after
+    /// image. Guards mirror the undo's: the new module's id
+    /// must still be free, the moved versions must still
+    /// equal their BEFORE images (an edit while the line
+    /// lived back in the source refuses — re-splitting
+    /// would carry it silently), and every small record
+    /// and entry must still equal its before image.
+    pub fn redo_split_out_language_line(
+        &self,
+        record: &SplitOutRecord,
+    ) -> SResult<()> {
+        let new_id = record.new_unit.id.as_str();
+        let moving_ids: HashSet<String> = record
+            .moved_versions
+            .iter()
+            .map(|m| m.before.id.clone())
+            .collect();
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        if Self::object_exists_on(&tx, "unit", new_id)? {
+            return Err("拆出的模块已重新存在，无法重做拆出".into());
+        }
+        if !Self::object_exists_on(&tx, "unit", &record.source_unit_id)? {
+            return Err("原模块已不存在，无法重做拆出".into());
+        }
+        for mv in &record.moved_versions {
+            let cur = Self::version_snap_on(&tx, &mv.before.id)?
+                .ok_or("拆出的版本已不存在，无法重做拆出".to_string())?;
+            if !Self::version_snap_same(&cur, &mv.before) {
+                return Err(
+                    "拆出的版本在撤回拆出后又被修改，无法重做拆出；重做会丢失这些修改"
+                        .into(),
+                );
+            }
+        }
+        if !Self::use_sel_sets_same(
+            &Self::use_sel_rows_on(&tx, &moving_ids)?,
+            &record.use_sel_before,
+        ) || !Self::lang_mount_sets_same(
+            &Self::lang_mount_rows_on(&tx, &moving_ids)?,
+            &record.mounts_before,
+        ) {
+            return Err(
+                "拆出的版本记录在撤回拆出后又被修改，无法重做拆出；重做会丢失这些修改"
+                    .into(),
+            );
+        }
+        for mv in &record.bindings_moved {
+            let cur: Option<String> = tx
+                .query_row(
+                    "SELECT unit_id FROM page_bindings WHERE id=?1",
+                    params![mv.binding_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if cur.as_deref() != Some(mv.from_unit_id.as_str()) {
+                return Err(
+                    "拆出涉及的页面绑定在撤回拆出后又被修改，无法重做拆出".into(),
+                );
+            }
+        }
+        // --- re-apply ---
+        let u = &record.new_unit;
+        tx.execute(
+            "INSERT INTO units(id, name, folder_id, group_id, maintainer, lead_lang, description, current_revision, created_ms, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                u.id,
+                u.name,
+                u.folder_id,
+                u.group_id,
+                u.maintainer,
+                u.lead_lang,
+                u.description,
+                u.current_revision,
+                u.created_ms,
+                u.sort
+            ],
+        )
+        .map_err(db_err)?;
+        for rend in &record.created_renditions {
+            tx.execute(
+                "INSERT INTO renditions(id, unit_id, form, lang) VALUES(?1,?2,?3,?4)",
+                params![rend.id, rend.unit_id, rend.form, rend.lang],
+            )
+            .map_err(db_err)?;
+        }
+        for rend in &record.rehomed_renditions {
+            let n = tx
+                .execute(
+                    "UPDATE renditions SET unit_id=?2 WHERE id=?1 AND unit_id=?3",
+                    params![rend.id, new_id, record.source_unit_id],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err("拆出的形态已不在原模块名下，无法重做拆出".into());
+            }
+        }
+        for mv in &record.moved_versions {
+            if mv.before.rendition_id != mv.after.rendition_id {
+                tx.execute(
+                    "UPDATE versions SET rendition_id=?2 WHERE id=?1",
+                    params![mv.after.id, mv.after.rendition_id],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        Self::split_restore_small_rows(
+            &tx,
+            &moving_ids,
+            &record.use_sel_after,
+            &record.mounts_after,
+        )?;
+        for mv in &record.bindings_moved {
+            tx.execute(
+                "UPDATE page_bindings SET unit_id=?2 WHERE id=?1",
+                params![mv.binding_id, mv.to_unit_id],
+            )
+            .map_err(db_err)?;
+        }
+        Self::split_swap_entry_rows(&tx, "index_commits", &record.entries, false)?;
+        Self::split_swap_entry_rows(&tx, "assemblies", &record.assemblies, false)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
     /// The full undo capture of ONE version for the
     /// version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same

@@ -1900,6 +1900,411 @@ impl Store {
         }
     }
 
+    /// Split ONE language line out of a module into a NEW
+    /// module of its own (user ruling 2026-12-03, approved
+    /// 17:11) — the mirror of the dual-route merge above:
+    /// where a merge dissolves a source INTO a target, the
+    /// split moves a whole language line OUT into a newborn
+    /// module in the same folder, and one composite undo
+    /// (`undo_split_out_language_line`) merges it back.
+    ///
+    /// What moves is the WHOLE line under the standing
+    /// effective-language caliber (`binding_lang_of`: the
+    /// version row's own stamp, else its rendition's birth
+    /// language, else Chinese) — every published version of
+    /// the language plus its parked drafts, and the working
+    /// draft too when its effective language is the leaving
+    /// line (a working draft whose language stays does not
+    /// move; the single working slot is per rendition row,
+    /// so each row's draft is judged by its own language,
+    /// exactly like every other row). Version rows are
+    /// never rewritten: id, number, language stamp, pages
+    /// and status all survive verbatim — only the row's
+    /// home changes, and when a whole rendition leaves, not
+    /// even that (the rendition itself is re-homed).
+    ///
+    /// References follow the versions they pin: index and
+    /// assembly entries naming the source module are
+    /// re-pointed at the new module exactly when the
+    /// version they resolve to leaves (locked entries by
+    /// their pinned version; follow-latest entries by their
+    /// anchor language, the resolve path's own caliber);
+    /// entries resolving to staying versions are untouched.
+    /// Version-level records (use_sel, language mounts)
+    /// travel with the version rows they name. Page-binding
+    /// rows are never deleted: a binding whose both
+    /// endpoints move is re-filed under the new module, and
+    /// a binding with one endpoint staying becomes a
+    /// cross-module binding in place, which the
+    /// version-id-based resolution already reads. Showroom
+    /// pins name version ids only, so they follow by
+    /// construction; submission / export manifests are
+    /// historical artifacts and are NOT rewritten.
+    ///
+    /// The whole split is ONE transaction: any failure
+    /// rolls the order back whole. A module with fewer than
+    /// two language lines refuses (there is nothing to
+    /// split out of), as does a line the module does not
+    /// hold.
+    pub fn split_out_language_line(
+        &self,
+        unit_id: &str,
+        lang: &str,
+        new_name: &str,
+    ) -> SResult<SplitOutRecord> {
+        let lang = lang_code_of(lang);
+        if lang.is_empty() {
+            return Err("拆出语言为空，无法拆出".into());
+        }
+        let name = new_name.trim();
+        if name.is_empty() {
+            return Err("新模块名称为空，无法拆出".into());
+        }
+        let unit = self
+            .get_unit(unit_id)
+            .map_err(|_| "要拆出的模块不存在或已被删除".to_string())?;
+        // The line computation reads the unit's RAW version
+        // rows (snapshot caliber — trashed-overlay rows
+        // included, since a trashed version of the leaving
+        // language is still part of the line and must not
+        // be left behind speaking it).
+        let snap = self.snapshot_unit(unit_id)?;
+        let mut lines: std::collections::BTreeMap<String, Vec<VersionRowSnap>> =
+            std::collections::BTreeMap::new();
+        for row in &snap.versions {
+            let code = self.binding_lang_of(&row.id);
+            lines.entry(code).or_default().push(row.clone());
+        }
+        if lines.len() < 2 {
+            return Err("这个模块只有一种语言，无法拆出".into());
+        }
+        let Some(moving) = lines.get(&lang).cloned() else {
+            return Err("这个模块没有该语言的版本，无法拆出".into());
+        };
+        let moving_ids: HashSet<String> =
+            moving.iter().map(|r| r.id.clone()).collect();
+        // Before images of the small records the split
+        // re-points (captured by the version ids they name —
+        // only rows naming a moving version can change).
+        let use_sel_before = self.use_sel_rows_for_versions(&moving_ids)?;
+        let mounts_before = self.lang_mount_rows_for_versions(&moving_ids)?;
+
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = self.split_out_language_line_inner(
+            &unit,
+            &snap,
+            &lang,
+            name,
+            &moving,
+            &moving_ids,
+            use_sel_before,
+            mounts_before,
+        );
+        match (outcome, tx) {
+            (Ok(record), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                Ok(record)
+            }
+            (Ok(record), None) => Ok(record),
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    /// The split's body, run inside the caller's
+    /// transaction guard (see `split_out_language_line`):
+    /// every write below lands on the shared connection, so
+    /// an Err anywhere leaves the caller's transaction to
+    /// roll the whole order back.
+    fn split_out_language_line_inner(
+        &self,
+        unit: &UnitRec,
+        snap: &UnitSnapshot,
+        lang: &str,
+        name: &str,
+        moving: &[VersionRowSnap],
+        moving_ids: &HashSet<String>,
+        use_sel_before: Vec<UseSelSnap>,
+        mounts_before: Vec<LangMountSnap>,
+    ) -> SResult<SplitOutRecord> {
+        let unit_id = unit.id.as_str();
+        // The new module's birth shape is the import / copy
+        // one (`create_unit`): same folder, same group and
+        // maintainer, the source's description, the leaving
+        // line as its lead language.
+        let new_unit = self.create_unit(
+            name,
+            unit.folder_id.as_deref(),
+            &unit.group_id,
+            &unit.maintainer,
+            lang,
+            &unit.description,
+        )?;
+        let new_id = new_unit.id.clone();
+
+        // --- move the line, rendition by rendition ---
+        let mut created_renditions: Vec<RenditionRec> = Vec::new();
+        let mut rehomed_renditions: Vec<RenditionRec> = Vec::new();
+        let mut mixed: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut rehomed: HashSet<String> = HashSet::new();
+        for rend in &snap.renditions {
+            let rows: Vec<&VersionRowSnap> = snap
+                .versions
+                .iter()
+                .filter(|v| v.rendition_id == rend.id)
+                .collect();
+            let leaving = rows
+                .iter()
+                .filter(|v| moving_ids.contains(&v.id))
+                .count();
+            if leaving == 0 {
+                continue;
+            }
+            if leaving == rows.len() {
+                // The whole rendition leaves: re-home the
+                // row itself; its versions keep even their
+                // rendition_id.
+                self.conn
+                    .execute(
+                        "UPDATE renditions SET unit_id=?2 WHERE id=?1",
+                        params![rend.id, new_id],
+                    )
+                    .map_err(db_err)?;
+                let mut after = rend.clone();
+                after.unit_id = new_id.clone();
+                rehomed.insert(rend.id.clone());
+                rehomed_renditions.push(after);
+            } else {
+                // A mixed rendition: the new module gets a
+                // rendition with the SAME form and birth
+                // language, so every moved row's effective
+                // language is preserved exactly (a moved row
+                // with an empty stamp had the rendition's
+                // birth language as its effective one, and
+                // the twin row carries the same birth
+                // language). Each (form, lang) pair is
+                // requested at most once — source renditions
+                // are unique per (form, lang) and the new
+                // module starts empty — so every return here
+                // is a birth.
+                let born =
+                    self.get_or_create_rendition(&new_id, &rend.form, &rend.lang)?;
+                created_renditions.push(born.clone());
+                mixed.insert(rend.id.clone(), born.id.clone());
+                for row in rows.iter().filter(|v| moving_ids.contains(&v.id)) {
+                    self.conn
+                        .execute(
+                            "UPDATE versions SET rendition_id=?2 WHERE id=?1",
+                            params![row.id, born.id],
+                        )
+                        .map_err(db_err)?;
+                }
+            }
+        }
+        // The moved rows' after images, re-read so the
+        // record names the stored rows exactly.
+        let mut moved_versions: Vec<SplitVersionMove> = Vec::new();
+        for row in moving {
+            let after = self.snapshot_version_row(&row.id)?;
+            moved_versions.push(SplitVersionMove {
+                before: row.clone(),
+                after,
+            });
+        }
+
+        // --- version-level records travel with the rows ---
+        for row in &use_sel_before {
+            let target = if rehomed.contains(&row.rendition_id) {
+                Some((new_id.clone(), row.rendition_id.clone()))
+            } else {
+                mixed
+                    .get(&row.rendition_id)
+                    .map(|r2| (new_id.clone(), r2.clone()))
+            };
+            if let Some((nu, nr)) = target {
+                self.conn
+                    .execute(
+                        "UPDATE version_use_sel SET unit_id=?3, rendition_id=?4 WHERE unit_id=?1 AND rendition_id=?2",
+                        params![row.unit_id, row.rendition_id, nu, nr],
+                    )
+                    .map_err(db_err)?;
+            }
+        }
+        for vid in moving_ids {
+            self.conn
+                .execute(
+                    "UPDATE version_lang_mounts SET unit_id=?2 WHERE unit_id=?1 AND version_id=?3",
+                    params![unit_id, new_id, vid.as_str()],
+                )
+                .map_err(db_err)?;
+        }
+        // Bindings whose BOTH endpoints move are re-filed
+        // under the new module; mixed-endpoint rows keep
+        // the source's filing and become cross-module
+        // bindings in place (never deleted).
+        let mut bindings_moved: Vec<BindingUnitMove> = Vec::new();
+        for b in &snap.bindings {
+            if moving_ids.contains(&b.from_version_id)
+                && moving_ids.contains(&b.to_version_id)
+            {
+                self.conn
+                    .execute(
+                        "UPDATE page_bindings SET unit_id=?2 WHERE id=?1",
+                        params![b.id, new_id],
+                    )
+                    .map_err(db_err)?;
+                bindings_moved.push(BindingUnitMove {
+                    binding_id: b.id.clone(),
+                    from_unit_id: unit_id.to_string(),
+                    to_unit_id: new_id.clone(),
+                });
+            }
+        }
+
+        // --- entries follow the versions they resolve to ---
+        let entries = self.split_rewrite_entry_rows(
+            "index_commits",
+            unit_id,
+            &new_id,
+            &rehomed,
+            &mixed,
+            moving_ids,
+            lang,
+        )?;
+        let assemblies = self.split_rewrite_entry_rows(
+            "assemblies",
+            unit_id,
+            &new_id,
+            &rehomed,
+            &mixed,
+            moving_ids,
+            lang,
+        )?;
+
+        let use_sel_after = self.use_sel_rows_for_versions(moving_ids)?;
+        let mounts_after = self.lang_mount_rows_for_versions(moving_ids)?;
+        Ok(SplitOutRecord {
+            source_unit_id: unit_id.to_string(),
+            lang: lang.to_string(),
+            new_unit,
+            moved_versions,
+            created_renditions,
+            rehomed_renditions,
+            use_sel_before,
+            use_sel_after,
+            mounts_before,
+            mounts_after,
+            bindings_moved,
+            entries,
+            assemblies,
+        })
+    }
+
+    /// Re-point one entries-carrying table's rows
+    /// (`index_commits` / `assemblies` — both store a
+    /// `Vec<IndexEntry>` as JSON) at the split-out module,
+    /// returning the before / after images of every row
+    /// actually rewritten. An entry moves exactly when the
+    /// version it resolves to leaves:
+    ///
+    /// * its rendition was re-homed whole — the entry's
+    ///   unit follows (the rendition id is unchanged);
+    /// * its rendition was mixed and the entry is LOCKED
+    ///   on a moving version, or FOLLOW-LATEST anchored on
+    ///   the leaving language (the entry's own stamp, else
+    ///   the rendition's birth language — the resolve
+    ///   path's anchor caliber) — the entry follows BOTH
+    ///   the rendition twin and the unit, so its resolution
+    ///   lands on the very versions it resolved to before.
+    ///
+    /// Entries resolving to staying versions, and rows
+    /// whose stored JSON does not parse, are left byte-for-
+    /// byte untouched.
+    fn split_rewrite_entry_rows(
+        &self,
+        table: &str,
+        source_unit: &str,
+        new_unit: &str,
+        rehomed: &HashSet<String>,
+        mixed: &std::collections::HashMap<String, String>,
+        moving_ids: &HashSet<String>,
+        lang: &str,
+    ) -> SResult<Vec<IndexEntriesSnap>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT id, entries_json FROM {table}"))
+            .map_err(db_err)?;
+        let raw = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+        let mut snaps: Vec<IndexEntriesSnap> = Vec::new();
+        for (row_id, before) in raw {
+            let Ok(mut entries) =
+                serde_json::from_str::<Vec<IndexEntry>>(&before)
+            else {
+                continue;
+            };
+            let mut changed = false;
+            for e in entries.iter_mut() {
+                if e.unit_id.0 != source_unit {
+                    continue;
+                }
+                if rehomed.contains(e.rendition_id.0.as_str()) {
+                    e.unit_id = crate::model::Id(new_unit.to_string());
+                    changed = true;
+                } else if let Some(twin) = mixed.get(e.rendition_id.0.as_str()) {
+                    let follows = match &e.policy {
+                        crate::model::EntryPolicy::Locked { version_id } => {
+                            moving_ids.contains(&version_id.0)
+                        }
+                        crate::model::EntryPolicy::FollowLatest => {
+                            let mut anchor = lang_code_of(&e.lang);
+                            if anchor.is_empty() {
+                                anchor = self
+                                    .get_rendition(&e.rendition_id.0)
+                                    .map(|r| lang_code_of(&r.lang))
+                                    .unwrap_or_default();
+                                if anchor.is_empty() {
+                                    anchor = "zh".to_string();
+                                }
+                            }
+                            anchor == lang
+                        }
+                    };
+                    if follows {
+                        e.rendition_id = crate::model::Id(twin.clone());
+                        e.unit_id = crate::model::Id(new_unit.to_string());
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let after = serde_json::to_string(&entries).unwrap_or_default();
+                self.conn
+                    .execute(
+                        &format!("UPDATE {table} SET entries_json=?2 WHERE id=?1"),
+                        params![row_id, after],
+                    )
+                    .map_err(db_err)?;
+                snaps.push(IndexEntriesSnap {
+                    commit_id: row_id,
+                    before,
+                    after,
+                });
+            }
+        }
+        Ok(snaps)
+    }
+
     /// Restamp a just-born merge draft with its source
     /// version's resolved language. The birth itself
     /// stamps the landing rendition's birth language

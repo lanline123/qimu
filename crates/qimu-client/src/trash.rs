@@ -181,6 +181,16 @@ pub(super) enum UndoAction {
         created_renditions: Vec<RenditionRec>,
         rebinds: MergeRebinds,
     },
+    /// Language-line split-out (user ruling 2026-12-03):
+    /// one language line of a module moved into a newborn
+    /// module. The inverse consumes the split's own record
+    /// — the new module dissolves and every moved version,
+    /// record and reference returns to the source module —
+    /// under the core's snapshot-equality guards; the
+    /// record is also exactly what re-applying needs, so
+    /// the redo entry is minted from it without a fresh
+    /// capture (the MergeDualRoute discipline).
+    SplitOutLine { record: SplitOutRecord },
     /// Version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same
     /// language): the source version's pages were appended
@@ -452,6 +462,11 @@ pub(super) enum RedoAction {
         created_renditions: Vec<RenditionRec>,
         rebinds: MergeRebinds,
     },
+    /// Language-line split-out: re-apply — the new module
+    /// is reborn from the record and the line moves out
+    /// again, under `redo_split_out_language_line`'s own
+    /// guards.
+    SplitOutLine { record: SplitOutRecord },
     /// Version-card merge: re-apply — the target endpoint
     /// returns to its post-merge row and the source version
     /// (resurrected by the undo, verified unchanged against
@@ -1158,6 +1173,40 @@ impl App {
                             };
                             if open_target {
                                 self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], Some(redo)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            UndoAction::SplitOutLine { record } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the record itself names
+                    // the split's whole product (the new
+                    // module, the moved rows' before / after
+                    // images and every re-pointed reference),
+                    // so no fresh grab is taken — the redo
+                    // re-applies the recorded split under
+                    // redo_split_out_language_line's own
+                    // guards.
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::SplitOutLine {
+                            record: record.clone(),
+                        },
+                    };
+                    match local.undo_split_out_language_line(&record) {
+                        Ok(()) => {
+                            let open_source = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => {
+                                    st.unit_id == record.source_unit_id
+                                }
+                                _ => false,
+                            };
+                            if open_source {
+                                self.reload_unit_detail(&record.source_unit_id);
                             }
                             Ok((vec![Change::Units], Some(redo)))
                         }
@@ -2158,6 +2207,36 @@ impl App {
                                 self.reload_unit_detail(&target_id);
                             }
                             Ok((vec![Change::Units], counter))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            RedoAction::SplitOutLine { record } => match &self.local {
+                Some(local) => {
+                    // Counter-entry: the undo of this redo is
+                    // the same recorded split — the redo
+                    // re-applies it only while every recorded
+                    // before image still matches, so the
+                    // record is exactly the state the undo
+                    // must reverse (the MergedVersion redo's
+                    // discipline).
+                    let counter = UndoAction::SplitOutLine {
+                        record: record.clone(),
+                    };
+                    match local.redo_split_out_language_line(&record) {
+                        Ok(()) => {
+                            let open_source = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => {
+                                    st.unit_id == record.source_unit_id
+                                }
+                                _ => false,
+                            };
+                            if open_source {
+                                self.reload_unit_detail(&record.source_unit_id);
+                            }
+                            Ok((vec![Change::Units], Some(counter)))
                         }
                         Err(e) => Err(e),
                     }

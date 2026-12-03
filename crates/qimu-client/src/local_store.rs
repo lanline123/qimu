@@ -24,8 +24,8 @@ use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    MergeRebinds, PageBindingRec, RenditionRec, Store, TrashRec, UnitPosition, UnitSnapshot,
-    UserRec, VerTagRec, VersionLineSnap, VersionRowSnap,
+    MergeRebinds, PageBindingRec, RenditionRec, SplitOutRecord, Store, TrashRec,
+    UnitPosition, UnitSnapshot, UserRec, VerTagRec, VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -965,6 +965,28 @@ impl LocalStore {
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.redo_merge_dual_route(source, created, created_renditions, rebinds)
+    }
+
+    /// Language-line split-out (user ruling 2026-12-03):
+    /// the undo dissolves the split-out module and returns
+    /// every moved version, record and reference to the
+    /// source module; the redo re-applies the recorded
+    /// split. Both consume the split's own record under
+    /// the core's snapshot-equality guards.
+    pub fn undo_split_out_language_line(
+        &self,
+        record: &SplitOutRecord,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.undo_split_out_language_line(record)
+    }
+
+    pub fn redo_split_out_language_line(
+        &self,
+        record: &SplitOutRecord,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.redo_split_out_language_line(record)
     }
 
     /// One rendition row by id (the dual-route merge's

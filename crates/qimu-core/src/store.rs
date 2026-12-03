@@ -1470,7 +1470,11 @@ pub struct IndexPosition {
 /// with the row it was taken from (a VersionRec round-trip
 /// would re-serialize the page list and could differ in
 /// whitespace or field order from what an earlier writer left).
-#[derive(Debug, Clone)]
+/// Serialize/Deserialize ride along for the split-out record
+/// (module language-line split, user ruling 2026-12-03): the
+/// record crosses the local dispatch as JSON so the client's
+/// undo entry can hold it verbatim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionRowSnap {
     pub id: String,
     pub rendition_id: String,
@@ -1601,6 +1605,115 @@ impl MergeRebinds {
             && self.assembly_entries.is_empty()
             && self.showroom_pins.is_empty()
     }
+}
+
+/// One `version_use_sel` row image (module language-line
+/// split-out, user ruling 2026-12-03): the manual in-use
+/// selection is a version-level record, so it travels with
+/// the version row it names when a language line moves to
+/// its own module — the split record keeps both images so
+/// the undo can restore the selection exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseSelSnap {
+    pub unit_id: String,
+    pub rendition_id: String,
+    pub version_id: String,
+}
+
+/// One `version_lang_mounts` row image (split-out): the
+/// missing-translation marks are keyed by unit AND version,
+/// so a mark naming a moved version must be re-pointed at
+/// the new module or the split-out module loses the mark
+/// and the source keeps a mark for a version it no longer
+/// holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LangMountSnap {
+    pub unit_id: String,
+    pub version_id: String,
+    pub lang: String,
+    pub state: String,
+    pub updated_ms: i64,
+}
+
+/// One index commit's entries image (split-out): entries
+/// live only inside `index_commits.entries_json`, so the
+/// entries the split re-points are recorded as the whole
+/// stored string, before and after — the undo compares the
+/// live string against the after image and restores the
+/// before string verbatim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexEntriesSnap {
+    pub commit_id: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// One page-binding row whose filing unit changed
+/// (split-out): a binding whose BOTH endpoint versions move
+/// is re-filed under the new module. Bindings with only one
+/// endpoint moving keep the source's filing — they become
+/// cross-module bindings, which the version-id-based
+/// resolution already reads — and are not recorded here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BindingUnitMove {
+    pub binding_id: String,
+    pub from_unit_id: String,
+    pub to_unit_id: String,
+}
+
+/// One version row the split moved, as its before / after
+/// snapshots. The rows themselves are never rewritten — a
+/// moved version keeps its id, number, language stamp and
+/// pages; only `rendition_id` changes (and not even that
+/// when its whole rendition is re-homed, where the before
+/// and after images are identical).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitVersionMove {
+    pub before: VersionRowSnap,
+    pub after: VersionRowSnap,
+}
+
+/// The whole product of one language-line split-out (user
+/// ruling 2026-12-03, the mirror of the #30 dual-route
+/// merge): the new module's row, every version row that
+/// moved with its before / after image, the renditions the
+/// split created for mixed renditions, the renditions it
+/// re-homed whole, and the before / after images of every
+/// small record the split re-pointed (use_sel, language
+/// mounts, binding filings, index entries). One composite
+/// undo consumes exactly this record under the dual-route
+/// merge undo's guard discipline: every recorded after
+/// image must still match the live row, or the undo
+/// refuses rather than rolling back over newer work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitOutRecord {
+    pub source_unit_id: String,
+    /// The leaving line's language code (the
+    /// `binding_lang_of` caliber: version stamp, else
+    /// rendition birth language, else Chinese).
+    pub lang: String,
+    pub new_unit: UnitRec,
+    pub moved_versions: Vec<SplitVersionMove>,
+    /// Renditions created in the new module for source
+    /// renditions that kept some versions behind (same
+    /// form / birth language as their source row).
+    pub created_renditions: Vec<RenditionRec>,
+    /// Renditions whose every version left, re-homed whole
+    /// (`unit_id` flipped to the new module), recorded in
+    /// their after state.
+    pub rehomed_renditions: Vec<RenditionRec>,
+    pub use_sel_before: Vec<UseSelSnap>,
+    pub use_sel_after: Vec<UseSelSnap>,
+    pub mounts_before: Vec<LangMountSnap>,
+    pub mounts_after: Vec<LangMountSnap>,
+    pub bindings_moved: Vec<BindingUnitMove>,
+    /// Index commits whose entries the split re-pointed.
+    pub entries: Vec<IndexEntriesSnap>,
+    /// Saved assemblies whose entries the split re-pointed
+    /// (same snap shape; `commit_id` holds the assembly id).
+    /// Assemblies resolve through the same entry path, so
+    /// they follow the same rule as index entries.
+    pub assemblies: Vec<IndexEntriesSnap>,
 }
 
 /// One folder's tree position (undo support): parent and
