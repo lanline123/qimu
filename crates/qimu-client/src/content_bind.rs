@@ -1000,6 +1000,20 @@ impl App {
     }
 
     pub(super) fn apply_page_binding(&mut self, request: PageBindingRequest) {
+        // 卷入即转正 (user ruling 2026-12-03, both draft
+        // forms): the panel's bind names the source version
+        // and its target — a draft on either side formalizes
+        // in place BEFORE the row lands, so the binding
+        // references the formal versions (publishing keeps
+        // the row's id, so the request stays valid). A
+        // failed formalization refuses the write with the
+        // hook's own toast.
+        if !self.formalize_working_version(&request.unit_id, &request.from_version_id) {
+            return;
+        }
+        if !self.formalize_working_version(&request.unit_id, &request.to_version_id) {
+            return;
+        }
         let Ok(bindings) = self.call_work(
             "GET",
             &format!("/v1/units/{}/page-bindings", request.unit_id),
@@ -1116,6 +1130,23 @@ impl App {
     /// are same-unit semantics). Returns whether the row
     /// landed; the caller refreshes the light's bindings.
     pub(super) fn apply_cross_page_binding(&mut self, request: &CrossBindingRequest) -> bool {
+        // 卷入即转正 (user ruling 2026-12-03, both draft
+        // forms): the cross bind names the anchor version
+        // (this unit) and the target version (its own unit,
+        // resolved through the library list) — a draft on
+        // either side formalizes in place BEFORE the row
+        // lands. A failed formalization refuses the write
+        // with the hook's own toast.
+        if !self.formalize_working_version(&request.unit_id, &request.from_version_id) {
+            return false;
+        }
+        if let Some((to_unit_id, _, _, _)) =
+            version_owner(&self.units, &request.to_version_id)
+        {
+            if !self.formalize_working_version(&to_unit_id, &request.to_version_id) {
+                return false;
+            }
+        }
         // Undo (Ctrl+Z, language module D10): snapshot the
         // existing row ids first — the POST does not return
         // the row it minted, and an idempotent no-op insert

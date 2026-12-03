@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::content_history::{Bind31Strip, HistAddPress, VH_TAG_H};
+use crate::content_history::{HistAddPress, VH_TAG_H};
 
 // ----------------------------------------------------------------
 // #101 内容块详情页 — rebuild2 (user order 2026-11-25 21:09/21:22:
@@ -2174,6 +2174,20 @@ impl App {
                 };
                 self.reload_unit_detail(&unit_id);
                 self.changed(Change::Units);
+                // 卷入即转正 (user ruling 2026-12-03, both
+                // draft forms): the paste named the shown
+                // version, and when the pages filed into it
+                // DIRECTLY (held_id == version_id) a draft
+                // shown version formalizes in place with the
+                // pasted pages inside. When the insert rode
+                // a seeded draft instead (a published shown
+                // version), the seed is a byproduct the
+                // gesture never named — it is NOT formalized.
+                // A failed formalization speaks through the
+                // hook's own toast; the landing stands.
+                if held_id == version_id {
+                    self.formalize_working_version(&unit_id, &version_id);
+                }
             }
             Err(e) => {
                 self.msg = format!("插入页面失败：{e}");
@@ -2939,6 +2953,16 @@ impl App {
                     }
                     self.msg = format!("{} · 源页已移走，剪切完成", self.msg);
                     self.reload_unit_detail(&unit_id);
+                    // 卷入即转正 (user ruling 2026-12-03,
+                    // both draft forms): the completed cut
+                    // named its source version — a draft
+                    // source formalizes in place now that
+                    // its pages have left it. (The born
+                    // versions are numbered at birth.) A
+                    // failed formalization speaks through
+                    // the hook's own toast; the landing
+                    // stands.
+                    self.formalize_working_version(&cut.unit_id, &cut.version_id);
                 }
                 Err(e) => {
                     self.msg = format!(
@@ -3118,7 +3142,20 @@ impl App {
                     }
                     self.reload_unit_detail(&unit_id);
                     self.changed(Change::Units);
-                    self.say(format!("已移动 {page_count} 页"));
+                    // 卷入即转正 (user ruling 2026-12-03,
+                    // both draft forms): source and target
+                    // are the one named version here — a
+                    // draft formalizes in place with the
+                    // moved pages inside it, now that the
+                    // move has landed. A failure speaks
+                    // through the hook's own toast and
+                    // suppresses the success line.
+                    let src_ok =
+                        self.formalize_working_version(&cut.unit_id, &cut.version_id);
+                    let dst_ok = self.formalize_working_version(&unit_id, &dst_input);
+                    if src_ok && dst_ok {
+                        self.say(format!("已移动 {page_count} 页"));
+                    }
                 }
                 Err(e) => {
                     self.say(format!("移动失败：{e}（源页未动）"));
@@ -3187,12 +3224,27 @@ impl App {
                 }
                 self.reload_unit_detail(&unit_id);
                 self.changed(Change::Units);
-                if eff_dst != dst_input {
-                    self.say(format!(
-                        "已移动 {page_count} 页 · 已存入未定号草稿，发布时定号"
-                    ));
-                } else {
-                    self.say(format!("已移动 {page_count} 页"));
+                // 卷入即转正 (user ruling 2026-12-03, both
+                // draft forms): the move named both versions
+                // and has now landed — a draft on either side
+                // formalizes in place, AFTER the landing (the
+                // fixed order: formalizing first would seed
+                // the endpoints and strand the pages outside
+                // the versions the gesture named). A failure
+                // speaks through the hook's own toast and
+                // suppresses the success line; the landing
+                // stands and stays undoable.
+                let src_ok =
+                    self.formalize_working_version(&cut.unit_id, &cut.version_id);
+                let dst_ok = self.formalize_working_version(&unit_id, &dst_input);
+                if src_ok && dst_ok {
+                    if eff_dst != dst_input {
+                        self.say(format!(
+                            "已移动 {page_count} 页 · 已存入未定号草稿，发布时定号"
+                        ));
+                    } else {
+                        self.say(format!("已移动 {page_count} 页"));
+                    }
                 }
             }
             Err(e) => {
@@ -3233,26 +3285,33 @@ impl App {
 
     /// 卷入即转正 (user ruling 2026-12-03): when a drag /
     /// cut / copy gesture is about to trigger a binding or
-    /// a grouping that NAMES a version, a working draft
-    /// caught in the gesture — as the source or as the
-    /// target — first takes its number IN PLACE through
-    /// the standing publish-working channel (the same row
-    /// keeps its id, so every reference the gesture is
-    /// about to write stays valid), and only then does the
-    /// gesture land. Drafts the gesture does not touch are
-    /// never formalized. Returns whether the caller may
-    /// proceed: a version that is not a working draft
-    /// needs nothing and passes; a failed publish refuses
-    /// the gesture with its own toast, before anything
-    /// else has moved. The formalization itself records
-    /// NO undo entry — publishing is not undoable anywhere
-    /// in this app, and the gesture's own undo (bindings
-    /// removal, the merge inverse) restores page content
-    /// while the version keeps the number it took.
-    /// The number's bump follows the two standing
-    /// precedents: a line holding no numbered version yet
-    /// bases on 0.0.0, where the receiving-birth publish
-    /// takes "major" (1.0.0); otherwise the publish
+    /// a grouping that NAMES a version, a draft caught in
+    /// the gesture — as the source or as the target — first
+    /// formalizes IN PLACE (the same row keeps its id, so
+    /// every reference the gesture is about to write stays
+    /// valid), and only then does the gesture land. Drafts
+    /// the gesture does not touch are never formalized.
+    /// BOTH draft forms count (scope ruling 2026-12-03
+    /// 10:36): the unnumbered working draft takes its
+    /// number through the standing publish-working channel,
+    /// and a NUMBERED draft (status "draft") formalizes
+    /// through its own publish-draft channel WITHOUT a
+    /// bump — core's keep-the-preallocated-number form, so
+    /// the number it was born with simply turns normal (the
+    /// dialog's renumbering publish is a different,
+    /// deliberate act and never happens here). Returns
+    /// whether the caller may proceed: a version that is
+    /// not a draft needs nothing and passes; a failed
+    /// publish refuses the gesture with its own toast,
+    /// before anything else has moved. The formalization
+    /// itself records NO undo entry — publishing is not
+    /// undoable anywhere in this app, and the gesture's own
+    /// undo (bindings removal, the merge inverse) restores
+    /// page content while the version keeps the number it
+    /// took. The working form's bump follows the two
+    /// standing precedents: a line holding no numbered
+    /// version yet bases on 0.0.0, where the receiving-birth
+    /// publish takes "major" (1.0.0); otherwise the publish
     /// dialog's default "minor".
     pub(super) fn formalize_working_version(
         &mut self,
@@ -3270,7 +3329,25 @@ impl App {
         let Some(version) = find_version(&detail, version_id) else {
             return true;
         };
-        if s(version, "status") != "working" {
+        let status = s(version, "status");
+        if status == "draft" {
+            // Numbered draft: its own channel, no bump —
+            // the preallocated number is kept verbatim and
+            // only the status flips to normal (the empty
+            // note leaves the draft's stored note standing).
+            return match self.call_work(
+                "POST",
+                &format!("/v1/versions/{version_id}/publish-draft"),
+                Some(json!({ "note": "" })),
+            ) {
+                Ok(_) => true,
+                Err(e) => {
+                    self.say(format!("草稿转正失败：{e}（动作未执行）"));
+                    false
+                }
+            };
+        }
+        if status != "working" {
             return true;
         }
         let bump = rendition_rows(&detail)
@@ -3668,10 +3745,28 @@ impl App {
         self.shift_wall_selection_after_removal(unit_id, slot);
         self.reload_unit_detail(unit_id);
         self.changed(Change::Units);
-        if eff_dst != target_version_id {
-            self.say("已移动 1 页 · 已存入未定号草稿，发布时定号");
-        } else {
-            self.say("已移动 1 页");
+        // 卷入即转正 (user ruling 2026-12-03, both draft
+        // forms): the move named both versions and the page
+        // has now landed — a draft on either side formalizes
+        // in place. AFTER the landing, on purpose (the
+        // diagnosis' fixed order): formalizing first would
+        // turn the version normal, and the editable-endpoint
+        // rule would then divert the page into a fresh seed,
+        // stranding it outside the very version the gesture
+        // grouped it with; the source is symmetric (its page
+        // must leave the draft itself, not a seed of its
+        // published form). A failed formalization speaks
+        // through the hook's own toast and suppresses the
+        // success line; the landing itself stands and stays
+        // undoable.
+        let src_ok = self.formalize_working_version(unit_id, src_version_id);
+        let dst_ok = self.formalize_working_version(unit_id, target_version_id);
+        if src_ok && dst_ok {
+            if eff_dst != target_version_id {
+                self.say("已移动 1 页 · 已存入未定号草稿，发布时定号");
+            } else {
+                self.say("已移动 1 页");
+            }
         }
     }
 
@@ -3819,6 +3914,16 @@ impl App {
                 );
             }
         }
+        // 卷入即转正 (user ruling 2026-12-03, both draft
+        // forms): the gesture named the source version and
+        // its page now stands in the born version — a draft
+        // source formalizes in place, after the removal leg
+        // (formalizing first would seed the endpoint and
+        // the page would leave the seed, not the draft).
+        // The born version needs nothing (numbered at
+        // birth). A failed formalization speaks through the
+        // hook's own toast; the landing stands.
+        self.formalize_working_version(unit_id, src_version_id);
     }
 
     pub(super) fn unit_101_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
@@ -3826,31 +3931,12 @@ impl App {
         let Some(first) = rows.first() else {
             return;
         };
-        // Bind31 must render the target-language rendition,
-        // not whichever rendition happened to be selected before
-        // entering the picker. The strip's hit-testing is keyed by
-        // the target version id; showing another language makes
-        // every visible thumbnail inert even though the target
-        // strip exists on a different rendition line.
-        let bind31_target_rendition = match &self.pick {
-            Some(PickState::Bind31 { light, lang, .. })
-                if light.unit_id == st.unit_id =>
-            {
-                rows.iter()
-                    .find(|r| lang_code_of(&r.lang) == lang_code_of(lang))
-                    .map(|r| r.rendition_id.clone())
-            }
-            _ => None,
-        };
-        if let Some(target_rendition) = bind31_target_rendition {
-            if st.selected_rendition.as_deref() != Some(target_rendition.as_str()) {
-                st.selected_rendition = Some(target_rendition);
-                // A version id from the previous rendition must
-                // not be carried into the target-language line.
-                st.selected_version = None;
-                st.selected_working_card = false;
-            }
-        } else if st
+        // (The bind session enters this frame through
+        // start_bind31_pick, which lands the frame on the
+        // clicked module's line before the frame renders —
+        // the entry owns the landing; the body only runs its
+        // entry default below.)
+        if st
             .selected_rendition
             .as_ref()
             .is_none_or(|id| rows.iter().all(|r| &r.rendition_id != id))
@@ -3914,38 +4000,6 @@ impl App {
         // top of the framed box's own composite.
         self.unit_thumbs_ui(ui, st, &rows, &shown, &mut acts);
         self.unit_history_ui(ui, st, &mut acts);
-        // Bind31 settlement (user ruling 2026-12-01): the
-        // strip clicks the history face collected feed the
-        // pick's shared selection model (the selectable
-        // order only — bound / occupied pages never enter
-        // it, so a Shift range cannot sweep one in), and an
-        // armed bind drag resolves against this frame's
-        // strip rects and the pick bar's anchor rect.
-        if !st.bind31_clicks.is_empty() {
-            let clicks = std::mem::take(&mut st.bind31_clicks);
-            if let Some(strip) = st.bind31_strip.clone() {
-                let order: Vec<String> = strip
-                    .page_ids
-                    .iter()
-                    .zip(strip.states.iter())
-                    .filter(|(_, state)| !state.0 && !state.1)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if let Some(PickState::Bind31 {
-                    anchor, selected, ..
-                }) = &mut self.pick
-                {
-                    for (slot, mods) in &clicks {
-                        if let Some(id) = strip.page_ids.get(*slot) {
-                            if order.contains(id) {
-                                apply_wall_select(anchor, selected, &order, id, *mods);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.bind31_drag_resolve(ui, st);
         let unit_id = st.unit_id.clone();
         // The bind confirm flow reads the frame's own binding
         // snapshot (the same one the wall rendered from).
@@ -3955,169 +4009,6 @@ impl App {
         }
     }
 
-    /// The #31 bind pick's drag resolve (user ruling
-    /// 2026-12-01): an armed press — from the pick bar's
-    /// anchor thumb or from a target-strip thumbnail —
-    /// floats its page with the pointer; the counterpart
-    /// surface highlights under the pointer; a release over
-    /// it binds the pair directly (the drag-bind rule: no
-    /// confirm, Ctrl+Z is the way back), after the same
-    /// bound / occupied pre-check the click faces run, so a
-    /// drop never steals a page. Esc cancels the drag only;
-    /// the pick itself is cancelled from the bar.
-    fn bind31_drag_resolve(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
-        let Some(PickState::Bind31 {
-            light,
-            bindings,
-            press,
-            anchor_rect,
-            ..
-        }) = self.pick.clone()
-        else {
-            return;
-        };
-        if light.unit_id != st.unit_id {
-            return;
-        }
-        let mut press = press;
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            press = None;
-        }
-        let mut drop: Option<PageBindingRequest> = None;
-        let mut refused = false;
-        if let Some(p) = &mut press {
-            let mut cancel = false;
-            match p.gate.update(ui.ctx()) {
-                LongPressStep::Keep => {}
-                LongPressStep::Cancel => cancel = true,
-                LongPressStep::Arm => {}
-            }
-            if cancel {
-                press = None;
-            } else if p.gate.armed {
-                let painter = ui.painter().clone();
-                let pos = ui.input(|i| i.pointer.interact_pos());
-                let target_vid = st
-                    .bind31_strip
-                    .as_ref()
-                    .map(|s| s.target_version_id.clone())
-                    .unwrap_or_default();
-                if let Some(pos) = pos {
-                    let (ghost_vid, ghost_slot) = match p.source {
-                        Bind31DragSource::Anchor => {
-                            if let Some((_, r)) = st
-                                .bind31_target_rects
-                                .iter()
-                                .find(|(_, r)| r.contains(pos))
-                            {
-                                painter.rect_stroke(
-                                    *r,
-                                    0.0,
-                                    egui::Stroke::new(1.5, ACCENT),
-                                    egui::StrokeKind::Middle,
-                                );
-                            }
-                            (s(&light.version, "id"), light.slot)
-                        }
-                        Bind31DragSource::TargetSlot(slot) => {
-                            if let Some(r) = anchor_rect {
-                                if r.contains(pos) {
-                                    painter.rect_stroke(
-                                        r,
-                                        0.0,
-                                        egui::Stroke::new(1.5, ACCENT),
-                                        egui::StrokeKind::Middle,
-                                    );
-                                }
-                            }
-                            (target_vid.clone(), slot)
-                        }
-                    };
-                    let ghost = egui::Rect::from_min_size(pos - p.grab, p.size);
-                    if let Some(tex) = self.thumb(&ghost_vid, ghost_slot) {
-                        painter.image(
-                            tex.id(),
-                            ghost,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            ),
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
-                        );
-                    } else {
-                        painter.rect_filled(ghost, 0.0, palette_color(HOVER_BG));
-                    }
-                    painter.rect_stroke(
-                        ghost,
-                        0.0,
-                        egui::Stroke::new(1.5, ACCENT),
-                        egui::StrokeKind::Middle,
-                    );
-                }
-                if ui.input(|i| i.pointer.primary_released()) {
-                    let to_slot = match p.source {
-                        Bind31DragSource::Anchor => pos.and_then(|pos| {
-                            st.bind31_target_rects
-                                .iter()
-                                .find(|(_, r)| r.contains(pos))
-                                .map(|(slot, _)| *slot)
-                        }),
-                        Bind31DragSource::TargetSlot(slot) => match (pos, anchor_rect) {
-                            (Some(pos), Some(r)) if r.contains(pos) => Some(slot),
-                            _ => None,
-                        },
-                    };
-                    press = None;
-                    if let Some(to_slot) = to_slot {
-                        if !target_vid.is_empty() {
-                            let request = PageBindingRequest {
-                                unit_id: light.unit_id.clone(),
-                                from_version_id: s(&light.version, "id"),
-                                from_slot: light.slot as i64,
-                                to_version_id: target_vid,
-                                to_slot: to_slot as i64,
-                            };
-                            if exact_binding(&bindings, &request).is_some() {
-                                // Already this pair: a no-op drop.
-                            } else if occupied_binding(&bindings, &request).is_some() {
-                                refused = true;
-                            } else {
-                                drop = Some(request);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(PickState::Bind31 { press: slot, .. }) = &mut self.pick {
-            *slot = press;
-        }
-        if refused {
-            self.msg = tr("这一页已绑在其他页上，未绑定").to_string();
-        }
-        if let Some(request) = drop {
-            self.apply_page_binding(request);
-            if let Ok(rows) = self.fetch_page_bindings(&light.unit_id) {
-                if let Some(PickState::Bind31 { bindings, .. }) = &mut self.pick {
-                    *bindings = rows;
-                }
-            }
-        }
-    }
-
-    // ------------------------------------------------------------
-    // Thumbnails section (SPEC §4): h3 + the rendition segctl,
-    // then the framed cells — real page thumbnails over the
-    // prototype's frame geometry (2px --line, radius 6, --panel),
-    // the toolbar strip (8/10/10) holding the bind bar and the
-    // caption. Rows are chunked explicitly (the Frame-in-
-    // horizontal_wrapped construction cannot wrap — the trio2
-    // finding). Column math was the CSS grid's
-    // minmax(230px, 1fr) (equal columns, no width floor)
-    // until the 2026-11-30 ruling put this wall's thumbnail
-    // width on the #6 standard (showroom_columns, 280
-    // minimum) — see the computation below.
-    // ------------------------------------------------------------
     fn unit_thumbs_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -4128,14 +4019,17 @@ impl App {
     ) {
         let version_id = s(&shown.version, "id");
         let page_count = i(&shown.version, "page_count").max(0) as usize;
-        // The #31 bind pick on this frame (user ruling
-        // 2026-12-01): the wall stands down as context — its
-        // drags, seam and rendition switch belong to the
-        // pick's own gestures in the history face below.
-        let bind31_here: Option<(usize, String)> = match &self.pick {
-            Some(PickState::Bind31 {
-                light, lang_name, ..
-            }) if light.unit_id == st.unit_id => Some((light.slot, lang_name.clone())),
+        // The bind session on this frame (user ruling
+        // 2026-12-03): the anchor block's own detail hosts
+        // the session's entry frame — its page wall stands
+        // down as context (drags and the rendition switch
+        // belong to the session's own gestures: the version
+        // cards' double-click dive and the thumbnails
+        // face's page picks).
+        let bind_here: Option<usize> = match &self.pick {
+            Some(PickState::Bind { light, .. }) if light.unit_id == st.unit_id => {
+                Some(light.slot)
+            }
             _ => None,
         };
         // Version tag for every card of the wall (user
@@ -4184,14 +4078,11 @@ impl App {
                     st.bind_pick = None;
                 }
             }
-            if let Some((anchor_slot, lang_name)) = &bind31_here {
+            if let Some(anchor_slot) = bind_here {
                 ui.label(
                     egui::RichText::new(craft_i18n::fmt(
-                        tr("为第 {page} 页绑{lang}页——在下方版本管理中点选或拖动缩略图"),
-                        &[
-                            ("page", (anchor_slot + 1).to_string().as_str()),
-                            ("lang", lang_name.as_str()),
-                        ],
+                        tr("为第 {page} 页绑定——双击下方版本卡进入缩略图选页"),
+                        &[("page", (anchor_slot + 1).to_string().as_str())],
                     ))
                     .color(palette_color(ACCENT_DEEP)),
                 );
@@ -4292,7 +4183,7 @@ impl App {
                     .map(|(form, code, label, rid, _)| (label, rid, form, code))
                     .collect()
             };
-            if seg_groups.len() > 1 && bind31_here.is_none() {
+            if seg_groups.len() > 1 && bind_here.is_none() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let labels: Vec<String> =
                         seg_groups.iter().map(|(l, _, _, _)| l.clone()).collect();
@@ -4345,7 +4236,7 @@ impl App {
         // below is unchanged; this space rides on top of it
         // via the cursor.
         ui.add_space(10.0);
-        let picking = st.bind_pick.is_some() || bind31_here.is_some();
+        let picking = st.bind_pick.is_some() || bind_here.is_some();
         // Wall page drag (user ruling 2026-11-25 21:22): EVERY
         // shown version's wall is draggable — drafts and the
         // working draft reorder in place, a published version's
@@ -5820,17 +5711,6 @@ pub(super) struct UnitState {
     /// click there releases the pinned seam (the page wall's
     /// blank-click rule, scoped to the version wall).
     pub(super) vh_blank_press: Option<egui::Pos2>,
-    /// Bind31 pick scratch (user ruling 2026-12-01): the
-    /// target strip's resolved state for the current frame
-    /// (rebuilt by unit_history_ui whenever the #31 bind
-    /// pick is live on this frame, None otherwise), the
-    /// target strip's thumb rects collected during its
-    /// render (the drag resolve's drop geometry), and the
-    /// strip clicks waiting to be fed to the pick's shared
-    /// selection model by unit_101_body.
-    pub(super) bind31_strip: Option<Bind31Strip>,
-    pub(super) bind31_target_rects: Vec<(usize, egui::Rect)>,
-    pub(super) bind31_clicks: Vec<(usize, egui::Modifiers)>,
     /// History drag-add (user supplement 2026-12-01): a
     /// candidate press on a numbered card's thumbnail, and
     /// the (version id, slot) being dragged once the gate
@@ -5934,9 +5814,6 @@ impl UnitState {
             hist_card_h: std::collections::HashMap::new(),
             hist_card_w: 0.0,
             hist_card_rects: Vec::new(),
-            bind31_strip: None,
-            bind31_target_rects: Vec::new(),
-            bind31_clicks: Vec::new(),
             hist_add_press: None,
             hist_add_drag: None,
             thumb_cell_h: std::collections::HashMap::new(),

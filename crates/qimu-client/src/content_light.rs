@@ -1116,6 +1116,73 @@ impl App {
             ui.label(egui::RichText::new("该版本暂无页面").color(palette_color(TEXT_WEAK)));
             return;
         }
+        // The bind session's page face (user ruling
+        // 2026-12-03): while the session is live, the tiles
+        // are page picks — each tile's key is its page's
+        // entity id (the synthetic version#slot key for
+        // id-less stock, the session stock's own rule), its
+        // state reads the session's binding snapshot, and
+        // its click feeds the session's shared selection
+        // model over the shown version's selectable keys in
+        // slot order. Pages bound to the anchor wear the
+        // accent stroke; pages bound to other anchors are
+        // inert. A double-click opens nothing — the light
+        // is the session's own host, restored at settle.
+        // Outside the session the face is untouched.
+        let bind_keys: Vec<String> = if matches!(self.pick, Some(PickState::Bind { .. })) {
+            version
+                .get("pages")
+                .and_then(Value::as_array)
+                .map(|ps| {
+                    ps.iter()
+                        .enumerate()
+                        .map(|(slot, pg)| {
+                            let pid = s(pg, "id");
+                            if pid.is_empty() {
+                                format!("{version_id}#{slot}")
+                            } else {
+                                pid
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let bind_states: Vec<Option<BindPickPageState>> = bind_keys
+            .iter()
+            .enumerate()
+            .map(|(slot, key)| match &self.pick {
+                Some(PickState::Bind { light, bindings, .. }) => {
+                    let page = DrawerPageRef {
+                        unit_id: st.unit_id.clone(),
+                        unit_name: String::new(),
+                        version_id: version_id.clone(),
+                        slot,
+                        page_id: key.clone(),
+                        lang: String::new(),
+                        title: String::new(),
+                        desc: String::new(),
+                        wall: false,
+                    };
+                    Some(bind_pick_page_state(bindings, light, &page))
+                }
+                _ => None,
+            })
+            .collect();
+        let bind_selected: Vec<String> = match &self.pick {
+            Some(PickState::Bind {
+                anchor, selected, ..
+            }) => {
+                if selected.is_empty() {
+                    anchor.clone()
+                } else {
+                    selected.clone()
+                }
+            }
+            _ => Vec::new(),
+        };
         let (cols, cell_w) = showroom_columns(ui, 280.0);
         let inner_w = (cell_w - 4.0).max(120.0);
         let mut open_slot: Option<usize> = None;
@@ -1128,7 +1195,26 @@ impl App {
                         .fill(palette_color(PANEL_BG))
                         .stroke(egui::Stroke::new(
                             1.5,
-                            if matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot) {
+                            if !bind_keys.is_empty() {
+                                // The bind session's tile
+                                // states (see the prelude):
+                                // picked and bound-to-anchor
+                                // tiles wear the accent
+                                // stroke; everything else
+                                // keeps the plain line.
+                                let key = bind_keys.get(slot);
+                                let picked = key
+                                    .is_some_and(|k| bind_selected.contains(k));
+                                let bound = matches!(
+                                    bind_states.get(slot),
+                                    Some(Some(BindPickPageState::Bound))
+                                );
+                                if picked || bound {
+                                    ACCENT
+                                } else {
+                                    palette_color(LINE_34)
+                                }
+                            } else if matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot) {
                                 ACCENT
                             } else {
                                 palette_color(LINE_34)
@@ -1148,11 +1234,67 @@ impl App {
                                     &page_title(&version, slot),
                                 );
                                 if response.clicked() {
-                                    st.selected_page = Some(slot);
-                                    st.visual_sel = Some(UnitVisualSel::Page(slot));
+                                    if !bind_keys.is_empty() {
+                                        // The bind session's
+                                        // tile click (see the
+                                        // prelude): selectable
+                                        // tiles only, into the
+                                        // session's selection
+                                        // model; the frame's
+                                        // own page selection is
+                                        // not the session's to
+                                        // move.
+                                        if matches!(
+                                            bind_states.get(slot),
+                                            Some(Some(BindPickPageState::Selectable))
+                                        ) {
+                                            if let Some(key) =
+                                                bind_keys.get(slot).cloned()
+                                            {
+                                                let order: Vec<String> = bind_keys
+                                                    .iter()
+                                                    .zip(bind_states.iter())
+                                                    .filter(|(_, state)| {
+                                                        matches!(
+                                                            state,
+                                                            Some(BindPickPageState::Selectable)
+                                                        )
+                                                    })
+                                                    .map(|(k, _)| k.clone())
+                                                    .collect();
+                                                let mods =
+                                                    ui.input(|i| i.modifiers);
+                                                if let Some(PickState::Bind {
+                                                    anchor,
+                                                    selected,
+                                                    ..
+                                                }) = &mut self.pick
+                                                {
+                                                    apply_wall_select(
+                                                        anchor, selected, &order,
+                                                        &key, mods,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        st.selected_page = Some(slot);
+                                        st.visual_sel =
+                                            Some(UnitVisualSel::Page(slot));
+                                    }
                                 }
-                                if response.double_clicked() {
+                                if response.double_clicked() && bind_keys.is_empty() {
                                     open_slot = Some(slot);
+                                }
+                                match bind_states.get(slot) {
+                                    Some(Some(BindPickPageState::Bound)) => {
+                                        response.on_hover_text(tr("已绑到当前页"));
+                                    }
+                                    Some(Some(BindPickPageState::Occupied)) => {
+                                        response
+                                            .on_hover_text(tr("这一页已绑在其他页上"));
+                                    }
+                                    _ => {}
                                 }
                                 ui.add_space(10.0);
                             });

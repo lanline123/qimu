@@ -31,21 +31,6 @@ fn added_pages(version: &Value, head: Option<&Value>) -> usize {
         .unwrap_or_else(|| i(version, "page_count").max(0) as usize)
 }
 
-/// The #31 bind pick's target strip, resolved per frame
-/// (user ruling 2026-12-01): the module language's latest
-/// published version — bindings address published
-/// versions, the module candidates' own rule — with every
-/// page's state against the pick's binding snapshot:
-/// (bound, occupied) per slot, plus the pick's effective
-/// selection for the washes.
-#[derive(Clone)]
-pub(super) struct Bind31Strip {
-    pub target_version_id: String,
-    pub page_ids: Vec<String>,
-    pub states: Vec<(bool, bool)>,
-    pub selected: Vec<String>,
-}
-
 /// A candidate press on a numbered history thumbnail
 /// (history drag-add, user supplement 2026-12-01): the
 /// source version + slot and the shared long-press gate,
@@ -280,11 +265,12 @@ impl App {
         // language) in global language priority order —
         // the segctl's group choice no longer gates this
         // face (it still drives the page wall above and
-        // the group a block opens on). While the bind31
-        // pick owns the face it keeps the old single-line
-        // form: the pick's target strip is the selected
-        // line's working card, and the other lines would
-        // only add drop targets the pick cannot use.
+        // the group a block opens on). The bind session
+        // renders this face unchanged too (user ruling
+        // 2026-12-03): its version cards are the
+        // session's second hop — a double-click dives into
+        // the card's thumbnails face — so no bind-specific
+        // single-line form remains here.
         let priority_order = self.lang_priority_codes();
         // Language-group display (language-per-version
         // model, design B13): each rendition row is split
@@ -359,14 +345,6 @@ impl App {
             .map(|v| hist_version_lang(&v, &selected.lang))
             .unwrap_or_else(|| selected.lang.clone());
         let hidden = self.hist_collapsed_versions(st, &rows, &priority_order);
-        let strip = self.bind31_strip_for(st, &rows);
-        st.bind31_target_rects.clear();
-        let has_strip = strip.is_some();
-        st.bind31_strip = strip;
-        if has_strip {
-            self.unit_history_line_ui(ui, st, acts, &rows, selected, &hidden, true);
-            return;
-        }
         let multi = groups.len() > 1;
         for (n, (_, lang, subs)) in groups.into_iter().enumerate() {
             if multi {
@@ -501,11 +479,11 @@ impl App {
     /// card first, then the numbered cards in display
     /// order, minus the binding-collapsed ones (see
     /// hist_collapsed_versions). `line_selected` marks the
-    /// segctl's line — the bind31 strip, the working-card
-    /// selection bookkeeping and the paste seams belong to
-    /// it; every line renders its cards and takes part in
-    /// drag resolution, so a version card can be dragged
-    /// onto any visible card of any line.
+    /// segctl's line — the working-card selection
+    /// bookkeeping and the paste seams belong to it; every
+    /// line renders its cards and takes part in drag
+    /// resolution, so a version card can be dragged onto
+    /// any visible card of any line.
     #[allow(clippy::too_many_arguments)]
     fn unit_history_line_ui(
         &mut self,
@@ -596,21 +574,6 @@ impl App {
             editing_work,
             row,
         };
-        // Bind31 (user ruling 2026-12-01): the pick's
-        // target strip was resolved once by
-        // unit_history_ui into the frame scratch — the
-        // thumbs below read their state from it — and the
-        // hint says how the face works while the pick owns
-        // it. The strip lives on the selected line only.
-        let has_strip = st.bind31_strip.is_some();
-        if has_strip {
-            ui.label(
-                egui::RichText::new(tr("点选目标版本的页完成绑定，或把页拖到顶部当前页缩略图上"))
-                    .size(12.5)
-                    .color(palette_color(ACCENT_DEEP)),
-            );
-            ui.add_space(6.0);
-        }
         if line_selected && ctx.row.working.is_none() {
             st.selected_working_card = false;
             // The visual source follows the functional
@@ -647,7 +610,6 @@ impl App {
             .iter()
             .find(|(rid, _)| rid == &ctx.row.rendition_id)
             .map(|(_, rects)| rects.clone())
-            .filter(|_| st.bind31_strip.is_none())
         {
             {
                 let mark_ctx = HistMarkCtx {
@@ -804,26 +766,13 @@ impl App {
             });
             ui.add_space(12.0);
         }
-        if st.bind31_strip.is_some() {
-            // The pick owns the face's gestures: the card
-            // drag stands down, and any press state is
-            // cleared so none can leak past the pick.
-            st.vh_press = None;
-            st.vh_drag = None;
-            st.vh_drag_rid = None;
-            st.wp_press = None;
-            st.wp_drag = None;
-            st.hist_add_press = None;
-            st.hist_add_drag = None;
-            // The version seam's presses stand down with
-            // them (the pin itself survives the pick — it is
-            // a paste target, not a gesture).
-            st.vh_seam_press = None;
-            st.vh_blank_press = None;
-        } else {
-            self.hist_drag_resolve(ui, st, &ctx, rows, &versions, &card_rects, &hot_rects, &thumb_rects, acts);
-            self.hist_seam_resolve(ui, st, &ctx, &versions, &card_rects);
-        }
+        // The face's own gestures resolve unconditionally —
+        // the bind session renders this face unchanged (user
+        // ruling 2026-12-03): its only addition here is the
+        // version cards' double-click dive into their
+        // thumbnails face (hist_thumbs_ui).
+        self.hist_drag_resolve(ui, st, &ctx, rows, &versions, &card_rects, &hot_rects, &thumb_rects, acts);
+        self.hist_seam_resolve(ui, st, &ctx, &versions, &card_rects);
         // File this frame's card rects under this line for
         // the next frame's whole-card right-click layer
         // and the cross-line drag bookkeeping (see above).
@@ -1781,104 +1730,7 @@ impl App {
                             );
                         }
                     }
-                    // Bind31 target strip (user ruling
-                    // 2026-12-01): this card's pages are the
-                    // pick face — state washes (fill, never
-                    // an outline: the strip's own rule), the
-                    // rect collection the drag resolve reads,
-                    // click-pick collection into the frame
-                    // scratch, and the drag press. Bound /
-                    // occupied pages are inert invalid
-                    // targets. On any other card — and on
-                    // every card when no pick is live — the
-                    // strip keeps its normal behaviour below.
-                    let b31_state = st.bind31_strip.as_ref().and_then(|strip| {
-                        if thumb_version_id == strip.target_version_id {
-                            strip.states.get(p).copied()
-                        } else {
-                            None
-                        }
-                    });
-                    let b31_here = st.bind31_strip.is_some();
-                    if let Some((bound, occupied)) = b31_state {
-                        st.bind31_target_rects.push((p, resp.rect));
-                        let picked = st.bind31_strip.as_ref().is_some_and(|strip| {
-                            strip
-                                .page_ids
-                                .get(p)
-                                .is_some_and(|id| strip.selected.contains(id))
-                        });
-                        if picked {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(
-                                    ACCENT.r(),
-                                    ACCENT.g(),
-                                    ACCENT.b(),
-                                    64,
-                                ),
-                            );
-                        } else if bound {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(
-                                    ACCENT.r(),
-                                    ACCENT.g(),
-                                    ACCENT.b(),
-                                    36,
-                                ),
-                            );
-                        } else if occupied {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(110, 110, 110, 70),
-                            );
-                        }
-                        if !bound && !occupied {
-                            // While a bind drag is armed the
-                            // release belongs to the drop, not
-                            // to the click (the page wall's
-                            // rule for its own drags).
-                            let drag_armed = matches!(
-                                &self.pick,
-                                Some(PickState::Bind31 { press: Some(pr), .. })
-                                    if pr.gate.armed
-                            );
-                            if resp.clicked() && !drag_armed {
-                                st.bind31_clicks
-                                    .push((p, ui.input(|i| i.modifiers)));
-                            }
-                            if ui.input(|i| i.pointer.primary_pressed()) {
-                                if let Some(origin) =
-                                    ui.input(|i| i.pointer.press_origin())
-                                {
-                                    if resp.rect.contains(origin) {
-                                        if let Some(PickState::Bind31 {
-                                            press, ..
-                                        }) = &mut self.pick
-                                        {
-                                            if press.is_none() {
-                                                let now = ui.input(|i| i.time);
-                                                *press = Some(Bind31Press {
-                                                    source:
-                                                        Bind31DragSource::TargetSlot(p),
-                                                    gate: LongPressGate::start(
-                                                        now, origin,
-                                                    ),
-                                                    grab: origin - resp.rect.min,
-                                                    size: resp.rect.size(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if resp.clicked() && !b31_here && st.vh_drag.is_none() {
+                    if resp.clicked() && st.vh_drag.is_none() {
                         st.selected_working_card = working_card;
                         st.selected_version = select_version_id.clone();
                         st.bind_pick = None;
@@ -1935,11 +1787,34 @@ impl App {
                             select_version_id.clone().map(UnitVisualSel::VersionCard)
                         };
                     }
-                    if resp.double_clicked() && !b31_here && st.vh_drag.is_none() {
-                        let v = version.clone();
-                        self.open_light(st, &v, p);
+                    if resp.double_clicked() && st.vh_drag.is_none() {
+                        if matches!(self.pick, Some(PickState::Bind { .. })) {
+                            // The bind session's second hop
+                            // (user ruling 2026-12-03): the
+                            // double-click lands on THIS
+                            // version card — the card is
+                            // selected through the frame's own
+                            // selection fields (the click's
+                            // writes above, restated for the
+                            // card this thumb belongs to) —
+                            // and the block's thumbnails face
+                            // opens on the card's version,
+                            // where the page-level picks
+                            // happen. The bar and the session
+                            // ride along: the face renders
+                            // under ct_main_body's Unit branch,
+                            // which draws the bar over it.
+                            st.selected_working_card = working_card;
+                            st.selected_version = select_version_id.clone();
+                            st.selected_rendition =
+                                Some(ctx.row.rendition_id.clone());
+                            st.deck_view = UnitDeckView::Thumbnails;
+                        } else {
+                            let v = version.clone();
+                            self.open_light(st, &v, p);
+                        }
                     }
-                    if let Some(card_mark) = card_mark.filter(|_| !b31_here) {
+                    if let Some(card_mark) = card_mark {
                         // Right-click language marking on a
                         // NUMBERED card (user rulings
                         // 2026-12-01 and 2026-12-03): its
@@ -1987,7 +1862,7 @@ impl App {
                             );
                         });
                     }
-                    if let Some(mark) = mark.filter(|_| !b31_here) {
+                    if let Some(mark) = mark {
                         // Right-click language marking (user
                         // rulings 2026-12-01 and 2026-12-03),
                         // working card only: a secondary click
@@ -2103,81 +1978,6 @@ impl App {
                 }
             });
         }
-    }
-
-    /// The Bind31 target strip for this frame, when the
-    /// pick is live on this unit: the module language's
-    /// line, its latest published version (payload order's
-    /// first normal — the head the face itself derives),
-    /// and every page's state against the pick's binding
-    /// snapshot. The target follows the LANGUAGE, not the
-    /// shown line: entering the pick switched the frame's
-    /// line to it, but the strip does not depend on that.
-    fn bind31_strip_for(&self, st: &UnitState, rows: &[RendRow]) -> Option<Bind31Strip> {
-        let Some(PickState::Bind31 {
-            light,
-            lang,
-            anchor,
-            selected,
-            bindings,
-            ..
-        }) = &self.pick
-        else {
-            return None;
-        };
-        if light.unit_id != st.unit_id {
-            return None;
-        }
-        // The strip's target is the target LANGUAGE GROUP's
-        // representative (language-per-version model): the
-        // first published version whose OWN language is the
-        // pick's language, wherever it lives — a rendition
-        // born with another language can host it since
-        // line A.
-        let version = rows.iter().find_map(|r| {
-            r.versions.iter().find(|v| {
-                s(v, "status") == "normal"
-                    && lang_code_of(&hist_version_lang(v, &r.lang)) == lang_code_of(lang)
-            })
-        })?;
-        let version_id = s(version, "id");
-        let page_rows = version
-            .get("pages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut page_ids = Vec::new();
-        let mut states = Vec::new();
-        for (slot, page) in page_rows.iter().enumerate() {
-            let page_id = s(page, "id");
-            page_ids.push(if page_id.is_empty() {
-                format!("{version_id}#{slot}")
-            } else {
-                page_id
-            });
-            let request = PageBindingRequest {
-                unit_id: light.unit_id.clone(),
-                from_version_id: s(&light.version, "id"),
-                from_slot: light.slot as i64,
-                to_version_id: version_id.clone(),
-                to_slot: slot as i64,
-            };
-            states.push((
-                exact_binding(bindings, &request).is_some(),
-                occupied_binding(bindings, &request).is_some(),
-            ));
-        }
-        let effective: Vec<String> = if selected.is_empty() {
-            anchor.iter().cloned().collect()
-        } else {
-            selected.clone()
-        };
-        Some(Bind31Strip {
-            target_version_id: version_id,
-            page_ids,
-            states,
-            selected: effective,
-        })
     }
 
     /// Click-to-pin seam on the VERSION wall (user ruling

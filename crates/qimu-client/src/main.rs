@@ -101,7 +101,10 @@ use content_bind::{
     page_bind_state, version_owner, BindPanelState, CrossBindingRequest, CrossTarget,
     PageBindState, PageBindingPick, PageBindingRequest,
 };
-use content_drawer::{BindDrawerState, CrossActs, CrossCardHit, DrawerActions, DrawerPageRef};
+use content_drawer::{
+    bind_pick_page_state, BindDrawerState, BindPickPageState, CrossActs, CrossCardHit,
+    DrawerActions, DrawerPageRef,
+};
 use content_detail::{
     desc_line, display_versions, lang_code_of, lang_display_name, latest_version, load_my_note,
     my_note_key, page_desc, page_note, page_title, rendition_rows, resolve_priority_lang,

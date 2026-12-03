@@ -462,49 +462,55 @@ pub(super) enum PickState {
         /// address (the pick itself lives on Page::Content).
         home_page: Page,
         /// The clicked module's language: code + display name.
-        /// Candidate pages are selectable only in this language
-        /// (a page's language is its own; other languages render
-        /// as inert invalid targets, the drag-bind rule).
+        /// Entry context only (the #31 entry lands the frame
+        /// on this language's line): the unified session
+        /// (user ruling 2026-12-03) selects pages of EVERY
+        /// language and routes each at confirm — same
+        /// language as the anchor page groups with it,
+        /// a different language binds into its own module.
         lang: String,
         lang_name: String,
-        /// The shared wall selection model (select.rs), keyed by
-        /// page entity id — the drawer's keying, reused.
+        /// The shared wall selection model (select.rs), keyed
+        /// by page entity id — the drawer's keying, reused.
+        /// Feeds the #31 thumbnails face's page picks.
         anchor: Option<String>,
         selected: Vec<String>,
+        /// Whole blocks taken on the #30 wall (user ruling
+        /// 2026-12-03: the wall pick is block-grained — a
+        /// single-version block's card click takes the whole
+        /// block; its pages expand and route per language at
+        /// confirm). Unit ids, click order.
+        blocks: Vec<String>,
         /// The subject unit's binding rows at pick start: the
         /// 已绑 / 已被其他页占用 tests read them.
         bindings: Vec<Value>,
-    },
-    /// The #31-context sibling of Bind (user ruling
-    /// 2026-12-01): a module's 绑定 button enters the
-    /// subject unit's own detail (#31) instead of the wall —
-    /// the target language's latest published version strip
-    /// in 版本管理 is the pick face. Click-pick multi-selects
-    /// there for the stashed light's current page (confirm =
-    /// one group bind, one undo entry, the Bind shape);
-    /// drag-bind pairs the anchor page with a strip page
-    /// directly, no confirm. Settle returns to the light.
-    Bind31 {
-        light: LightState,
-        home_page: Page,
-        lang: String,
-        lang_name: String,
-        anchor: Option<String>,
-        selected: Vec<String>,
-        bindings: Vec<Value>,
-        /// Entering pushed the unit's detail frame onto the
-        /// content stack: the return pops it again (when it
-        /// still stands on top), so the light reopens over
-        /// exactly the host it was opened from.
-        pushed_frame: bool,
-        /// An armed bind drag (bar anchor thumb ↔ target
-        /// strip), resolved by the detail body.
-        press: Option<Bind31Press>,
-        /// The pick bar's anchor-thumb rect, written by the
-        /// bar every frame (it renders before the body, so
-        /// the body's drag resolve reads this frame's rect):
-        /// the drop target for strip drags.
-        anchor_rect: Option<egui::Rect>,
+        /// Page stock of every block whose detail the session
+        /// has opened (the anchor block at the #31 entry,
+        /// each block dived into from the wall): the confirm
+        /// resolves the page picks against it, and the
+        /// thumbnails face reads its states from it.
+        stock: Vec<DrawerPageRef>,
+        /// Settle bookkeeping (user ruling 2026-12-03): the
+        /// content stack is truncated back to this many
+        /// frames when the session settles — the frames the
+        /// session pushed (its #31 entry frame, wall dives)
+        /// go away, the frames it found stand.
+        restore_len: usize,
+        /// Whether the #31 entry pushed its own detail frame
+        /// (false when it reused the frame the light was
+        /// floating over, and for the wall entry, which owns
+        /// no frame): a detail-frame Esc cancels the session
+        /// on the entry frame and steps back one level on a
+        /// frame dived deeper — the threshold is restore_len
+        /// plus this frame when it stands.
+        entry_pushed: bool,
+        /// A host unit frame the wall entry popped to reach
+        /// the wall (the light was floating over that
+        /// block's #31): settle reopens it (through the
+        /// content state's deferred restore) so the restored
+        /// light has its unit host again. Only set when the
+        /// light's home is the content page itself.
+        restore_unit: Option<String>,
     },
     CreateIndex {
         /// Home folder captured when 新建索引 was clicked on
@@ -528,28 +534,6 @@ pub(super) enum PickState {
         /// selection (the feeds prune it).
         versions: Vec<PickVersion>,
     },
-}
-
-/// One armed drag inside the #31 bind pick: the press
-/// started either on the pick bar's anchor thumb (the
-/// #105 current page — dragging it onto the target
-/// version's strip binds the pair) or on a target-strip
-/// thumbnail (dragging it onto the anchor thumb binds the
-/// same pair). The drag resolves in the detail body
-/// (content_detail.rs bind31_drag_resolve), which owns the
-/// frame's geometry.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Bind31DragSource {
-    Anchor,
-    TargetSlot(usize),
-}
-
-#[derive(Clone)]
-pub(super) struct Bind31Press {
-    pub source: Bind31DragSource,
-    pub gate: LongPressGate,
-    pub grab: egui::Vec2,
-    pub size: egui::Vec2,
 }
 
 /// The create flow's confirm-step dialog state (user ruling
@@ -1095,17 +1079,11 @@ impl App {
             return;
         }
         let is_bind = matches!(pick, PickState::Bind { .. });
-        let is_bind31 = matches!(pick, PickState::Bind31 { .. });
         let mut confirm = false;
         let mut insert = false;
         let mut order = false;
         let mut cancel = false;
         let mut bind_confirm = false;
-        let mut bind31_confirm = false;
-        // The Bind31 bar's anchor thumb rect this frame,
-        // written back into the pick state after the bar
-        // renders (the detail body's drag resolve reads it).
-        let mut bind31_anchor_rect: Option<egui::Rect> = None;
         let mut create_open = false;
         egui::Frame::NONE
             .fill(palette_color(CHIP_BLUE_BG))
@@ -1146,68 +1124,6 @@ impl App {
                                 .size(13.0),
                             );
                         }
-                        PickState::Bind31 {
-                            light,
-                            lang_name,
-                            anchor,
-                            selected,
-                            ..
-                        } => {
-                            // The anchor thumb: the #105
-                            // current page, painted in the
-                            // bar — the drag handle of the
-                            // #31 drag-bind (drag it onto the
-                            // target strip below, or drag a
-                            // strip page onto it). Its rect is
-                            // written back after the bar; the
-                            // detail body's resolve reads it.
-                            let (thumb_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(46.0, 26.0),
-                                egui::Sense::hover(),
-                            );
-                            bind31_anchor_rect = Some(thumb_rect);
-                            let anchor_vid = s(&light.version, "id");
-                            if let Some(tex) = self.thumb(&anchor_vid, light.slot) {
-                                ui.painter().image(
-                                    tex.id(),
-                                    thumb_rect,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    egui::Color32::WHITE,
-                                );
-                            } else {
-                                ui.painter().rect_filled(
-                                    thumb_rect,
-                                    0.0,
-                                    palette_color(HOVER_BG),
-                                );
-                            }
-                            ui.painter().rect_stroke(
-                                thumb_rect,
-                                0.0,
-                                egui::Stroke::new(1.5, ACCENT),
-                                egui::StrokeKind::Middle,
-                            );
-                            let n = if selected.is_empty() {
-                                usize::from(anchor.is_some())
-                            } else {
-                                selected.len()
-                            };
-                            ui.label(
-                                egui::RichText::new(craft_i18n::fmt(
-                                    tr("为第 {page} 页绑定{lang}页 · 已选 {n} 页"),
-                                    &[
-                                        ("page", (light.slot + 1).to_string().as_str()),
-                                        ("lang", lang_name.as_str()),
-                                        ("n", n.to_string().as_str()),
-                                    ],
-                                ))
-                                .strong()
-                                .size(13.0),
-                            );
-                        }
                         PickState::CreateIndex {
                             anchor, selected, ..
                         } => {
@@ -1231,29 +1147,29 @@ impl App {
                         }
                         PickState::Bind {
                             light,
-                            lang_name,
                             anchor,
                             selected,
+                            blocks,
                             ..
                         } => {
-                            // The effective-set rule, counted the
-                            // way the wall renders it: the multi
-                            // set when it holds anything, else the
-                            // anchor alone. Only selectable pages
-                            // enter the order the face feeds the
-                            // model, so the count is the bindable
-                            // count.
-                            let n = if selected.is_empty() {
+                            // The unified bind session's bar
+                            // (user ruling 2026-12-03): the
+                            // anchor page it binds for, and the
+                            // take so far — the page picks'
+                            // effective set (the multi set when
+                            // it holds anything, else the anchor
+                            // alone) plus the whole blocks taken
+                            // on the wall, one count.
+                            let n = (if selected.is_empty() {
                                 usize::from(anchor.is_some())
                             } else {
                                 selected.len()
-                            };
+                            }) + blocks.len();
                             ui.label(
                                 egui::RichText::new(craft_i18n::fmt(
-                                    tr("为第 {page} 页绑定{lang}页 · 已选 {n} 页"),
+                                    tr("为第 {page} 页绑定 · 已选 {n} 项"),
                                     &[
                                         ("page", (light.slot + 1).to_string().as_str()),
-                                        ("lang", lang_name.as_str()),
                                         ("n", n.to_string().as_str()),
                                     ],
                                 ))
@@ -1310,13 +1226,21 @@ impl App {
                                 }
                             }
                             PickState::Bind {
-                                anchor, selected, ..
+                                anchor,
+                                selected,
+                                blocks,
+                                ..
                             } => {
-                                let n = if selected.is_empty() {
+                                // The session's take, counted the
+                                // way the faces render it: the
+                                // page picks' effective set plus
+                                // the whole blocks taken on the
+                                // wall.
+                                let n = (if selected.is_empty() {
                                     usize::from(anchor.is_some())
                                 } else {
                                     selected.len()
-                                };
+                                }) + blocks.len();
                                 if ui
                                     .add_enabled(
                                         n > 0,
@@ -1330,29 +1254,6 @@ impl App {
                                     .clicked()
                                 {
                                     bind_confirm = true;
-                                }
-                            }
-                            PickState::Bind31 {
-                                anchor, selected, ..
-                            } => {
-                                let n = if selected.is_empty() {
-                                    usize::from(anchor.is_some())
-                                } else {
-                                    selected.len()
-                                };
-                                if ui
-                                    .add_enabled(
-                                        n > 0,
-                                        egui::Button::new(
-                                            egui::RichText::new(tr("确认绑定"))
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .fill(ACCENT)
-                                        .corner_radius(6),
-                                    )
-                                    .clicked()
-                                {
-                                    bind31_confirm = true;
                                 }
                             }
                             PickState::CreateIndex {
@@ -1383,44 +1284,6 @@ impl App {
                 });
             });
         ui.add_space(10.0);
-        if is_bind31 {
-            if let Some(PickState::Bind31 {
-                anchor_rect, press, ..
-            }) = &mut self.pick
-            {
-                if bind31_anchor_rect.is_some() {
-                    *anchor_rect = bind31_anchor_rect;
-                }
-                if press.is_none()
-                    && ui.input(|i| i.pointer.primary_pressed())
-                {
-                    if let (Some(origin), Some(rect)) = (
-                        ui.input(|i| i.pointer.press_origin()),
-                        *anchor_rect,
-                    ) {
-                        if rect.contains(origin) {
-                            let now = ui.input(|i| i.time);
-                            *press = Some(Bind31Press {
-                                source: Bind31DragSource::Anchor,
-                                gate: LongPressGate::start(now, origin),
-                                grab: origin - rect.min,
-                                size: rect.size(),
-                            });
-                        }
-                    }
-                }
-            }
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape))
-                && matches!(&self.pick, Some(PickState::Bind31 { press, .. }) if press.is_none());
-            if cancel || esc {
-                self.cancel_bind31_pick();
-                return;
-            }
-            if bind31_confirm {
-                self.confirm_bind31_pick();
-                return;
-            }
-        }
         if is_bind {
             // The Bind pick settles through its own pair: both
             // exits return to the stashed #105 light, confirm

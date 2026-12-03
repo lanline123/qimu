@@ -29,6 +29,16 @@ pub(super) struct ContentState {
     /// Content page mode: the local-cache management view
     /// (prototype #6b) replaces the wall while this is set.
     pub(super) cache_open: bool,
+    /// Deferred host-frame restore of the bind session
+    /// (user ruling 2026-12-03): the wall entry pops the
+    /// unit frame the #105 light was floating over, and the
+    /// settle records its unit here instead of reopening it
+    /// on the spot — settles fire mid-render, while the top
+    /// frame is out of the stack behind a placeholder, and
+    /// reopening then would strand the placeholder as the
+    /// wall root. ct_main_body's tail consumes it after the
+    /// rendered frame is back in place.
+    pub(super) bind_host_restore: Option<String>,
     pub(super) stack: NavStack<ContentFrame>,
 }
 
@@ -39,6 +49,7 @@ impl Default for ContentState {
             scroll_intent: None,
             import_group: String::new(),
             cache_open: false,
+            bind_host_restore: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
     }
@@ -486,6 +497,58 @@ pub(super) fn unit_uniform_lang(item: &Value) -> Option<String> {
     } else {
         None
     }
+}
+
+/// A wall block's candidate-version count for the bind
+/// session (user ruling 2026-12-03): every rendition
+/// line's distinct version ids — the working draft, the
+/// numbered versions, and the line's latest when its id is
+/// not already among them (the list payload's shape: while
+/// `versions` is filled the payload latest duplicates one
+/// of them; an empty `versions` leaves the latest as the
+/// line's only candidate). The wall's bind click reads it:
+/// exactly one candidate across the whole block makes the
+/// block takable whole (its pages route per language at
+/// confirm); more than one leaves WHICH version ambiguous,
+/// so the card refuses the click and the double-click dive
+/// into its #31 decides instead; zero means there is
+/// nothing to take. The confirm's expansion
+/// (bind_block_pages) rebuilds the same set from the
+/// detail payload and contributes nothing when the count
+/// has moved off one since the click.
+pub(super) fn bind_block_version_count(item: &Value) -> usize {
+    let rends = item
+        .get("renditions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut count = 0usize;
+    for row in &rends {
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(w) = row.get("working") {
+            if w.is_object() {
+                ids.push(s(w, "id"));
+            }
+        }
+        if let Some(vs) = row.get("versions").and_then(Value::as_array) {
+            for v in vs {
+                let id = s(v, "id");
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        if let Some(l) = row.get("latest") {
+            if l.is_object() {
+                let id = s(l, "id");
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        count += ids.len();
+    }
+    count
 }
 
 /// Which header meta field the inline editor is standing in
@@ -1217,23 +1280,6 @@ impl App {
             .content
             .stack
             .replace_top(ContentFrame::Wall(WallState::default()));
-        // Snapshot a Bind31 pick that pushed its detail frame at
-        // entry: if that pick settles during this render, the
-        // pushed frame (held in `frame` for the whole render,
-        // with only the placeholder on the stack) must not be
-        // put back at the tail — finish_bind31_pick's own pop
-        // can never see it there, and the leftover frame would
-        // poison the return landing (#105 bind-return fix,
-        // user口径 2026-12-03: the pick returns to #105 either
-        // way, bound or not).
-        let bind31_pushed_unit = match &self.pick {
-            Some(PickState::Bind31 {
-                light,
-                pushed_frame: true,
-                ..
-            }) => Some(light.unit_id.clone()),
-            _ => None,
-        };
         let closed = match &mut frame {
             ContentFrame::Unit(st) => {
                 self.rendering_unit = Some(st.unit_id.clone());
@@ -1282,16 +1328,15 @@ impl App {
                         if self.pick.is_some() {
                             page_side_frame().show(ui, |ui| self.pick_bar(ui));
                         }
-                        if matches!(self.pick, Some(PickState::Bind { .. })) {
-                            // The #105 bind pick covers the frame
-                            // (user口径 2026-12-01 19:06): the
-                            // frame stays on the stack untouched
-                            // underneath; settle restores the
-                            // light over it.
-                            page_side_frame().show(ui, |ui| self.bind_pick_body(ui));
-                        } else {
-                            self.unit_detail(ui, st);
-                        }
+                        // The bind session (user ruling
+                        // 2026-12-03) renders the frame's own
+                        // detail under the floating bar — the
+                        // retired pick face that used to cover
+                        // the frame is gone; the detail's bind
+                        // mode lives in its faces (the version
+                        // cards' double-click dive, the
+                        // thumbnails face's page picks).
+                        self.unit_detail(ui, st);
                     });
                 self.rendering_unit = None;
                 st.closed
@@ -1318,38 +1363,25 @@ impl App {
                 if !self.return_from_index_maintenance() {
                     self.content.stack.pop();
                 }
-            } else if let Some(unit_id) = &bind31_pushed_unit {
-                // The pushed-frame Bind31 pick settled during
-                // this render and the frame about to go back is
-                // exactly the frame it pushed: drop the frame
-                // and pop the placeholder slot instead (mirrors
-                // the closed branch), so the stack returns to
-                // the light's true host. A pending reload aimed
-                // at that frame dies with it — left alive it
-                // would re-open the detail frame in the tail
-                // below and re-poison the stack; the light's
-                // bindings were already refreshed by the settle
-                // itself, and a later manual open of the block
-                // fetches fresh detail anyway.
-                let settled = self.pick.is_none();
-                let is_pushed = matches!(
-                    &frame,
-                    ContentFrame::Unit(st) if st.unit_id.as_str() == unit_id.as_str()
-                );
-                if settled && is_pushed {
-                    if self.pending_unit_reload.as_deref() == Some(unit_id.as_str()) {
-                        self.pending_unit_reload = None;
-                    }
-                    self.content.stack.pop();
-                } else {
-                    self.content.stack.replace_top(frame);
-                }
             } else {
                 self.content.stack.replace_top(frame);
             }
         }
         if let Some(unit_id) = self.pending_unit_reload.take() {
             self.reload_unit_detail(&unit_id);
+        }
+        if let Some(unit_id) = self.content.bind_host_restore.take() {
+            // The bind session's deferred host restore (user
+            // ruling 2026-12-03): the wall entry popped the
+            // unit frame the #105 light was floating over;
+            // reopen it now that the rendered frame is back
+            // in place, so the restored light has its unit
+            // host again. Only a settled session leaves this
+            // behind (the flag is written by the settle
+            // itself, after the pick is taken).
+            if self.pick.is_none() {
+                self.open_unit_detail(&unit_id);
+            }
         }
     }
 
@@ -1643,14 +1675,20 @@ impl App {
                     })
                     .show(ui, |ui| self.pick_bar(ui));
             }
-            if matches!(self.pick, Some(PickState::Bind { .. })) {
-                // The #105 bind pick replaces the wall body
-                // (user口径 2026-12-01 19:06): returning here
-                // skips the folder wall AND its click / drag
-                // epilogue wholesale — the pick face owns every
-                // interaction while it is up, the same way the
-                // drawer's face owns the light's rail.
-                self.bind_pick_body(ui);
+            if matches!(self.pick, Some(PickState::Bind { .. }))
+                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                // The bind session's Esc on the wall (user
+                // ruling 2026-12-03): cancel back to the
+                // stashed #105 light. The app-level back key
+                // stands down for the session
+                // (esc_interaction_active), so the wall
+                // consumes the key in its own render pass —
+                // the retired pick face's discipline, kept.
+                // Everything below is the wall's own render,
+                // unchanged: the session only re-reads the
+                // card clicks (flow_unit_card's bind arm).
+                self.cancel_bind_pick();
                 return;
             }
             // The toolbar row renders ONLY when it has content —
@@ -3608,6 +3646,12 @@ impl App {
                         self.insert_pick_selected(&uid)
                     } else if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
                         self.create_index_pick_selected(&uid)
+                    } else if let Some(PickState::Bind { blocks, .. }) = &self.pick {
+                        // The bind session's whole-block take
+                        // (user ruling 2026-12-03): the ring
+                        // reads the session's block set, not
+                        // the wall's own selection.
+                        blocks.contains(&uid)
                     } else {
                         // The effective-set rule, rendered:
                         // the multi set decides when it holds
@@ -3946,6 +3990,38 @@ impl App {
                     self.feed_create_index_pick(item, mods);
                 } else {
                     self.toggle_insert_pick_item(item);
+                }
+            }
+        } else if matches!(self.pick, Some(PickState::Bind { .. }))
+            && (click.clicked() || click.double_clicked())
+        {
+            // The bind session's block-grained click (user
+            // ruling 2026-12-03): the wall's own selection is
+            // not the session's to move. A double-click dives
+            // into the block's #31 (the session and its bar
+            // follow; a multi-version block's version choice
+            // happens there, on its version cards). A plain
+            // click takes the block whole only when it has
+            // exactly one candidate version
+            // (bind_block_version_count): its pages route per
+            // language at confirm. A multi-version block
+            // refuses with the dive hint; a versionless block
+            // says there is nothing to take.
+            if click.double_clicked() {
+                self.bind_dive_into_block(&uid);
+            } else {
+                match bind_block_version_count(item) {
+                    1 => {
+                        if let Some(PickState::Bind { blocks, .. }) = &mut self.pick {
+                            if let Some(pos) = blocks.iter().position(|u| u == &uid) {
+                                blocks.remove(pos);
+                            } else {
+                                blocks.push(uid.clone());
+                            }
+                        }
+                    }
+                    0 => self.say(tr("该内容块暂无版本，无法整块选择")),
+                    _ => self.say(tr("有多个版本，双击进入选择")),
                 }
             }
         } else if click.double_clicked() {
@@ -4648,6 +4724,26 @@ impl App {
             } else if st.bind_pick.is_some() {
                 st.bind_pick = None;
                 self.msg = "已取消页面挑选".into();
+            } else if let Some(PickState::Bind {
+                restore_len,
+                entry_pushed,
+                ..
+            }) = &self.pick
+            {
+                // The bind session's Esc on a detail frame
+                // (user ruling 2026-12-03): a frame dived
+                // deeper than the entry frame steps back one
+                // level, session intact; the entry frame
+                // itself (the stack at the session's restore
+                // depth, plus its own frame when the entry
+                // pushed it) cancels the session back to the
+                // stashed #105 light.
+                let entry_depth = *restore_len + usize::from(*entry_pushed);
+                if self.content.stack.depth() > entry_depth {
+                    st.closed = true;
+                } else {
+                    self.cancel_bind_pick();
+                }
             }
         }
         if st.deck_view != UnitDeckView::Detail {

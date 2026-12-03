@@ -877,3 +877,9 @@
 	展开语言栏	Expand language rail
 	拖动调整备注栏高度，拖到底关闭	Drag to resize the notes pane; drag all the way down to close it
 	向上拖动打开备注栏	Drag up to reopen the notes pane
+	为第 {page} 页绑定 · 已选 {n} 项	Bind for page {page} · {n} selected
+	已将 {n} 页与当前页成组。	Grouped {n} pages with the current page.
+	已成组 {g} 页、绑定 {b} 页到当前页。	Grouped {g} pages and bound {b} pages to the current page.
+	有多个版本，双击进入选择	Multiple versions — double-click to enter and choose
+	该内容块暂无版本，无法整块选择	This block has no version yet and cannot be taken whole
+	为第 {page} 页绑定——双击下方版本卡进入缩略图选页	Binding for page {page} — double-click a version card below to pick pages in the thumbnails view

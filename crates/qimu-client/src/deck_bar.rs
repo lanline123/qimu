@@ -4159,15 +4159,13 @@ impl App {
         if self.card_press.is_some() || self.folder_press.is_some() {
             return true;
         }
-        // The #105 bind pick on the page wall (user口径
-        // 2026-12-01 19:06): Esc cancels the pick and returns
-        // to the light — the pick face consumes the key in its
-        // own render pass (the drawer precedent below), so the
-        // app-level back key stands down while it is live.
-        if matches!(
-            self.pick,
-            Some(PickState::Bind { .. } | PickState::Bind31 { .. })
-        ) {
+        // The #105 bind session (user ruling 2026-12-03):
+        // Esc is the session's own — it steps back a dive
+        // level or cancels back to the light — consumed by
+        // the hosting face in its own render pass (the wall
+        // and the unit detail), so the app-level back key
+        // stands down while the session is live.
+        if matches!(self.pick, Some(PickState::Bind { .. })) {
             return true;
         }
         // The #20 → #30 create pick (user ruling 2026-12-02):
