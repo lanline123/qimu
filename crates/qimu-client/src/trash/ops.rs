@@ -6,7 +6,7 @@ use super::*;
 impl App {
     /// Move an object to the trash (soft delete) — the producers:
     /// unit detail, index detail, showroom cards.
-    pub(super) fn trash_add(&mut self, kind: &str, object_id: &str) -> bool {
+    pub(crate) fn trash_add(&mut self, kind: &str, object_id: &str) -> bool {
         // Trashing a staged import's wrapper mid-grouping fails
         // the whole group stage after half of it already landed
         // (audit N1); refuse until the import settles.
@@ -137,7 +137,7 @@ impl App {
     /// result wording); successes only mark the trash stale —
     /// the caller refreshes once, scoped to the kinds that
     /// actually went away (refresh_after_trash_delete).
-    pub(super) fn trash_add_many(
+    pub(crate) fn trash_add_many(
         &mut self,
         targets: &[DelTarget],
     ) -> (Vec<(DelTarget, String)>, Vec<String>) {
@@ -195,7 +195,7 @@ impl App {
     /// showroom entries re-run refresh_org's live arm verbatim
     /// (fetch → cache staleness reconciliation → cover
     /// resolution, cache backfill when the fetch fails).
-    pub(super) fn refresh_after_trash_delete(&mut self, kinds: &[&str]) {
+    pub(crate) fn refresh_after_trash_delete(&mut self, kinds: &[&str]) {
         if kinds.iter().any(|k| *k == "unit" || *k == "version") {
             if let Some(local) = self.local.clone() {
                 self.units = local.list_units();
@@ -255,7 +255,7 @@ impl App {
     /// Is this loaded trash row one the server owns (merged in
     /// by trash_load and marked "org")? Local rows carry no mark
     /// and never need the network.
-    pub(super) fn trash_row_is_org(&self, trash_id: &str) -> bool {
+    pub(crate) fn trash_row_is_org(&self, trash_id: &str) -> bool {
         self.trash
             .items
             .iter()
@@ -265,7 +265,7 @@ impl App {
             == Some(true)
     }
 
-    pub(super) fn trash_restore(&mut self, trash_id: &str) {
+    pub(crate) fn trash_restore(&mut self, trash_id: &str) {
         // Org rows live on the server: offline they cannot be
         // restored, and the answer says so plainly instead of
         // surfacing a raw transport error (user ruling
@@ -313,7 +313,7 @@ impl App {
 
     /// The loaded title of one trash row, for failure
     /// reports that name the rows they kept.
-    pub(super) fn trash_row_title(&self, trash_id: &str) -> String {
+    pub(crate) fn trash_row_title(&self, trash_id: &str) -> String {
         self.trash
             .items
             .iter()
@@ -332,7 +332,7 @@ impl App {
     /// refusal must never be bucketed as a connection
     /// problem — that misreport is half of what made kept
     /// rows look undeletable.
-    pub(super) fn purge_fail_kind(error: &str) -> &'static str {
+    pub(crate) fn purge_fail_kind(error: &str) -> &'static str {
         if error.contains("钉为正式版") {
             "pinned"
         } else if error.contains("没有权限") {
@@ -347,7 +347,7 @@ impl App {
     /// The category counts of a set of failed purges,
     /// rendered for the status line:
     /// "2 项被演示钉版、1 项无权限" style.
-    pub(super) fn purge_fail_summary(fails: &[(String, String)]) -> String {
+    pub(crate) fn purge_fail_summary(fails: &[(String, String)]) -> String {
         let (mut pinned, mut permission, mut connection, mut other) =
             (0usize, 0usize, 0usize, 0usize);
         for (_, e) in fails {
@@ -374,7 +374,7 @@ impl App {
         parts.join("、")
     }
 
-    pub(super) fn trash_purge(&mut self, trash_id: &str) {
+    pub(crate) fn trash_purge(&mut self, trash_id: &str) {
         // Same org-row gate as trash_restore.
         if self.trash_row_is_org(trash_id) && !self.org_online() {
             self.msg = "该项属于组织内容，需要连接服务器后才能彻底删除".into();

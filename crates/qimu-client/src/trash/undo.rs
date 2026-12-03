@@ -13,7 +13,7 @@ impl App {
     /// inert rather than half-working. Pushing past the limit
     /// drops the OLDEST entries: the stack is a sliding window
     /// of the most recent operations, in order.
-    pub(super) fn push_undo(&mut self, label: String, action: UndoAction) {
+    pub(crate) fn push_undo(&mut self, label: String, action: UndoAction) {
         if self.local.is_none() || self.undo_limit <= 0 {
             return;
         }
@@ -33,7 +33,7 @@ impl App {
     /// undo stack, and it is gated on the same conditions (a
     /// local library, undo not switched off), so a redo entry
     /// can never outlive the world it was captured from.
-    pub(super) fn push_redo(&mut self, entry: RedoEntry) {
+    pub(crate) fn push_redo(&mut self, entry: RedoEntry) {
         if self.local.is_none() || self.undo_limit <= 0 {
             return;
         }
@@ -49,7 +49,7 @@ impl App {
     /// must NOT clear the redo stack (the entries below the
     /// one being redone stay reachable), which is exactly what
     /// distinguishes it from `push_undo`.
-    pub(super) fn push_undo_counter(&mut self, label: String, action: UndoAction) {
+    pub(crate) fn push_undo_counter(&mut self, label: String, action: UndoAction) {
         if self.local.is_none() || self.undo_limit <= 0 {
             return;
         }
@@ -68,7 +68,7 @@ impl App {
     /// covers exactly the part of the batch this library owns.
     /// Suspended while a composite operation (ungroup, cut) is
     /// running its own sub-steps through the trash funnel.
-    pub(super) fn record_trash_undo(&mut self, label: String, pairs: &[(&str, &str)]) {
+    pub(crate) fn record_trash_undo(&mut self, label: String, pairs: &[(&str, &str)]) {
         if self.undo_suspend > 0 {
             return;
         }
@@ -90,7 +90,7 @@ impl App {
     /// through the same route every delete uses. Goes through
     /// call_work directly (never the recording trash_add
     /// funnel), so an undo never records itself.
-    pub(super) fn undo_trash_created(&mut self, kind: &str, ids: &[String]) -> Result<(), String> {
+    pub(crate) fn undo_trash_created(&mut self, kind: &str, ids: &[String]) -> Result<(), String> {
         let mut failed: Vec<String> = Vec::new();
         for id in ids {
             if self
@@ -174,7 +174,7 @@ impl App {
     /// in entry order, stopping at the first failure. An
     /// empty folder id goes on the wire as null — the
     /// 未分类 shape the move dialog itself sends.
-    pub(super) fn set_index_folders(
+    pub(crate) fn set_index_folders(
         &mut self,
         entries: &[(String, String)],
     ) -> Result<(), String> {
@@ -192,7 +192,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn do_undo(&mut self) {
+    pub(crate) fn do_undo(&mut self) {
         let Some(entry) = self.undo_stack.pop() else {
             return;
         };
@@ -1228,7 +1228,7 @@ impl App {
     /// redoing does not clear the redo entries still below.
     /// Where a counter-capture comes back empty the redo still
     /// runs; only its walk-back is skipped.
-    pub(super) fn do_redo(&mut self) {
+    pub(crate) fn do_redo(&mut self) {
         let Some(entry) = self.redo_stack.pop() else {
             return;
         };
