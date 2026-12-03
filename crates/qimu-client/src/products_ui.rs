@@ -249,23 +249,32 @@ impl App {
     /// own posture — a referenced deck still follows the
     /// showroom cache, a PDF its path, a link its URL.
     pub(super) fn pd_cache_product(&mut self, id: &str, name: &str) {
-        let detail = match self.call("GET", &format!("/v1/products/{id}"), None) {
-            Ok(v) => v,
-            Err(e) => {
-                self.msg = format!("缓存失败：{e}");
-                return;
+        // Async P3: the read-then-cache chain rides two TM
+        // flights (the detail GET, then the cache POST built
+        // from it); the landings run in
+        // `on_product_cache_landed` with the sync wording.
+        match self.remote_submit_chain(
+            RemoteKind::ProductCache,
+            &format!("pd-cache:{id}"),
+            CallReq::Rest {
+                method: "GET".to_string(),
+                path: format!("/v1/products/{id}"),
+                body: None,
+            },
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.pd_cache_ctx.insert(
+                    tok,
+                    PdCacheCtx {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        stage: PdCacheStage::Detail,
+                    },
+                );
             }
-        };
-        let body = json!({
-            "product": detail["product"].clone(),
-            "materials": detail["materials"].clone(),
-        });
-        match self.call_work("POST", &format!("/v1/products/{id}/cache"), Some(body)) {
-            Ok(_) => {
-                self.products.stale = true;
-                self.msg = format!("已缓存到本地：{name}");
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                self.msg = format!("缓存失败：{}", f.into_string());
             }
-            Err(e) => self.msg = format!("缓存失败：{e}"),
         }
     }
 
@@ -1546,4 +1555,76 @@ pub(super) struct ProductDetailState {
     /// Material id armed for the two-step inline delete.
     pub(super) confirm_delete_material: Option<String>,
     pub(super) confirm_delete_product: bool,
+}
+
+/// Async P3: the product-cache chain's continuation — the
+/// product id/name the sync seat held on its stack, and
+/// which leg the flight was.
+pub(super) struct PdCacheCtx {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) stage: PdCacheStage,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PdCacheStage {
+    Detail,
+    Cache,
+}
+
+impl App {
+    /// The product-cache chain's landing (async P3): leg 1
+    /// builds the cache body from the detail payload and
+    /// submits leg 2; leg 2 lands the sync seat's outcome
+    /// lines verbatim.
+    pub(super) fn on_product_cache_landed(
+        &mut self,
+        ev: RemoteEvent,
+        ctx: Option<PdCacheCtx>,
+    ) {
+        let Some(ctx) = ctx else { return };
+        match ctx.stage {
+            PdCacheStage::Detail => match ev.outcome {
+                Ok(detail) => {
+                    let body = json!({
+                        "product": detail["product"].clone(),
+                        "materials": detail["materials"].clone(),
+                    });
+                    match self.remote_submit_work(
+                        RemoteKind::ProductCache,
+                        &format!("pd-cache:{}", ctx.id),
+                        "POST",
+                        format!("/v1/products/{}/cache", ctx.id),
+                        Some(body),
+                    ) {
+                        SubmitResult::Flight(tok) => {
+                            self.pd_cache_ctx.insert(
+                                tok,
+                                PdCacheCtx {
+                                    stage: PdCacheStage::Cache,
+                                    ..ctx
+                                },
+                            );
+                        }
+                        SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                            self.msg =
+                                format!("缓存失败：{}", f.into_string());
+                        }
+                    }
+                }
+                Err(f) => {
+                    self.msg = format!("缓存失败：{}", f.into_string());
+                }
+            },
+            PdCacheStage::Cache => match ev.outcome {
+                Ok(_) => {
+                    self.products.stale = true;
+                    self.msg = format!("已缓存到本地：{}", ctx.name);
+                }
+                Err(f) => {
+                    self.msg = format!("缓存失败：{}", f.into_string());
+                }
+            },
+        }
+    }
 }

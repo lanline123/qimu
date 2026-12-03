@@ -569,12 +569,27 @@ impl App {
             self.msg = "请先填写服务器地址".into();
             return;
         }
-        match fetch_server_name(&url) {
-            Ok(name) => {
-                self.add_name = name.clone();
-                self.msg = format!("已获取服务器名称：{name}");
+        // Async P3: the probe rides the TM probe door (a
+        // user-initiated connect action — no refusal, no
+        // backoff gate); the name/failure lands in
+        // `finish_server_name` with the sync wording.
+        match self.remote_submit_probe(
+            RemoteKind::ServerNameProbe,
+            "server-name",
+            url,
+            "/health".to_string(),
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.dialog_ctx.insert(
+                    tok,
+                    DialogCtx::ServerName {
+                        site: NameProbeSite::AddConn,
+                    },
+                );
             }
-            Err(error) => self.msg = format!("获取服务器名称失败：{error}"),
+            _ => {
+                self.msg = "获取服务器名称失败：无法发起探测".into();
+            }
         }
     }
 
@@ -978,33 +993,56 @@ impl App {
         // the transport backoff runs (dead-server freeze fix,
         // 2026-12-02): the live fetch would only pay a dead
         // server's refusal latency inside this frame.
-        let live_fetched = if self.conns.is_empty() || self.org_patrol_blocked() {
-            false
-        } else if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
-            self.showroom_live = self.org_unshadowed(
-                v.get("items")
-                    .and_then(|f| f.as_array())
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            self.reconcile_cache_staleness();
-            // Same failed-cover recovery as the named path
-            // (refresh_org): drop empty placeholders so a cover
-            // that failed once is retried on the next refresh
-            // instead of staying blank for the whole guest
-            // session (audit L5).
-            self.index_covers.retain(|_, v| !v.is_empty());
-            self.resolve_showroom_covers();
-            true
-        } else {
-            false
-        };
+        // Async P3: the live fetch rides a TM flight; its Ok
+        // arm and the floor run in `on_guest_showroom_landed`
+        // / `guest_floor` with the sync body verbatim.
+        if self.conns.is_empty() || self.org_patrol_blocked() {
+            self.guest_floor();
+            return;
+        }
+        match self.remote_submit_get(
+            RemoteKind::GuestShowroom,
+            "guest-showroom",
+            "/v1/showroom?state=live".to_string(),
+        ) {
+            SubmitResult::Flight(_) => {}
+            _ => self.guest_floor(),
+        }
+    }
+
+    /// refresh_guest's floor (the sync tail for a pass with
+    /// no live list, verbatim).
+    fn guest_floor(&mut self) {
         self.cache_entries = load_cache_index();
-        if !live_fetched {
-            // No live list this pass: if none has landed yet
-            // this session either, floor the wall with the
-            // local cache index instead of leaving it empty.
-            self.backfill_showroom_from_cache();
+        // No live list this pass: if none has landed yet
+        // this session either, floor the wall with the
+        // local cache index instead of leaving it empty.
+        self.backfill_showroom_from_cache();
+    }
+
+    /// The guest live fetch's landing (async P3): the sync
+    /// Ok arm verbatim, then the shared tail (the cache
+    /// index reload; no backfill — a live list landed).
+    pub(super) fn on_guest_showroom_landed(&mut self, ev: RemoteEvent) {
+        match ev.outcome {
+            Ok(v) => {
+                self.showroom_live = self.org_unshadowed(
+                    v.get("items")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                self.reconcile_cache_staleness();
+                // Same failed-cover recovery as the named path
+                // (refresh_org): drop empty placeholders so a cover
+                // that failed once is retried on the next refresh
+                // instead of staying blank for the whole guest
+                // session (audit L5).
+                self.index_covers.retain(|_, v| !v.is_empty());
+                self.resolve_showroom_covers();
+                self.cache_entries = load_cache_index();
+            }
+            Err(_) => self.guest_floor(),
         }
     }
 
@@ -1021,18 +1059,39 @@ impl App {
             if src.is_empty() || self.index_covers.contains_key(&src) {
                 continue;
             }
+            // The placeholder lands before the fetch, exactly
+            // as the sync seat marked it (async P3: the read
+            // itself rides a TM flight; the fill runs in
+            // `on_showroom_cover_landed`).
             self.index_covers.insert(src.clone(), String::new());
-            if let Ok(d) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
-                if let Some(vid) = d
-                    .get("resolved_entries")
-                    .and_then(|r| r.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.get("resolved"))
-                    .and_then(|r| r.get("id"))
-                    .and_then(|x| x.as_str())
-                {
-                    self.index_covers.insert(src, vid.to_string());
-                }
+            let _ = self.remote_submit_get(
+                RemoteKind::ShowroomCover,
+                &format!("cover:{src}"),
+                format!("/v1/indexes/{src}"),
+            );
+        }
+    }
+
+    /// One cover read's landing (async P3): the sync seat's
+    /// fill, verbatim — the first resolved entry's version
+    /// id becomes the cover; a failed read leaves the empty
+    /// placeholder (the refresh paths' retain pass retries
+    /// it on a later refresh).
+    pub(super) fn on_showroom_cover_landed(&mut self, ev: RemoteEvent) {
+        let Some(src) = ev.res_key.strip_prefix("cover:") else {
+            return;
+        };
+        let src = src.to_string();
+        if let Ok(d) = ev.outcome {
+            if let Some(vid) = d
+                .get("resolved_entries")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+                .and_then(|e| e.get("resolved"))
+                .and_then(|r| r.get("id"))
+                .and_then(|x| x.as_str())
+            {
+                self.index_covers.insert(src, vid.to_string());
             }
         }
     }
@@ -1675,4 +1734,49 @@ impl App {
         }
     }
 
+}
+
+impl App {
+    /// The server-name probe's landing (async P3):
+    /// fetch_server_name's extraction, verbatim — the
+    /// health gate, then the trimmed non-empty name; every
+    /// failure lands on the form's failure line.
+    pub(super) fn finish_server_name(
+        &mut self,
+        site: NameProbeSite,
+        outcome: Result<Value, CallFail>,
+    ) {
+        match site {
+            NameProbeSite::AddConn => {
+                let name = outcome
+                    .map_err(|f| f.into_string())
+                    .and_then(|response| {
+                        if response.get("status").and_then(Value::as_str)
+                            != Some("ok")
+                        {
+                            return Err("服务器健康检查未通过".to_string());
+                        }
+                        response
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .ok_or_else(|| {
+                                "服务器未返回名称，请尝试旧版本或手动填写"
+                                    .to_string()
+                            })
+                    });
+                match name {
+                    Ok(name) => {
+                        self.add_name = name.clone();
+                        self.msg = format!("已获取服务器名称：{name}");
+                    }
+                    Err(error) => {
+                        self.msg = format!("获取服务器名称失败：{error}");
+                    }
+                }
+            }
+        }
+    }
 }

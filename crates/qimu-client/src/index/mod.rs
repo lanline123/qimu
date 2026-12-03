@@ -363,6 +363,17 @@ pub(super) struct IndexDetailState {
     pub(super) probe_seq: u64,
     /// Async P1-B: the standing probe run's landed legs.
     pub(super) probe_run: Option<LangProbeRun>,
+    /// Async P3: the language-switch APPLICATION in flight
+    /// for this detail (the resolve + home-unit GETs
+    /// pipeline) as (TM token, target language); the landing
+    /// checks the token and `switch_apply_seq` before it may
+    /// rebuild the rows (DESIGN §5.2: a superseded
+    /// application's late result never lands).
+    pub(super) lang_apply_flight: Option<(u64, String)>,
+    /// Async P3: bumped by every application submit, every
+    /// switch clear and every probe refresh — a landing
+    /// whose captured sequence no longer matches is void.
+    pub(super) switch_apply_seq: u64,
     pub(super) commits: Option<Value>,
     pub(super) exports: Option<Value>,
     pub(super) lineage: Option<Result<IndexGraph, String>>,
@@ -502,6 +513,8 @@ impl IndexDetailState {
             branch_pending: None,
             probe_seq: 0,
             probe_run: None,
+            lang_apply_flight: None,
+            switch_apply_seq: 0,
             commits: None,
             exports: None,
             lineage: None,

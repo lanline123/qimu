@@ -1471,16 +1471,16 @@ impl App {
     /// local-store snapshot guards) — pass through with
     /// their standing behavior; the line report catalogues
     /// each of them.
-    fn localize_detail_act(
+    fn localize_plan(
         &mut self,
         unit_id: &str,
-        act: DetailAct,
-    ) -> Result<(String, DetailAct), String> {
+        act: &DetailAct,
+    ) -> Result<Option<(Vec<String>, bool)>, String> {
         let Some(local) = self.local.clone() else {
-            return Ok((unit_id.to_string(), act));
+            return Ok(None);
         };
         if local.has_local_unit(unit_id) {
-            return Ok((unit_id.to_string(), act));
+            return Ok(None);
         }
         // The versions the re-keyable variants write; None
         // for any other variant, which passes through
@@ -1534,7 +1534,7 @@ impl App {
             _ => None,
         };
         let Some(required) = required else {
-            return Ok((unit_id.to_string(), act));
+            return Ok(None);
         };
         // UseSel's clear form writes only the unit + line, so
         // its candidates resolve leniently — one resolved
@@ -1547,10 +1547,42 @@ impl App {
                 ..
             }
         );
+        Ok(Some((required, lenient)))
+    }
+
+    /// The synchronous composition (plan → resolve →
+    /// finish), kept for the seats whose plan needs no
+    /// build; the converted `run_detail_act` drives the
+    /// same stages through the TM pipeline (async P3).
+    fn localize_detail_act(
+        &mut self,
+        unit_id: &str,
+        act: DetailAct,
+    ) -> Result<(String, DetailAct), String> {
+        let Some((required, lenient)) =
+            self.localize_plan(unit_id, &act)?
+        else {
+            return Ok((unit_id.to_string(), act));
+        };
         let vmap = if lenient {
             self.org_resolve_version_map_lenient(unit_id, &required)?
         } else {
             self.org_resolve_version_map(unit_id, &required)?
+        };
+        self.localize_finish(unit_id, act, &vmap)
+    }
+
+    /// The post-resolution half of the locality gate
+    /// (verbatim): re-key the act onto the copy through
+    /// the resolved version map.
+    fn localize_finish(
+        &mut self,
+        unit_id: &str,
+        act: DetailAct,
+        vmap: &std::collections::HashMap<String, String>,
+    ) -> Result<(String, DetailAct), String> {
+        let Some(local) = self.local.clone() else {
+            return Ok((unit_id.to_string(), act));
         };
         // The copy's unit: any resolved version names it.
         let local_unit = vmap
@@ -1761,14 +1793,59 @@ impl App {
         // every write, undo entry and reload below addresses
         // the copy. A gate refusal lands in the same message
         // seat the handlers use.
-        let (unit_id_owned, act) = match self.localize_detail_act(unit_id, act) {
-            Ok(pair) => pair,
+        // Async P3: the gate's stages drive through the TM
+        // pipeline — when the plan needs a build, the act
+        // parks as a resolve continuation and the landing
+        // finishes the gate (localize_finish) and dispatches;
+        // the failure lands in the same message seat.
+        let plan = match self.localize_plan(unit_id, &act) {
+            Ok(p) => p,
             Err(e) => {
                 self.msg = e;
                 return;
             }
         };
-        let unit_id = unit_id_owned.as_str();
+        match plan {
+            None => {
+                let (uid2, act2) = match self.localize_detail_act(unit_id, act) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.msg = e;
+                        return;
+                    }
+                };
+                self.dispatch_detail_act(&uid2, bindings, act2);
+            }
+            Some((required, lenient)) => {
+                let job = ResolveJob {
+                    unit_id: unit_id.to_string(),
+                    mode: if lenient {
+                        ResolveMode::Lenient
+                    } else {
+                        ResolveMode::Strict
+                    },
+                    pending: required,
+                    map: std::collections::HashMap::new(),
+                    last_err: None,
+                    then: ResolveThen::DetailAct {
+                        unit_id: unit_id.to_string(),
+                        bindings: bindings.to_vec(),
+                        act,
+                    },
+                };
+                self.drive_resolve(job, None);
+            }
+        }
+    }
+
+    /// The act dispatch: everything `run_detail_act` did
+    /// after the locality gate, verbatim.
+    fn dispatch_detail_act(
+        &mut self,
+        unit_id: &str,
+        bindings: &[Value],
+        act: DetailAct,
+    ) {
         match act {
             DetailAct::Bind(request) => {
                 self.request_page_binding(request, bindings);

@@ -92,126 +92,9 @@ impl App {
             .collect()
     }
 
-    /// The PPTX bytes of one showroom deck, without the
-    /// save dialog: export_showroom_pptx's production half
-    /// (local assembly first, the server export as its
-    /// fallback), for the wall batch exporter. The
-    /// dialog-bearing original is unchanged.
-    fn deck_pptx_bytes(&mut self, item: &Value) -> Result<Vec<u8>, String> {
-        if let Some(local) = &self.local {
-            match local.assemble_showroom_deck(&s(item, "id"), true) {
-                Some(Ok((bytes, _))) => return Ok(bytes),
-                Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
-                }
-                None => {}
-            }
-        }
-        let v = self.call(
-            "POST",
-            &format!("/v1/showroom/{}/export", s(item, "id")),
-            Some(json!({ "kind": "personal" })),
-        )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-        b64d(data)
-    }
 
-    /// The PDF bytes (slides form) of one showroom deck,
-    /// without the save dialog: try_pdf_local's production
-    /// half when the deck is local, the server's export-pdf
-    /// otherwise — export_showroom_pdf's own two roads. A
-    /// local TextLoss is an honest per-item failure here: a
-    /// batch never raises the raster-fallback prompt
-    /// mid-run.
-    fn deck_pdf_bytes(&mut self, item: &Value) -> Result<Vec<u8>, String> {
-        if let Some(local) = &self.local {
-            match local.assemble_showroom_deck(&s(item, "id"), false) {
-                Some(Ok((deck, _))) => {
-                    return match local_render::export_pdf(&deck, "slides", None, true) {
-                        Ok(bytes) => Ok(bytes),
-                        Err(local_render::PdfFail::TextLoss { count, sample }) => {
-                            Err(craft_i18n::fmt(
-                                tr("{count} 个字没有覆盖字体（首个：{sample}）"),
-                                &[
-                                    ("count", &count.to_string()),
-                                    ("sample", &sample),
-                                ],
-                            ))
-                        }
-                        Err(local_render::PdfFail::Other(e)) => Err(e),
-                    };
-                }
-                Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
-                }
-                None => {}
-            }
-        }
-        let v = self.call(
-            "POST",
-            &format!("/v1/showroom/{}/export-pdf", s(item, "id")),
-            Some(json!({ "kind": "personal", "form": "slides" })),
-        )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-        b64d(data)
-    }
 
-    /// The assembled PPTX bytes of one index through the
-    /// existing index export chain (export_index_file's
-    /// call: the local dispatch assembles in-process for a
-    /// local index), with the exported page count.
-    fn index_pptx_bytes(
-        &mut self,
-        id: &str,
-        branch: &str,
-        include_notes: bool,
-    ) -> Result<(Vec<u8>, i64), String> {
-        let v = self.call_work(
-            "POST",
-            &format!("/v1/indexes/{id}/export"),
-            Some(json!({
-                "branch": branch,
-                "kind": "personal",
-                "include_notes": include_notes,
-            })),
-        )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-        let bytes = b64d(data)?;
-        Ok((
-            bytes,
-            v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
-        ))
-    }
 
-    /// The PDF bytes of one index: its assembled deck fed
-    /// to the in-process DeckCraft PDF renderer (the
-    /// showroom local path's renderer — no index export-pdf
-    /// route exists).
-    fn index_pdf_bytes(
-        &mut self,
-        id: &str,
-        branch: &str,
-        include_notes: bool,
-    ) -> Result<Vec<u8>, String> {
-        let (deck, _) = self.index_pptx_bytes(id, branch, include_notes)?;
-        match local_render::export_pdf(&deck, "slides", None, true) {
-            Ok(bytes) => Ok(bytes),
-            Err(local_render::PdfFail::TextLoss { count, sample }) => Err(craft_i18n::fmt(
-                tr("{count} 个字没有覆盖字体（首个：{sample}）"),
-                &[("count", &count.to_string()), ("sample", &sample)],
-            )),
-            Err(local_render::PdfFail::Other(e)) => Err(e),
-        }
-    }
 
     /// The content faces' export context (#30 / #31 / #105,
     /// user ruling 2026-12-02): which face's page selection
@@ -531,275 +414,112 @@ impl App {
         Some((specs, stem))
     }
 
-    /// The PPTX bytes of a resolved page selection, with the
-    /// exported page count: the local library assembles
-    /// in-process first (assemble_unit_pages_deck — the index
-    /// export's own funnel), the export-pages route is the
-    /// fallback for a selection whose block is not in this
-    /// library.
-    fn unit_pages_pptx_bytes(&mut self, specs: &[UnitPagesSpec]) -> Result<(Vec<u8>, i64), String> {
-        if let Some(local) = &self.local {
-            match local.assemble_unit_pages_deck(specs) {
-                Some(Ok(pair)) => return Ok(pair),
-                Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装选页稿件失败，回退导出通道：{e}");
-                }
-                None => {}
-            }
-        }
-        let targets: Vec<Value> = specs
-            .iter()
-            .map(|sp| {
-                json!({
-                    "unit_id": sp.unit_id,
-                    "rendition_id": sp.rendition_id,
-                    "version_id": sp.version_id,
-                    "slots": sp.slots,
-                })
-            })
-            .collect();
-        let v = self.call_work(
-            "POST",
-            "/v1/units/export-pages",
-            Some(json!({
-                "targets": targets,
-                "kind": "personal",
-                "include_notes": true,
-            })),
-        )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-        let bytes = b64d(data)?;
-        Ok((
-            bytes,
-            v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
-        ))
-    }
 
-    /// The PPTX bytes of an explicit entry set (the
-    /// switched language view's display pages, langswitch
-    /// follow-up — user ruling 2026-12-03), with the
-    /// exported page count: the local library assembles
-    /// in-process first (assemble_entry_set_deck — the index
-    /// export's own funnel), the export-entries route is
-    /// the same assembly reached through the dispatch face.
-    fn entry_set_pptx_bytes(
-        &mut self,
-        pages: &[EntrySetPage],
-        include_notes: bool,
-    ) -> Result<(Vec<u8>, i64), String> {
-        if let Some(local) = &self.local {
-            match local.assemble_entry_set_deck(pages, include_notes) {
-                Some(Ok(pair)) => return Ok(pair),
-                Some(Err(e)) => {
-                    eprintln!("[qimu] 本地组装切换页集失败，回退导出通道：{e}");
-                }
-                None => {}
-            }
-        }
-        let entries: Vec<Value> = pages
-            .iter()
-            .map(|p| {
-                json!({
-                    "unit_id": p.unit_id,
-                    "version_id": p.version_id,
-                    "page_idx": p.page_idx,
-                })
-            })
-            .collect();
-        let v = self.call_work(
-            "POST",
-            "/v1/units/export-entries",
-            Some(json!({
-                "entries": entries,
-                "kind": "personal",
-                "include_notes": include_notes,
-            })),
-        )?;
-        let data = v
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
-        let bytes = b64d(data)?;
-        Ok((
-            bytes,
-            v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
-        ))
-    }
 
     /// 导出 PPTX for a resolved page selection (#30 / #31 /
-    /// #105): export_showroom_pptx's write-point discipline
-    /// (bytes first, the exportable gate on the exact bytes,
-    /// then the save dialog) with the index bar flow's
-    /// page-count message.
+    /// #105): the production rides a TM flight (async P3);
+    /// its landing runs the write-point discipline — the
+    /// exportable gate on the exact bytes, then the save
+    /// dialog — with the index bar flow's page-count message
+    /// (produce.rs, UnitPages).
     pub(crate) fn export_unit_pages_pptx(&mut self, specs: &[UnitPagesSpec], stem: &str) {
-        let (bytes, pages) = match self.unit_pages_pptx_bytes(specs) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.msg = format!("导出失败：{e}");
-                return;
-            }
-        };
-        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
-            self.msg = format!("导出失败：{e}");
-            return;
-        }
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.pptx"))
-            .save_file()
-        {
-            self.msg = match std::fs::write(path, bytes) {
-                Ok(()) => craft_i18n::fmt(
-                    tr("已导出 {pages} 页（个人版）"),
-                    &[("pages", &pages.to_string())],
-                ),
-                Err(e) => format!("导出失败：{e}"),
-            };
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceUnitPagesPptx,
+            "unit-pages-pptx",
+            ProduceJob::UnitPages {
+                specs: specs.to_vec(),
+                pdf: false,
+            },
+            ProduceCtx::UnitPages {
+                stem: stem.to_string(),
+                pdf: false,
+            },
+        ) {
+            self.msg = format!("导出失败：{}", f.into_string());
         }
     }
 
-    /// 导出 PDF for a resolved page selection: its assembled
-    /// deck fed to the in-process renderer, the index bar PDF
-    /// flow's shape — a TextLoss raises the same
-    /// raster-fallback prompt (the deck bytes ride the
-    /// ConfirmAction unchanged).
+    /// 导出 PDF for a resolved page selection: the
+    /// production + render ride a TM flight (async P3); a
+    /// TextLoss landing raises the same raster-fallback
+    /// prompt (the deck bytes ride the ConfirmAction
+    /// unchanged).
     pub(crate) fn export_unit_pages_pdf(&mut self, specs: &[UnitPagesSpec], stem: &str) {
-        let (deck, _) = match self.unit_pages_pptx_bytes(specs) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.msg = format!("导出 PDF 失败：{e}");
-                return;
-            }
-        };
-        match local_render::export_pdf(&deck, "slides", None, true) {
-            Ok(bytes) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{stem}.pdf"))
-                    .save_file()
-                {
-                    self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => tr("已保存").to_string(),
-                        Err(e) => format!("保存 PDF 失败：{e}"),
-                    };
-                }
-            }
-            Err(local_render::PdfFail::TextLoss { count, sample }) => {
-                self.overlays.push(Overlay::Confirm(ConfirmState {
-                    title: tr("导出 PDF").into(),
-                    body: craft_i18n::fmt(
-                        tr("这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
-                        &[("count", &count.to_string()), ("sample", &sample)],
-                    ),
-                    confirm_label: tr("纯图片导出").into(),
-                    danger: false,
-                    action: ConfirmAction::PdfRasterFallback {
-                        deck,
-                        form: "slides".to_string(),
-                        page: None,
-                        stem: stem.to_string(),
-                    },
-                }));
-            }
-            Err(local_render::PdfFail::Other(e)) => {
-                self.msg = format!("导出 PDF 失败：{e}");
-            }
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceUnitPagesPdf,
+            "unit-pages-pdf",
+            ProduceJob::UnitPages {
+                specs: specs.to_vec(),
+                pdf: true,
+            },
+            ProduceCtx::UnitPages {
+                stem: stem.to_string(),
+                pdf: true,
+            },
+        ) {
+            self.msg = format!("导出 PDF 失败：{}", f.into_string());
         }
     }
+
 
     /// 导出 PPTX for an explicit entry set (a switched
     /// index / deck detail's display pages, langswitch
     /// follow-up — user ruling 2026-12-03):
-    /// export_unit_pages_pptx's write-point discipline and
-    /// messages, addressed at the entry set instead of a
-    /// page selection. The file stem is the detail's own
-    /// name, exactly as the by-id export names it — no
-    /// language suffix rides the name (the standing naming
-    /// rule has none).
+    /// export_unit_pages_pptx's production flight and
+    /// write-point discipline, addressed at the entry set
+    /// instead of a page selection. The file stem is the
+    /// detail's own name, exactly as the by-id export names
+    /// it — no language suffix rides the name (the standing
+    /// naming rule has none).
     pub(crate) fn export_entry_set_pptx(
         &mut self,
         pages: &[EntrySetPage],
         stem: &str,
         include_notes: bool,
     ) {
-        let (bytes, pages_n) = match self.entry_set_pptx_bytes(pages, include_notes) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.msg = format!("导出失败：{e}");
-                return;
-            }
-        };
-        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
-            self.msg = format!("导出失败：{e}");
-            return;
-        }
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.pptx"))
-            .save_file()
-        {
-            self.msg = match std::fs::write(path, bytes) {
-                Ok(()) => craft_i18n::fmt(
-                    tr("已导出 {pages} 页（个人版）"),
-                    &[("pages", &pages_n.to_string())],
-                ),
-                Err(e) => format!("导出失败：{e}"),
-            };
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceEntrySetPptx,
+            "entry-set-pptx",
+            ProduceJob::EntrySet {
+                pages: pages.to_vec(),
+                include_notes,
+                pdf: false,
+            },
+            ProduceCtx::EntrySet {
+                stem: stem.to_string(),
+                pdf: false,
+            },
+        ) {
+            self.msg = format!("导出失败：{}", f.into_string());
         }
     }
 
-    /// 导出 PDF for an explicit entry set: its assembled
-    /// deck fed to the in-process renderer, the unit-pages
-    /// PDF flow's shape — a TextLoss raises the same
-    /// raster-fallback prompt (the deck bytes ride the
-    /// ConfirmAction unchanged).
+    /// 导出 PDF for an explicit entry set: the production +
+    /// render ride a TM flight (async P3); a TextLoss
+    /// landing raises the same raster-fallback prompt.
     pub(crate) fn export_entry_set_pdf(
         &mut self,
         pages: &[EntrySetPage],
         stem: &str,
         include_notes: bool,
     ) {
-        let (deck, _) = match self.entry_set_pptx_bytes(pages, include_notes) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.msg = format!("导出 PDF 失败：{e}");
-                return;
-            }
-        };
-        match local_render::export_pdf(&deck, "slides", None, true) {
-            Ok(bytes) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{stem}.pdf"))
-                    .save_file()
-                {
-                    self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => tr("已保存").to_string(),
-                        Err(e) => format!("保存 PDF 失败：{e}"),
-                    };
-                }
-            }
-            Err(local_render::PdfFail::TextLoss { count, sample }) => {
-                self.overlays.push(Overlay::Confirm(ConfirmState {
-                    title: tr("导出 PDF").into(),
-                    body: craft_i18n::fmt(
-                        tr("这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
-                        &[("count", &count.to_string()), ("sample", &sample)],
-                    ),
-                    confirm_label: tr("纯图片导出").into(),
-                    danger: false,
-                    action: ConfirmAction::PdfRasterFallback {
-                        deck,
-                        form: "slides".to_string(),
-                        page: None,
-                        stem: stem.to_string(),
-                    },
-                }));
-            }
-            Err(local_render::PdfFail::Other(e)) => {
-                self.msg = format!("导出 PDF 失败：{e}");
-            }
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceEntrySetPdf,
+            "entry-set-pdf",
+            ProduceJob::EntrySet {
+                pages: pages.to_vec(),
+                include_notes,
+                pdf: true,
+            },
+            ProduceCtx::EntrySet {
+                stem: stem.to_string(),
+                pdf: true,
+            },
+        ) {
+            self.msg = format!("导出 PDF 失败：{}", f.into_string());
         }
     }
+
 
     /// 导出 PPTX for one index picked on the #20 overview
     /// (user ruling 2026-12-02): export_index_file's flow
@@ -807,7 +527,9 @@ impl App {
     /// addressed at an overview card — main branch, notes
     /// included, personal kind, the bar's standing export
     /// discipline. The detail page keeps export_index_file
-    /// itself, untouched.
+    /// itself. Async P3: the dialog still precedes; the
+    /// production leg rides a TM flight and its landing
+    /// writes the file.
     fn export_index_bar_pptx(&mut self, id: &str, name: &str) {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{name}.pptx"))
@@ -815,66 +537,44 @@ impl App {
         else {
             return;
         };
-        self.msg = match self.index_pptx_bytes(id, "main", true) {
-            Ok((bytes, pages)) => match std::fs::write(&path, bytes) {
-                Ok(()) => craft_i18n::fmt(
-                    tr("已导出 {pages} 页（个人版）"),
-                    &[("pages", &pages.to_string())],
-                ),
-                Err(e) => format!("导出失败：{e}"),
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceIndexBarPptx,
+            &format!("index-bar:{id}"),
+            ProduceJob::IndexBytes {
+                index_id: id.to_string(),
+                branch: "main".to_string(),
+                kind: "personal".to_string(),
+                include_notes: true,
             },
-            Err(e) => format!("导出失败：{e}"),
-        };
+            ProduceCtx::IndexBarPptx { path },
+        ) {
+            self.msg = format!("导出失败：{}", f.into_string());
+        }
     }
 
     /// 导出 PDF for one index (a #20 overview card, or the
-    /// open index on #20.1.1): assemble through the index
-    /// chain, render in-process. A TextLoss raises the same
-    /// raster-fallback prompt the deck PDF path raises —
-    /// PdfRasterFallback carries raw deck bytes, so the
-    /// index rides it unchanged.
+    /// open index on #20.1.1): the production + render ride
+    /// a TM flight (async P3); a TextLoss landing raises
+    /// the same raster-fallback prompt the deck PDF path
+    /// raises — PdfRasterFallback carries raw deck bytes,
+    /// so the index rides it unchanged.
     pub(crate) fn export_index_bar_pdf(&mut self, id: &str, branch: &str, include_notes: bool, name: &str) {
-        let (deck, _) = match self.index_pptx_bytes(id, branch, include_notes) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.msg = format!("导出 PDF 失败：{e}");
-                return;
-            }
-        };
-        match local_render::export_pdf(&deck, "slides", None, true) {
-            Ok(bytes) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{name}.pdf"))
-                    .save_file()
-                {
-                    self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => tr("已保存").to_string(),
-                        Err(e) => format!("保存 PDF 失败：{e}"),
-                    };
-                }
-            }
-            Err(local_render::PdfFail::TextLoss { count, sample }) => {
-                self.overlays.push(Overlay::Confirm(ConfirmState {
-                    title: "导出 PDF".into(),
-                    body: craft_i18n::fmt(
-                        tr("这份索引有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
-                        &[("count", &count.to_string()), ("sample", &sample)],
-                    ),
-                    confirm_label: "纯图片导出".into(),
-                    danger: false,
-                    action: ConfirmAction::PdfRasterFallback {
-                        deck,
-                        form: "slides".to_string(),
-                        page: None,
-                        stem: name.to_string(),
-                    },
-                }));
-            }
-            Err(local_render::PdfFail::Other(e)) => {
-                self.msg = format!("导出 PDF 失败：{e}");
-            }
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceIndexPdf,
+            &format!("index-pdf:{id}"),
+            ProduceJob::IndexPdf {
+                index_id: id.to_string(),
+                branch: branch.to_string(),
+                include_notes,
+            },
+            ProduceCtx::IndexBarPdf {
+                name: name.to_string(),
+            },
+        ) {
+            self.msg = format!("导出 PDF 失败：{}", f.into_string());
         }
     }
+
 
     /// The wall-selection export behind the bar's two
     /// export buttons (user ruling 2026-12-02): one target
@@ -932,14 +632,22 @@ impl App {
         });
     }
 
-    /// One step of a running wall batch export: produce
-    /// and write the next queued file, then report progress
-    /// in the bar's message; the last step lands the
-    /// summary (the success count, and every failure with
-    /// its reason — one file's failure never stops the
-    /// rest, user ruling 2026-12-02). Runs at the head of
-    /// deckbar_actions, one item per frame.
+    /// One step of a running wall batch export: submit the
+    /// next queued file's production as a TM flight (async
+    /// P3); its landing writes the file and reports progress
+    /// in the bar's message (`finish_batch_step` in
+    /// produce.rs — the summary discipline is unchanged:
+    /// one file's failure never stops the rest, user ruling
+    /// 2026-12-02). Runs at the head of deckbar_actions; a
+    /// step whose predecessor is still in flight waits.
     pub(crate) fn export_batch_step(&mut self) {
+        if self
+            .produce_ctx
+            .values()
+            .any(|c| matches!(c, ProduceCtx::BatchStep { .. }))
+        {
+            return;
+        }
         let (kind, next) = match &mut self.export_batch {
             Some(batch) => (batch.kind, batch.queue.pop_front()),
             None => return,
@@ -948,61 +656,34 @@ impl App {
             return;
         };
         let label = item.label();
-        let produced = match (&item, kind) {
-            (WallExportItem::Deck(deck), "pptx") => self.deck_pptx_bytes(deck),
-            (WallExportItem::Deck(deck), _) => self.deck_pdf_bytes(deck),
-            (WallExportItem::Index { id, .. }, "pptx") => self
-                .index_pptx_bytes(id, "main", true)
-                .map(|(bytes, _)| bytes),
-            (WallExportItem::Index { id, .. }, _) => self.index_pdf_bytes(id, "main", true),
-        };
-        let result = produced.and_then(|bytes| {
-            std::fs::write(&dest, bytes).map_err(|e| format!("保存失败：{e}"))
-        });
-        let (done, total, finished) = {
-            let batch = self.export_batch.as_mut().unwrap();
-            batch.done += 1;
-            if let Err(e) = result {
-                batch.failed.push((label, e));
-            }
-            (batch.done, batch.total, batch.queue.is_empty())
-        };
-        if finished {
-            let batch = self.export_batch.take().unwrap();
-            let ok = batch.done - batch.failed.len();
-            self.msg = if batch.failed.is_empty() {
-                craft_i18n::fmt(
-                    tr("已导出 {n} 份到「{dir}」"),
-                    &[
-                        ("n", &batch.total.to_string()),
-                        ("dir", &batch.dir.display().to_string()),
-                    ],
-                )
-            } else {
-                let mut list = batch
-                    .failed
-                    .iter()
-                    .take(3)
-                    .map(|(label, reason)| format!("{label}：{reason}"))
-                    .collect::<Vec<_>>()
-                    .join("；");
-                if batch.failed.len() > 3 {
-                    list = format!("{list}；…");
+        let job = match (&item, kind) {
+            (WallExportItem::Deck(deck), "pptx") => ProduceJob::DeckPptx {
+                item_id: s(deck, "id"),
+            },
+            (WallExportItem::Deck(deck), _) => ProduceJob::DeckPdf {
+                item_id: s(deck, "id"),
+            },
+            (WallExportItem::Index { id, .. }, "pptx") => {
+                ProduceJob::IndexBytes {
+                    index_id: id.clone(),
+                    branch: "main".to_string(),
+                    kind: "personal".to_string(),
+                    include_notes: true,
                 }
-                craft_i18n::fmt(
-                    tr("导出完成：成功 {ok} 份，失败 {fail} 份（{list}）"),
-                    &[
-                        ("ok", &ok.to_string()),
-                        ("fail", &batch.failed.len().to_string()),
-                        ("list", &list),
-                    ],
-                )
-            };
-        } else {
-            self.msg = craft_i18n::fmt(
-                tr("正在导出 {done}/{total}"),
-                &[("done", &done.to_string()), ("total", &total.to_string())],
-            );
+            }
+            (WallExportItem::Index { id, .. }, _) => ProduceJob::IndexPdf {
+                index_id: id.clone(),
+                branch: "main".to_string(),
+                include_notes: true,
+            },
+        };
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceBatchStep,
+            "batch-step",
+            job,
+            ProduceCtx::BatchStep { item, dest },
+        ) {
+            self.finish_batch_step(label, Err(f.into_string()));
         }
     }
 }

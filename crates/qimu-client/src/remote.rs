@@ -83,6 +83,82 @@ pub(super) enum CallReq {
         path: String,
         body: Option<Value>,
     },
+    /// A strict-order chain of Work legs (async P3): the legs
+    /// run one after another on the worker, in submission
+    /// order — never concurrently. Each leg's verdict is
+    /// recorded in the report (`{"steps":[{"ok":v}|{"err":s}]}`,
+    /// holding ONLY the legs that actually ran, in order); a
+    /// leg marked `cont` records its failure and the chain
+    /// proceeds (the AttemptAll arms), any other leg's failure
+    /// stops the chain at that leg (the `?` arms). The fill-in
+    /// replays the surface's post-chain code against the
+    /// report, so the surface's own failure bookkeeping —
+    /// which error is spoken, which state advances — stays
+    /// exactly the synchronous chain's.
+    WorkChain {
+        steps: Vec<ChainStep>,
+    },
+    /// The language-switch application pipeline (async P3):
+    /// one Work POST of the whole batch to /v1/lang-resolve,
+    /// then one Work GET per distinct bound home unit the
+    /// resolution names. The report is
+    /// `{"resolve": v, "units": {unit_id: payload}}` — a unit
+    /// whose GET failed is simply absent from the map (the
+    /// index fill-in reads absence as its synchronous
+    /// `unwrap_or(Null)`, the deck fill-in as its skip). A
+    /// failed resolve leg fails the whole task, exactly as
+    /// the synchronous seat's first `?` did.
+    LangApply {
+        target: String,
+        items: Value,
+    },
+    /// The materialization pipeline (async P3): the
+    /// org-copy chain's remote legs (fetch + import/open +
+    /// import/group), executed by `org_copy`'s own worker
+    /// body; see `org_copy::MatJob` for the stage contract.
+    MatPipeline(Box<crate::org_copy::MatJob>),
+    /// The showroom cache bundle pull (async P3): the export
+    /// POST and the bundle's GET legs, executed by
+    /// `showroom_cache`'s own worker body. `gated` snapshots
+    /// the backoff gate at submission: while it stands, the
+    /// synchronous seat's GET legs would each have been
+    /// refused by `call_k`'s gate, so the worker skips them
+    /// (the bundle is not built; the export POST — never
+    /// gated — still runs).
+    CachePull {
+        item: Value,
+        source: String,
+        gated: bool,
+    },
+    /// A byte-production pipeline (async P3): local assembly
+    /// and/or remote fetch legs producing a file's bytes (or
+    /// a render verdict over them), executed by `produce`'s
+    /// own worker body; the save dialog and the file write
+    /// stay on the UI thread in the fill-in.
+    Produce(Box<crate::produce::ProduceJob>),
+    /// A bare GET against an explicit server address (async
+    /// P3): the add-server probe — the address is the one the
+    /// user just typed, not the active connection's, so it
+    /// cannot ride `Rest` (which executes under the route
+    /// snapshot's server). No token rides it: the probe
+    /// endpoints are the unauthenticated identity faces
+    /// `fetch_server_name` reads.
+    Probe {
+        server: String,
+        path: String,
+    },
+}
+
+/// One leg of a `CallReq::WorkChain` (async P3).
+#[derive(Clone)]
+pub(super) struct ChainStep {
+    pub(super) method: String,
+    pub(super) path: String,
+    pub(super) body: Option<Value>,
+    /// Record a failure and proceed to the next leg (the
+    /// AttemptAll arms); `false` stops the chain at this
+    /// leg's failure (the `?` arms).
+    pub(super) cont: bool,
 }
 
 // ----------------------------------------------------------------
@@ -271,6 +347,106 @@ pub(super) enum RemoteKind {
     /// dialog's folder rows, its failure swallowed exactly as
     /// the synchronous chain's `if let Ok` swallowed it.
     OrgPushFolders,
+    // ---- Pipelines and semantically sensitive chains
+    // (async P3, DESIGN §5-P3) ----
+    /// Language-switch application, index face
+    /// (`apply_lang_switch`): res_key = index id; the flight
+    /// token and the application sequence ride the detail
+    /// frame's own slot fields.
+    LangApplyIndex,
+    /// Language-switch application, deck face
+    /// (`deck_lang_switch`): res_key = the deck item id; the
+    /// flight token and sequence ride the deck state.
+    LangApplyDeck,
+    /// Undo/redo replay chain (trash/undo.rs): one
+    /// `CallReq::WorkChain` per replayed arm; the continuation
+    /// rides `App::undo_ctx`.
+    UndoChain,
+    /// Materialization pipeline (org_copy.rs): res_key = the
+    /// showroom item id; the continuations ride
+    /// `App::mat_ctx`.
+    MatPipeline,
+    /// Showroom cache bundle pull (showroom_cache.rs):
+    /// res_key = the showroom item id.
+    CachePull,
+    /// Single showroom PPTX export (showroom.rs
+    /// `export_showroom_pptx`'s server/local production):
+    /// res_key = the item id; the tail rides `App::produce_ctx`.
+    ProduceShowroomPptx,
+    /// Single showroom PDF export (`export_showroom_pdf` /
+    /// `try_pdf_local` production): res_key = the item id.
+    ProduceShowroomPdf,
+    /// Index detail-page PPTX export (`export_index_file`):
+    /// res_key = the index id.
+    ProduceIndexFile,
+    /// #20 overview-bar index PPTX export: res_key = index id.
+    ProduceIndexBarPptx,
+    /// Index PDF export (bar + detail faces share the
+    /// producer): res_key = the index id.
+    ProduceIndexPdf,
+    /// Unit page-selection PPTX export: res_key = "" (the
+    /// specs ride the produce context).
+    ProduceUnitPagesPptx,
+    /// Unit page-selection PDF export.
+    ProduceUnitPagesPdf,
+    /// Entry-set PPTX export (switched views).
+    ProduceEntrySetPptx,
+    /// Entry-set PDF export.
+    ProduceEntrySetPdf,
+    /// One wall batch-export step's production
+    /// (deck_bar/export.rs `export_batch_step`): the batch
+    /// state itself is the slot — the fill-in writes the file
+    /// and advances the batch.
+    ProduceBatchStep,
+    /// Share-link generation (prototype_dialogs.rs
+    /// `generate_share_link`): acquisition + artifact write +
+    /// the link-share upload in one pipeline; the landing
+    /// rides `App::produce_ctx`.
+    ShareLinkGen,
+    /// External-open subject acquisition (ext_open.rs): the
+    /// bytes land in `App::produce_ctx`'s continuation.
+    ShareExtOpen,
+    /// True-link claim (prototype_dialogs.rs
+    /// `claim_link_and_import`'s remote half): POST claim +
+    /// artifact write on the worker; the import runs in the
+    /// fill-in.
+    LinkClaim,
+    /// Share-code / true-link resolve probe (the share-fetch
+    /// dialog): a read-only POST through the work channel;
+    /// the dialog state rides `App::dialog_ctx`.
+    ShareResolve,
+    /// Share dialog contacts re-read (the dialog's
+    /// `reload_contacts` leg): a plain REST GET whose landing
+    /// rewrites the open dialog's contact rows.
+    ContactsReread,
+    /// Push dialog open (prototype_dialogs.rs
+    /// `open_push_dialog`'s push-preview GET): the dialog
+    /// construction rides `App::dialog_ctx`.
+    PushOpen,
+    /// Showroom view constructors (showroom.rs): the index
+    /// detail GET behind `build_index_normal`; res_key = the
+    /// source index id, the deck item rides the frame state.
+    IndexNormalBuild,
+    /// Showroom view constructors: the index GET behind
+    /// `open_deck_light`; res_key = the item id.
+    DeckLightOpen,
+    /// Showroom view constructors: the index GET behind
+    /// `open_normal_light`; res_key = the item id.
+    NormalLightOpen,
+    /// Product cache pull (products_ui.rs `pd_cache_product`):
+    /// res_key = the product id.
+    ProductCache,
+    /// Guest wall refresh (session.rs `refresh_guest`): the
+    /// live showroom GET for the anonymous surface.
+    GuestShowroom,
+    /// One cover resolution for the guest/named showroom
+    /// walls (session.rs `resolve_showroom_covers`): a plain
+    /// GET /v1/indexes/{src}; res_key = the source index id.
+    ShowroomCover,
+    /// The add-server name probe (session.rs): a `Probe`
+    /// request against the typed address; the dialog state
+    /// rides `App::dialog_ctx`.
+    ServerNameProbe,
 }
 
 /// Whether a kind is one of the content-write legs (P2-A):
@@ -315,6 +491,51 @@ pub(super) fn is_review_write_kind(kind: RemoteKind) -> bool {
         RemoteKind::ReviewShowroomAct
             | RemoteKind::ReviewSubmissionAct
             | RemoteKind::ReviewWithdraw
+    )
+}
+
+/// Whether a kind is the undo/redo replay chain (P3): its
+/// continuation rides `App::undo_ctx`, taken out at the
+/// drain's door under the same rule as the other contexts.
+pub(super) fn is_undo_kind(kind: RemoteKind) -> bool {
+    matches!(kind, RemoteKind::UndoChain)
+}
+
+/// Whether a kind is the materialization pipeline (P3): its
+/// continuations ride `App::mat_ctx`, same take-out rule.
+pub(super) fn is_mat_kind(kind: RemoteKind) -> bool {
+    matches!(kind, RemoteKind::MatPipeline)
+}
+
+/// Whether a kind is one of the byte-production pipelines
+/// (P3): its landing context rides `App::produce_ctx`, same
+/// take-out rule.
+pub(super) fn is_produce_kind(kind: RemoteKind) -> bool {
+    matches!(
+        kind,
+        RemoteKind::ProduceShowroomPptx
+            | RemoteKind::ProduceShowroomPdf
+            | RemoteKind::ProduceIndexFile
+            | RemoteKind::ProduceIndexBarPptx
+            | RemoteKind::ProduceIndexPdf
+            | RemoteKind::ProduceUnitPagesPptx
+            | RemoteKind::ProduceUnitPagesPdf
+            | RemoteKind::ProduceEntrySetPptx
+            | RemoteKind::ProduceEntrySetPdf
+            | RemoteKind::ProduceBatchStep
+            | RemoteKind::ShareLinkGen
+            | RemoteKind::ShareExtOpen
+            | RemoteKind::LinkClaim
+    )
+}
+
+/// Whether a kind is one of the dialog pipelines (P3): its
+/// landing context rides `App::dialog_ctx`, same take-out
+/// rule.
+pub(super) fn is_dialog_kind(kind: RemoteKind) -> bool {
+    matches!(
+        kind,
+        RemoteKind::ShareResolve | RemoteKind::PushOpen | RemoteKind::ServerNameProbe
     )
 }
 
@@ -497,6 +718,61 @@ pub(super) fn shutdown_runtime() {
 // Worker execution
 // ----------------------------------------------------------------
 
+/// One Work leg on the worker (async P3 factors this out of
+/// the `CallReq::Work` arm so chains and pipelines run the
+/// identical seat): local dispatch first (blocking pool, the
+/// worker seat), the architecture wall for a claimed write
+/// with no library, REST fallback last. Returns whether the
+/// server was actually knocked, beside the outcome.
+pub(super) async fn exec_work_once(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> (bool, Result<Value, CallFail>) {
+    if let Some(local) = &snap.local {
+        // Local dispatch is blocking SQLite work: it
+        // runs on the runtime's blocking pool, never on
+        // an async worker thread. `dispatch` is the
+        // worker seat (busy-retry), the same seat
+        // `work_call_thread` takes.
+        let local = local.clone();
+        let (m, p, b) = (method.to_string(), path.to_string(), body.cloned());
+        let joined = tokio::task::spawn_blocking(move || local.dispatch(&m, &p, b.as_ref())).await;
+        match joined {
+            // A local verdict is an answered call: the
+            // local engine's error string is a business
+            // verdict, hence the Http kind.
+            Ok(Some(r)) => return (false, r.map_err(CallFail::Http)),
+            Ok(None) => {}
+            Err(e) => {
+                return (
+                    false,
+                    Err(CallFail::Transport(format!(
+                        "local dispatch task failed: {e}"
+                    ))),
+                )
+            }
+        }
+    } else if crate::local_dispatch::claimed_write(method, path) {
+        // The architecture wall, at the worker seat with
+        // the same wording `work_call_thread` refuses
+        // with (the submission point's own checks mirror
+        // it for the shapes it knows are local).
+        return (
+            false,
+            Err(CallFail::Http(
+                tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string(),
+            )),
+        );
+    }
+    let r = client
+        .call(&snap.server, snap.token.as_deref(), method, path, body.cloned())
+        .await;
+    (true, r)
+}
+
 /// Execute one request off the UI thread; returns whether the
 /// server was actually knocked, beside the outcome.
 async fn exec_on_worker(
@@ -512,47 +788,100 @@ async fn exec_on_worker(
             (true, r)
         }
         CallReq::Work { method, path, body } => {
-            if let Some(local) = &snap.local {
-                // Local dispatch is blocking SQLite work: it
-                // runs on the runtime's blocking pool, never on
-                // an async worker thread. `dispatch` is the
-                // worker seat (busy-retry), the same seat
-                // `work_call_thread` takes.
-                let local = local.clone();
-                let (m, p, b) = (method.clone(), path.clone(), body.clone());
-                let joined =
-                    tokio::task::spawn_blocking(move || local.dispatch(&m, &p, b.as_ref()))
-                        .await;
-                match joined {
-                    // A local verdict is an answered call: the
-                    // local engine's error string is a business
-                    // verdict, hence the Http kind.
-                    Ok(Some(r)) => return (false, r.map_err(CallFail::Http)),
-                    Ok(None) => {}
+            exec_work_once(&client, &snap, &method, &path, body.as_ref()).await
+        }
+        CallReq::WorkChain { steps } => {
+            // Strict order, one leg at a time (see the
+            // variant's contract): the report holds only the
+            // legs that ran, each rendered at its own seat —
+            // a leg's error string is its `call_work` string
+            // (`CallFail::into_string` of the worker outcome,
+            // the established equivalence).
+            let mut knocked = false;
+            let mut done: Vec<Value> = Vec::new();
+            for step in &steps {
+                let (k, r) = exec_work_once(
+                    &client,
+                    &snap,
+                    &step.method,
+                    &step.path,
+                    step.body.as_ref(),
+                )
+                .await;
+                knocked |= k;
+                match r {
+                    Ok(v) => done.push(json!({ "ok": v })),
                     Err(e) => {
-                        return (
-                            false,
-                            Err(CallFail::Transport(format!(
-                                "local dispatch task failed: {e}"
-                            ))),
-                        )
+                        done.push(json!({ "err": e.into_string() }));
+                        if !step.cont {
+                            break;
+                        }
                     }
                 }
-            } else if crate::local_dispatch::claimed_write(&method, &path) {
-                // The architecture wall, at the worker seat with
-                // the same wording `work_call_thread` refuses
-                // with (the submission point's own checks mirror
-                // it for the shapes it knows are local).
-                return (
-                    false,
-                    Err(CallFail::Http(
-                        tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string(),
-                    )),
-                );
             }
-            let r = client
-                .call(&snap.server, snap.token.as_deref(), &method, &path, body)
-                .await;
+            (knocked, Ok(json!({ "steps": done })))
+        }
+        CallReq::LangApply { target, items } => {
+            let (mut knocked, r) = exec_work_once(
+                &client,
+                &snap,
+                "POST",
+                "/v1/lang-resolve",
+                Some(&json!({ "lang": target, "items": items })),
+            )
+            .await;
+            let resolve = match r {
+                Ok(v) => v,
+                Err(e) => return (knocked, Err(e)),
+            };
+            // One GET per distinct bound home unit, in
+            // resolution order; a failed GET leaves the unit
+            // out of the map (see the variant's contract).
+            let mut seen: Vec<String> = Vec::new();
+            let mut units = serde_json::Map::new();
+            if let Some(results) = resolve.get("entries").and_then(|x| x.as_array()) {
+                for entry in results {
+                    // Only bound entries name a home unit the
+                    // fill-ins fetch (both synchronous seats
+                    // GET exactly those, no others).
+                    if entry.get("state").and_then(|x| x.as_str()) != Some("bound") {
+                        continue;
+                    }
+                    let uid = s(&entry["home"], "unit_id");
+                    if uid.is_empty() || seen.contains(&uid) {
+                        continue;
+                    }
+                    seen.push(uid.clone());
+                    let (k, r) = exec_work_once(
+                        &client,
+                        &snap,
+                        "GET",
+                        &format!("/v1/units/{uid}"),
+                        None,
+                    )
+                    .await;
+                    knocked |= k;
+                    if let Ok(payload) = r {
+                        units.insert(uid, payload);
+                    }
+                }
+            }
+            (
+                knocked,
+                Ok(json!({ "resolve": resolve, "units": Value::Object(units) })),
+            )
+        }
+        CallReq::MatPipeline(job) => {
+            crate::org_copy::exec_mat_pipeline(client, snap, *job).await
+        }
+        CallReq::CachePull {
+            item,
+            source,
+            gated,
+        } => crate::showroom_cache::exec_cache_pull(client, snap, item, source, gated).await,
+        CallReq::Produce(job) => crate::produce::exec_produce(client, snap, *job).await,
+        CallReq::Probe { server, path } => {
+            let r = client.call(&server, None, "GET", &path, None).await;
             (true, r)
         }
     }
@@ -1065,6 +1394,108 @@ impl App {
         SubmitResult::Flight(token)
     }
 
+    /// Submit a P3 chain/pipeline request (async P3): a
+    /// multi-leg job the hub treats as one flight — no GET
+    /// dedup (its legs are data-dependent), no write lane
+    /// (the job's own legs are already strictly ordered, and
+    /// its surface owns the re-entry discipline), no backoff
+    /// gate (its seats were `call_work` / user-action calls,
+    /// whose writes and queries are never gated). The refusal
+    /// mirrors `remote_submit_work_query`'s: a chain whose
+    /// legs are Work calls is lawfully answered by the local
+    /// library alone, so refusal requires both stores absent.
+    /// (The cache pull's entrance carries its own stricter
+    /// org-online gate, so the both-absent corner never
+    /// reaches this door for it.)
+    pub(super) fn remote_submit_chain(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        req: CallReq,
+    ) -> SubmitResult {
+        if self.local.is_none() && self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no local library and no active connection".into(),
+            ));
+        }
+        let snap = self.route_snap();
+        let token = self.remote.alloc_token();
+        perf_log(&format!(
+            "remote submit token={} kind={:?} gen={}",
+            token, kind, snap.session_gen
+        ));
+        self.remote.flights.insert(
+            token,
+            Flight {
+                session_gen: snap.session_gen,
+                res_key: res_key.to_string(),
+                is_write: false,
+                get_key: None,
+                waiters: vec![(kind, res_key.to_string())],
+            },
+        );
+        self.remote.spawn_flight(token, snap, req);
+        SubmitResult::Flight(token)
+    }
+
+    /// Submit a byte-production pipeline (async P3): same
+    /// flight shape as `remote_submit_chain`; the refusal
+    /// requires both stores absent for the same reason — a
+    /// local library can lawfully settle a production on its
+    /// own (the local assembly roads), and with neither store
+    /// there is nothing to produce from. The one production
+    /// whose seat was a bare REST call (the link-share
+    /// upload inside `ShareLinkGen`) keeps its own
+    /// named-session gate at its entrance, upstream of here.
+    pub(super) fn remote_submit_produce(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        job: crate::produce::ProduceJob,
+    ) -> SubmitResult {
+        if self.local.is_none() && self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no local library and no active connection".into(),
+            ));
+        }
+        self.remote_submit_chain(kind, res_key, CallReq::Produce(Box::new(job)))
+    }
+
+    /// Submit an add-server probe (async P3): a GET against
+    /// the address the user just typed. No zero-access
+    /// refusal and no backoff gate: typing a server address
+    /// and asking who answers there IS the user-initiated
+    /// connect action the zero-access rule exempts, and the
+    /// address is not the (possibly dead) active connection
+    /// the backoff ladder describes.
+    pub(super) fn remote_submit_probe(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        server: String,
+        path: String,
+    ) -> SubmitResult {
+        let snap = self.route_snap();
+        let token = self.remote.alloc_token();
+        perf_log(&format!(
+            "remote submit token={} kind={:?} gen={}",
+            token, kind, snap.session_gen
+        ));
+        self.remote.flights.insert(
+            token,
+            Flight {
+                session_gen: snap.session_gen,
+                res_key: res_key.to_string(),
+                is_write: false,
+                get_key: None,
+                waiters: vec![(kind, res_key.to_string())],
+            },
+        );
+        self.remote
+            .spawn_flight(token, snap, CallReq::Probe { server, path });
+        SubmitResult::Flight(token)
+    }
+
     /// Start the next queued write on a free lane. A queued
     /// write whose session generation has gone stale while it
     /// waited is dropped, never executed: it would run under a
@@ -1190,6 +1621,45 @@ impl App {
         };
         let review_ctx = if is_review_write_kind(ev.kind) {
             self.review_write_ctx.remove(&ev.token)
+        } else {
+            None
+        };
+        // The P3 chains' contexts retire under the same rule:
+        // a landing the generation check voids must still
+        // retire its context, or the surface that submitted
+        // would wait on a landing that never comes.
+        let undo_ctx = if is_undo_kind(ev.kind) {
+            self.undo_ctx.remove(&ev.token)
+        } else {
+            None
+        };
+        let mat_ctx = if is_mat_kind(ev.kind) {
+            self.mat_ctx.remove(&ev.token)
+        } else {
+            None
+        };
+        let produce_ctx = if is_produce_kind(ev.kind) {
+            self.produce_ctx.remove(&ev.token)
+        } else {
+            None
+        };
+        let dialog_ctx = if is_dialog_kind(ev.kind) {
+            self.dialog_ctx.remove(&ev.token)
+        } else {
+            None
+        };
+        let ctor_ctx = if matches!(
+            ev.kind,
+            RemoteKind::IndexNormalBuild
+                | RemoteKind::DeckLightOpen
+                | RemoteKind::NormalLightOpen
+        ) {
+            self.ctor_ctx.remove(&ev.token)
+        } else {
+            None
+        };
+        let pd_ctx = if ev.kind == RemoteKind::ProductCache {
+            self.pd_cache_ctx.remove(&ev.token)
         } else {
             None
         };
@@ -1363,6 +1833,37 @@ impl App {
             | RemoteKind::ReviewWithdraw => {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
+            // ---- async P3: pipelines and sensitive chains ----
+            RemoteKind::LangApplyIndex => self.on_lang_apply_index_landed(ev),
+            RemoteKind::LangApplyDeck => self.on_lang_apply_deck_landed(ev),
+            RemoteKind::UndoChain => self.on_undo_chain_landed(ev.outcome, undo_ctx),
+            RemoteKind::MatPipeline => self.on_mat_landed(ev.outcome, mat_ctx),
+            RemoteKind::CachePull => self.on_cache_pull_landed(ev),
+            RemoteKind::ProduceShowroomPptx
+            | RemoteKind::ProduceShowroomPdf
+            | RemoteKind::ProduceIndexFile
+            | RemoteKind::ProduceIndexBarPptx
+            | RemoteKind::ProduceIndexPdf
+            | RemoteKind::ProduceUnitPagesPptx
+            | RemoteKind::ProduceUnitPagesPdf
+            | RemoteKind::ProduceEntrySetPptx
+            | RemoteKind::ProduceEntrySetPdf
+            | RemoteKind::ProduceBatchStep
+            | RemoteKind::ShareLinkGen
+            | RemoteKind::ShareExtOpen
+            | RemoteKind::LinkClaim => {
+                self.on_produce_landed(ev.kind, ev.outcome, produce_ctx)
+            }
+            RemoteKind::ShareResolve | RemoteKind::PushOpen | RemoteKind::ServerNameProbe => {
+                self.on_dialog_landed(ev.kind, ev.outcome, dialog_ctx)
+            }
+            RemoteKind::ContactsReread => self.on_contacts_reread_landed(ev),
+            RemoteKind::IndexNormalBuild | RemoteKind::DeckLightOpen | RemoteKind::NormalLightOpen => {
+                self.on_ctor_read_landed(ev, ctor_ctx)
+            }
+            RemoteKind::ProductCache => self.on_product_cache_landed(ev, pd_ctx),
+            RemoteKind::GuestShowroom => self.on_guest_showroom_landed(ev),
+            RemoteKind::ShowroomCover => self.on_showroom_cover_landed(ev),
         }
     }
 }

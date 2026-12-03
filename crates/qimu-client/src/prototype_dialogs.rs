@@ -1063,33 +1063,30 @@ impl App {
             self.msg = "链接已复制".into();
         }
         if state.reload_contacts {
+            // Async P3: the re-read rides a GET flight; the
+            // landing applies the assignment to the open
+            // dialog (`on_contacts_reread_landed`). The flag
+            // clears at submit exactly as the sync seat
+            // cleared it after its attempt.
             let query = state.search.trim().to_string();
-            if let Ok(response) = self.call(
-                "GET",
-                &format!("/v1/org/contacts?q={}", query_component(&query)),
-                None,
-            ) {
-                state.contacts = response["users"].as_array().cloned().unwrap_or_default();
-                if !state
-                    .contacts
-                    .iter()
-                    .any(|user| s(user, "id") == state.target)
-                {
-                    state.target = state
-                        .contacts
-                        .iter()
-                        .find(|user| s(user, "id") != self.my_id)
-                        .map(|user| s(user, "id"))
-                        .unwrap_or_default();
-                }
-            }
+            let _ = self.remote_submit_get(
+                RemoteKind::ContactsReread,
+                "contacts",
+                format!("/v1/org/contacts?q={}", query_component(&query)),
+            );
             state.reload_contacts = false;
         }
         if dialog.should_close() {
             return;
         }
         if want_link_gen {
-            self.generate_share_link(&mut state);
+            // Async P3: generation may park the state on a
+            // production flight — the dialog then closes and
+            // the landing restores it with the link filled.
+            match self.generate_share_link(state) {
+                Some(s) => state = s,
+                None => return,
+            }
         }
         if submit {
             // The 链接 form's send button copies the link and
@@ -1365,15 +1362,13 @@ impl App {
                     // The code channel: the server resolves
                     // first when it is reachable — its gates
                     // run at fetch time (see
-                    // open_share_fetch_dialog) and a failed
-                    // gate keeps the dialog open with its
-                    // input intact. The LAN answers when
-                    // there is no server, or when the server
-                    // does not know the code (LAN ruling
+                    // open_share_fetch_dialog). Async P3: the
+                    // server leg rides a TM flight; the LAN
+                    // fallback and the error seats run in
+                    // `finish_resolve_code` — inline when no
+                    // server leg stands at all (LAN ruling
                     // 2026-11-30: resolving a LAN code needs
                     // neither org gate).
-                    let mut resolved: Option<Value> = None;
-                    let mut server_error = String::new();
                     if self.org_online() {
                         if !self.require_org_online("粘贴链接 / 分享码")
                             || !self.need_identity("粘贴链接 / 分享码")
@@ -1381,56 +1376,21 @@ impl App {
                             self.share_code_dialog = Some(state);
                             return;
                         }
-                        match self.call(
-                            "POST",
-                            "/v1/shares/resolve",
-                            Some(json!({ "code": code })),
-                        ) {
-                            Ok(response) => {
-                                resolved = Some(response["share"].clone());
-                            }
-                            Err(error) => server_error = error,
-                        }
+                        self.submit_share_resolve(state, false, code);
+                        return;
                     }
-                    if resolved.is_none() && self.lan_share_on {
-                        if let Some(offer) = super::lan_share::lan_resolve_code(
-                            &code,
-                            std::time::Duration::from_millis(1500),
-                        ) {
-                            let c = s(&offer, "code");
-                            resolved = Some(lan_resolved_item(&offer, &c, ""));
-                        }
-                    }
-                    match resolved {
-                        Some(item) => {
-                            state.resolved = Some(item);
-                            state.link_resolved = None;
-                            state.link_token.clear();
-                            state.error.clear();
-                        }
-                        None => {
-                            state.resolved = None;
-                            state.error = if self.org_online() {
-                                server_error
-                            } else if self.lan_share_on {
-                                super::lan_share::LAN_NOT_FOUND_MSG.into()
-                            } else {
-                                "无法解析：服务器未连接，局域网分享未开启".into()
-                            };
-                        }
-                    }
+                    self.finish_resolve_code(state, None, String::new(), &code);
+                    return;
                 }
                 Ok(ShareFetch::Token(token)) => {
                     // The true-link channel: the server
                     // resolves first when it is reachable —
                     // its gates run at fetch time like the
-                    // code channel's (DESIGN §4). The LAN
-                    // resolves the same token by its public
-                    // locator when there is no server, or
-                    // when the server does not know it
-                    // (lan_share.rs design §9).
-                    let mut link_resolved: Option<Value> = None;
-                    let mut server_error = String::new();
+                    // code channel's (DESIGN §4). Async P3:
+                    // the server leg rides a TM flight; the
+                    // LAN fallback and the error seats run in
+                    // `finish_resolve_token` — inline when no
+                    // server leg stands at all.
                     if self.org_online() {
                         if !self.require_org_online("粘贴链接 / 分享码")
                             || !self.need_identity("粘贴链接 / 分享码")
@@ -1438,57 +1398,11 @@ impl App {
                             self.share_code_dialog = Some(state);
                             return;
                         }
-                        match self.call(
-                            "POST",
-                            "/v1/link-shares/resolve",
-                            Some(json!({ "token": token })),
-                        ) {
-                            Ok(response) => {
-                                link_resolved = Some(response["share"].clone());
-                            }
-                            Err(error) => server_error = error,
-                        }
+                        self.submit_share_resolve(state, true, token);
+                        return;
                     }
-                    if let Some(item) = link_resolved {
-                        state.link_token = token;
-                        state.link_resolved = Some(item);
-                        state.resolved = None;
-                        state.error.clear();
-                    } else if self.lan_share_on {
-                        let locator = super::lan_share::lan_locator_of(&token);
-                        match super::lan_share::lan_resolve_link(
-                            &locator,
-                            std::time::Duration::from_millis(1500),
-                        ) {
-                            Some(offer) => {
-                                state.resolved = Some(lan_resolved_item(
-                                    &offer,
-                                    &locator,
-                                    &token,
-                                ));
-                                state.link_resolved = None;
-                                state.link_token.clear();
-                                state.error.clear();
-                            }
-                            None => {
-                                state.link_resolved = None;
-                                state.link_token.clear();
-                                state.error = if self.org_online() {
-                                    server_error
-                                } else {
-                                    super::lan_share::LAN_NOT_FOUND_MSG.into()
-                                };
-                            }
-                        }
-                    } else {
-                        state.link_resolved = None;
-                        state.link_token.clear();
-                        state.error = if server_error.is_empty() {
-                            "无法解析：服务器未连接，局域网分享未开启".into()
-                        } else {
-                            server_error
-                        };
-                    }
+                    self.finish_resolve_token(state, None, String::new(), &token);
+                    return;
                 }
 Ok(ShareFetch::Link(path)) => {
                     // The link channel: fetching the link IS
@@ -1528,15 +1442,10 @@ Err(error) => {
                 self.share_code_dialog = Some(state);
                 return;
             }
-            match self.claim_link_and_import(&state.link_token.clone()) {
-                Ok(title) => {
-                    self.msg = format!("「{title}」已保存到我的库");
-                }
-                Err(error) => {
-                    state.error = error;
-                    self.share_code_dialog = Some(state);
-                }
-            }
+            // Async P3: the claim rides a production flight;
+            // the landing imports and speaks, or restores
+            // this dialog with the error.
+            self.submit_link_claim(state, false);
             return;
         }
         if do_save {
@@ -1565,15 +1474,10 @@ Err(error) => {
                     self.share_code_dialog = Some(state);
                     return;
                 }
-                match self.claim_link_and_import(&state.link_token.clone()) {
-                    Ok(title) => {
-                        self.msg = format!("「{title}」已获取，正在导入，导入后可在内容墙打开");
-                    }
-                    Err(error) => {
-                        state.error = error;
-                        self.share_code_dialog = Some(state);
-                    }
-                }
+                // Async P3: the claim rides a production
+                // flight; the landing imports and speaks, or
+                // restores this dialog with the error.
+                self.submit_link_claim(state, true);
                 return;
             }
             if let Some(item) = state.resolved.clone() {
@@ -1742,45 +1646,79 @@ Err(error) => {
         state.lan_error.clear();
     }
 
-    /// tab, restored 2026-11-24; true-link form since the
-    /// 2026-11-30 ruling): acquire the share artifact
-    /// exactly the way export_showroom_pptx acquires it,
-    /// minus the save dialog, and write it into the share
-    /// folder under the cache dir. With a named org session
-    /// live, the package is then uploaded and the form
-    /// presents the token link (`qimu://s/<token>`) the
-    /// server hands back — the link that actually resolves
-    /// (DESIGN §2). Without one, generation is never
-    /// blocked: the form falls back to the legacy file://
-    /// link to the local artifact and says honestly, in
-    /// the dialog, that a resolvable link needs a channel
-    /// (DESIGN §4). A created token is also recorded in
-    /// the local link registry — the LAN line's hook for
-    /// resolving the same token peer-to-peer (DESIGN §6).
-    fn generate_share_link(&mut self, state: &mut ShareDialogState) {
-        let acquired = match &state.subject {
-            ShareSubject::Item(_) => self.share_link_bytes(&state.item_id),
-            ShareSubject::Pages { pages, .. } => self.share_pages_bytes(pages),
-            ShareSubject::Index {
-                index_id, branch, ..
-            } => self.share_index_bytes(index_id, branch),
-            ShareSubject::Version {
-                version, only_page, ..
-            } => self.share_version_bytes(version, *only_page),
-            ShareSubject::Product { product_id, .. } => self.share_product_bytes(product_id),
+    /// The 链接 share form's generation (async P3): the
+    /// acquisition + the named session's upload ride one TM
+    /// production flight; the artifact write and the link
+    /// fields settle in `finish_share_link`. Returns the
+    /// state when it settled inline (only the both-absent
+    /// refusal can — every other road parks), None when the
+    /// flight took it (the dialog closes meanwhile and the
+    /// landing restores it).
+    fn generate_share_link(
+        &mut self,
+        mut state: ShareDialogState,
+    ) -> Option<ShareDialogState> {
+        if self.local.is_none() && self.active.is_none() {
+            state.link_error = CallFail::Transport(
+                "remote: no local library and no active connection".into(),
+            )
+            .into_string();
+            return Some(state);
+        }
+        let named = self.named_session_active();
+        let job = ProduceJob::ShareAcquire {
+            subject: state.subject.clone(),
+            upload: true,
+            named,
+            title: state.title.clone(),
         };
-        let bytes = match acquired {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                state.link_error = e;
-                return;
+        match self.remote_submit_produce(RemoteKind::ShareLinkGen, "share-link-gen", job) {
+            SubmitResult::Flight(tok) => {
+                self.produce_ctx.insert(
+                    tok,
+                    ProduceCtx::ShareLink {
+                        state: Box::new(state),
+                    },
+                );
+                None
             }
-        };
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                state.link_error = f.into_string();
+                Some(state)
+            }
+        }
+    }
+
+    /// The link generation's landing (async P3): the sync
+    /// seat's tail, verbatim — the artifact write (its
+    /// failure is 写入失败：{e} in the link_error seat), the
+    /// file link, and the upload verdict's three shapes
+    /// (a link, an empty link, an upload failure), or the
+    /// unconnected note when no named session stood at
+    /// submit. The dialog is restored with the state.
+    pub(super) fn finish_share_link(
+        &mut self,
+        mut state: ShareDialogState,
+        report: &Value,
+    ) {
+        if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
+            state.link_error = e.to_string();
+            self.share_dialog = Some(state);
+            return;
+        }
+        let bytes = report
+            .get("bytes_b64")
+            .and_then(|v| v.as_str())
+            .and_then(|d| b64d(d).ok())
+            .unwrap_or_default();
         let dir = cache_dir().join("share");
         let file_name = format!("{}.pptx", sanitize_file_stem(&state.title));
         let path = dir.join(&file_name);
-        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes)) {
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&path, &bytes))
+        {
             state.link_error = format!("写入失败：{e}");
+            self.share_dialog = Some(state);
             return;
         }
         let shown = path.display().to_string().replace('\\', "/");
@@ -1790,39 +1728,21 @@ Err(error) => {
             format!("file:///{shown}")
         };
         state.link_error.clear();
-        if self.named_session_active() {
-            let kind = match &state.subject {
-                ShareSubject::Item(_) => "deck",
-                ShareSubject::Pages { .. } => "pages",
-                ShareSubject::Index { .. } => "index",
-                ShareSubject::Version { .. } => "version",
-                ShareSubject::Product { .. } => "product",
-            };
-            match self.call(
-                "POST",
-                "/v1/link-shares",
-                Some(json!({
-                    "title": state.title,
-                    "kind": kind,
-                    "file_name": file_name,
-                    "data_base64": b64e(&bytes),
-                })),
-            ) {
-                Ok(response) => {
-                    let link = s(&response, "link");
-                    if link.is_empty() {
-                        state.link = file_link;
-                        state.link_note = "服务器未返回链接，已生成本地文件链接。".into();
-                    } else {
-                        state.link = link;
-                        state.link_note.clear();
-                        record_link_token(&s(&response, "token"), &state.title, &path);
-                    }
-                }
-                Err(error) => {
-                    state.link = file_link;
-                    state.link_note = format!("上传服务器失败（{error}），已生成本地文件链接。");
-                }
+        if let Some(error) = report.get("upload_error").and_then(|v| v.as_str()) {
+            state.link = file_link;
+            state.link_note = format!("上传服务器失败（{error}），已生成本地文件链接。");
+        } else if let Some(link) = report.get("link").and_then(|v| v.as_str()) {
+            if link.is_empty() {
+                state.link = file_link;
+                state.link_note = "服务器未返回链接，已生成本地文件链接。".into();
+            } else {
+                state.link = link.to_string();
+                state.link_note.clear();
+                record_link_token(
+                    &s(report, "token"),
+                    &state.title,
+                    &path,
+                );
             }
         } else {
             state.link = file_link;
@@ -1830,41 +1750,68 @@ Err(error) => {
                 "当前未连接服务器，此链接需在连接服务器或与分享方同一局域网时打开；本地文件链接可直接发送文件导入。"
                     .into();
         }
+        self.share_dialog = Some(state);
     }
 
-    /// Claim a resolved true link (true-link ruling
-    /// 2026-11-30): download the package from the server,
-    /// land it in the share cache, and put it through the
-    /// same import pipeline a pasted file link takes — the
-    /// caller's gates (identity, already-importing) have
-    /// already run. Returns the share's title.
-    fn claim_link_and_import(&mut self, token: &str) -> Result<String, String> {
-        let response = self.call(
-            "POST",
-            "/v1/link-shares/claim",
-            Some(json!({ "token": token })),
-        )?;
-        let data = response
-            .get("data_base64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| "服务端未返回分享包".to_string())?;
-        let bytes = b64d(data).map_err(|_| "分享包数据损坏".to_string())?;
-        let title = s(&response, "title");
-        let named = s(&response, "file_name");
-        let file_name = if named.is_empty() {
-            format!("{}.pptx", sanitize_file_stem(&title))
-        } else {
-            named
-        };
-        let dir = cache_dir().join("share");
-        let path = dir.join(file_name);
-        std::fs::create_dir_all(&dir)
-            .and_then(|_| std::fs::write(&path, &bytes))
-            .map_err(|e| format!("写入失败：{e}"))?;
+    /// Submit a true-link claim (async P3): the claim POST
+    /// and the artifact write ride the production flight;
+    /// the import runs in `finish_link_claim`. The caller's
+    /// gates (identity, already-importing) have already run,
+    /// at the same seats as the sync flow. An immediate
+    /// refusal restores the dialog with the error, exactly
+    /// like the sync claim's failure.
+    fn submit_link_claim(&mut self, state: ShareCodeState, open: bool) {
+        let token = state.link_token.clone();
+        match self.remote_submit_produce(
+            RemoteKind::LinkClaim,
+            "link-claim",
+            ProduceJob::LinkClaim { token },
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.produce_ctx.insert(
+                    tok,
+                    ProduceCtx::LinkClaim {
+                        state: Box::new(state),
+                        open,
+                    },
+                );
+            }
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                let mut state = state;
+                state.error = f.into_string();
+                self.share_code_dialog = Some(state);
+            }
+        }
+    }
+
+    /// The claim's landing (async P3): on success the
+    /// package goes through the import pipeline and the
+    /// branch's own success line speaks (the dialog stays
+    /// closed, as the sync flow left it); on failure the
+    /// dialog is restored with the error in its seat.
+    pub(super) fn finish_link_claim(
+        &mut self,
+        mut state: ShareCodeState,
+        open: bool,
+        report: &Value,
+    ) {
+        if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
+            state.error = e.to_string();
+            self.share_code_dialog = Some(state);
+            return;
+        }
+        let title = s(report, "title");
+        let path = std::path::PathBuf::from(s(report, "path"));
         let folder_id = self.content.folder_filter.clone();
         self.import_ppt_path(path, folder_id, None);
-        Ok(title)
+        self.msg = if open {
+            format!("「{title}」已获取，正在导入，导入后可在内容墙打开")
+        } else {
+            format!("「{title}」已保存到我的库")
+        };
     }
+
+
 
     /// The bytes + display title behind the bottom bar's
     /// external-open group （用 PowerPoint / WPS / DeckCraft
@@ -2235,136 +2182,32 @@ Err(error) => {
             IndexFrame::Detail(state) => state.branch.clone(),
             _ => "main".into(),
         };
-        let mut response = match self.call_work(
-            "GET",
-            &format!(
+        // Async P3: the two open reads ride TM flights; the
+        // construction computation runs in
+        // `finish_push_preview` / `finish_push_dialog` with
+        // the sync seats' wording.
+        match self.remote_submit_work_get(
+            RemoteKind::PushOpen,
+            &format!("push:{id}"),
+            format!(
                 "/v1/indexes/{id}/push-preview?branch={}",
                 query_component(&branch)
             ),
-            None,
         ) {
-            Ok(response) => response,
-            Err(error) => {
-                self.msg = format!("读取推送摘要失败：{error}");
-                return;
+            SubmitResult::Flight(tok) => {
+                self.dialog_ctx.insert(
+                    tok,
+                    DialogCtx::PushPreview {
+                        id: id.to_string(),
+                        title: title.to_string(),
+                        branch,
+                    },
+                );
             }
-        };
-        if response["previous_entries"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-        {
-            if let Some(previous) = self
-                .showroom_live
-                .iter()
-                .find(|item| s(item, "source_index_id") == id)
-            {
-                response["previous_entries"] = previous["resolved_entries"].clone();
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                self.msg = format!("读取推送摘要失败：{}", f.into_string());
             }
         }
-        if response["previous_entries"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-        {
-            // F8: a local index that landed through the P3 chain
-            // is named by its SUBMISSION's landed ids — the
-            // entry's source_index_id is the server-minted index,
-            // never the local id the lookup above tries — so the
-            // summary showed 「初次上架」 forever. Resolve through
-            // my landed submission for this source instead, then
-            // take that entry's pinned rows.
-            let landed_item_id = self
-                .my_submissions
-                .iter()
-                .find(|sub| {
-                    s(sub, "source_index_id") == id
-                        && s(sub, "state") == "landed"
-                        && !s(sub, "landed_showroom_id").is_empty()
-                })
-                .map(|sub| s(sub, "landed_showroom_id"));
-            if let Some(item_id) = landed_item_id {
-                if let Some(previous) = self
-                    .showroom_live
-                    .iter()
-                    .find(|item| s(item, "id") == item_id)
-                {
-                    response["previous_entries"] =
-                        previous["resolved_entries"].clone();
-                }
-            }
-        }
-        let current_rows = response["current_entries"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let pinned_versions = match preview_pins(current_rows) {
-            Ok(pins) => pins,
-            Err(error) => {
-                self.msg = error;
-                return;
-            }
-        };
-        let current = resolved_version(current_rows);
-        let previous = resolved_version(
-            response["previous_entries"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-        );
-        let initial = previous.is_empty();
-        let previous_versions = previous
-            .iter()
-            .map(|(key, _, version)| (key.as_str(), version.as_str()))
-            .collect::<BTreeMap<_, _>>();
-        let rows = current
-            .iter()
-            .filter(|(key, _, version)| {
-                initial
-                    || previous_versions
-                        .get(key.as_str())
-                        .is_none_or(|old| *old != version)
-            })
-            .map(|(key, title, version)| {
-                (
-                    title.clone(),
-                    previous_versions
-                        .get(key.as_str())
-                        .map(|old| (*old).to_string()),
-                    version.clone(),
-                )
-            })
-            .collect();
-        let folders = match self.call_work("GET", "/v1/folders?scope=showroom", None) {
-            Ok(v) => showroom_folders_flat(
-                v["folders"].as_array().map(Vec::as_slice).unwrap_or_default(),
-            ),
-            Err(_) => Vec::new(),
-        };
-        let groups: Vec<(String, String)> = self
-            .my_teams
-            .iter()
-            .map(|g| (s(g, "id"), s(g, "name")))
-            .filter(|(id, _)| !id.is_empty())
-            .collect();
-        self.push_dialog = Some(PushDialogState {
-            index_id: id.to_string(),
-            title: title.to_string(),
-            published_version: response["published_version"].as_str().map(str::to_owned),
-            published_tag_id: response["published_tag_id"].as_str().map(str::to_owned),
-            pinned_versions,
-            rows,
-            initial,
-            note: String::new(),
-            folders,
-            folder_id: String::new(),
-            new_folder: String::new(),
-            groups,
-            // Pushing to the showroom has always meant org-wide since
-            // the scope column existed; the switch starts on so the
-            // dialog's default is the behavior it replaces.
-            public: true,
-            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
-            error: None,
-        });
     }
 
     /// The publish dialog (发布到演示). Two decisions live here and
@@ -2684,6 +2527,457 @@ Err(error) => {
             state.folders = showroom_folders_flat(
                 v["folders"].as_array().map(Vec::as_slice).unwrap_or_default(),
             );
+        }
+    }
+}
+
+/// Async P3: what a dialog-shaped flight carries home. The
+/// share-code resolve, the push dialog's two open reads and
+/// the add-server name probe park their dialog state (or
+/// construction inputs) here; the landing
+/// (`on_dialog_landed`) runs each seat's tail verbatim.
+pub(super) enum DialogCtx {
+    /// The share-code / true-link resolve: the dialog state,
+    /// which channel arm, and the code/token (the LAN
+    /// fallback at the landing still needs it).
+    ShareResolve {
+        state: ShareCodeState,
+        token_arm: bool,
+        key: String,
+    },
+    /// The push dialog's first open read (the preview GET).
+    PushPreview {
+        id: String,
+        title: String,
+        branch: String,
+    },
+    /// The push dialog's second open read (the folders GET):
+    /// the preview response after its local backfills, plus
+    /// the computed rows — the construction inputs.
+    PushFolders {
+        id: String,
+        title: String,
+        response: Value,
+        pinned_versions: Vec<(IndexEntry, String)>,
+        rows: Vec<(String, Option<String>, String)>,
+        initial: bool,
+    },
+    /// The add-server name probe: which call site's fallback
+    /// chain the landed name (or failure) feeds.
+    ServerName { site: NameProbeSite },
+}
+
+/// The fetch_server_name call sites (async P3): only the
+/// add-server form's fetch-name button converts — the
+/// other four sites need the name inline inside the login
+/// sequence, the connection-activation flow or the
+/// startup probe (all C-class, kept synchronous; see this
+/// line's REPORT).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum NameProbeSite {
+    /// session.rs `fetch_add_server_name`: the settings
+    /// form's 「获取服务器名称」 button — the landed name (or
+    /// the failure) fills the form's name field / message.
+    AddConn,
+}
+
+impl App {
+    /// The dialog flights' landing (async P3): run the
+    /// waiting seat's tail with the flight's outcome.
+    pub(super) fn on_dialog_landed(
+        &mut self,
+        kind: RemoteKind,
+        outcome: Result<Value, CallFail>,
+        ctx: Option<DialogCtx>,
+    ) {
+        let Some(ctx) = ctx else { return };
+        match ctx {
+            DialogCtx::ShareResolve {
+                state,
+                token_arm,
+                key,
+            } => {
+                let (resolved, server_error) = match outcome {
+                    Ok(resp) => (Some(resp["share"].clone()), String::new()),
+                    Err(f) => (None, f.into_string()),
+                };
+                if token_arm {
+                    self.finish_resolve_token(state, resolved, server_error, &key);
+                } else {
+                    self.finish_resolve_code(state, resolved, server_error, &key);
+                }
+            }
+            DialogCtx::PushPreview { id, title, branch } => {
+                let _ = branch;
+                match outcome {
+                    Err(f) => {
+                        self.msg =
+                            format!("读取推送摘要失败：{}", f.into_string());
+                    }
+                    Ok(response) => {
+                        self.finish_push_preview(&id, &title, response);
+                    }
+                }
+            }
+            DialogCtx::PushFolders {
+                id,
+                title,
+                response,
+                pinned_versions,
+                rows,
+                initial,
+            } => {
+                let folders = match outcome {
+                    Ok(v) => showroom_folders_flat(
+                        v["folders"].as_array().map(Vec::as_slice).unwrap_or_default(),
+                    ),
+                    Err(_) => Vec::new(),
+                };
+                self.finish_push_dialog(
+                    &id, &title, response, pinned_versions, rows, initial, folders,
+                );
+            }
+            DialogCtx::ServerName { site } => {
+                self.finish_server_name(site, outcome);
+            }
+        }
+        let _ = kind;
+    }
+
+    /// Submit the share resolve's server leg (async P3):
+    /// a plain REST POST on a chain flight (no local
+    /// dispatch — the sync seat was `self.call`, REST
+    /// direct). The dialog state rides DialogCtx; the
+    /// both-absent refusal runs the tail with the refusal as
+    /// the server error, exactly the sync seat's posture
+    /// when the call could not go out.
+    fn submit_share_resolve(
+        &mut self,
+        state: ShareCodeState,
+        token_arm: bool,
+        key: String,
+    ) {
+        let (path, body) = if token_arm {
+            ("/v1/link-shares/resolve", json!({ "token": key }))
+        } else {
+            ("/v1/shares/resolve", json!({ "code": key }))
+        };
+        match self.remote_submit_chain(
+            RemoteKind::ShareResolve,
+            "share-resolve",
+            CallReq::Rest {
+                method: "POST".to_string(),
+                path: path.to_string(),
+                body: Some(body),
+            },
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.dialog_ctx.insert(
+                    tok,
+                    DialogCtx::ShareResolve {
+                        state,
+                        token_arm,
+                        key,
+                    },
+                );
+            }
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                let e = f.into_string();
+                if token_arm {
+                    self.finish_resolve_token(state, None, e, &key);
+                } else {
+                    self.finish_resolve_code(state, None, e, &key);
+                }
+            }
+        }
+    }
+
+    /// The code channel's post-server tail (the sync arm,
+    /// verbatim): the LAN answers when the server did not,
+    /// and the error seat picks its text by reachability.
+    fn finish_resolve_code(
+        &mut self,
+        mut state: ShareCodeState,
+        mut resolved: Option<Value>,
+        server_error: String,
+        code: &str,
+    ) {
+        if resolved.is_none() && self.lan_share_on {
+            if let Some(offer) = super::lan_share::lan_resolve_code(
+                code,
+                std::time::Duration::from_millis(1500),
+            ) {
+                let c = s(&offer, "code");
+                resolved = Some(lan_resolved_item(&offer, &c, ""));
+            }
+        }
+        match resolved {
+            Some(item) => {
+                state.resolved = Some(item);
+                state.link_resolved = None;
+                state.link_token.clear();
+                state.error.clear();
+            }
+            None => {
+                state.resolved = None;
+                state.error = if self.org_online() {
+                    server_error
+                } else if self.lan_share_on {
+                    super::lan_share::LAN_NOT_FOUND_MSG.into()
+                } else {
+                    "无法解析：服务器未连接，局域网分享未开启".into()
+                };
+            }
+        }
+        self.share_code_dialog = Some(state);
+    }
+
+    /// The true-link channel's post-server tail (the sync
+    /// arm, verbatim).
+    fn finish_resolve_token(
+        &mut self,
+        mut state: ShareCodeState,
+        link_resolved: Option<Value>,
+        server_error: String,
+        token: &str,
+    ) {
+        if let Some(item) = link_resolved {
+            state.link_token = token.to_string();
+            state.link_resolved = Some(item);
+            state.resolved = None;
+            state.error.clear();
+        } else if self.lan_share_on {
+            let locator = super::lan_share::lan_locator_of(token);
+            match super::lan_share::lan_resolve_link(
+                &locator,
+                std::time::Duration::from_millis(1500),
+            ) {
+                Some(offer) => {
+                    state.resolved = Some(lan_resolved_item(
+                        &offer,
+                        &locator,
+                        token,
+                    ));
+                    state.link_resolved = None;
+                    state.link_token.clear();
+                    state.error.clear();
+                }
+                None => {
+                    state.link_resolved = None;
+                    state.link_token.clear();
+                    state.error = if self.org_online() {
+                        server_error
+                    } else {
+                        super::lan_share::LAN_NOT_FOUND_MSG.into()
+                    };
+                }
+            }
+        } else {
+            state.link_resolved = None;
+            state.link_token.clear();
+            state.error = if server_error.is_empty() {
+                "无法解析：服务器未连接，局域网分享未开启".into()
+            } else {
+                server_error
+            };
+        }
+        self.share_code_dialog = Some(state);
+    }
+
+    /// The push preview's landing (async P3): the sync
+    /// open_push_dialog computation after its GET — the
+    /// previous-entries backfills and the pin/row
+    /// computation, verbatim — then the folders read rides
+    /// its own flight (its failure seat is an empty folder
+    /// list, exactly like the sync Err(_) arm).
+    fn finish_push_preview(&mut self, id: &str, title: &str, mut response: Value) {
+        if response["previous_entries"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        {
+            if let Some(previous) = self
+                .showroom_live
+                .iter()
+                .find(|item| s(item, "source_index_id") == id)
+            {
+                response["previous_entries"] = previous["resolved_entries"].clone();
+            }
+        }
+        if response["previous_entries"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        {
+            // F8: a local index that landed through the P3 chain
+            // is named by its SUBMISSION's landed ids — the
+            // entry's source_index_id is the server-minted index,
+            // never the local id the lookup above tries — so the
+            // summary showed 「初次上架」 forever. Resolve through
+            // my landed submission for this source instead, then
+            // take that entry's pinned rows.
+            let landed_item_id = self
+                .my_submissions
+                .iter()
+                .find(|sub| {
+                    s(sub, "source_index_id") == id
+                        && s(sub, "state") == "landed"
+                        && !s(sub, "landed_showroom_id").is_empty()
+                })
+                .map(|sub| s(sub, "landed_showroom_id"));
+            if let Some(item_id) = landed_item_id {
+                if let Some(previous) = self
+                    .showroom_live
+                    .iter()
+                    .find(|item| s(item, "id") == item_id)
+                {
+                    response["previous_entries"] =
+                        previous["resolved_entries"].clone();
+                }
+            }
+        }
+        let current_rows = response["current_entries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pinned_versions = match preview_pins(current_rows) {
+            Ok(pins) => pins,
+            Err(error) => {
+                self.msg = error;
+                return;
+            }
+        };
+        let current = resolved_version(current_rows);
+        let previous = resolved_version(
+            response["previous_entries"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        let initial = previous.is_empty();
+        let previous_versions = previous
+            .iter()
+            .map(|(key, _, version)| (key.as_str(), version.as_str()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let rows = current
+            .iter()
+            .filter(|(key, _, version)| {
+                initial
+                    || previous_versions
+                        .get(key.as_str())
+                        .is_none_or(|old| *old != version)
+            })
+            .map(|(key, title, version)| {
+                (
+                    title.clone(),
+                    previous_versions
+                        .get(key.as_str())
+                        .map(|old| (*old).to_string()),
+                    version.clone(),
+                )
+            })
+            .collect();
+        let ctx = DialogCtx::PushFolders {
+            id: id.to_string(),
+            title: title.to_string(),
+            response,
+            pinned_versions,
+            rows,
+            initial,
+        };
+        match self.remote_submit_work_get(
+            RemoteKind::PushOpen,
+            &format!("push-folders:{id}"),
+            "/v1/folders?scope=showroom".to_string(),
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.dialog_ctx.insert(tok, ctx);
+            }
+            SubmitResult::Refused(_) | SubmitResult::Gated(_) => {
+                // The sync seat's folders Err(_) arm: an
+                // empty folder list, the dialog still opens.
+                if let DialogCtx::PushFolders {
+                    id,
+                    title,
+                    response,
+                    pinned_versions,
+                    rows,
+                    initial,
+                } = ctx
+                {
+                    self.finish_push_dialog(
+                        &id,
+                        &title,
+                        response,
+                        pinned_versions,
+                        rows,
+                        initial,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The push dialog's construction (the sync seat's tail,
+    /// verbatim).
+    fn finish_push_dialog(
+        &mut self,
+        id: &str,
+        title: &str,
+        response: Value,
+        pinned_versions: Vec<(IndexEntry, String)>,
+        rows: Vec<(String, Option<String>, String)>,
+        initial: bool,
+        folders: Vec<(String, String)>,
+    ) {
+        let groups: Vec<(String, String)> = self
+            .my_teams
+            .iter()
+            .map(|g| (s(g, "id"), s(g, "name")))
+            .filter(|(id, _)| !id.is_empty())
+            .collect();
+        self.push_dialog = Some(PushDialogState {
+            index_id: id.to_string(),
+            title: title.to_string(),
+            published_version: response["published_version"].as_str().map(str::to_owned),
+            published_tag_id: response["published_tag_id"].as_str().map(str::to_owned),
+            pinned_versions,
+            rows,
+            initial,
+            note: String::new(),
+            folders,
+            folder_id: String::new(),
+            new_folder: String::new(),
+            groups,
+            // Pushing to the showroom has always meant org-wide since
+            // the scope column existed; the switch starts on so the
+            // dialog's default is the behavior it replaces.
+            public: true,
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            error: None,
+        });
+    }
+
+    /// The contacts re-read's landing (async P3): apply the
+    /// sync seat's assignment to the open share dialog
+    /// (verbatim — the list, then the target re-pick). A
+    /// dialog that closed meanwhile drops the landing.
+    pub(super) fn on_contacts_reread_landed(&mut self, ev: RemoteEvent) {
+        let Ok(response) = ev.outcome else { return };
+        let Some(state) = self.share_dialog.as_mut() else {
+            return;
+        };
+        state.contacts = response["users"].as_array().cloned().unwrap_or_default();
+        if !state
+            .contacts
+            .iter()
+            .any(|user| s(user, "id") == state.target)
+        {
+            state.target = state
+                .contacts
+                .iter()
+                .find(|user| s(user, "id") != self.my_id)
+                .map(|user| s(user, "id"))
+                .unwrap_or_default();
         }
     }
 }

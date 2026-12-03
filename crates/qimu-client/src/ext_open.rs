@@ -349,48 +349,6 @@ impl App {
         }));
     }
 
-    /// External-open group （底栏「外部打开」, user ruling
-    /// 2026-11-30): resolve the subject's assembled PPTX and
-    /// write it into the cache for the application the user
-    /// picked. The bytes are the share link form's
-    /// acquisition (ext_open_subject_bytes — notes included,
-    /// nothing persisted); the file carries the unified
-    /// opener's content-stamp naming (extopen-…, beside the
-    /// present-… copies), so a re-open never reads back a
-    /// stale deck and all three doors share one artifact
-    /// per subject content. Before the path is handed
-    /// back, the written file is read back and validated
-    /// (ext_open_validate): a file that does not parse or
-    /// holds no slide opens nothing and is reported as a
-    /// persistent notice naming the file.
-    pub(super) fn ext_open_cache_path(
-        &mut self,
-        subject: &prototype_dialogs::ShareSubject,
-    ) -> Option<(String, std::path::PathBuf)> {
-        let (title, bytes) = match self.ext_open_subject_bytes(subject) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.msg = format!("外部打开失败：{e}");
-                return None;
-            }
-        };
-        let dir = cache_dir();
-        let path = dir.join(format!("extopen-{}.pptx", dc_content_stamp64(&bytes)));
-        if let Err(e) =
-            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes))
-        {
-            self.msg = format!("外部打开失败：写出演示文件失败：{e}");
-            return None;
-        }
-        if let Err(e) = ext_open_validate(&path) {
-            self.ext_open_fail(format!(
-                "外部打开失败：{e}\n演示文件路径：{}\n可双击该文件直接打开验证。",
-                path.display()
-            ));
-            return None;
-        }
-        Some((title, path))
-    }
 
     /// 用 PowerPoint 打开 (external-open group): a PLAIN
     /// file open in PowerPoint's editing view — the
@@ -409,19 +367,110 @@ impl App {
         &mut self,
         subject: &prototype_dialogs::ShareSubject,
     ) {
-        let Some(powerpnt) = self.ext_apps.powerpoint.clone() else {
+        if self.ext_apps.powerpoint.is_none() {
             self.msg = "未检测到 PowerPoint：请先安装 PowerPoint 后再试".into();
             return;
-        };
-        let Some((title, path)) = self.ext_open_cache_path(subject) else {
+        }
+        self.submit_ext_open(subject, ExtDoor::PowerPoint);
+    }
+
+    /// Submit one external-open acquisition (async P3): the
+    /// subject's bytes ride a TM production flight; the
+    /// cache write, validation and the door's launch run in
+    /// `finish_ext_open` with the sync seats' wording.
+    fn submit_ext_open(
+        &mut self,
+        subject: &prototype_dialogs::ShareSubject,
+        door: ExtDoor,
+    ) {
+        match self.remote_submit_produce(
+            RemoteKind::ShareExtOpen,
+            "ext-open",
+            ProduceJob::ShareAcquire {
+                subject: subject.clone(),
+                upload: false,
+                named: false,
+                title: String::new(),
+            },
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.produce_ctx
+                    .insert(tok, ProduceCtx::ExtOpen { door });
+            }
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                self.msg = format!("外部打开失败：{}", f.into_string());
+            }
+        }
+    }
+
+    /// The external-open landing (async P3):
+    /// ext_open_cache_path's post-acquisition half verbatim
+    /// (the content-stamp cache write, the read-back
+    /// validation), then the door's own launch.
+    pub(super) fn finish_ext_open(&mut self, door: ExtDoor, report: &Value) {
+        if let Some(e) = report.get("error").and_then(|v| v.as_str()) {
+            self.msg = format!("外部打开失败：{e}");
             return;
-        };
-        match std::process::Command::new(&powerpnt).arg(&path).spawn() {
-            Ok(_) => self.msg = format!("已在 PowerPoint 打开：{title}"),
-            Err(e) => self.ext_open_fail(format!(
-                "PowerPoint 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
+        }
+        let title = s(report, "title");
+        let bytes = report
+            .get("bytes_b64")
+            .and_then(|v| v.as_str())
+            .and_then(|d| b64d(d).ok())
+            .unwrap_or_default();
+        let dir = cache_dir();
+        let path = dir.join(format!("extopen-{}.pptx", dc_content_stamp64(&bytes)));
+        if let Err(e) =
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes))
+        {
+            self.msg = format!("外部打开失败：写出演示文件失败：{e}");
+            return;
+        }
+        if let Err(e) = ext_open_validate(&path) {
+            self.ext_open_fail(format!(
+                "外部打开失败：{e}\n演示文件路径：{}\n可双击该文件直接打开验证。",
                 path.display()
-            )),
+            ));
+            return;
+        }
+        match door {
+            ExtDoor::PowerPoint => {
+                let Some(powerpnt) = self.ext_apps.powerpoint.clone() else {
+                    self.msg =
+                        "未检测到 PowerPoint：请先安装 PowerPoint 后再试".into();
+                    return;
+                };
+                match std::process::Command::new(&powerpnt).arg(&path).spawn() {
+                    Ok(_) => self.msg = format!("已在 PowerPoint 打开：{title}"),
+                    Err(e) => self.ext_open_fail(format!(
+                        "PowerPoint 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
+                        path.display()
+                    )),
+                }
+            }
+            ExtDoor::Wps => {
+                let Some(wpp) = self.ext_apps.wps.clone() else {
+                    self.msg =
+                        "未检测到 WPS 演示：请先安装 WPS Office 后再试".into();
+                    return;
+                };
+                match std::process::Command::new(&wpp).arg(&path).spawn() {
+                    Ok(_) => self.msg = format!("已在 WPS 打开：{title}"),
+                    Err(e) => self.ext_open_fail(format!(
+                        "WPS 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
+                        path.display()
+                    )),
+                }
+            }
+            ExtDoor::DeckCraft => {
+                if self.ext_apps.deckcraft.is_none() {
+                    self.msg =
+                        "未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试"
+                            .into();
+                    return;
+                }
+                self.dc_jump(&path, &title, DcMode::Normal, 0);
+            }
         }
     }
 
@@ -429,20 +478,11 @@ impl App {
     /// bridge — the cached file is handed to wpp.exe as a
     /// plain document open (its editing view, no show).
     pub(super) fn ext_open_in_wps(&mut self, subject: &prototype_dialogs::ShareSubject) {
-        let Some(wpp) = self.ext_apps.wps.clone() else {
+        if self.ext_apps.wps.is_none() {
             self.msg = "未检测到 WPS 演示：请先安装 WPS Office 后再试".into();
             return;
-        };
-        let Some((title, path)) = self.ext_open_cache_path(subject) else {
-            return;
-        };
-        match std::process::Command::new(&wpp).arg(&path).spawn() {
-            Ok(_) => self.msg = format!("已在 WPS 打开：{title}"),
-            Err(e) => self.ext_open_fail(format!(
-                "WPS 打开失败：{e}\n演示文件已导出到：{}\n可双击该文件直接打开验证。",
-                path.display()
-            )),
         }
+        self.submit_ext_open(subject, ExtDoor::Wps);
     }
 
     /// 用 DeckCraft 打开 (external-open group): the same
@@ -458,10 +498,7 @@ impl App {
             self.msg = "未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试".into();
             return;
         }
-        let Some((title, path)) = self.ext_open_cache_path(subject) else {
-            return;
-        };
-        self.dc_jump(&path, &title, DcMode::Normal, 0);
+        self.submit_ext_open(subject, ExtDoor::DeckCraft);
     }
 
     /// DeckCraft as the PRIMARY engine （设置「放映打开方式」=

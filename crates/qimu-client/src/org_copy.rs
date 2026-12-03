@@ -626,3 +626,1248 @@ fn org_fetch_fail(f: CallFail) -> String {
         CallFail::Http(s) => s,
     }
 }
+
+// ----------------------------------------------------------------
+// Async P3: the materialization pipeline.
+//
+// The synchronous front door (`ensure_org_materialized` and the
+// resolve family) stays as the semantic reference; the converted
+// entrances drive the same flow in stages:
+//
+//   org_mat_gate      — the fast paths, answered at once
+//                       (Ready: the copy already stands / the
+//                       deck is local; Failed: the honest reason,
+//                       synchronously — empty id, no library);
+//   org_mat_submit    — Needed decks become ONE TM pipeline
+//                       flight per item (attach-or-submit: every
+//                       entrance waiting on the same deck rides
+//                       the same flight as a continuation);
+//   exec_mat_pipeline — the worker body: fetch legs (Rest) when
+//                       no offline bundle exists, then the two
+//                       Work legs (import open/group) against
+//                       the local library, in the sync order;
+//   on_mat_landed     — the finish (per-unit checks, the copy
+//                       item build, the org_copies record —
+//                       verbatim the sync tail) and then every
+//                       continuation runs.
+//
+// Failure staging keeps the sync seats apart: a fetch-leg
+// failure is reported as the CallFail it was, so the fill-in
+// maps it through `org_fetch_fail` exactly like the sync seat
+// (transport → the offline reason, business → verbatim); a
+// work-leg failure carries its `call_work` error string
+// (`CallFail::into_string` of the worker outcome — the
+// established equivalence); a fixed verdict (bad plan, count
+// mismatch, corrupt bytes) carries its verbatim reason.
+// ----------------------------------------------------------------
+
+/// One deck's block plan, computed from a pinned index detail
+/// (the sync plan block of `org_materialize`, factored out so
+/// the submit seat — bundle mode — and the worker — fetch
+/// mode — compute it identically).
+pub(super) struct MatPlan {
+    pub(super) deck_bytes: Vec<u8>,
+    pub(super) specs: Vec<Value>,
+    pub(super) server_vids: Vec<String>,
+    pub(super) total: usize,
+}
+
+/// The pipeline job the worker executes.
+pub(super) struct MatJob {
+    pub(super) item_id: String,
+    pub(super) title: String,
+    /// The item row snapshot (fetch mode restamps the detail's
+    /// rows from its pinned resolution).
+    pub(super) item: Value,
+    pub(super) mode: MatJobMode,
+}
+
+pub(super) enum MatJobMode {
+    /// No offline bundle: fetch the export + the source index
+    /// detail on the worker, then plan.
+    Fetch,
+    /// The offline bundle's materials, planned at submit.
+    Planned(MatPlan),
+}
+
+/// What one pipeline flight carries home: the deck identity
+/// plus every entrance continuation waiting on it.
+pub(super) struct MatCtx {
+    pub(super) item_id: String,
+    pub(super) title: String,
+    pub(super) intro: String,
+    pub(super) conts: Vec<MatCont>,
+}
+
+/// One entrance waiting on a materialization. Each variant's
+/// completion re-runs its entrance's own tail verbatim (see
+/// `run_mat_cont`).
+pub(super) enum MatCont {
+    /// cards.rs deck rename: on success the rename itself runs
+    /// against the copy (its own standing channel).
+    DeckRename { item_id: String, name: String },
+    /// showroom.rs 另存为我的演示 (reorder copy): on success the
+    /// deck frame's finish runs (it re-maps through
+    /// `org_local_version`, which the landed copy now feeds).
+    ReorderCopy { item_id: String },
+    /// A resolve drive (localize / header save / notes
+    /// version stage) that parked on this deck.
+    Resolve(Box<ResolveJob>),
+    /// A speaker-scripts save whose deck stage parked here.
+    Notes(Box<NotesCont>),
+}
+
+/// A resolve drive in stages (async P3): the strict map, the
+/// lenient accumulation, the unit resolution and the single
+/// version copy share one driver (`drive_resolve`); whenever a
+/// stage needs a deck materialized it parks as a `MatCont`
+/// continuation and resumes on the landing.
+pub(super) struct ResolveJob {
+    pub(super) unit_id: String,
+    pub(super) mode: ResolveMode,
+    /// Candidates not yet driven (lenient / unit modes consume
+    /// them one at a time; strict / version-copy drive the
+    /// whole list at once).
+    pub(super) pending: Vec<String>,
+    /// Accumulated map (lenient / unit modes).
+    pub(super) map: std::collections::HashMap<String, String>,
+    pub(super) last_err: Option<String>,
+    pub(super) then: ResolveThen,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ResolveMode {
+    Strict,
+    Lenient,
+    Unit,
+    VersionCopy,
+}
+
+/// What a finished resolve drive feeds. The completion runs
+/// the waiting entrance's tail with the drive's verdict,
+/// surfaced through that entrance's own failure wording.
+pub(super) enum ResolveThen {
+    /// content_detail.rs `run_detail_act`: Ok carries the
+    /// strict/lenient map into `localize_finish` + dispatch;
+    /// Err lands bare in `self.msg` (the sync seat).
+    DetailAct {
+        unit_id: String,
+        bindings: Vec<Value>,
+        act: DetailAct,
+    },
+    /// content.rs `commit_meta_edit`: Ok carries the resolved
+    /// unit id into the PATCH; both failure shapes surface as
+    /// 保存失败：{e}.
+    UnitHeader { uid: String, body: Value },
+    /// The notes driver's version stage: Ok proceeds to the
+    /// merged save's body; Err surfaces as the save's failure.
+    Notes(Box<NotesCont>),
+}
+
+/// One speaker-scripts save in stages (async P3): the deck
+/// stage (deck-hosted saves materialize the deck first), the
+/// version stage (the version's own copy), then the merged
+/// save's body — the exact order `save_light_note` /
+/// `put_scripts_merged` ran synchronously.
+pub(super) struct NotesCont {
+    pub(super) vid: String,
+    pub(super) base: Vec<String>,
+    pub(super) edited: Vec<String>,
+    /// The deck to materialize first (deck-hosted saves).
+    pub(super) deck_item: Option<String>,
+    pub(super) deck_done: bool,
+    pub(super) version_done: bool,
+    pub(super) surface: NotesSurface,
+}
+
+/// Where a finished scripts save applies its outcome. The
+/// apply functions live beside their surfaces and replay the
+/// sync Ok/Err arms verbatim against the re-found state.
+pub(super) enum NotesSurface {
+    /// content_light `save_light_note` (the Light overlay is
+    /// re-found by version id; the save itself lands in the
+    /// library even if the overlay closed meanwhile).
+    Light,
+    /// content_light `commit_top_unit_notes` (the stack's top
+    /// Unit frame).
+    UnitTop { unit_id: String },
+    /// content_light `commit_unit_notes` (the Unit frame is
+    /// re-found in the stack by unit id).
+    UnitHand { unit_id: String },
+    /// present/notes.rs deck-notes save (the presenter view
+    /// slot, re-found by item id).
+    Present {
+        item_id: String,
+        slot: usize,
+        idx: usize,
+        text: String,
+    },
+    /// showroom.rs `commit_normal_note` (the normal-view slot,
+    /// re-found by item id).
+    DeckNormal {
+        item_id: String,
+        slot: usize,
+        idx: usize,
+        text: String,
+    },
+}
+
+/// The gate verdict for one deck (the sync front door's fast
+/// paths, answered without any flight).
+pub(super) enum MatGate {
+    /// The copy already stands (or the deck is this library's
+    /// own): carries the id the sync door returns.
+    Ready(String),
+    /// The honest reason, synchronously (empty id / no local
+    /// library) — the entrance surfaces it unchanged.
+    Failed(String),
+    /// A pipeline flight is required for this deck.
+    Needed(String),
+}
+
+/// The resolve drive's per-step verdict: finished with this
+/// result, or parked on this deck's materialization.
+pub(super) enum ResolveDrive {
+    Done(Result<std::collections::HashMap<String, String>, String>),
+    NeedsMat(String),
+}
+
+/// The single-version drive's verdict (org_ensure_version_copy
+/// minus the build).
+pub(super) enum CopyDrive {
+    Done(Result<(), String>),
+    NeedsMat(String),
+}
+
+impl App {
+    /// The sync front door's fast paths as a gate (see the
+    /// section head). Mirrors `ensure_org_materialized`
+    /// statement for statement up to the build itself.
+    pub(super) fn org_mat_gate(&self, item_id: &str) -> MatGate {
+        if item_id.is_empty() {
+            return MatGate::Failed(
+                tr("演示条目无效，无法建立本地副本").to_string(),
+            );
+        }
+        if let Some(copy_id) = self.org_copy_of(item_id) {
+            return MatGate::Ready(copy_id);
+        }
+        if self.local.is_none() {
+            return MatGate::Failed(
+                tr("本地库未打开，无法为组织演示建立本地副本").to_string(),
+            );
+        }
+        if self.showroom_is_local(item_id) {
+            return MatGate::Ready(item_id.to_string());
+        }
+        MatGate::Needed(item_id.to_string())
+    }
+
+    /// The block plan from a pinned index detail (the sync
+    /// plan block of `org_materialize`, verbatim): each row
+    /// contributes its chosen pages as one consecutive run.
+    pub(super) fn org_mat_plan(
+        &self,
+        deck_bytes: Vec<u8>,
+        detail: &Value,
+        title: &str,
+    ) -> Result<MatPlan, String> {
+        let rows = detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut specs: Vec<Value> = Vec::new();
+        let mut server_vids: Vec<String> = Vec::new();
+        let mut offset = 0usize;
+        for row in &rows {
+            let version = &row["resolved"];
+            let vid = s(version, "id");
+            if vid.is_empty() {
+                continue;
+            }
+            let count = match row["entry"]["excerpt_slots"].as_array() {
+                Some(slots) => excerpt_positions_json(version, slots).len(),
+                None => i(version, "page_count").max(0) as usize,
+            };
+            if count == 0 {
+                continue;
+            }
+            let pages: Vec<usize> = (offset..offset + count).collect();
+            offset += count;
+            specs.push(json!({ "name": title, "pages": pages }));
+            server_vids.push(vid);
+        }
+        if specs.is_empty() {
+            return Err(tr("这份演示没有可复制的页面").to_string());
+        }
+        Ok(MatPlan {
+            deck_bytes,
+            specs,
+            server_vids,
+            total: offset,
+        })
+    }
+
+    /// Submit (or attach to) the materialization pipeline for
+    /// one deck. Synchronous failures keep the sync seats: a
+    /// bundle whose plan does not compute, and the offline
+    /// verdict for a deck with no bundle (the sync
+    /// `org_fetch_materials` pre-check), both answer at once
+    /// with the verbatim reason. On failure the continuation
+    /// is handed back — a driver that parked mid-drive needs
+    /// its payload to finish with the error.
+    pub(super) fn org_mat_submit(
+        &mut self,
+        item_id: &str,
+        cont: MatCont,
+    ) -> Result<(), (MatCont, String)> {
+        if let Some(tok) = self.mat_in_flight.get(item_id).copied() {
+            if let Some(ctx) = self.mat_ctx.get_mut(&tok) {
+                ctx.conts.push(cont);
+                return Ok(());
+            }
+        }
+        // The item snapshot (the sync org_materialize head,
+        // verbatim): title from the live lists, then the cache
+        // entry, then the generic name; the intro rides along
+        // for the finish's copy build.
+        let item = self
+            .showroom_live
+            .iter()
+            .chain(self.showroom_pending.iter())
+            .find(|x| s(x, "id") == item_id)
+            .cloned();
+        let title = item
+            .as_ref()
+            .map(|it| s(it, "title"))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                self.cache_entries
+                    .iter()
+                    .find(|e| s(e, "key") == format!("sr_{item_id}"))
+                    .map(|e| s(e, "title"))
+                    .filter(|t| !t.is_empty())
+            })
+            .unwrap_or_else(|| tr("演示稿").to_string());
+        let intro = item
+            .as_ref()
+            .map(|it| s(it, "intro"))
+            .unwrap_or_default();
+        let mode = match self.org_bundle_materials(item_id) {
+            Some((bytes, detail)) => {
+                match self.org_mat_plan(bytes, &detail, &title) {
+                    Ok(plan) => MatJobMode::Planned(plan),
+                    Err(e) => return Err((cont, e)),
+                }
+            }
+            None => {
+                // The sync fetch's pre-check, at the same flow
+                // point: offline, a bundle-less deck fails at
+                // once with the human reason.
+                if !self.org_online() {
+                    return Err((
+                        cont,
+                        tr("这份演示的内容不在本机，联网打开一次后即可离线修改")
+                            .to_string(),
+                    ));
+                }
+                let item_row =
+                    item.clone().unwrap_or_else(|| json!({ "id": item_id }));
+                if s(&item_row, "source_index_id").is_empty() {
+                    return Err((
+                        cont,
+                        tr("这份演示缺少来源索引，无法建立本地副本").to_string(),
+                    ));
+                }
+                MatJobMode::Fetch
+            }
+        };
+        let job = MatJob {
+            item_id: item_id.to_string(),
+            title: title.clone(),
+            item: item.unwrap_or_else(|| json!({ "id": item_id })),
+            mode,
+        };
+        match self.remote_submit_chain(
+            RemoteKind::MatPipeline,
+            &format!("mat:{item_id}"),
+            CallReq::MatPipeline(Box::new(job)),
+        ) {
+            SubmitResult::Flight(tok) => {
+                self.mat_ctx.insert(
+                    tok,
+                    MatCtx {
+                        item_id: item_id.to_string(),
+                        title,
+                        intro,
+                        conts: vec![cont],
+                    },
+                );
+                self.mat_in_flight.insert(item_id.to_string(), tok);
+                Ok(())
+            }
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                Err((cont, f.into_string()))
+            }
+        }
+    }
+
+    /// The pipeline landing (TM fill-in): decode the staged
+    /// failure back into the sync seat's error, run the sync
+    /// finish (unit checks → the copy build → the record),
+    /// then run every continuation with the verdict.
+    pub(super) fn on_mat_landed(
+        &mut self,
+        outcome: Result<Value, CallFail>,
+        ctx: Option<MatCtx>,
+    ) {
+        let Some(ctx) = ctx else { return };
+        self.mat_in_flight.remove(&ctx.item_id);
+        let result: Result<String, String> = match outcome {
+            Err(f) => Err(mat_failure_text(f)),
+            Ok(report) => self.org_mat_finish(&ctx, &report),
+        };
+        for cont in ctx.conts {
+            self.run_mat_cont(cont, result.clone());
+        }
+    }
+
+    /// The sync finish of `org_materialize` (its tail,
+    /// verbatim): validate the registered units against the
+    /// plan, build the copy item at identity order, record
+    /// the maps, refresh the local faces. Ok carries the copy
+    /// id the sync door returns.
+    fn org_mat_finish(
+        &mut self,
+        ctx: &MatCtx,
+        report: &Value,
+    ) -> Result<String, String> {
+        let Some(local) = self.local.clone() else {
+            return Err(
+                tr("本地库未打开，无法为组织演示建立本地副本").to_string(),
+            );
+        };
+        let units = report
+            .get("units")
+            .and_then(|u| u.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let server_vids: Vec<String> = report
+            .get("server_vids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|x| x.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if units.len() != server_vids.len() {
+            return Err(tr("本地副本建立失败：模块数量不一致").to_string());
+        }
+        let mut pages: Vec<(String, usize)> = Vec::new();
+        let mut versions = serde_json::Map::new();
+        for (unit, svid) in units.iter().zip(server_vids.iter()) {
+            let lvid = s(unit, "version_id");
+            let n = i(unit, "pages").max(0) as usize;
+            if lvid.is_empty() || n == 0 {
+                return Err(tr("本地副本建立失败：模块版本缺失").to_string());
+            }
+            versions.insert(svid.clone(), Value::String(lvid.clone()));
+            for slot in 0..n {
+                pages.push((lvid.clone(), slot));
+            }
+        }
+        let copy = local.save_reordered_showroom_copy(&ctx.title, &ctx.intro, &pages)?;
+        let copy_id = s(&copy, "id");
+        if copy_id.is_empty() {
+            return Err(tr("本地副本建立失败：副本条目缺失").to_string());
+        }
+        self.org_copies.insert(
+            ctx.item_id.clone(),
+            json!({
+                "copy_id": copy_id,
+                "versions": Value::Object(versions),
+            }),
+        );
+        save_client_settings(json!({ "org_copies": self.org_copies.clone() }));
+        self.refresh_local();
+        Ok(copy_id)
+    }
+
+    /// Run one materialization continuation with the flight's
+    /// verdict (Ok = the copy id the sync door returns).
+    fn run_mat_cont(&mut self, cont: MatCont, result: Result<String, String>) {
+        match cont {
+            MatCont::DeckRename { item_id, name } => {
+                self.finish_deck_rename(&item_id, &name, result);
+            }
+            MatCont::ReorderCopy { item_id } => match result {
+                Ok(_) => self.finish_reordered_copy_for(&item_id),
+                Err(e) => self.msg = format!("另存失败：{e}"),
+            },
+            MatCont::Resolve(job) => {
+                self.drive_resolve(*job, Some(result.map(|_| ())));
+            }
+            MatCont::Notes(cont) => {
+                let cont = *cont;
+                match result {
+                    Err(e) => self.notes_apply(cont, Err(e)),
+                    Ok(_) => match self.drive_notes(cont, Some(Ok(()))) {
+                        NotesDrive::Settled(cont, r) => {
+                            self.notes_apply(cont, r)
+                        }
+                        NotesDrive::Parked => {}
+                    },
+                }
+            }
+        }
+    }
+
+    /// The strict resolve drive: `org_resolve_version_map`
+    /// with the build replaced by a park verdict. The sync
+    /// function above stays for the seats that still run it
+    /// (its own build path is unreachable from the converted
+    /// entrances — they all drive through here).
+    pub(super) fn org_resolve_drive(
+        &mut self,
+        unit_id: &str,
+        version_ids: &[String],
+    ) -> ResolveDrive {
+        let mut map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let Some(local) = self.local.clone() else {
+            for vid in version_ids {
+                map.insert(vid.clone(), vid.clone());
+            }
+            return ResolveDrive::Done(Ok(map));
+        };
+        let mut missing: Vec<String> = Vec::new();
+        for vid in version_ids {
+            if local.has_local_version(vid) {
+                map.insert(vid.clone(), vid.clone());
+            } else if let Some(lvid) = self.org_local_version(vid) {
+                map.insert(vid.clone(), lvid);
+            } else {
+                missing.push(vid.clone());
+            }
+        }
+        if missing.is_empty() {
+            return ResolveDrive::Done(Ok(map));
+        }
+        let refs: Vec<&str> = version_ids.iter().map(String::as_str).collect();
+        match self.org_item_holding(unit_id, &refs) {
+            Some(item_id) => match self.org_mat_gate(&item_id) {
+                MatGate::Ready(_) => {
+                    for vid in &missing {
+                        match self.org_local_version(vid) {
+                            Some(lvid) => {
+                                map.insert(vid.clone(), lvid);
+                            }
+                            None => {
+                                return ResolveDrive::Done(Err(tr("这份内容来自服务器，它的演示副本里没有这个版本，无法在本机修改").to_string()));
+                            }
+                        }
+                    }
+                    ResolveDrive::Done(Ok(map))
+                }
+                MatGate::Failed(e) => ResolveDrive::Done(Err(e)),
+                MatGate::Needed(item) => ResolveDrive::NeedsMat(item),
+            },
+            None => ResolveDrive::Done(Err(
+                tr("这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本")
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// The single-version drive: `org_ensure_version_copy`
+    /// with the build replaced by a park verdict.
+    pub(super) fn org_version_copy_drive(&mut self, version_id: &str) -> CopyDrive {
+        if self.org_local_version(version_id).is_some() {
+            return CopyDrive::Done(Ok(()));
+        }
+        match self.org_item_holding("", &[version_id]) {
+            Some(item_id) => match self.org_mat_gate(&item_id) {
+                MatGate::Ready(_) => {
+                    if self.org_local_version(version_id).is_some() {
+                        CopyDrive::Done(Ok(()))
+                    } else {
+                        CopyDrive::Done(Err(tr("这份内容来自服务器，它的演示副本里没有这个版本，无法在本机修改").to_string()))
+                    }
+                }
+                MatGate::Failed(e) => CopyDrive::Done(Err(e)),
+                MatGate::Needed(item) => CopyDrive::NeedsMat(item),
+            },
+            None => CopyDrive::Done(Err(
+                tr("这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本")
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Drive a resolve job one stage further. `landed` is the
+    /// materialization verdict when resuming from a park
+    /// (None for a fresh drive). Strict and version-copy
+    /// drives settle whole; lenient and unit drives consume
+    /// one candidate per stage, exactly like the sync loops.
+    pub(super) fn drive_resolve(
+        &mut self,
+        mut job: ResolveJob,
+        landed: Option<Result<(), String>>,
+    ) {
+        if let Some(Err(e)) = &landed {
+            match job.mode {
+                // A lenient candidate whose deck failed to
+                // materialize fails like the sync candidate
+                // (its ensure error becomes the candidate's
+                // error): drop the parked candidate — it is
+                // still first in `pending` — and drive on.
+                ResolveMode::Lenient | ResolveMode::Unit => {
+                    job.last_err = Some(e.clone());
+                    if !job.pending.is_empty() {
+                        job.pending.remove(0);
+                    }
+                }
+                _ => {
+                    let then = job.then;
+                    self.resolve_complete(then, Err(e.clone()));
+                    return;
+                }
+            }
+        }
+        // The unit mode's fast paths (the sync
+        // org_resolve_unit head): no library, or the library
+        // already holds the unit — the unit itself.
+        if job.mode == ResolveMode::Unit {
+            let fast = match self.local.as_ref() {
+                None => true,
+                Some(local) => local.has_local_unit(&job.unit_id),
+            };
+            if fast {
+                let uid = job.unit_id.clone();
+                let then = job.then;
+                self.resolve_complete(then, Ok(ResolveOut::Unit(uid)));
+                return;
+            }
+        }
+        match job.mode {
+            ResolveMode::Strict => match self.org_resolve_drive(&job.unit_id, &job.pending) {
+                ResolveDrive::Done(r) => {
+                    let then = job.then;
+                    self.resolve_complete(then, r.map(ResolveOut::Map));
+                }
+                ResolveDrive::NeedsMat(item) => {
+                    let then = std::mem::replace(
+                        &mut job.then,
+                        ResolveThen::UnitHeader {
+                            uid: String::new(),
+                            body: Value::Null,
+                        },
+                    );
+                    let parked = ResolveJob { then, ..job };
+                    match self.org_mat_submit(
+                        &item,
+                        MatCont::Resolve(Box::new(parked)),
+                    ) {
+                        Ok(()) => {}
+                        Err((cont, e)) => {
+                            if let MatCont::Resolve(j) = cont {
+                                self.resolve_complete(j.then, Err(e));
+                            }
+                        }
+                    }
+                }
+            },
+            ResolveMode::VersionCopy => {
+                let vid = job.pending.first().cloned().unwrap_or_default();
+                match self.org_version_copy_drive(&vid) {
+                    CopyDrive::Done(r) => {
+                        let then = job.then;
+                        self.resolve_complete(then, r.map(|_| ResolveOut::Copy));
+                    }
+                    CopyDrive::NeedsMat(item) => {
+                        let then = std::mem::replace(
+                            &mut job.then,
+                            ResolveThen::UnitHeader {
+                                uid: String::new(),
+                                body: Value::Null,
+                            },
+                        );
+                        let parked = ResolveJob { then, ..job };
+                        match self.org_mat_submit(
+                            &item,
+                            MatCont::Resolve(Box::new(parked)),
+                        ) {
+                            Ok(()) => {}
+                            Err((cont, e)) => {
+                                if let MatCont::Resolve(j) = cont {
+                                    self.resolve_complete(j.then, Err(e));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ResolveMode::Lenient | ResolveMode::Unit => {
+                // One candidate per stage, the sync lenient
+                // loop's shape; a park keeps the remaining
+                // candidates (current first) for the resume.
+                while let Some(cand) = job.pending.first().cloned() {
+                    match self.org_resolve_drive(
+                        &job.unit_id,
+                        std::slice::from_ref(&cand),
+                    ) {
+                        ResolveDrive::Done(Ok(m)) => {
+                            job.map.extend(m);
+                            job.pending.remove(0);
+                        }
+                        ResolveDrive::Done(Err(e)) => {
+                            job.last_err = Some(e);
+                            job.pending.remove(0);
+                        }
+                        ResolveDrive::NeedsMat(item) => {
+                            let then = std::mem::replace(
+                                &mut job.then,
+                                ResolveThen::UnitHeader {
+                                    uid: String::new(),
+                                    body: Value::Null,
+                                },
+                            );
+                            let parked = ResolveJob {
+                                unit_id: job.unit_id.clone(),
+                                mode: job.mode,
+                                pending: job.pending.clone(),
+                                map: std::mem::take(&mut job.map),
+                                last_err: job.last_err.clone(),
+                                then,
+                            };
+                            match self.org_mat_submit(
+                                &item,
+                                MatCont::Resolve(Box::new(parked)),
+                            ) {
+                                Ok(()) => return,
+                                Err((cont, e)) => {
+                                    // The candidate fails with
+                                    // the submission's reason
+                                    // and the drive moves on
+                                    // (the sync candidate's
+                                    // posture); the parked
+                                    // job hands `then` back.
+                                    if let MatCont::Resolve(j) = cont {
+                                        job.then = j.then;
+                                    }
+                                    job.last_err = Some(e);
+                                    job.pending.remove(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                let then = job.then;
+                match job.mode {
+                    ResolveMode::Lenient => {
+                        if job.map.is_empty() {
+                            if let Some(e) = job.last_err {
+                                self.resolve_complete(then, Err(e));
+                                return;
+                            }
+                        }
+                        self.resolve_complete(then, Ok(ResolveOut::Map(job.map)));
+                    }
+                    _ => {
+                        // Unit: the sync org_resolve_unit tail
+                        // — the copy's unit through any
+                        // resolved version.
+                        let resolved = job
+                            .map
+                            .values()
+                            .next()
+                            .and_then(|vid| {
+                                self.local
+                                    .as_ref()
+                                    .and_then(|l| l.local_unit_of_version(vid))
+                            })
+                            .ok_or_else(|| {
+                                tr("这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本")
+                                    .to_string()
+                            });
+                        self.resolve_complete(
+                            then,
+                            resolved.map(ResolveOut::Unit),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    /// A resolve drive's completion: run the waiting
+    /// entrance's tail with the verdict. Each arm surfaces
+    /// failure through its own entrance's wording, verbatim.
+    fn resolve_complete(
+        &mut self,
+        then: ResolveThen,
+        out: Result<ResolveOut, String>,
+    ) {
+        match then {
+            ResolveThen::DetailAct {
+                unit_id,
+                bindings,
+                act,
+            } => match out {
+                Ok(ResolveOut::Map(map)) => {
+                    match self.localize_finish(&unit_id, act, &map) {
+                        Ok((uid2, act2)) => {
+                            self.dispatch_detail_act(&uid2, &bindings, act2)
+                        }
+                        Err(e) => self.msg = e,
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.msg = e,
+            },
+            ResolveThen::UnitHeader { body, .. } => match out {
+                Ok(ResolveOut::Unit(uid2)) => {
+                    match self.call_work(
+                        "PATCH",
+                        &format!("/v1/units/{uid2}"),
+                        Some(body),
+                    ) {
+                        Ok(_) => {
+                            self.reload_unit_detail(&uid2);
+                            self.changed(Change::Units);
+                        }
+                        Err(e) => self.msg = format!("保存失败：{e}"),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.msg = format!("保存失败：{e}"),
+            },
+            ResolveThen::Notes(cont) => match out {
+                Ok(_) => {
+                    let mut cont = *cont;
+                    cont.version_done = true;
+                    match self.drive_notes(cont, None) {
+                        NotesDrive::Settled(cont, r) => {
+                            self.notes_apply(cont, r)
+                        }
+                        NotesDrive::Parked => {}
+                    }
+                }
+                Err(e) => self.notes_apply(*cont, Err(e)),
+            },
+        }
+    }
+
+    /// Drive a scripts save one stage further (see the
+    /// NotesCont doc for the stage order). Settles inline
+    /// whenever no stage needs a build — the in-hand call
+    /// sites apply the result against their borrowed state
+    /// verbatim — and parks as a materialization continuation
+    /// otherwise (the landing re-drives, and `notes_apply`
+    /// re-finds the surface state).
+    pub(super) fn drive_notes(
+        &mut self,
+        mut cont: NotesCont,
+        landed: Option<Result<(), String>>,
+    ) -> NotesDrive {
+        if let Some(Err(e)) = landed {
+            return NotesDrive::Settled(cont, Err(e));
+        }
+        // Stage 1: the deck (deck-hosted saves only).
+        if !cont.deck_done {
+            if let Some(item) = cont.deck_item.clone() {
+                match self.org_mat_gate(&item) {
+                    MatGate::Ready(_) => cont.deck_done = true,
+                    MatGate::Failed(e) => {
+                        return NotesDrive::Settled(cont, Err(e))
+                    }
+                    MatGate::Needed(it) => {
+                        match self.org_mat_submit(
+                            &it,
+                            MatCont::Notes(Box::new(cont)),
+                        ) {
+                            Ok(()) => return NotesDrive::Parked,
+                            Err((back, e)) => {
+                                if let MatCont::Notes(c) = back {
+                                    return NotesDrive::Settled(*c, Err(e));
+                                }
+                                return NotesDrive::Parked;
+                            }
+                        }
+                    }
+                }
+            } else {
+                cont.deck_done = true;
+            }
+        }
+        // Stage 2: the version's own copy (the
+        // put_scripts_merged gate, verbatim condition).
+        if !cont.version_done {
+            let needs = match self.local.as_ref() {
+                Some(local) => {
+                    self.org_local_version(&cont.vid).is_none()
+                        && !local.has_local_version(&cont.vid)
+                }
+                None => false,
+            };
+            if needs {
+                match self.org_version_copy_drive(&cont.vid) {
+                    CopyDrive::Done(Ok(())) => cont.version_done = true,
+                    CopyDrive::Done(Err(e)) => {
+                        return NotesDrive::Settled(cont, Err(e))
+                    }
+                    CopyDrive::NeedsMat(item) => {
+                        let job = ResolveJob {
+                            unit_id: String::new(),
+                            mode: ResolveMode::VersionCopy,
+                            pending: vec![cont.vid.clone()],
+                            map: std::collections::HashMap::new(),
+                            last_err: None,
+                            then: ResolveThen::Notes(Box::new(cont)),
+                        };
+                        match self.org_mat_submit(
+                            &item,
+                            MatCont::Resolve(Box::new(job)),
+                        ) {
+                            Ok(()) => return NotesDrive::Parked,
+                            Err((back, e)) => {
+                                if let MatCont::Resolve(j) = back {
+                                    if let ResolveThen::Notes(c) = j.then {
+                                        return NotesDrive::Settled(
+                                            *c,
+                                            Err(e),
+                                        );
+                                    }
+                                }
+                                return NotesDrive::Parked;
+                            }
+                        }
+                    }
+                }
+            } else {
+                cont.version_done = true;
+            }
+        }
+        // Stage 3: the merged save's body (its standing
+        // channel — after the copy stands its legs are the
+        // local library's own).
+        let r = self.put_scripts_merged(&cont.vid, &cont.base, &cont.edited);
+        NotesDrive::Settled(cont, r)
+    }
+
+    /// The inline seat of `drive_notes` for the in-hand call
+    /// sites: Some(result) when the save settled without a
+    /// build, None when it parked (the landing applies it).
+    pub(super) fn drive_notes_inline(
+        &mut self,
+        cont: NotesCont,
+    ) -> Option<Result<Vec<String>, String>> {
+        match self.drive_notes(cont, None) {
+            NotesDrive::Settled(_, r) => Some(r),
+            NotesDrive::Parked => None,
+        }
+    }
+    /// Apply a parked scripts save's outcome to its surface
+    /// (the landing path of `drive_notes`): each surface's
+    /// apply function replays its sync arms verbatim.
+    pub(super) fn notes_apply(
+        &mut self,
+        cont: NotesCont,
+        result: Result<Vec<String>, String>,
+    ) {
+        match cont.surface {
+            NotesSurface::Light => self.apply_light_note_save(&cont.vid, result),
+            NotesSurface::UnitTop { unit_id } => {
+                self.apply_unit_notes_save(&unit_id, &cont.vid, result, false)
+            }
+            NotesSurface::UnitHand { unit_id } => {
+                self.apply_unit_notes_save(&unit_id, &cont.vid, result, true)
+            }
+            NotesSurface::Present {
+                item_id,
+                slot,
+                idx,
+                text,
+            } => self.apply_present_note_save(
+                &item_id, &cont.vid, idx, &text, &cont.edited, result,
+            ),
+            NotesSurface::DeckNormal {
+                item_id,
+                slot: _,
+                idx,
+                text,
+            } => self.apply_deck_note_save(
+                &item_id, &cont.vid, idx, &text, &cont.edited, result,
+            ),
+        }
+    }
+}
+
+/// A resolve drive's successful payload, by mode.
+pub(super) enum ResolveOut {
+    Map(std::collections::HashMap<String, String>),
+    Unit(String),
+    Copy,
+}
+
+/// Decode a pipeline failure back into the sync seat's error
+/// text (see the section head for the staging contract).
+fn mat_failure_text(f: CallFail) -> String {
+    match f {
+        CallFail::Http(s) => {
+            let Ok(env) = serde_json::from_str::<Value>(&s) else {
+                return s;
+            };
+            match env.get("stage").and_then(|v| v.as_str()) {
+                Some("fetch") => {
+                    let kind = env
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("http");
+                    let text = env
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let fail = if kind == "transport" {
+                        CallFail::Transport(text)
+                    } else {
+                        CallFail::Http(text)
+                    };
+                    org_fetch_fail(fail)
+                }
+                _ => env
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            }
+        }
+        other => other.into_string(),
+    }
+}
+
+/// Render one staged pipeline failure as the worker's report
+/// error (an envelope inside CallFail::Http — see
+/// `mat_failure_text` for the decoding side).
+fn mat_stage_err(stage: &str, kind: &str, text: String) -> CallFail {
+    CallFail::Http(
+        json!({ "stage": stage, "kind": kind, "text": text }).to_string(),
+    )
+}
+
+/// The materialization pipeline's worker body (TM): the sync
+/// `org_materialize` flow executed off the UI thread — fetch
+/// legs (Rest, fetch mode only), the plan, then the two Work
+/// legs against the local library, in the sync order, with
+/// every failure staged (see the section head).
+pub(super) async fn exec_mat_pipeline(
+    client: RemoteClient,
+    snap: RouteSnap,
+    job: MatJob,
+) -> (bool, Result<Value, CallFail>) {
+    let mut knocked = false;
+    let plan = match job.mode {
+        MatJobMode::Planned(plan) => plan,
+        MatJobMode::Fetch => {
+            let item_id = job.item_id.clone();
+            let source = s(&job.item, "source_index_id");
+            // The sync fetch's legs, in its order (the online
+            // pre-check and the source check ran at submit).
+            let (k, data) = match client
+                .call(
+                    &snap.server,
+                    snap.token.as_deref(),
+                    "POST",
+                    &format!("/v1/showroom/{item_id}/export"),
+                    Some(json!({ "kind": "personal" })),
+                )
+                .await
+            {
+                Ok(v) => (true, v),
+                Err(f) => {
+                    let (kind, text) = match &f {
+                        CallFail::Http(t) => ("http", t.clone()),
+                        CallFail::Transport(t) => ("transport", t.clone()),
+                    };
+                    return (true, Err(mat_stage_err("fetch", kind, text)));
+                }
+            };
+            knocked |= k;
+            let bytes = match b64d(&s(&data, "data_base64")) {
+                Ok(b) => b,
+                Err(_) => {
+                    return (
+                        knocked,
+                        Err(mat_stage_err(
+                            "fixed",
+                            "fixed",
+                            tr("演示导出数据损坏，无法建立本地副本").to_string(),
+                        )),
+                    );
+                }
+            };
+            let (k, mut detail) = match client
+                .call(
+                    &snap.server,
+                    snap.token.as_deref(),
+                    "GET",
+                    &format!("/v1/indexes/{source}"),
+                    None,
+                )
+                .await
+            {
+                Ok(v) => (true, v),
+                Err(f) => {
+                    let (kind, text) = match &f {
+                        CallFail::Http(t) => ("http", t.clone()),
+                        CallFail::Transport(t) => ("transport", t.clone()),
+                    };
+                    return (true, Err(mat_stage_err("fetch", kind, text)));
+                }
+            };
+            knocked |= k;
+            if let Some(rows) = job
+                .item
+                .get("resolved_entries")
+                .and_then(|r| r.as_array())
+                .filter(|r| !r.is_empty())
+            {
+                detail["resolved_entries"] = Value::Array(rows.clone());
+            }
+            // The plan, computed exactly as the submit seat
+            // computes it for a bundle (the shared plan block
+            // inlined here — the worker has no App).
+            let rows = detail
+                .get("resolved_entries")
+                .and_then(|r| r.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut specs: Vec<Value> = Vec::new();
+            let mut server_vids: Vec<String> = Vec::new();
+            let mut offset = 0usize;
+            for row in &rows {
+                let version = &row["resolved"];
+                let vid = s(version, "id");
+                if vid.is_empty() {
+                    continue;
+                }
+                let count = match row["entry"]["excerpt_slots"].as_array() {
+                    Some(slots) => {
+                        excerpt_positions_json(version, slots).len()
+                    }
+                    None => i(version, "page_count").max(0) as usize,
+                };
+                if count == 0 {
+                    continue;
+                }
+                let pages: Vec<usize> = (offset..offset + count).collect();
+                offset += count;
+                specs.push(json!({ "name": job.title, "pages": pages }));
+                server_vids.push(vid);
+            }
+            if specs.is_empty() {
+                return (
+                    knocked,
+                    Err(mat_stage_err(
+                        "fixed",
+                        "fixed",
+                        tr("这份演示没有可复制的页面").to_string(),
+                    )),
+                );
+            }
+            MatPlan {
+                deck_bytes: bytes,
+                specs,
+                server_vids,
+                total: offset,
+            }
+        }
+    };
+    // The two Work legs (the sync seats, verbatim bodies).
+    let open_body = json!({
+        "filename": format!("{}.pptx", job.title),
+        "data_base64": b64e(&plan.deck_bytes),
+        "blocks": plan.specs.clone(),
+    });
+    let (k, opened) = exec_work_once(
+        &client,
+        &snap,
+        "POST",
+        "/v1/import/open",
+        Some(&open_body),
+    )
+    .await;
+    knocked |= k;
+    let opened = match opened {
+        Ok(v) => v,
+        Err(f) => {
+            return (
+                knocked,
+                Err(mat_stage_err("work", "work", f.into_string())),
+            );
+        }
+    };
+    let opened_total = opened
+        .get("slide_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    if opened_total != plan.total {
+        return (
+            knocked,
+            Err(mat_stage_err(
+                "fixed",
+                "fixed",
+                tr("这份演示的本地缓存与正式版不一致，联网打开一次后即可离线修改")
+                    .to_string(),
+            )),
+        );
+    }
+    let group_body = json!({ "opened": opened, "blocks": plan.specs });
+    let (k, outcome) = exec_work_once(
+        &client,
+        &snap,
+        "POST",
+        "/v1/import/group",
+        Some(&group_body),
+    )
+    .await;
+    knocked |= k;
+    let outcome = match outcome {
+        Ok(v) => v,
+        Err(f) => {
+            return (
+                knocked,
+                Err(mat_stage_err("work", "work", f.into_string())),
+            );
+        }
+    };
+    let units = outcome
+        .get("units")
+        .and_then(|u| u.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if units.len() != plan.server_vids.len() {
+        return (
+            knocked,
+            Err(mat_stage_err(
+                "fixed",
+                "fixed",
+                tr("本地副本建立失败：模块数量不一致").to_string(),
+            )),
+        );
+    }
+    (
+        knocked,
+        Ok(json!({ "units": units, "server_vids": plan.server_vids })),
+    )
+}
+
+/// A scripts save's drive verdict: settled with the (possibly
+/// stage-advanced) continuation and the save's result, or
+/// parked on a materialization flight.
+pub(super) enum NotesDrive {
+    Settled(NotesCont, Result<Vec<String>, String>),
+    Parked,
+}

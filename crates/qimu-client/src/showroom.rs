@@ -406,6 +406,17 @@ pub(super) struct DeckState {
     /// submission — the fill-in sets lang_src / lang_spans /
     /// lang_avail together, as the synchronous probe did.
     pub(super) lang_probe_stash: Option<(Vec<Value>, Vec<(usize, usize)>)>,
+    /// Async P3: the language-switch APPLICATION in flight
+    /// for this deck (the resolve + home-unit GETs pipeline)
+    /// as (TM token, target language); the landing checks
+    /// the token and `lang_apply_seq` before it may rebuild
+    /// the pages (DESIGN §5.2: a superseded application's
+    /// late result never lands).
+    pub(super) lang_apply_flight: Option<(u64, String)>,
+    /// Async P3: bumped by every application submit and by
+    /// every switch back to the original — a landing whose
+    /// captured sequence no longer matches is void.
+    pub(super) lang_apply_seq: u64,
     /// Per-entry kept-original flags under the current
     /// switch (parallel to lang_src): true where the entry
     /// stayed in its original language because no usable
@@ -1006,6 +1017,8 @@ impl App {
                 lang_avail: None,
                 pages_pending: false,
                 lang_probe_stash: None,
+                lang_apply_flight: None,
+                lang_apply_seq: 0,
                 lang_kept: Vec::new(),
                 lang_scattered: Vec::new(),
                 lang_unavail: Vec::new(),
@@ -1073,6 +1086,8 @@ impl App {
             lang_avail: None,
             pages_pending: false,
             lang_probe_stash: None,
+            lang_apply_flight: None,
+            lang_apply_seq: 0,
             lang_kept: Vec::new(),
             lang_scattered: Vec::new(),
             lang_unavail: Vec::new(),
@@ -1300,6 +1315,10 @@ impl App {
         }
         let Some(target) = target else {
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                // Async P3: switching back voids any
+                // application still in flight for this deck.
+                d.lang_apply_seq += 1;
+                d.lang_apply_flight = None;
                 if let Some(orig) = d.pages_orig.take() {
                     d.pages = orig;
                 }
@@ -1319,6 +1338,76 @@ impl App {
             self.say("已切回原文");
             return;
         };
+        let items = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => d.lang_src.clone(),
+            _ => return,
+        };
+        let Some(items) = items else { return };
+        // Async P3: the resolve + the bound segments' home
+        // unit GETs run as ONE TM pipeline; the pages rebuild
+        // atomically when it lands, in
+        // `on_lang_apply_deck_landed`. The submission bumps
+        // the deck's apply sequence and parks the flight
+        // token on the deck state; a superseded landing
+        // (another switch, a switch back) recognizes itself
+        // by the token and never lands (DESIGN §5.2). The
+        // notes-view close above already ran at submission,
+        // exactly where the synchronous chain ran it — before
+        // the resolve, and whether or not it succeeds.
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            d.lang_apply_seq += 1;
+        }
+        match self.remote_submit_chain(
+            RemoteKind::LangApplyDeck,
+            &deck_id,
+            CallReq::LangApply {
+                target: target.clone(),
+                items: Value::Array(items),
+            },
+        ) {
+            SubmitResult::Flight(token) => {
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    if s(&d.item, "id") == deck_id {
+                        d.lang_apply_flight = Some((token, target));
+                    }
+                }
+            }
+            SubmitResult::Refused(e) | SubmitResult::Gated(e) => {
+                self.msg = format!("语言切换失败：{}", e.into_string());
+            }
+        }
+    }
+
+    /// The deck language-switch application's landing
+    /// (async P3): the synchronous seat's post-resolve
+    /// rebuild, verbatim — the pages, titles and marks are
+    /// rebuilt over the deck's standing spans and applied in
+    /// one write, exactly as the blocking chain applied them
+    /// after its last GET.
+    pub(super) fn on_lang_apply_deck_landed(&mut self, ev: RemoteEvent) {
+        let target = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => match &d.lang_apply_flight {
+                Some((token, target)) if *token == ev.token => target.clone(),
+                _ => return,
+            },
+            _ => return,
+        };
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            if s(&d.item, "id") != ev.res_key {
+                return;
+            }
+            d.lang_apply_flight = None;
+        }
+        let (out, units) = match ev.outcome {
+            Ok(report) => (
+                report.get("resolve").cloned().unwrap_or(Value::Null),
+                report.get("units").cloned().unwrap_or(Value::Null),
+            ),
+            Err(e) => {
+                self.msg = format!("语言切换失败：{}", e.into_string());
+                return;
+            }
+        };
         let (item, items, spans, base) = match self.showroom.stack.top() {
             SrFrame::Deck(d) => (
                 d.item.clone(),
@@ -1329,17 +1418,6 @@ impl App {
             _ => return,
         };
         let Some(items) = items else { return };
-        let out = match self.call_work(
-            "POST",
-            "/v1/lang-resolve",
-            Some(json!({ "lang": target, "items": items.clone() })),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                self.msg = format!("语言切换失败：{e}");
-                return;
-            }
-        };
         let results = out["entries"].as_array().cloned().unwrap_or_default();
         if results.len() != spans.len() {
             self.msg = "语言切换失败：解析结果不完整".into();
@@ -1370,11 +1448,13 @@ impl App {
         let mut home_titles: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         for uid in &home_units {
-            let Ok(detail) = self.call_work("GET", &format!("/v1/units/{uid}"), None)
-            else {
+            // The pipeline fetched each distinct bound home
+            // unit once; an absent entry is a failed GET,
+            // which the synchronous seat skipped the same way.
+            let Some(detail) = units.get(uid.as_str()) else {
                 continue;
             };
-            for row in rendition_rows(&detail) {
+            for row in rendition_rows(detail) {
                 let versions = row
                     .working
                     .iter()
@@ -1697,21 +1777,51 @@ impl App {
             {
                 d.view_payload()
             }
-            _ => match self.call_work(
-                "GET",
-                &format!(
-                    "/v1/indexes/{index_id}?branch={}",
-                    query_component(&branch)
-                ),
-                None,
-            ) {
-                Ok(v) => (v, false),
-                Err(e) => {
-                    self.msg = format!("打开索引失败：{e}");
-                    return None;
+            _ => {
+                // Async P3: the supplementary detail read
+                // rides a TM flight; the construction runs
+                // in `on_ctor_read_landed` with the sync
+                // seat's wording.
+                match self.remote_submit_work_get(
+                    RemoteKind::IndexNormalBuild,
+                    &format!("idx-normal:{index_id}"),
+                    format!(
+                        "/v1/indexes/{index_id}?branch={}",
+                        query_component(&branch)
+                    ),
+                ) {
+                    SubmitResult::Flight(tok) => {
+                        self.ctor_ctx.insert(
+                            tok,
+                            CtorCtx::IndexNormal {
+                                index_id: index_id.to_string(),
+                                branch: branch.clone(),
+                                name: name.to_string(),
+                                from,
+                            },
+                        );
+                    }
+                    SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                        self.msg =
+                            format!("打开索引失败：{}", f.into_string());
+                    }
                 }
-            },
+                return None;
+            }
         };
+        self.finish_index_normal(detail, view_switched, index_id, name, from)
+    }
+
+    /// build_index_normal's construction tail (the sync
+    /// body after its detail read, verbatim).
+    fn finish_index_normal(
+        &mut self,
+        detail: Value,
+        view_switched: bool,
+        index_id: &str,
+        name: &str,
+        from: usize,
+    ) -> Option<SrNormalState> {
         let pages = showroom_pages(&detail);
         if pages.is_empty() {
             self.msg = "该索引暂无可查看的页面".into();
@@ -2093,21 +2203,28 @@ impl App {
             edited.resize(slot + 1, String::new());
         }
         edited[slot] = text.clone();
-        // A server deck's note lands on its local copy
-        // (org-copy line, user ruling 2026-12-02):
-        // materialize first; the merged save below then
-        // writes the copy's version through the version
-        // map. A deck that cannot be materialized fails
-        // exactly like a save failure — the buffer restores
-        // and the next commit point retries.
-        if let Err(e) = self.ensure_org_materialized(&s(&st.item, "id")) {
-            st.scripts.insert(vid, edited);
-            st.note_edit = Some(text);
-            self.msg = format!("讲稿保存失败：{e}");
-            return;
-        }
-        match self.put_scripts_merged(&vid, &base, &edited) {
-            Ok(merged) => {
+        // Async P3: the materialize-first step and the
+        // merged save run as the notes driver's stages;
+        // parked on a build, the buffer restores exactly
+        // like a failure (the landing applies the outcome
+        // through `apply_deck_note_save`).
+        let item_id = s(&st.item, "id");
+        let cont = NotesCont {
+            vid: vid.clone(),
+            base: base.clone(),
+            edited: edited.clone(),
+            deck_item: Some(item_id.clone()),
+            deck_done: false,
+            version_done: false,
+            surface: NotesSurface::DeckNormal {
+                item_id,
+                slot,
+                idx,
+                text: text.clone(),
+            },
+        };
+        match self.drive_notes_inline(cont) {
+            Some(Ok(merged)) => {
                 st.scripts.insert(vid, merged);
                 st.pages[idx].note = text;
                 if !st.saved_once {
@@ -2115,9 +2232,63 @@ impl App {
                     self.msg = "已就地保存这一页。".into();
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 st.scripts.insert(vid, edited);
                 st.note_edit = Some(text);
+                self.msg = format!("讲稿保存失败：{e}");
+            }
+            None => {
+                st.scripts.insert(vid, edited);
+                st.note_edit = Some(text);
+            }
+        }
+    }
+
+    /// A parked normal-view note save's landing (async P3):
+    /// replay commit_normal_note's arms against the normal
+    /// view slot (matched by item id). On success the
+    /// restored buffer is released when it still holds this
+    /// save's text; on failure it stays for the retry.
+    pub(super) fn apply_deck_note_save(
+        &mut self,
+        item_id: &str,
+        vid: &str,
+        idx: usize,
+        text: &str,
+        edited: &[String],
+        result: Result<Vec<String>, String>,
+    ) {
+        let Some(st) = self.view_slots.normal.as_mut() else {
+            if let Err(e) = result {
+                self.msg = format!("讲稿保存失败：{e}");
+            }
+            return;
+        };
+        if s(&st.item, "id") != item_id {
+            if let Err(e) = result {
+                self.msg = format!("讲稿保存失败：{e}");
+            }
+            return;
+        }
+        match result {
+            Ok(merged) => {
+                st.scripts.insert(vid.to_string(), merged);
+                if let Some(page) = st.pages.get_mut(idx) {
+                    page.note = text.to_string();
+                }
+                if st.note_edit.as_deref() == Some(text) {
+                    st.note_edit = None;
+                }
+                if !st.saved_once {
+                    st.saved_once = true;
+                    self.msg = "已就地保存这一页。".into();
+                }
+            }
+            Err(e) => {
+                st.scripts.insert(vid.to_string(), edited.to_vec());
+                if st.note_edit.is_none() {
+                    st.note_edit = Some(text.to_string());
+                }
                 self.msg = format!("讲稿保存失败：{e}");
             }
         }
@@ -2219,35 +2390,21 @@ impl App {
                 None => {}
             }
         }
-        match self.call(
-            "POST",
-            &format!("/v1/showroom/{}/export", s(&item, "id")),
-            Some(json!({ "kind": "personal" })),
+        // Async P3: the server arm rides a TM production
+        // flight; its landing runs the same gate + dialog +
+        // write seats (produce.rs, ShowroomExport).
+        match self.submit_produce(
+            RemoteKind::ProduceShowroomPptx,
+            &format!("showroom-pptx:{}", s(item, "id")),
+            ProduceJob::ShowroomExport {
+                item_id: s(item, "id"),
+            },
+            ProduceCtx::ShowroomExport {
+                title: s(item, "title"),
+            },
         ) {
-            Ok(v) => {
-                if let Some(data) = v.get("data_base64").and_then(|x| x.as_str()) {
-                    if let Ok(bytes) = b64d(data) {
-                        // Export gate, same write-point verdict as
-                        // the local path above: server-assembled
-                        // bytes are checked before they are saved.
-                        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
-                            self.msg = format!("导出失败：{e}");
-                            return;
-                        }
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(format!("{}.pptx", s(&item, "title")))
-                            .save_file()
-                        {
-                            // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
-                            self.msg = match std::fs::write(path, bytes) {
-                                Ok(()) => "已保存".into(),
-                                Err(e) => format!("保存失败：{e}"),
-                            };
-                        }
-                    }
-                }
-            }
-            Err(e) => self.msg = format!("导出失败：{e}"),
+            Ok(()) => {}
+            Err(f) => self.msg = format!("导出失败：{}", f.into_string()),
         }
     }
 
@@ -2256,6 +2413,14 @@ impl App {
     /// form, or one deck-global page) and saves it through the same
     /// file dialog flow as the PPTX export. Works in every session
     /// state the PPTX export works in, standalone included.
+    ///
+    /// Async P3: both roads ride TM production flights — the
+    /// local road assembles at the entrance (try_pdf_local's
+    /// head, verbatim: the page-range verdict is settled here)
+    /// and its render lands in produce.rs's ShowroomPdfRender
+    /// finish; the server road's export-pdf leg lands in the
+    /// ShowroomPdfServer finish with the same dialog + write
+    /// seats.
     pub(super) fn export_showroom_pdf(&mut self, item: &Value, form: &str, page: Option<usize>) {
         let title = s(item, "title");
         let stem = match (form, page) {
@@ -2265,131 +2430,55 @@ impl App {
             _ => title.clone(),
         };
         // Transplant T1: when this deck lives in the local
-        // library, assemble and export it in-process instead
-        // (try_pdf_local); anything else keeps the server path
-        // below, unchanged.
-        if self.try_pdf_local(item, form, page, &stem, true) {
-            return;
-        }
-        let mut body = json!({ "kind": "personal", "form": form });
-        if let Some(p) = page {
-            body["page"] = json!(p);
-        }
-        match self.call(
-            "POST",
-            &format!("/v1/showroom/{}/export-pdf", s(item, "id")),
-            Some(body),
-        ) {
-            Ok(v) => {
-                if let Some(data) = v.get("data_base64").and_then(|x| x.as_str()) {
-                    if let (Ok(bytes), Some(path)) = (
-                        b64d(data),
-                        rfd::FileDialog::new()
-                            .set_file_name(format!("{stem}.pdf"))
-                            .save_file(),
-                    ) {
-                        // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
-                        self.msg = match std::fs::write(path, bytes) {
-                            Ok(()) => "已保存".into(),
-                            Err(e) => format!("保存失败：{e}"),
-                        };
-                    }
-                }
-            }
-            Err(e) => self.msg = format!("导出 PDF 失败：{e}"),
-        }
-    }
-
-    /// Transplant T1 (DESIGN §2.2/§6): the local half of
-    /// export_showroom_pdf. When the item lives in the local
-    /// library, its deck is assembled in-process (LocalStore
-    /// mirrors the server's build_export) and the PDF is rendered
-    /// by deckcraft-pdf in this process — no server round-trip, no
-    /// deckcraft-cli subprocess. Runs synchronously like the server
-    /// call it replaces (the user waits for the save dialog either
-    /// way). Returns true when the local path settled the request —
-    /// saved, a raster-fallback Confirm queued, or a definitive
-    /// local verdict (page out of range, TextLoss with the raster
-    /// escape already spent, a non-TextLoss export error); false
-    /// when the deck is not local or local assembly failed, in
-    /// which case the caller falls back to the server path,
-    /// unchanged.
-    pub(super) fn try_pdf_local(
-        &mut self,
-        item: &Value,
-        form: &str,
-        page: Option<usize>,
-        stem: &str,
-        text_layer: bool,
-    ) -> bool {
+        // library, assemble and export it in-process instead;
+        // anything else keeps the server path.
         let outcome = match &self.local {
             Some(local) => local.assemble_showroom_deck(&s(item, "id"), form == "notes"),
             None => None,
         };
-        let (deck, page_count) = match outcome {
-            None => return false,
-            Some(Err(e)) => {
-                eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
-                return false;
-            }
-            Some(Ok(pair)) => pair,
-        };
-        if let Some(p) = page {
-            if (p as i64) >= page_count {
-                self.msg = "导出 PDF 失败：页码超出演示稿页数".into();
-                return true;
-            }
-        }
-        match local_render::export_pdf(&deck, form, page, text_layer) {
-            Ok(bytes) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{stem}.pdf"))
-                    .save_file()
-                {
-                    // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
-                    self.msg = match std::fs::write(path, bytes) {
-                        Ok(()) => {
-                            if text_layer {
-                                "已保存".into()
-                            } else {
-                                "已保存（纯图片版：文字不可搜索、复制）".into()
-                            }
-                        }
-                        Err(e) => format!("保存 PDF 失败：{e}"),
-                    };
+        match outcome {
+            Some(Ok((deck, page_count))) => {
+                if let Some(p) = page {
+                    if (p as i64) >= page_count {
+                        self.msg = "导出 PDF 失败：页码超出演示稿页数".into();
+                        return;
+                    }
                 }
-                true
-            }
-            Err(local_render::PdfFail::TextLoss { count, sample }) => {
-                if text_layer {
-                    // Never emit a PDF whose text layer silently
-                    // lost glyphs: report the loss with its count
-                    // and first lost characters, and offer the
-                    // raster-only escape as an explicit choice.
-                    self.overlays.push(Overlay::Confirm(ConfirmState {
-                        title: "导出 PDF".into(),
-                        body: format!(
-                            "这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"
-                        ),
-                        confirm_label: "纯图片导出".into(),
-                        danger: false,
-                        action: ConfirmAction::PdfRasterFallback {
-                            deck: deck.clone(),
-                            form: form.to_string(),
-                            page,
-                            stem: stem.to_string(),
-                        },
-                    }));
-                } else {
-                    self.msg = format!(
-                        "导出 PDF 失败：{count} 个字没有覆盖字体（首个：{sample}），纯图片导出也保留不了这些文字，已取消导出"
-                    );
+                if let Err(f) = self.submit_produce(
+                    RemoteKind::ProduceShowroomPdf,
+                    &format!("showroom-pdf:{}", s(item, "id")),
+                    ProduceJob::ShowroomPdfRender {
+                        deck,
+                        form: form.to_string(),
+                        page,
+                        text_layer: true,
+                    },
+                    ProduceCtx::ShowroomPdfRender {
+                        stem,
+                        text_layer: true,
+                        form: form.to_string(),
+                        page,
+                    },
+                ) {
+                    self.msg = format!("导出 PDF 失败：{}", f.into_string());
                 }
-                true
             }
-            Err(local_render::PdfFail::Other(e)) => {
-                self.msg = format!("导出 PDF 失败：{e}");
-                true
+            other => {
+                if let Some(Err(e)) = other {
+                    eprintln!("[qimu] 本地组装稿件失败，回退服务端导出：{e}");
+                }
+                if let Err(f) = self.submit_produce(
+                    RemoteKind::ProduceShowroomPdf,
+                    &format!("showroom-pdf:{}", s(item, "id")),
+                    ProduceJob::ShowroomPdfServer {
+                        item_id: s(item, "id"),
+                        form: form.to_string(),
+                        page,
+                    },
+                    ProduceCtx::ShowroomPdfServer { stem },
+                ) {
+                    self.msg = format!("导出 PDF 失败：{}", f.into_string());
+                }
             }
         }
     }
@@ -3467,13 +3556,44 @@ impl App {
         if uncovered(&values) {
             let src = s(&item, "source_index_id");
             if !src.is_empty() {
-                if let Ok(fresh) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
-                    for (vid, v) in version_value_map(&fresh) {
-                        values.entry(vid).or_insert(v);
+                // Async P3: the supplementary read rides a
+                // TM flight; the light builds in
+                // `on_ctor_read_landed` (a failed read keeps
+                // the sync `if let Ok` posture: build with
+                // what is held).
+                match self.remote_submit_get(
+                    RemoteKind::DeckLightOpen,
+                    &format!("deck-light:{src}"),
+                    format!("/v1/indexes/{src}"),
+                ) {
+                    SubmitResult::Flight(tok) => {
+                        self.ctor_ctx.insert(
+                            tok,
+                            CtorCtx::DeckLight {
+                                item,
+                                pages,
+                                values,
+                                index,
+                            },
+                        );
                     }
+                    _ => self.finish_deck_light(item, pages, values, index),
                 }
+                return;
             }
         }
+        self.finish_deck_light(item, pages, values, index);
+    }
+
+    /// open_deck_light's construction tail (the sync body
+    /// after its supplementary read, verbatim).
+    fn finish_deck_light(
+        &mut self,
+        item: Value,
+        pages: Vec<ShowroomPage>,
+        values: std::collections::HashMap<String, Value>,
+        index: usize,
+    ) {
         let light_pages: Vec<LightPage> = pages
             .iter()
             .map(|p| LightPage {
@@ -3564,53 +3684,37 @@ impl App {
             if uncovered(&values) {
                 let src = s(&item, "source_index_id");
                 if !src.is_empty() {
-                    if let Ok(fresh) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
-                        for (vid, v) in version_value_map(&fresh) {
-                            values.entry(vid).or_insert(v);
+                    // Async P3: the supplementary read rides
+                    // a TM flight; the light builds in
+                    // `on_ctor_read_landed` (a failed read
+                    // keeps the sync `if let Ok` posture).
+                    match self.remote_submit_get(
+                        RemoteKind::NormalLightOpen,
+                        &format!("normal-light:{src}"),
+                        format!("/v1/indexes/{src}"),
+                    ) {
+                        SubmitResult::Flight(tok) => {
+                            self.ctor_ctx.insert(
+                                tok,
+                                CtorCtx::NormalLight {
+                                    item: item.clone(),
+                                    pages: pages.clone(),
+                                    values,
+                                    index,
+                                },
+                            );
                         }
+                        _ => self.finish_normal_deck_light(
+                            item.clone(),
+                            pages.clone(),
+                            values,
+                            index,
+                        ),
                     }
+                    return;
                 }
             }
-            let light_pages: Vec<LightPage> = pages
-                .iter()
-                .map(|p| LightPage {
-                    version: values
-                        .get(&p.version_id)
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "id": p.version_id })),
-                    slot: p.slot,
-                    note: p.note.clone(),
-                })
-                .collect();
-            self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
-            let mut light = LightState {
-                unit_id: String::new(),
-                version: Value::Null,
-                slot: 0,
-                pages: light_pages,
-                index: 0,
-                ctx: LightCtx::Deck { item },
-                bindings: Vec::new(),
-                targets: Vec::new(),
-                target_index: 0,
-                note_edit: None,
-                note_edit_focus: false,
-                note_mine: false,
-                my_note: None,
-                my_note_key: None,
-                variants: None,
-                variants_for: None,
-                main_lang: None,
-                cur_lang: String::new(),
-                rail_press: None,
-                module_sel: None,
-                plus_pending: None,
-                bind_cut: None,
-                lang_menu_open: false,
-                lang_input: String::new(),
-            };
-            light.sync_to(index);
-            self.overlays.push(Overlay::Light(light));
+            self.finish_normal_deck_light(item, pages.clone(), values, index);
         } else {
             let ctx = self.held_ctx(&st.pages);
             let Some((unit_id, version)) = ctx.get(&page.version_id) else {
@@ -3654,6 +3758,58 @@ impl App {
                 lang_input: String::new(),
             }));
         }
+    }
+
+    /// open_normal_light's showroom-arm construction tail
+    /// (the sync body after its supplementary read,
+    /// verbatim).
+    fn finish_normal_deck_light(
+        &mut self,
+        item: Value,
+        pages: Vec<ShowroomPage>,
+        values: std::collections::HashMap<String, Value>,
+        index: usize,
+    ) {
+            let light_pages: Vec<LightPage> = pages
+                .iter()
+                .map(|p| LightPage {
+                    version: values
+                        .get(&p.version_id)
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "id": p.version_id })),
+                    slot: p.slot,
+                    note: p.note.clone(),
+                })
+                .collect();
+            self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+            let mut light = LightState {
+                unit_id: String::new(),
+                version: Value::Null,
+                slot: 0,
+                pages: light_pages,
+                index: 0,
+                ctx: LightCtx::Deck { item },
+                bindings: Vec::new(),
+                targets: Vec::new(),
+                target_index: 0,
+                note_edit: None,
+                note_edit_focus: false,
+                note_mine: false,
+                my_note: None,
+                my_note_key: None,
+                variants: None,
+                variants_for: None,
+                main_lang: None,
+                cur_lang: String::new(),
+                rail_press: None,
+                module_sel: None,
+                plus_pending: None,
+                bind_cut: None,
+                lang_menu_open: false,
+                lang_input: String::new(),
+            };
+            light.sync_to(index);
+            self.overlays.push(Overlay::Light(light));
     }
 
     /// Drill-align S6 (user ruling 2026-11-30): leaving the
@@ -3745,17 +3901,44 @@ impl App {
         } else {
             title
         };
-        // A server deck's working order references server
-        // versions the local store does not hold: materialize
-        // the deck first (org-copy line, user ruling
-        // 2026-12-02), then the order resolves through the
-        // version map onto the copy's versions. A deck that
-        // cannot be materialized fails like the generator
-        // failing — the working order survives for a retry.
-        if let Err(e) = self.ensure_org_materialized(&s(&st.item, "id")) {
-            self.msg = format!("另存失败：{e}");
-            return;
+        // Async P3: the materialization drives through the
+        // TM pipeline; parked, the working order survives in
+        // the frame (untouched) and the landing finishes
+        // through `finish_reordered_copy_for`.
+        let item_id = s(&st.item, "id");
+        match self.org_mat_gate(&item_id) {
+            MatGate::Ready(_) => {}
+            MatGate::Failed(e) => {
+                self.msg = format!("另存失败：{e}");
+                return;
+            }
+            MatGate::Needed(it) => {
+                match self.org_mat_submit(
+                    &it,
+                    MatCont::ReorderCopy { item_id: it },
+                ) {
+                    Ok(()) => return,
+                    Err((_, e)) => {
+                        self.msg = format!("另存失败：{e}");
+                        return;
+                    }
+                }
+            }
         }
+        self.finish_reordered_copy(st, &local, &title, &order);
+    }
+
+    /// The reorder copy's finish (the sync seat's post-gate
+    /// body, verbatim): the working order resolves through
+    /// the version map onto the copy's versions and the
+    /// generator builds the new local deck.
+    fn finish_reordered_copy(
+        &mut self,
+        st: &mut DeckState,
+        local: &std::sync::Arc<crate::local_store::LocalStore>,
+        title: &str,
+        order: &[ShowroomPage],
+    ) {
         let pages: Vec<(String, usize)> = order
             .iter()
             .map(|p| {
@@ -3787,6 +3970,31 @@ impl App {
             }
             Err(e) => self.msg = format!("另存失败：{e}"),
         }
+    }
+
+    /// A parked reorder copy's landing (async P3): finish
+    /// against the deck frame that still holds the working
+    /// order (re-found by item id). A frame that closed or
+    /// discarded its order meanwhile supersedes the save.
+    pub(super) fn finish_reordered_copy_for(&mut self, item_id: &str) {
+        let Some(local) = self.local.clone() else {
+            return;
+        };
+        let frame = self.showroom.stack.iter_mut().rev().find_map(|f| match f {
+            SrFrame::Deck(d) if s(&d.item, "id") == item_id => Some(d),
+            _ => None,
+        });
+        let Some(st) = frame else { return };
+        let Some(order) = st.reorder.clone() else {
+            return;
+        };
+        let title = s(&st.item, "title");
+        let title = if title.is_empty() {
+            "演示稿".to_string()
+        } else {
+            title
+        };
+        self.finish_reordered_copy(st, &local, &title, &order);
     }
 
     /// 保存到我的库 for the deck in the top toolbar (T1): the
@@ -4082,5 +4290,89 @@ impl App {
             },
             scope: scope_label(&s(item, "scope")),
         }));
+    }
+}
+
+/// Async P3: what a view-constructor supplementary-read
+/// flight carries home — the construction inputs the sync
+/// seats held on their stack while they read.
+pub(super) enum CtorCtx {
+    IndexNormal {
+        index_id: String,
+        branch: String,
+        name: String,
+        from: usize,
+    },
+    DeckLight {
+        item: Value,
+        pages: Vec<ShowroomPage>,
+        values: std::collections::HashMap<String, Value>,
+        index: usize,
+    },
+    NormalLight {
+        item: Value,
+        pages: Vec<ShowroomPage>,
+        values: std::collections::HashMap<String, Value>,
+        index: usize,
+    },
+}
+
+impl App {
+    /// The view constructors' supplementary-read landing
+    /// (async P3): run each constructor's construction with
+    /// the landed payload. The light constructors keep the
+    /// sync `if let Ok` posture — a failed read builds with
+    /// what is held.
+    pub(super) fn on_ctor_read_landed(
+        &mut self,
+        ev: RemoteEvent,
+        ctx: Option<CtorCtx>,
+    ) {
+        let Some(ctx) = ctx else { return };
+        match ctx {
+            CtorCtx::IndexNormal {
+                index_id,
+                branch: _,
+                name,
+                from,
+            } => match ev.outcome {
+                Ok(detail) => {
+                    if let Some(st) =
+                        self.finish_index_normal(detail, false, &index_id, &name, from)
+                    {
+                        self.install_normal_slot(st);
+                    }
+                }
+                Err(f) => {
+                    self.msg = format!("打开索引失败：{}", f.into_string());
+                }
+            },
+            CtorCtx::DeckLight {
+                item,
+                pages,
+                mut values,
+                index,
+            } => {
+                if let Ok(fresh) = ev.outcome {
+                    for (vid, v) in version_value_map(&fresh) {
+                        values.entry(vid).or_insert(v);
+                    }
+                }
+                self.finish_deck_light(item, pages, values, index);
+            }
+            CtorCtx::NormalLight {
+                item,
+                pages,
+                mut values,
+                index,
+            } => {
+                if let Ok(fresh) = ev.outcome {
+                    for (vid, v) in version_value_map(&fresh) {
+                        values.entry(vid).or_insert(v);
+                    }
+                }
+                self.finish_normal_deck_light(item, pages, values, index);
+            }
+        }
     }
 }

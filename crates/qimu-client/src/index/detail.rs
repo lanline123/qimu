@@ -248,6 +248,10 @@ impl App {
     /// greys the button.
     pub(super) fn refresh_lang_switch(&mut self) {
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            // Async P3: the refresh clears the switched view,
+            // so it also voids any application in flight.
+            d.switch_apply_seq += 1;
+            d.lang_apply_flight = None;
             d.view_lang = None;
             d.switched_rows = None;
             d.switch_marks = Vec::new();
@@ -636,15 +640,79 @@ impl App {
     /// insert seams, an armed removal, a name edit) is
     /// retired with the switch.
     pub(crate) fn apply_lang_switch(&mut self, target: &str) {
+        // Async P3: the resolve + the bound rows' home-unit
+        // GETs run as ONE TM pipeline (the whole batch is the
+        // unit of presentation — the wall rebuilds atomically
+        // when the pipeline lands, in
+        // `on_lang_apply_index_landed`). The submission bumps
+        // the frame's apply sequence and parks the flight
+        // token on the frame; a superseded landing (another
+        // switch, a clear, a probe refresh) recognizes itself
+        // by the token and never lands (DESIGN §5.2).
         let items = self.lang_switch_items();
-        let out = match self.call_work(
-            "POST",
-            "/v1/lang-resolve",
-            Some(json!({ "lang": target, "items": Value::Array(items) })),
+        let index_id = match self.index.stack.top_mut() {
+            IndexFrame::Detail(d) => {
+                d.switch_apply_seq += 1;
+                d.index_id.clone()
+            }
+            _ => return,
+        };
+        match self.remote_submit_chain(
+            RemoteKind::LangApplyIndex,
+            &index_id,
+            CallReq::LangApply {
+                target: target.to_string(),
+                items: Value::Array(items),
+            },
         ) {
-            Ok(v) => v,
+            SubmitResult::Flight(token) => {
+                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                    if d.index_id == index_id {
+                        d.lang_apply_flight = Some((token, target.to_string()));
+                    }
+                }
+            }
+            SubmitResult::Refused(e) | SubmitResult::Gated(e) => {
+                self.msg = format!("语言切换失败：{}", e.into_string());
+            }
+        }
+    }
+
+    /// The language-switch application's landing (async P3):
+    /// the synchronous seat's post-resolve assembly, verbatim
+    /// — the rows and marks are built purely from the landed
+    /// resolve report and the frame's current detail, then
+    /// applied to the frame in one write, exactly as the
+    /// blocking chain applied them after its last GET.
+    pub(super) fn on_lang_apply_index_landed(&mut self, ev: RemoteEvent) {
+        let (index_id, target) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => match &d.lang_apply_flight {
+                Some((token, target)) if *token == ev.token => {
+                    (d.index_id.clone(), target.clone())
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        if ev.res_key != index_id {
+            return;
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.lang_apply_flight = None;
+        }
+        let (out, units) = match ev.outcome {
+            Ok(report) => (
+                report
+                    .get("resolve")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                report
+                    .get("units")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            ),
             Err(e) => {
-                self.msg = format!("语言切换失败：{e}");
+                self.msg = format!("语言切换失败：{}", e.into_string());
                 return;
             }
         };
@@ -664,7 +732,6 @@ impl App {
             .unwrap_or_default();
         let mut rows: Vec<Value> = Vec::new();
         let mut marks: Vec<LangSwitchMark> = Vec::new();
-        let mut unit_cache: std::collections::HashMap<String, Value> = Default::default();
         for (pos, orig) in orig_rows.iter().enumerate() {
             let res = results.get(pos).cloned().unwrap_or(Value::Null);
             match res.get("state").and_then(|x| x.as_str()).unwrap_or("") {
@@ -672,13 +739,11 @@ impl App {
                     let home = res.get("home").cloned().unwrap_or(Value::Null);
                     let hu = s(&home, "unit_id");
                     let hv = s(&home, "version_id");
-                    let payload = unit_cache
-                        .entry(hu.clone())
-                        .or_insert_with(|| {
-                            self.call_work("GET", &format!("/v1/units/{hu}"), None)
-                                .unwrap_or(Value::Null)
-                        })
-                        .clone();
+                    // The pipeline fetched each distinct
+                    // bound home unit once; an absent entry is
+                    // a failed GET, which the synchronous seat
+                    // read as a Null payload.
+                    let payload = units.get(&hu).cloned().unwrap_or(Value::Null);
                     // The home version's whole object out
                     // of the unit payload (renditions →
                     // versions), plus its rendition's form.
@@ -714,7 +779,7 @@ impl App {
                                 "entry": res.get("entry").cloned().unwrap_or(json!({})),
                                 "unit_name": self.unit_name(&hu),
                                 "form": form,
-                                "lang": target,
+                                "lang": target.as_str(),
                                 "resolved": ver,
                                 "substituted": false,
                             }));
@@ -791,6 +856,10 @@ impl App {
     /// the interaction retirements match the switch's.
     pub(crate) fn clear_lang_switch(&mut self) {
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            // Async P3: leaving the switched view voids any
+            // application still in flight for it.
+            d.switch_apply_seq += 1;
+            d.lang_apply_flight = None;
             d.view_lang = None;
             d.switched_rows = None;
             d.switch_marks = Vec::new();
@@ -1006,37 +1075,27 @@ impl App {
         else {
             return;
         };
-        let r = self.call_work(
-            "POST",
-            &format!("/v1/indexes/{id}/export"),
-            Some(json!({
-                "branch": branch,
-                "kind": kind,
-                "include_notes": include_notes,
-            })),
-        );
-        match r {
-            Ok(v) => {
-                if let Some(data) = v.get("data_base64").and_then(|x| x.as_str()) {
-                    if let Ok(bytes) = b64d(data) {
-                        // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
-                        self.msg = match std::fs::write(&path, bytes) {
-                            Ok(()) => format!(
-                                "已导出 {} 页（{}）",
-                                v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
-                                if kind == "company" {
-                                    "公用版"
-                                } else {
-                                    "个人版"
-                                }
-                            ),
-                            Err(e) => format!("导出失败：{e}"),
-                        };
-                        self.load_index_detail();
-                    }
-                }
-            }
-            Err(e) => self.msg = format!("导出失败：{e}"),
+        // Async P3: the export leg rides a TM production
+        // flight; the landing writes the file, speaks the
+        // page-count line and reloads the detail (this
+        // seat's tail, verbatim — produce.rs, IndexFile).
+        match self.submit_produce(
+            RemoteKind::ProduceIndexFile,
+            &format!("index-file:{id}"),
+            ProduceJob::IndexBytes {
+                index_id: id.clone(),
+                branch,
+                kind: kind.to_string(),
+                include_notes,
+            },
+            ProduceCtx::IndexFile {
+                index_id: id.clone(),
+                kind: kind.to_string(),
+                path,
+            },
+        ) {
+            Ok(()) => {}
+            Err(f) => self.msg = format!("导出失败：{}", f.into_string()),
         }
     }
 

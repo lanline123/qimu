@@ -636,6 +636,122 @@ pub(super) struct RedoEntry {
     pub(super) action: RedoAction,
 }
 
+/// The continuation of one in-flight undo/redo replay chain
+/// (async P3): everything the landing needs to run the
+/// replayed arm's post-chain code — the redo/counter capture
+/// that was computed at submission (several arms capture
+/// BEFORE their call, from the state the call replaces), the
+/// arm's identity for its local follow-ups, and the label
+/// the shared finish speaks. The chain's step outcomes are
+/// read from the landed report; the arm tag says how they
+/// are judged (see trash/undo.rs's `on_undo_chain_landed`).
+pub(super) struct UndoChainCtx {
+    pub(super) label: String,
+    pub(super) arm: UndoChainArm,
+}
+
+pub(super) enum UndoChainArm {
+    /// A trash-only chain (the `undo_trash_created` arms):
+    /// every step is one POST /v1/trash, attempted in order;
+    /// any failure fails the arm with the aggregate count.
+    /// What runs after a clean chain rides `follow`.
+    TrashOnly { follow: TrashFollow },
+    /// Redo of Ungroup: the chain re-trashes the original;
+    /// the landing then captures its fresh row and restores
+    /// the split blocks locally.
+    UngroupRedo {
+        created_rows: Vec<TrashRec>,
+        original_id: String,
+    },
+    /// One reorder-pages step; the entry was captured at
+    /// submission.
+    ReorderUndo {
+        unit_id: String,
+        redo: Option<RedoEntry>,
+    },
+    ReorderRedo {
+        unit_id: String,
+        counter: Option<UndoAction>,
+    },
+    /// One language write per snap, all attempted; the first
+    /// failure is the arm's failure, after every step ran.
+    LangUndo {
+        entries: Vec<VersionLangSnap>,
+        redo: Option<RedoEntry>,
+    },
+    LangRedo {
+        entries: Vec<VersionLangSnap>,
+        counter: Option<UndoAction>,
+    },
+    /// One folder step (delete / rename / note); the landing
+    /// reloads the folder tree and marks Folders changed.
+    FolderUndo { redo: Option<RedoEntry> },
+    FolderRedo { counter: Option<UndoAction> },
+    /// The filing replay: one folder POST per entry,
+    /// stopping at the first failure.
+    IndexFiledUndo { redo: Option<RedoEntry> },
+    IndexFiledRedo { counter: Option<UndoAction> },
+    /// The binding swap chain: capture GET, before GET,
+    /// deletes, restore POSTs, after GET. The landing
+    /// recomputes the swap's minted ids and the arm's
+    /// current-row capture from the step payloads.
+    BindingsUndo {
+        unit_id: String,
+        added_ids: Vec<String>,
+        removed: Vec<Value>,
+    },
+    BindingsRedo {
+        unit_id: String,
+        added: Vec<Value>,
+        removed_ids: Vec<String>,
+    },
+    /// The moved-pages undo: `stop_steps` strict steps
+    /// (removals then insertions, or the single in-place
+    /// reorder), then the created blocks' trash steps.
+    MovedUndo {
+        redo: RedoEntry,
+        src_unit_id: String,
+        leg_units: Vec<String>,
+        created_units: Vec<String>,
+        stop_steps: usize,
+    },
+    /// The moved-pages redo: one move-pages step per
+    /// non-restored leg, then the restored legs' removal
+    /// step. (The retired blocks' local restore already ran
+    /// at submission, as the synchronous seat ran it before
+    /// any move.)
+    MovedRedo {
+        counter: UndoAction,
+        src_unit_id: String,
+        leg_units: Vec<String>,
+        restored_units: Vec<String>,
+    },
+    /// The removed-pages undo: one insert-pages step per
+    /// removed page, ascending, stopping at the first
+    /// failure.
+    RemoveUndo { redo: RedoEntry, unit_id: String },
+    /// The removed-pages redo: one remove-pages step.
+    RemoveRedo {
+        counter: UndoAction,
+        unit_id: String,
+    },
+}
+
+/// What follows a clean trash-only chain (async P3).
+pub(super) enum TrashFollow {
+    /// do_undo CreatedUnits: capture the fresh trash rows
+    /// as the redo's restore image (all-or-nothing).
+    CreatedUnits { ids: Vec<String> },
+    /// do_undo CreatedIndex: capture the one fresh row.
+    CreatedIndex { id: String },
+    /// do_undo Ungroup: restore the original block locally,
+    /// then capture the split blocks' fresh rows.
+    UngroupUndo {
+        created: Vec<String>,
+        original: TrashRec,
+    },
+}
+
 /// Whether a trash row belongs to a positional trash filter
 /// (0 all | 1 index | 2 页面 | 3 showroom). History versions
 /// file under 页面 with the units — their owning blocks' home

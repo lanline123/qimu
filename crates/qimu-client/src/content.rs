@@ -5088,24 +5088,20 @@ impl App {
             }
         }
         candidates.retain(|x| !x.is_empty());
-        let uid = match self.org_resolve_unit(&uid, &candidates) {
-            Ok(uid) => uid,
-            Err(e) => {
-                self.msg = format!("保存失败：{e}");
-                return;
-            }
+        // Async P3: the resolution drives through the TM
+        // pipeline; the PATCH tail runs in
+        // `resolve_complete` (the UnitHeader completion)
+        // with this same failure wording, inline whenever
+        // no build is needed.
+        let job = ResolveJob {
+            unit_id: uid.clone(),
+            mode: ResolveMode::Unit,
+            pending: candidates,
+            map: std::collections::HashMap::new(),
+            last_err: None,
+            then: ResolveThen::UnitHeader { uid, body },
         };
-        match self.call_work("PATCH", &format!("/v1/units/{uid}"), Some(body)) {
-            Ok(_) => {
-                self.reload_unit_detail(&uid);
-                // The wall card carries the name and the intro
-                // line: mark Units so the rename shows on return
-                // (this used to ride on the return path's
-                // refresh_all, removed 2026-11-25).
-                self.changed(Change::Units);
-            }
-            Err(e) => self.msg = format!("保存失败：{e}"),
-        }
+        self.drive_resolve(job, None);
     }
 
     pub(super) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {

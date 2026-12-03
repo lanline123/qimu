@@ -641,47 +641,56 @@ impl App {
                 // switches to the copy (deck_switch_pending),
                 // so the user keeps working on the deck that
                 // carries the new name.
-                let mut rename_id = item_id.clone();
-                let mut switch_copy: Option<Value> = None;
-                let mut materialize_failed: Option<String> = None;
+                // Async P3: the materialization drives
+                // through the TM pipeline — Ready finishes
+                // inline below; Needed parks the rename as a
+                // pipeline continuation (finish_deck_rename
+                // runs it on the landing, through this same
+                // tail); the commit's own write-back seat is
+                // skipped on the parked path, and the view
+                // converges through apply_deck_title /
+                // deck_switch_pending instead.
                 if self.local.is_some() && !self.showroom_is_local(&item_id)
                 {
-                    match self.ensure_org_materialized(&item_id) {
-                        Ok(copy_id) if copy_id != item_id => {
-                            rename_id = copy_id.clone();
-                            switch_copy = self
-                                .local_showroom
-                                .iter()
-                                .find(|x| s(x, "id") == copy_id)
-                                .cloned();
+                    match self.org_mat_gate(&item_id) {
+                        MatGate::Ready(copy_id) => {
+                            self.finish_deck_rename(
+                                &item_id,
+                                &name,
+                                Ok(copy_id),
+                            );
                         }
-                        Ok(_) => {}
-                        Err(e) => materialize_failed = Some(e),
-                    }
-                }
-                if let Some(e) = materialize_failed {
-                    self.msg = format!("重命名失败：{e}");
-                    None
-                } else {
-                    match self.call_work(
-                        "POST",
-                        &format!("/v1/showroom/{rename_id}/rename"),
-                        Some(json!({ "name": name })),
-                    ) {
-                        Ok(_) => {
-                            self.msg = "已重命名".into();
-                            self.apply_deck_title(&rename_id, &name);
-                            if let Some(mut copy) = switch_copy {
-                                copy["title"] = json!(name);
-                                self.deck_switch_pending = Some(copy);
-                                self.refresh_local();
-                            }
-                            Some((item_id, name))
-                        }
-                        Err(e) => {
+                        MatGate::Failed(e) => {
                             self.msg = format!("重命名失败：{e}");
-                            None
                         }
+                        MatGate::Needed(it) => {
+                            if let Err((_, e)) = self.org_mat_submit(
+                                &it,
+                                MatCont::DeckRename {
+                                    item_id: item_id.clone(),
+                                    name: name.clone(),
+                                },
+                            ) {
+                                self.msg = format!("重命名失败：{e}");
+                            }
+                        }
+                    }
+                    return None;
+                }
+                let rename_id = item_id.clone();
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/showroom/{rename_id}/rename"),
+                    Some(json!({ "name": name })),
+                ) {
+                    Ok(_) => {
+                        self.msg = "已重命名".into();
+                        self.apply_deck_title(&rename_id, &name);
+                        Some((item_id, name))
+                    }
+                    Err(e) => {
+                        self.msg = format!("重命名失败：{e}");
+                        None
                     }
                 }
             }
@@ -703,6 +712,52 @@ impl App {
             // No editor ever opens on the None channel, so
             // no commit can arrive from it.
             StdTitleRename::None => None,
+        }
+    }
+
+    /// The deck rename's tail (async P3): run the rename
+    /// against the materialized copy once it stands — the
+    /// sync seat's Ok arm verbatim, including the view
+    /// switch to the copy. A materialization failure lands
+    /// in the same 重命名失败 seat.
+    pub(super) fn finish_deck_rename(
+        &mut self,
+        item_id: &str,
+        name: &str,
+        result: Result<String, String>,
+    ) {
+        let copy_id = match result {
+            Ok(id) => id,
+            Err(e) => {
+                self.msg = format!("重命名失败：{e}");
+                return;
+            }
+        };
+        let mut rename_id = item_id.to_string();
+        let mut switch_copy: Option<Value> = None;
+        if copy_id != item_id {
+            rename_id = copy_id.clone();
+            switch_copy = self
+                .local_showroom
+                .iter()
+                .find(|x| s(x, "id") == copy_id)
+                .cloned();
+        }
+        match self.call_work(
+            "POST",
+            &format!("/v1/showroom/{rename_id}/rename"),
+            Some(json!({ "name": name })),
+        ) {
+            Ok(_) => {
+                self.msg = "已重命名".into();
+                self.apply_deck_title(&rename_id, name);
+                if let Some(mut copy) = switch_copy {
+                    copy["title"] = json!(name);
+                    self.deck_switch_pending = Some(copy);
+                    self.refresh_local();
+                }
+            }
+            Err(e) => self.msg = format!("重命名失败：{e}"),
         }
     }
 

@@ -666,46 +666,92 @@ impl App {
             self.msg = "该条目暂不支持缓存到本地".into();
             return;
         }
-        // The cached deck is the showroom item's own export —
-        // its pinned commit with publish pins applied — not the
-        // source index's current main head: the cache holds the
-        // formal version, so it must not drift with the index.
-        let data = match self.call(
-            "POST",
-            &format!("/v1/showroom/{}/export", s(item, "id")),
-            Some(json!({ "kind": "personal" })),
+        // Async P3: the export leg and the bundle pull run as
+        // one TM pipeline flight (the export is never gated;
+        // the bundle's GET legs honor the submit-time gate
+        // snapshot — while gated, the sync seat's call_k gate
+        // would refuse each of them and the bundle would come
+        // back None). The landing caches through the same
+        // cache_deck_bundle / cache_deck seats.
+        let gated = self.org_cooldown_active();
+        match self.remote_submit_chain(
+            RemoteKind::CachePull,
+            &format!("cache:{}", s(item, "id")),
+            CallReq::CachePull {
+                item: item.clone(),
+                source,
+                gated,
+            },
         ) {
-            Ok(d) => d,
-            Err(e) => {
-                self.msg = format!("缓存失败：{e}");
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
+                self.msg = format!("缓存失败：{}", f.into_string());
+            }
+        }
+    }
+
+    /// The cache pull's landing (async P3): the sync seats,
+    /// verbatim — an export failure is 缓存失败：{e} (the
+    /// CallFail's UI string), corrupt bytes are
+    /// 缓存失败：导出数据损坏， a landed bundle caches as a
+    /// bundle, anything else caches the deck alone.
+    pub(super) fn on_cache_pull_landed(&mut self, ev: RemoteEvent) {
+        let report = match ev.outcome {
+            Ok(r) => r,
+            Err(f) => {
+                self.msg = format!("缓存失败：{}", f.into_string());
                 return;
             }
         };
-        let Ok(bytes) = b64d(&s(&data, "data_base64")) else {
+        if report.get("corrupt").and_then(|v| v.as_bool()) == Some(true) {
             self.msg = "缓存失败：导出数据损坏".into();
             return;
-        };
-        // 缓存 = 索引 + 模块（页面）(the user's definition, T1):
-        // the assembled deck alone is not the cache — the bundle
-        // also carries the source index and its blocks, so the
-        // cached deck opens and drills down offline.
-        match self.fetch_cache_bundle(&source, item) {
-            Some((index_json, blocks)) => self.cache_deck_bundle(
-                &format!("sr_{}", s(item, "id")),
-                &s(item, "title"),
-                &bytes,
-                i(&data, "page_count"),
-                &source,
-                &index_json,
-                &blocks,
-                &item_pin_fingerprint(item),
-            ),
-            None => self.cache_deck(
-                &format!("sr_{}", s(item, "id")),
-                &s(item, "title"),
-                &bytes,
-                i(&data, "page_count"),
-            ),
+        }
+        let item_id = s(&report, "item_id");
+        let title = s(&report, "title");
+        let source = s(&report, "source");
+        let bytes = b64d(&s(&report, "deck_b64")).unwrap_or_default();
+        let page_count = i(&report, "page_count");
+        match report.get("bundle") {
+            Some(b) if !b.is_null() => {
+                let detail_bytes =
+                    b64d(&s(b, "detail_b64")).unwrap_or_default();
+                let blocks: Vec<(String, String, Vec<u8>, i64)> = b
+                    .get("blocks")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|bk| {
+                                (
+                                    s(bk, "vid"),
+                                    s(bk, "unit_id"),
+                                    b64d(&s(bk, "bytes_b64"))
+                                        .unwrap_or_default(),
+                                    i(bk, "page_count"),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.cache_deck_bundle(
+                    &format!("sr_{item_id}"),
+                    &title,
+                    &bytes,
+                    page_count,
+                    &source,
+                    &detail_bytes,
+                    &blocks,
+                    &s(&report, "pin"),
+                );
+            }
+            _ => {
+                self.cache_deck(
+                    &format!("sr_{item_id}"),
+                    &title,
+                    &bytes,
+                    page_count,
+                );
+            }
         }
     }
 
@@ -746,4 +792,157 @@ impl App {
         }
         String::new()
     }
+}
+
+/// The cache pull's worker body (async P3): the sync
+/// `cache_showroom_deck` + `fetch_cache_bundle` legs executed
+/// off the UI thread. The export POST is a bare Rest call
+/// (never gated — the sync seat calls it through `call`, whose
+/// gate the entrance's own org-online check precedes); the
+/// bundle's GET legs run only when the submit-time gate
+/// snapshot was open, and any bundle failure yields no bundle
+/// (the sync `.ok()?` discipline) rather than failing the
+/// pull. An export failure is the flight's error, verbatim.
+pub(super) async fn exec_cache_pull(
+    client: crate::remote::RemoteClient,
+    snap: crate::remote::RouteSnap,
+    item: Value,
+    source: String,
+    gated: bool,
+) -> (bool, Result<Value, CallFail>) {
+    let item_id = s(&item, "id");
+    let data = match client
+        .call(
+            &snap.server,
+            snap.token.as_deref(),
+            "POST",
+            &format!("/v1/showroom/{item_id}/export"),
+            Some(json!({ "kind": "personal" })),
+        )
+        .await
+    {
+        Ok(d) => d,
+        Err(f) => return (true, Err(f)),
+    };
+    let bytes = match b64d(&s(&data, "data_base64")) {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                true,
+                Ok(json!({ "corrupt": true, "item_id": item_id })),
+            );
+        }
+    };
+    // The bundle (fetch_cache_bundle's legs, verbatim order):
+    // skipped wholesale while gated.
+    let mut bundle: Option<Value> = None;
+    if !gated {
+        'bundle: {
+            let Ok(mut detail) = client
+                .call(
+                    &snap.server,
+                    snap.token.as_deref(),
+                    "GET",
+                    &format!("/v1/indexes/{source}"),
+                    None,
+                )
+                .await
+            else {
+                break 'bundle;
+            };
+            let pinned_rows = item
+                .get("resolved_entries")
+                .and_then(|r| r.as_array())
+                .filter(|rows| !rows.is_empty())
+                .cloned()
+                .or_else(|| {
+                    // The sync fallback: the item's own rows
+                    // from the showroom list face.
+                    None
+                });
+            let pinned_rows = match pinned_rows {
+                Some(r) => Some(r),
+                None => {
+                    let list = client
+                        .call(
+                            &snap.server,
+                            snap.token.as_deref(),
+                            "GET",
+                            "/v1/showroom",
+                            None,
+                        )
+                        .await
+                        .ok();
+                    list.and_then(|list| {
+                        let items = list.get("items")?.as_array()?;
+                        let mine =
+                            items.iter().find(|it| s(it, "id") == item_id)?;
+                        mine.get("resolved_entries")
+                            .and_then(|r| r.as_array())
+                            .filter(|rows| !rows.is_empty())
+                            .cloned()
+                    })
+                }
+            };
+            let Some(rows) = pinned_rows else { break 'bundle };
+            detail["resolved_entries"] = Value::Array(rows.clone());
+            let mut seen: Vec<String> = Vec::new();
+            let mut blocks: Vec<Value> = Vec::new();
+            let mut failed = false;
+            for entry in rows.iter() {
+                let version = &entry["resolved"];
+                let vid = s(version, "id");
+                if vid.is_empty() || seen.contains(&vid) {
+                    continue;
+                }
+                seen.push(vid.clone());
+                let frag = client
+                    .call(
+                        &snap.server,
+                        snap.token.as_deref(),
+                        "GET",
+                        &format!("/v1/versions/{vid}/fragment"),
+                        None,
+                    )
+                    .await
+                    .ok();
+                let Some(frag) = frag else {
+                    failed = true;
+                    break;
+                };
+                let Ok(fbytes) = b64d(&s(&frag, "data_base64")) else {
+                    failed = true;
+                    break;
+                };
+                blocks.push(json!({
+                    "vid": vid,
+                    "unit_id": s(&entry["entry"], "unit_id"),
+                    "bytes_b64": b64e(&fbytes),
+                    "page_count": i(version, "page_count"),
+                }));
+            }
+            if failed || blocks.is_empty() {
+                break 'bundle;
+            }
+            let Ok(detail_bytes) = serde_json::to_vec(&detail) else {
+                break 'bundle;
+            };
+            bundle = Some(json!({
+                "detail_b64": b64e(&detail_bytes),
+                "blocks": blocks,
+            }));
+        }
+    }
+    (
+        true,
+        Ok(json!({
+            "item_id": item_id,
+            "title": s(&item, "title"),
+            "source": source,
+            "page_count": i(&data, "page_count"),
+            "deck_b64": b64e(&bytes),
+            "pin": item_pin_fingerprint(&item),
+            "bundle": bundle,
+        })),
+    )
 }

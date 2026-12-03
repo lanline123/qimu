@@ -28,25 +28,16 @@ impl App {
         base: &[String],
         edited: &[String],
     ) -> Result<Vec<String>, String> {
-        // A server version with no local copy yet: build
-        // the copy first (the org-copy front door, through
-        // org_ensure_version_copy) so this save lands on it.
-        // A version that cannot be copied fails the save
-        // with the honest reason — the server original is
-        // never written (user ruling 2026-12-02). The deck
-        // lights' own materialize-first step makes this a
-        // no-op there (their mapping already exists); the
-        // #31 notes face, which never had the step, is the
-        // gap this closes.
-        if self.local.is_some()
-            && self.org_local_version(version_id).is_none()
-            && !self
-                .local
-                .as_ref()
-                .is_some_and(|l| l.has_local_version(version_id))
-        {
-            self.org_ensure_version_copy(version_id)?;
-        }
+        // Async P3: the org-copy gate that stood here (build
+        // the version's copy first through
+        // org_ensure_version_copy) now runs as the notes
+        // driver's version stage (org_copy.rs `drive_notes`)
+        // before this body is ever entered — by the time a
+        // save reaches this seat the copy stands, and the
+        // remap below resolves. A version that cannot be
+        // copied fails in the driver with the honest reason;
+        // the server original is never written (user ruling
+        // 2026-12-02).
         // A server version whose deck was materialized into
         // a local copy (org-copy line, user ruling
         // 2026-12-02) writes its local counterpart instead:
@@ -134,21 +125,28 @@ impl App {
             return;
         }
         edited[light.slot] = new_text;
-        // A deck-hosted light over a server deck files the
-        // note onto the deck's local copy (org-copy line):
-        // materialize first; the merged save below then
-        // writes the copy's version through the version
-        // map. A deck that cannot be materialized fails
-        // like a save failure — the buffer stays.
-        if let LightCtx::Deck { item } = &light.ctx {
-            let item_id = s(item, "id");
-            if let Err(e) = self.ensure_org_materialized(&item_id) {
-                self.msg = format!("讲稿保存失败：{e}");
-                return;
-            }
-        }
-        match self.put_scripts_merged(&vid, &base, &edited) {
-            Ok(merged) => {
+        // Async P3: the materialize-first step and the
+        // merged save now run as the notes driver's stages
+        // (org_copy.rs `drive_notes`): inline whenever no
+        // build is needed; parked as a pipeline continuation
+        // otherwise — the buffer stays, and the landing
+        // applies the outcome through
+        // `apply_light_note_save`.
+        let deck_item = match &light.ctx {
+            LightCtx::Deck { item } => Some(s(item, "id")),
+            _ => None,
+        };
+        let cont = NotesCont {
+            vid: vid.clone(),
+            base: base.clone(),
+            edited: edited.clone(),
+            deck_item,
+            deck_done: false,
+            version_done: false,
+            surface: NotesSurface::Light,
+        };
+        match self.drive_notes_inline(cont) {
+            Some(Ok(merged)) => {
                 let merged_v: Vec<Value> = merged
                     .iter()
                     .map(|x| Value::String(x.clone()))
@@ -170,8 +168,51 @@ impl App {
                 }
                 light.note_edit = None;
             }
-            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+            Some(Err(e)) => self.msg = format!("讲稿保存失败：{e}"),
+            // Parked on a materialization: the buffer stays
+            // (the failure discipline), the landing applies.
+            None => {}
         }
+    }
+
+    /// A parked light save's landing (async P3): replay
+    /// save_light_note's Ok/Err arms against the re-found
+    /// Light overlay (matched by version id). The save
+    /// itself has already landed in the library; if the
+    /// overlay closed meanwhile only the state application
+    /// is skipped.
+    pub(super) fn apply_light_note_save(
+        &mut self,
+        vid: &str,
+        result: Result<Vec<String>, String>,
+    ) {
+        let merged = match result {
+            Ok(m) => m,
+            Err(e) => {
+                self.msg = format!("讲稿保存失败：{e}");
+                return;
+            }
+        };
+        let merged_v: Vec<Value> = merged
+            .iter()
+            .map(|x| Value::String(x.clone()))
+            .collect();
+        let light = self.overlays.iter_mut().rev().find_map(|o| match o {
+            Overlay::Light(l) if s(&l.version, "id") == vid => Some(l),
+            _ => None,
+        });
+        let Some(light) = light else { return };
+        light.version["scripts"] = Value::Array(merged_v.clone());
+        for page in &mut light.pages {
+            if s(&page.version, "id") == vid {
+                page.version["scripts"] = Value::Array(merged_v.clone());
+                page.note = merged
+                    .get(page.slot)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+        light.note_edit = None;
     }
 
     /// Commit the in-stack notes view's buffers (the frame
@@ -195,11 +236,11 @@ impl App {
         }
         let pending = match self.content.stack.top_mut() {
             ContentFrame::Unit(st) if st.deck_view == UnitDeckView::Notes => {
-                unit_notes_payload(st)
+                unit_notes_payload(st).map(|p| (st.unit_id.clone(), p))
             }
             _ => None,
         };
-        let Some((vid, base, scripts)) = pending else {
+        let Some((unit_id, (vid, base, scripts))) = pending else {
             return;
         };
         // Phase 2 merged save: only the slots this view
@@ -213,8 +254,22 @@ impl App {
             .iter()
             .map(|x| x.as_str().unwrap_or("").to_string())
             .collect();
-        match self.put_scripts_merged(&vid, &base_s, &edited_s) {
-            Ok(merged) => {
+        // Async P3: the merged save drives through the
+        // notes driver; parked on a materialization, the
+        // buffers stay seeded (the failure discipline) and
+        // the landing applies through
+        // `apply_unit_notes_save`.
+        let cont = NotesCont {
+            vid: vid.clone(),
+            base: base_s,
+            edited: edited_s,
+            deck_item: None,
+            deck_done: false,
+            version_done: false,
+            surface: NotesSurface::UnitTop { unit_id },
+        };
+        match self.drive_notes_inline(cont) {
+            Some(Ok(merged)) => {
                 let merged_v: Vec<Value> = merged
                     .iter()
                     .map(|x| Value::String(x.clone()))
@@ -225,7 +280,8 @@ impl App {
                     st.scripts_edit = Vec::new();
                 }
             }
-            Err(e) => self.msg = format!("讲稿保存失败：{e}"),
+            Some(Err(e)) => self.msg = format!("讲稿保存失败：{e}"),
+            None => {}
         }
     }
 
@@ -256,8 +312,25 @@ impl App {
             .iter()
             .map(|x| x.as_str().unwrap_or("").to_string())
             .collect();
-        match self.put_scripts_merged(&vid, &base_s, &edited_s) {
-            Ok(merged) => {
+        // Async P3: the merged save drives through the
+        // notes driver. Parked on a materialization it
+        // counts as not filed yet — the caller keeps the
+        // row's editor and failure mark, and the landing
+        // applies the save and clears them
+        // (`apply_unit_notes_save`).
+        let cont = NotesCont {
+            vid: vid.clone(),
+            base: base_s,
+            edited: edited_s,
+            deck_item: None,
+            deck_done: false,
+            version_done: false,
+            surface: NotesSurface::UnitHand {
+                unit_id: st.unit_id.clone(),
+            },
+        };
+        match self.drive_notes_inline(cont) {
+            Some(Ok(merged)) => {
                 let merged_v: Vec<Value> = merged
                     .iter()
                     .map(|x| Value::String(x.clone()))
@@ -267,9 +340,53 @@ impl App {
                 st.scripts_edit = Vec::new();
                 true
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 self.msg = format!("讲稿保存失败：{e}");
                 false
+            }
+            None => false,
+        }
+    }
+
+    /// A parked unit-notes save's landing (async P3):
+    /// replay the commit's Ok arm against the re-found Unit
+    /// frame (by unit id). For the in-hand flavor, also run
+    /// the caller's filed tail — the row editor and failure
+    /// mark the not-filed verdict left behind are cleared
+    /// now that the save has landed.
+    pub(super) fn apply_unit_notes_save(
+        &mut self,
+        unit_id: &str,
+        vid: &str,
+        result: Result<Vec<String>, String>,
+        clear_marks: bool,
+    ) {
+        let merged = match result {
+            Ok(m) => m,
+            Err(e) => {
+                self.msg = format!("讲稿保存失败：{e}");
+                return;
+            }
+        };
+        let merged_v: Vec<Value> = merged
+            .iter()
+            .map(|x| Value::String(x.clone()))
+            .collect();
+        let st = self.content.stack.iter_mut().rev().find_map(|f| match f {
+            ContentFrame::Unit(st) if st.unit_id == unit_id => Some(st),
+            _ => None,
+        });
+        let Some(st) = st else { return };
+        set_version_scripts(&mut st.detail, vid, &merged_v);
+        st.scripts_for = None;
+        st.scripts_edit = Vec::new();
+        if clear_marks {
+            if let Some(slot) = st.notes_edit_failed {
+                if st.notes_editing == Some(slot) {
+                    st.notes_editing = None;
+                    st.notes_edit_base = None;
+                }
+                st.notes_edit_failed = None;
             }
         }
     }

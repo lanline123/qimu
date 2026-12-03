@@ -782,20 +782,28 @@ impl App {
             edited.resize(slot + 1, String::new());
         }
         edited[slot] = new_text.clone();
-        // A server deck's script lands on its local copy
-        // (org-copy line, user ruling 2026-12-02):
-        // materialize first; the merged save below then
-        // writes the copy's version through the version
-        // map. A deck that cannot be materialized fails
-        // exactly like a save failure — the edited array
-        // stays in the view and the next focus loss retries.
-        if let Err(e) = self.ensure_org_materialized(&s(&st.item, "id")) {
-            st.scripts.insert(vid, edited);
-            self.msg = format!("讲稿保存失败：{e}");
-            return;
-        }
-        match self.put_scripts_merged(&vid, &base, &edited) {
-            Ok(merged) => {
+        // Async P3: the materialize-first step and the
+        // merged save run as the notes driver's stages;
+        // parked on a build, the edited array stays in the
+        // view (the failure discipline) and the landing
+        // applies through `apply_present_note_save`.
+        let item_id = s(&st.item, "id");
+        let cont = NotesCont {
+            vid: vid.clone(),
+            base: base.clone(),
+            edited: edited.clone(),
+            deck_item: Some(item_id.clone()),
+            deck_done: false,
+            version_done: false,
+            surface: NotesSurface::Present {
+                item_id,
+                slot,
+                idx,
+                text: new_text.clone(),
+            },
+        };
+        match self.drive_notes_inline(cont) {
+            Some(Ok(merged)) => {
                 st.scripts.insert(vid, merged);
                 st.pages[idx].note = new_text;
                 if !st.saved_once {
@@ -803,8 +811,55 @@ impl App {
                     self.msg = "已就地保存这一页。".into();
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 st.scripts.insert(vid, edited);
+                self.msg = format!("讲稿保存失败：{e}");
+            }
+            None => {
+                st.scripts.insert(vid, edited);
+            }
+        }
+    }
+
+    /// A parked presenter-notes save's landing (async P3):
+    /// replay save_present_script's arms against the notes
+    /// view slot (matched by item id). The save itself has
+    /// already landed in the library; a slot that moved on
+    /// to another deck only skips the state application.
+    pub(super) fn apply_present_note_save(
+        &mut self,
+        item_id: &str,
+        vid: &str,
+        idx: usize,
+        text: &str,
+        edited: &[String],
+        result: Result<Vec<String>, String>,
+    ) {
+        let Some(st) = self.view_slots.notes.as_mut() else {
+            if let Err(e) = result {
+                self.msg = format!("讲稿保存失败：{e}");
+            }
+            return;
+        };
+        if s(&st.item, "id") != item_id {
+            if let Err(e) = result {
+                self.msg = format!("讲稿保存失败：{e}");
+            }
+            return;
+        }
+        match result {
+            Ok(merged) => {
+                st.scripts.insert(vid.to_string(), merged);
+                if let Some(page) = st.pages.get_mut(idx) {
+                    page.note = text.to_string();
+                }
+                if !st.saved_once {
+                    st.saved_once = true;
+                    self.msg = "已就地保存这一页。".into();
+                }
+            }
+            Err(e) => {
+                st.scripts.insert(vid.to_string(), edited.to_vec());
                 self.msg = format!("讲稿保存失败：{e}");
             }
         }

@@ -112,6 +112,690 @@ impl App {
         }
     }
 
+    // ---------------- async P3: replay chains ----------------
+    //
+    // The do_undo / do_redo arms whose inverse runs through
+    // call_work no longer block: each builds the arm's calls
+    // as ONE WorkChain (strict order on the worker — a replay
+    // is a sequence, never a fan-out), parks its continuation
+    // in `undo_ctx`, and the landing (`on_undo_chain_landed`)
+    // runs the arm's post-chain code. The pre-captures several
+    // arms take BEFORE their call (redo snapshots, folder
+    // rows, guard images) are taken at submission, from the
+    // same state at the same point in the flow; the local
+    // follow-ups (trash-row captures, restores, reloads) run
+    // at the landing in the synchronous arm's order. Arms a
+    // guard refuses at submission finish synchronously
+    // through the same finish helpers, so the entry is
+    // consumed and spoken for identically either way.
+
+    /// One POST /v1/trash step per id, in order, each
+    /// attempted even when an earlier one failed — the
+    /// `undo_trash_created` loop's exact shape.
+    fn chain_trash_steps(kind: &str, ids: &[String]) -> Vec<ChainStep> {
+        ids.iter()
+            .map(|id| ChainStep {
+                method: "POST".to_string(),
+                path: "/v1/trash".to_string(),
+                body: Some(json!({ "kind": kind, "object_id": id })),
+                cont: true,
+            })
+            .collect()
+    }
+
+    /// One language write per snap, all attempted — the
+    /// `apply_version_lang_snaps` loop's exact shape.
+    fn chain_lang_steps(entries: &[VersionLangSnap], to: bool) -> Vec<ChainStep> {
+        entries
+            .iter()
+            .map(|e| ChainStep {
+                method: "POST".to_string(),
+                path: format!("/v1/versions/{}/language", e.version_id),
+                body: Some(json!({ "lang": if to { &e.to_lang } else { &e.from_lang } })),
+                cont: true,
+            })
+            .collect()
+    }
+
+    /// One folder POST per entry, stopping at the first
+    /// failure — the `set_index_folders` loop's exact shape.
+    fn chain_index_folder_steps(entries: &[(String, String)]) -> Vec<ChainStep> {
+        entries
+            .iter()
+            .map(|(id, folder_id)| ChainStep {
+                method: "POST".to_string(),
+                path: format!("/v1/indexes/{id}/folder"),
+                body: Some(if folder_id.is_empty() {
+                    json!({ "folder_id": Value::Null })
+                } else {
+                    json!({ "folder_id": folder_id })
+                }),
+                cont: false,
+            })
+            .collect()
+    }
+
+    /// The restore body `swap_page_bindings` builds for one
+    /// row, verbatim (the whole row rides: kind, language
+    /// attribution and module order included; a cross-unit
+    /// row additionally carries its to_page_id, the field
+    /// both dispatchers route cross adds on).
+    fn chain_binding_body(&self, unit_id: &str, row: &Value) -> Value {
+        let mut body = json!({
+            "from_version_id": s(row, "from_version_id"),
+            "from_slot": i(row, "from_slot"),
+            "to_version_id": s(row, "to_version_id"),
+            "to_slot": i(row, "to_slot"),
+            "kind": s(row, "kind"),
+            "lang": s(row, "lang"),
+            "sort": i(row, "sort"),
+        });
+        if is_cross_binding(&self.units, unit_id, row) {
+            body["to_page_id"] = json!(s(row, "to_page_id"));
+        }
+        body
+    }
+
+    /// The binding swap as a chain (async P3): the arm's own
+    /// capture GET first (its failure reads as an empty list
+    /// and the swap still runs — the arm's
+    /// `unwrap_or_default`), then the swap's before GET (its
+    /// failure aborts), one delete POST per id, one restore
+    /// POST per row, and — only when rows are restored — the
+    /// after GET the minted ids are read from. Every leg
+    /// after the capture stops the chain at its first
+    /// failure, as `swap_page_bindings`' `?`s did.
+    fn chain_bindings_steps(
+        &self,
+        unit_id: &str,
+        delete_ids: &[String],
+        restore: &[Value],
+    ) -> Vec<ChainStep> {
+        let get = |cont: bool| ChainStep {
+            method: "GET".to_string(),
+            path: format!("/v1/units/{unit_id}/page-bindings"),
+            body: None,
+            cont,
+        };
+        let mut steps = vec![get(true), get(false)];
+        for id in delete_ids {
+            steps.push(ChainStep {
+                method: "POST".to_string(),
+                path: format!("/v1/units/{unit_id}/page-bindings/{id}/delete"),
+                body: None,
+                cont: false,
+            });
+        }
+        for row in restore {
+            steps.push(ChainStep {
+                method: "POST".to_string(),
+                path: format!("/v1/units/{unit_id}/page-bindings"),
+                body: Some(self.chain_binding_body(unit_id, row)),
+                cont: false,
+            });
+        }
+        if !restore.is_empty() {
+            steps.push(get(false));
+        }
+        steps
+    }
+
+    /// Submit one undo replay chain (async P3). A refusal at
+    /// the submission point lands through the undo's own
+    /// finish with the refusal's wording — the entry is
+    /// consumed either way, exactly as a synchronous refusal
+    /// consumed it.
+    fn undo_submit(&mut self, steps: Vec<ChainStep>, ctx: UndoChainCtx) {
+        match self.remote_submit_chain(
+            RemoteKind::UndoChain,
+            "undo-chain",
+            CallReq::WorkChain { steps },
+        ) {
+            SubmitResult::Flight(token) => {
+                self.undo_ctx.insert(token, ctx);
+            }
+            SubmitResult::Refused(e) | SubmitResult::Gated(e) => {
+                let label = ctx.label.clone();
+                self.undo_finish(label, Err(e.into_string()));
+            }
+        }
+    }
+
+    /// Submit one redo replay chain (async P3): the mirror
+    /// of `undo_submit`.
+    fn redo_submit(&mut self, steps: Vec<ChainStep>, ctx: UndoChainCtx) {
+        match self.remote_submit_chain(
+            RemoteKind::UndoChain,
+            "undo-chain",
+            CallReq::WorkChain { steps },
+        ) {
+            SubmitResult::Flight(token) => {
+                self.undo_ctx.insert(token, ctx);
+            }
+            SubmitResult::Refused(e) | SubmitResult::Gated(e) => {
+                let label = ctx.label.clone();
+                self.redo_finish(label, Err(e.into_string()));
+            }
+        }
+    }
+
+    /// do_undo's shared finish, verbatim: a successful undo
+    /// pushes its redo capture, marks the touched slices
+    /// changed, and names itself; a failure names why.
+    fn undo_finish(
+        &mut self,
+        label: String,
+        result: Result<(Vec<Change>, Option<RedoEntry>), String>,
+    ) {
+        match result {
+            Ok((changes, redo)) => {
+                if let Some(redo) = redo {
+                    self.push_redo(redo);
+                }
+                for c in changes {
+                    self.changed(c);
+                }
+                self.say(format!("已撤回：{label}"));
+            }
+            Err(e) => self.say(format!("无法撤回「{label}」：{e}")),
+        }
+    }
+
+    /// do_redo's shared finish, verbatim (the counter-entry
+    /// rides `push_undo_counter`, never `push_undo`, so the
+    /// redo entries below the redone one stay reachable).
+    fn redo_finish(
+        &mut self,
+        label: String,
+        result: Result<(Vec<Change>, Option<UndoAction>), String>,
+    ) {
+        match result {
+            Ok((changes, counter)) => {
+                if let Some(counter) = counter {
+                    self.push_undo_counter(label.clone(), counter);
+                }
+                for c in changes {
+                    self.changed(c);
+                }
+                self.say(format!("已重做：{label}"));
+            }
+            Err(e) => self.say(format!("无法重做「{label}」：{e}")),
+        }
+    }
+
+    /// The binding rows of one page-bindings payload —
+    /// `fetch_page_bindings`' extraction, shared by the
+    /// replay landing's three reads (capture / before /
+    /// after).
+    fn chain_bindings_of(payload: &Value) -> Vec<Value> {
+        payload
+            .get("bindings")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The binding swap's landing arithmetic (async P3):
+    /// given the chain's step outcomes and the rows the swap
+    /// restored, produce the arm's own current-row capture
+    /// (step one's payload, a failed read counting as empty)
+    /// and the swap's minted ids (the tuple match
+    /// `swap_page_bindings` runs against its after list,
+    /// skipping ids that already existed before the swap).
+    /// Any failed swap leg is the arm's failure.
+    fn bindings_landing(
+        &self,
+        steps: &[Result<Value, String>],
+        restore: &[Value],
+    ) -> Result<(Vec<Value>, Vec<String>), String> {
+        let current = match steps.first() {
+            Some(Ok(payload)) => Self::chain_bindings_of(payload),
+            _ => Vec::new(),
+        };
+        for st in steps.iter().skip(1) {
+            if let Err(e) = st {
+                return Err(e.clone());
+            }
+        }
+        let before = match steps.get(1) {
+            Some(Ok(payload)) => Self::chain_bindings_of(payload),
+            _ => Vec::new(),
+        };
+        let before_ids: Vec<String> = before.iter().map(|b| s(b, "id")).collect();
+        let minted = if restore.is_empty() {
+            Vec::new()
+        } else {
+            let after = match steps.last() {
+                Some(Ok(payload)) => Self::chain_bindings_of(payload),
+                _ => Vec::new(),
+            };
+            let mut minted = Vec::new();
+            for row in restore {
+                if let Some(found) = after.iter().find(|b| {
+                    !before_ids.contains(&s(b, "id"))
+                        && s(b, "from_version_id") == s(row, "from_version_id")
+                        && i(b, "from_slot") == i(row, "from_slot")
+                        && s(b, "to_version_id") == s(row, "to_version_id")
+                        && i(b, "to_slot") == i(row, "to_slot")
+                        && s(b, "kind") == s(row, "kind")
+                }) {
+                    minted.push(s(found, "id"));
+                }
+            }
+            minted
+        };
+        Ok((current, minted))
+    }
+
+    /// Whether a replay arm belongs to do_redo (its finish
+    /// is the redo finish).
+    fn undo_arm_is_redo(arm: &UndoChainArm) -> bool {
+        matches!(
+            arm,
+            UndoChainArm::UngroupRedo { .. }
+                | UndoChainArm::ReorderRedo { .. }
+                | UndoChainArm::LangRedo { .. }
+                | UndoChainArm::FolderRedo { .. }
+                | UndoChainArm::IndexFiledRedo { .. }
+                | UndoChainArm::BindingsRedo { .. }
+                | UndoChainArm::MovedRedo { .. }
+                | UndoChainArm::RemoveRedo { .. }
+        )
+    }
+
+    /// One replay chain's landing (async P3): the step
+    /// outcomes are judged by the replayed arm's own rule —
+    /// the same rule the synchronous arm applied to its call
+    /// results — and the arm's post-chain code (local
+    /// captures and restores, reloads, change marks) runs
+    /// here, in the synchronous arm's order, through the
+    /// shared finishes.
+    pub(super) fn on_undo_chain_landed(
+        &mut self,
+        outcome: Result<Value, CallFail>,
+        ctx: Option<UndoChainCtx>,
+    ) {
+        let Some(ctx) = ctx else { return };
+        let label = ctx.label.clone();
+        let report = match outcome {
+            Ok(v) => v,
+            // A WorkChain execution reports per step; a
+            // whole-chain Err has no per-step shape — it is
+            // spoken as the arm's own failure.
+            Err(e) => {
+                let err = e.into_string();
+                if Self::undo_arm_is_redo(&ctx.arm) {
+                    self.redo_finish(label, Err(err));
+                } else {
+                    self.undo_finish(label, Err(err));
+                }
+                return;
+            }
+        };
+        let steps: Vec<Result<Value, String>> = report
+            .get("steps")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|st| match st.get("err") {
+                        Some(e) => Err(e.as_str().unwrap_or_default().to_string()),
+                        None => Ok(st.get("ok").cloned().unwrap_or(Value::Null)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let first_err = |range: &[Result<Value, String>]| -> Option<String> {
+            range.iter().find_map(|r| r.as_ref().err().cloned())
+        };
+        match ctx.arm {
+            UndoChainArm::TrashOnly { follow } => {
+                let failed = steps.iter().filter(|r| r.is_err()).count();
+                if failed > 0 {
+                    self.undo_finish(label, Err(format!("{} 项未能移入回收站", failed)));
+                    return;
+                }
+                // `undo_trash_created`'s success side effect.
+                self.trash.loaded = false;
+                let result = match follow {
+                    TrashFollow::CreatedUnits { ids } => {
+                        let redo = self.local.as_ref().and_then(|local| {
+                            let rows: Vec<TrashRec> = ids
+                                .iter()
+                                .filter_map(|id| local.undo_trash_find("unit", id))
+                                .collect();
+                            (rows.len() == ids.len()).then(|| RedoEntry {
+                                label: label.clone(),
+                                action: RedoAction::CreatedUnits { rows },
+                            })
+                        });
+                        Ok((vec![Change::Units, Change::Trash], redo))
+                    }
+                    TrashFollow::CreatedIndex { id } => {
+                        let redo = self.local.as_ref().and_then(|local| {
+                            local.undo_trash_find("index", &id).map(|row| RedoEntry {
+                                label: label.clone(),
+                                action: RedoAction::CreatedIndex { rows: vec![row] },
+                            })
+                        });
+                        Ok((vec![Change::Indexes, Change::Trash], redo))
+                    }
+                    TrashFollow::UngroupUndo { created, original } => match &self.local {
+                        Some(local) => match local
+                            .undo_trash_restore(std::slice::from_ref(&original))
+                        {
+                            Ok(()) => {
+                                let rows: Vec<TrashRec> = created
+                                    .iter()
+                                    .filter_map(|id| local.undo_trash_find("unit", id))
+                                    .collect();
+                                let redo = (rows.len() == created.len()).then(|| {
+                                    RedoEntry {
+                                        label: label.clone(),
+                                        action: RedoAction::Ungroup {
+                                            created_rows: rows,
+                                            original_id: original.object_id.clone(),
+                                        },
+                                    }
+                                });
+                                Ok((vec![Change::Units, Change::Trash], redo))
+                            }
+                            Err(e) => Err(e),
+                        },
+                        None => Err("本地库不可用".into()),
+                    },
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::UngroupRedo {
+                created_rows,
+                original_id,
+            } => {
+                let failed = steps.iter().filter(|r| r.is_err()).count();
+                if failed > 0 {
+                    self.redo_finish(label, Err(format!("{} 项未能移入回收站", failed)));
+                    return;
+                }
+                self.trash.loaded = false;
+                let result = match &self.local {
+                    Some(local) => {
+                        // Counter-capture: the original's
+                        // fresh trash row, minted by the
+                        // re-trash the chain just ran.
+                        let counter = local.undo_trash_find("unit", &original_id).map(|row| {
+                            UndoAction::Ungroup {
+                                created: created_rows
+                                    .iter()
+                                    .map(|r| r.object_id.clone())
+                                    .collect(),
+                                original: row,
+                            }
+                        });
+                        match local.undo_trash_restore(&created_rows) {
+                            Ok(()) => Ok((vec![Change::Units, Change::Trash], counter)),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => Err("本地库不可用".into()),
+                };
+                self.redo_finish(label, result);
+            }
+            UndoChainArm::ReorderUndo { unit_id, redo } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        let open_unit = match self.content.stack.top() {
+                            ContentFrame::Unit(st) => st.unit_id == unit_id,
+                            _ => false,
+                        };
+                        if open_unit {
+                            self.reload_unit_detail(&unit_id);
+                        }
+                        Ok((vec![Change::Units], redo))
+                    }
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::ReorderRedo { unit_id, counter } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        let open_unit = match self.content.stack.top() {
+                            ContentFrame::Unit(st) => st.unit_id == unit_id,
+                            _ => false,
+                        };
+                        if open_unit {
+                            self.reload_unit_detail(&unit_id);
+                        }
+                        Ok((vec![Change::Units], counter))
+                    }
+                };
+                self.redo_finish(label, result);
+            }
+            UndoChainArm::LangUndo { entries, redo } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        // `apply_version_lang_snaps`' tail:
+                        // the open unit reloads when its own
+                        // block is among the snaps.
+                        let open_unit = match self.content.stack.top() {
+                            ContentFrame::Unit(st) => Some(st.unit_id.clone()),
+                            _ => None,
+                        };
+                        if let Some(uid) = &open_unit {
+                            if entries.iter().any(|e| &e.unit_id == uid) {
+                                self.reload_unit_detail(uid);
+                            }
+                        }
+                        Ok((vec![Change::Units], redo))
+                    }
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::LangRedo { entries, counter } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        let open_unit = match self.content.stack.top() {
+                            ContentFrame::Unit(st) => Some(st.unit_id.clone()),
+                            _ => None,
+                        };
+                        if let Some(uid) = &open_unit {
+                            if entries.iter().any(|e| &e.unit_id == uid) {
+                                self.reload_unit_detail(uid);
+                            }
+                        }
+                        Ok((vec![Change::Units], counter))
+                    }
+                };
+                self.redo_finish(label, result);
+            }
+            UndoChainArm::FolderUndo { redo } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        self.reload_folders();
+                        Ok((vec![Change::Folders], redo))
+                    }
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::FolderRedo { counter } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        self.reload_folders();
+                        Ok((vec![Change::Folders], counter))
+                    }
+                };
+                self.redo_finish(label, result);
+            }
+            UndoChainArm::IndexFiledUndo { redo } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => Ok((vec![Change::Indexes], redo)),
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::IndexFiledRedo { counter } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => Ok((vec![Change::Indexes], counter)),
+                };
+                self.redo_finish(label, result);
+            }
+            UndoChainArm::BindingsUndo {
+                unit_id,
+                added_ids,
+                removed,
+            } => {
+                let result = match self.bindings_landing(&steps, &removed) {
+                    Ok((current, minted)) => {
+                        let added: Vec<Value> = current
+                            .iter()
+                            .filter(|b| added_ids.contains(&s(b, "id")))
+                            .cloned()
+                            .collect();
+                        self.reload_unit_detail_if_open(&unit_id);
+                        let redo = if added.len() == added_ids.len()
+                            && minted.len() == removed.len()
+                        {
+                            Some(RedoEntry {
+                                label: label.clone(),
+                                action: RedoAction::PageBindings {
+                                    unit_id: unit_id.clone(),
+                                    added,
+                                    removed_ids: minted,
+                                },
+                            })
+                        } else {
+                            None
+                        };
+                        Ok((vec![Change::Units], redo))
+                    }
+                    Err(e) => Err(e),
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::BindingsRedo {
+                unit_id,
+                added,
+                removed_ids,
+            } => {
+                let result = match self.bindings_landing(&steps, &added) {
+                    Ok((current, minted)) => {
+                        let removed_now: Vec<Value> = current
+                            .iter()
+                            .filter(|b| removed_ids.contains(&s(b, "id")))
+                            .cloned()
+                            .collect();
+                        self.reload_unit_detail_if_open(&unit_id);
+                        let counter = if removed_now.len() == removed_ids.len()
+                            && minted.len() == added.len()
+                        {
+                            Some(UndoAction::PageBindings {
+                                unit_id: unit_id.clone(),
+                                removed: removed_now,
+                                added_ids: minted,
+                            })
+                        } else {
+                            None
+                        };
+                        Ok((vec![Change::Units], counter))
+                    }
+                    Err(e) => Err(e),
+                };
+                self.redo_finish(label, result);
+            }
+            UndoChainArm::MovedUndo {
+                redo,
+                src_unit_id,
+                leg_units,
+                created_units,
+                stop_steps,
+            } => {
+                let stop = &steps[..stop_steps.min(steps.len())];
+                let result = if let Some(e) = first_err(stop) {
+                    Err(e)
+                } else {
+                    let failed = steps[stop.len()..]
+                        .iter()
+                        .filter(|r| r.is_err())
+                        .count();
+                    if failed > 0 {
+                        Err(format!("{} 项未能移入回收站", failed))
+                    } else {
+                        if !created_units.is_empty() {
+                            self.trash.loaded = false;
+                        }
+                        self.reload_unit_detail_if_open(&src_unit_id);
+                        for uid in &leg_units {
+                            if *uid != src_unit_id {
+                                self.reload_unit_detail_if_open(uid);
+                            }
+                        }
+                        Ok((
+                            if created_units.is_empty() {
+                                vec![Change::Units]
+                            } else {
+                                vec![Change::Units, Change::Trash]
+                            },
+                            Some(redo),
+                        ))
+                    }
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::MovedRedo {
+                counter,
+                src_unit_id,
+                leg_units,
+                restored_units,
+            } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        self.reload_unit_detail_if_open(&src_unit_id);
+                        for uid in &leg_units {
+                            if *uid != src_unit_id {
+                                self.reload_unit_detail_if_open(uid);
+                            }
+                        }
+                        Ok((
+                            if restored_units.is_empty() {
+                                vec![Change::Units]
+                            } else {
+                                vec![Change::Units, Change::Trash]
+                            },
+                            Some(counter),
+                        ))
+                    }
+                };
+                self.redo_finish(label, result);
+            }
+            UndoChainArm::RemoveUndo { redo, unit_id } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        self.reload_unit_detail_if_open(&unit_id);
+                        Ok((vec![Change::Units], Some(redo)))
+                    }
+                };
+                self.undo_finish(label, result);
+            }
+            UndoChainArm::RemoveRedo { counter, unit_id } => {
+                let result = match first_err(&steps) {
+                    Some(e) => Err(e),
+                    None => {
+                        self.reload_unit_detail_if_open(&unit_id);
+                        Ok((vec![Change::Units], Some(counter)))
+                    }
+                };
+                self.redo_finish(label, result);
+            }
+        }
+    }
+
     /// Ctrl+Z: run the newest entry's inverse. The entry is
     /// consumed either way — a guard refusal reports why and
     /// does NOT leave the entry on top (it could never succeed
@@ -126,72 +810,11 @@ impl App {
     /// (a refused undo changed nothing, so there is nothing to
     /// redo). A capture that comes back empty (the state it
     /// needed is already gone) skips the redo entry rather
-    /// than blocking the undo.
-    /// Write one language back onto every snap's version —
-    /// the marking undo/redo body (`to` picks which of the
-    /// snap's two languages is written). Every entry is
-    /// attempted; the first failure is reported after the
-    /// loop, so one stale version never strands the rest of
-    /// the batch. The open unit's detail reloads when its own
-    /// block is among the snaps.
-    fn apply_version_lang_snaps(
-        &mut self,
-        entries: &[VersionLangSnap],
-        to: bool,
-    ) -> Result<Vec<Change>, String> {
-        let mut first_err: Option<String> = None;
-        for e in entries {
-            let lang = if to { &e.to_lang } else { &e.from_lang };
-            if let Err(err) = self.call_work(
-                "POST",
-                &format!("/v1/versions/{}/language", e.version_id),
-                Some(json!({ "lang": lang })),
-            ) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-        let open_unit = match self.content.stack.top() {
-            ContentFrame::Unit(st) => Some(st.unit_id.clone()),
-            _ => None,
-        };
-        if let Some(uid) = &open_unit {
-            if entries.iter().any(|e| &e.unit_id == uid) {
-                self.reload_unit_detail(uid);
-            }
-        }
-        Ok(vec![Change::Units])
-    }
-
-    /// Replay an index folder filing through the route the
-    /// filing itself used (POST /v1/indexes/{id}/folder —
-    /// the local dispatch arm behind both the #20 overview
-    /// drop and the #20.1 move dialog): one POST per entry,
-    /// in entry order, stopping at the first failure. An
-    /// empty folder id goes on the wire as null — the
-    /// 未分类 shape the move dialog itself sends.
-    pub(crate) fn set_index_folders(
-        &mut self,
-        entries: &[(String, String)],
-    ) -> Result<(), String> {
-        for (id, folder_id) in entries {
-            self.call_work(
-                "POST",
-                &format!("/v1/indexes/{id}/folder"),
-                Some(if folder_id.is_empty() {
-                    json!({ "folder_id": Value::Null })
-                } else {
-                    json!({ "folder_id": folder_id })
-                }),
-            )?;
-        }
-        Ok(())
-    }
-
+    /// than blocking the undo. (Async P3: the call_work arms
+    /// submit a replay chain and return at once — their
+    /// captures are taken at submission and their results
+    /// land through `undo_finish`, this same finish; the
+    /// local arms run and finish here.)
     pub(crate) fn do_undo(&mut self) {
         let Some(entry) = self.undo_stack.pop() else {
             return;
@@ -580,44 +1203,33 @@ impl App {
                 }
             }
             UndoAction::CreatedUnits { ids } => {
-                match self.undo_trash_created("unit", &ids) {
-                    Ok(()) => {
-                        // Redo capture: the trash rows this undo
-                        // just created are the redo's restore
-                        // image. All-or-nothing — a partial set
-                        // would let the redo restore a subset and
-                        // misreport it, so a missing row skips
-                        // the redo entry instead.
-                        let redo = self.local.as_ref().and_then(|local| {
-                            let rows: Vec<TrashRec> = ids
-                                .iter()
-                                .filter_map(|id| local.undo_trash_find("unit", id))
-                                .collect();
-                            (rows.len() == ids.len()).then(|| RedoEntry {
-                                label: label.clone(),
-                                action: RedoAction::CreatedUnits { rows },
-                            })
-                        });
-                        Ok((vec![Change::Units, Change::Trash], redo))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the trash POSTs ride one chain;
+                // the redo capture (the fresh trash rows, at
+                // the landing) rides the continuation. See
+                // `on_undo_chain_landed`'s TrashOnly arm.
+                let steps = Self::chain_trash_steps("unit", &ids);
+                return self.undo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::TrashOnly {
+                            follow: TrashFollow::CreatedUnits { ids },
+                        },
+                    },
+                );
             }
             UndoAction::CreatedIndex { id } => {
-                match self.undo_trash_created("index", std::slice::from_ref(&id)) {
-                    Ok(()) => {
-                        // Redo capture: as CreatedUnits, the one
-                        // trash row this undo just created.
-                        let redo = self.local.as_ref().and_then(|local| {
-                            local.undo_trash_find("index", &id).map(|row| RedoEntry {
-                                label: label.clone(),
-                                action: RedoAction::CreatedIndex { rows: vec![row] },
-                            })
-                        });
-                        Ok((vec![Change::Indexes, Change::Trash], redo))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: as CreatedUnits, one chain step.
+                let steps = Self::chain_trash_steps("index", std::slice::from_ref(&id));
+                return self.undo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::TrashOnly {
+                            follow: TrashFollow::CreatedIndex { id },
+                        },
+                    },
+                );
             }
             UndoAction::InboxFolderFiled { entries } => {
                 // Redo capture: every share's CURRENT assignment
@@ -660,38 +1272,20 @@ impl App {
                 Ok((vec![], Some(redo)))
             }
             UndoAction::Ungroup { created, original } => {
-                match self.undo_trash_created("unit", &created) {
-                    Ok(()) => match &self.local {
-                        Some(local) => match local
-                            .undo_trash_restore(std::slice::from_ref(&original))
-                        {
-                            Ok(()) => {
-                                // Redo capture: the split blocks'
-                                // new trash rows are the redo's
-                                // restore image; the original is
-                                // named by id (the redo re-trashes
-                                // it and captures its fresh row).
-                                let rows: Vec<TrashRec> = created
-                                    .iter()
-                                    .filter_map(|id| local.undo_trash_find("unit", id))
-                                    .collect();
-                                let redo = (rows.len() == created.len()).then(|| {
-                                    RedoEntry {
-                                        label: label.clone(),
-                                        action: RedoAction::Ungroup {
-                                            created_rows: rows,
-                                            original_id: original.object_id.clone(),
-                                        },
-                                    }
-                                });
-                                Ok((vec![Change::Units, Change::Trash], redo))
-                            }
-                            Err(e) => Err(e),
+                // Async P3: the split blocks' trash POSTs
+                // ride one chain; the original's local
+                // restore and the redo capture run at the
+                // landing, in this arm's order.
+                let steps = Self::chain_trash_steps("unit", &created);
+                return self.undo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::TrashOnly {
+                            follow: TrashFollow::UngroupUndo { created, original },
                         },
-                        None => Err("本地库不可用".into()),
                     },
-                    Err(e) => Err(e),
-                }
+                );
             }
             UndoAction::ReorderDraft {
                 version_id,
@@ -701,7 +1295,9 @@ impl App {
                 // Redo capture: the draft's CURRENT page
                 // sequence is the post-drag order the redo must
                 // restore (the core grab parses it the same way
-                // the reorder itself validates).
+                // the reorder itself validates). Taken at
+                // submission — before the chain's reorder runs,
+                // exactly where the synchronous arm took it.
                 let redo = self.local.as_ref().and_then(|local| {
                     local
                         .redo_snapshot_version_page_ids(&version_id)
@@ -714,23 +1310,19 @@ impl App {
                             },
                         })
                 });
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/versions/{version_id}/reorder-pages"),
-                    Some(json!({ "page_ids": old_page_ids })),
-                ) {
-                    Ok(_) => {
-                        let open_unit = match self.content.stack.top() {
-                            ContentFrame::Unit(st) => st.unit_id == unit_id,
-                            _ => false,
-                        };
-                        if open_unit {
-                            self.reload_unit_detail(&unit_id);
-                        }
-                        Ok((vec![Change::Units], redo))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the one reorder POST rides a chain.
+                return self.undo_submit(
+                    vec![ChainStep {
+                        method: "POST".to_string(),
+                        path: format!("/v1/versions/{version_id}/reorder-pages"),
+                        body: Some(json!({ "page_ids": old_page_ids })),
+                        cont: false,
+                    }],
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::ReorderUndo { unit_id, redo },
+                    },
+                );
             }
             UndoAction::VersionLang { entries } => {
                 // The relabel is its own inverse: the redo
@@ -741,15 +1333,24 @@ impl App {
                         entries: entries.clone(),
                     },
                 });
-                match self.apply_version_lang_snaps(&entries, false) {
-                    Ok(changes) => Ok((changes, redo)),
-                    Err(e) => Err(e),
-                }
+                // Async P3: one language write per snap, all
+                // attempted on the chain; the landing judges
+                // by the first failure, as
+                // `apply_version_lang_snaps` did.
+                let steps = Self::chain_lang_steps(&entries, false);
+                return self.undo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::LangUndo { entries, redo },
+                    },
+                );
             }
             UndoAction::FolderCreated { id } => {
                 // Redo capture: the folder's full row, taken
                 // before the delete below removes it — the redo
-                // re-inserts the row verbatim.
+                // re-inserts the row verbatim. (Async P3: taken
+                // at submission, the same point in the flow.)
                 let redo = self.local.as_ref().and_then(|local| {
                     local.redo_snapshot_folder_row(&id).map(|folder| RedoEntry {
                         label: label.clone(),
@@ -764,17 +1365,19 @@ impl App {
                 if has_contents {
                     Err("文件夹里已有内容，不能撤回新建；可直接删除该文件夹".into())
                 } else {
-                    match self.call_work(
-                        "POST",
-                        &format!("/v1/folders/{id}/delete"),
-                        Some(json!({ "mode": "lift" })),
-                    ) {
-                        Ok(_) => {
-                            self.reload_folders();
-                            Ok((vec![Change::Folders], redo))
-                        }
-                        Err(e) => Err(e),
-                    }
+                    // Async P3: the delete POST rides a chain.
+                    return self.undo_submit(
+                        vec![ChainStep {
+                            method: "POST".to_string(),
+                            path: format!("/v1/folders/{id}/delete"),
+                            body: Some(json!({ "mode": "lift" })),
+                            cont: false,
+                        }],
+                        UndoChainCtx {
+                            label: label.clone(),
+                            arm: UndoChainArm::FolderUndo { redo },
+                        },
+                    );
                 }
             }
             UndoAction::FolderRenamed { id, old_name } => {
@@ -789,17 +1392,19 @@ impl App {
                         },
                     })
                 });
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/folders/{id}/rename"),
-                    Some(json!({ "name": old_name })),
-                ) {
-                    Ok(_) => {
-                        self.reload_folders();
-                        Ok((vec![Change::Folders], redo))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the rename POST rides a chain.
+                return self.undo_submit(
+                    vec![ChainStep {
+                        method: "POST".to_string(),
+                        path: format!("/v1/folders/{id}/rename"),
+                        body: Some(json!({ "name": old_name })),
+                        cont: false,
+                    }],
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::FolderUndo { redo },
+                    },
+                );
             }
             UndoAction::FolderNote { id, old_note } => {
                 // Redo capture: the folder's CURRENT note is
@@ -813,17 +1418,19 @@ impl App {
                         },
                     })
                 });
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/folders/{id}/note"),
-                    Some(json!({ "note": old_note })),
-                ) {
-                    Ok(_) => {
-                        self.reload_folders();
-                        Ok((vec![Change::Folders], redo))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the note POST rides a chain.
+                return self.undo_submit(
+                    vec![ChainStep {
+                        method: "POST".to_string(),
+                        path: format!("/v1/folders/{id}/note"),
+                        body: Some(json!({ "note": old_note })),
+                        cont: false,
+                    }],
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::FolderUndo { redo },
+                    },
+                );
             }
             UndoAction::FolderMoved { positions, post } => match &self.local {
                 Some(local) => {
@@ -914,10 +1521,19 @@ impl App {
                             .collect(),
                     },
                 };
-                match self.set_index_folders(&entries) {
-                    Ok(()) => Ok((vec![Change::Indexes], Some(redo))),
-                    Err(e) => Err(e),
-                }
+                // Async P3: the filing POSTs ride one chain,
+                // in entry order, stopping at the first
+                // failure — `set_index_folders`' own shape.
+                let steps = Self::chain_index_folder_steps(&entries);
+                return self.undo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::IndexFiledUndo {
+                            redo: Some(redo),
+                        },
+                    },
+                );
             }
             UndoAction::FolderDeleted { snap } => match &self.local {
                 Some(local) => {
@@ -949,40 +1565,28 @@ impl App {
                 removed,
                 added_ids,
             } => {
-                // Redo capture: the added rows as they currently
-                // stand are the write's post-image; the swap
-                // returns the ids it mints for the restored
-                // rows, which the redo needs as its delete list.
-                // All-or-nothing, like CreatedUnits: a partial
-                // capture skips the redo entry rather than
-                // letting it restore a subset and misreport it.
-                let current = self.fetch_page_bindings(&unit_id).unwrap_or_default();
-                let added: Vec<Value> = current
-                    .iter()
-                    .filter(|b| added_ids.contains(&s(b, "id")))
-                    .cloned()
-                    .collect();
-                match self.swap_page_bindings(&unit_id, &added_ids, &removed) {
-                    Ok(restored_ids) => {
-                        self.reload_unit_detail_if_open(&unit_id);
-                        let redo = if added.len() == added_ids.len()
-                            && restored_ids.len() == removed.len()
-                        {
-                            Some(RedoEntry {
-                                label: label.clone(),
-                                action: RedoAction::PageBindings {
-                                    unit_id: unit_id.clone(),
-                                    added,
-                                    removed_ids: restored_ids,
-                                },
-                            })
-                        } else {
-                            None
-                        };
-                        Ok((vec![Change::Units], redo))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the arm's capture read and the
+                // whole swap ride one chain (see
+                // `chain_bindings_steps`); the landing
+                // recomputes the added-row capture and the
+                // swap's minted ids from the step payloads
+                // and builds the redo under the same
+                // all-or-nothing rule the synchronous arm
+                // applied (a partial capture skips the redo
+                // entry rather than letting it restore a
+                // subset and misreport it).
+                let steps = self.chain_bindings_steps(&unit_id, &added_ids, &removed);
+                return self.undo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::BindingsUndo {
+                            unit_id,
+                            added_ids,
+                            removed,
+                        },
+                    },
+                );
             }
             UndoAction::MovedVersionPages {
                 src_version_id,
@@ -1053,82 +1657,90 @@ impl App {
                     let full_in_place = legs.len() == 1
                         && legs[0].dst_version_id == src_version_id
                         && legs[0].page_ids.len() == legs[0].dst_after_ids.len();
-                    let mut failure: Option<String> = None;
+                    // Async P3: the phases above ride ONE
+                    // chain in their standing order — the
+                    // strict steps (the in-place reorder, or
+                    // the removals then the insertions, each
+                    // stopping the chain at its first failure)
+                    // and then the created blocks' trash
+                    // steps (each attempted; a failure count
+                    // is the landing's verdict, the
+                    // `undo_trash_created` aggregate). The
+                    // landing runs the reloads and builds
+                    // this arm's result.
+                    let mut steps: Vec<ChainStep> = Vec::new();
                     let mut created_units: Vec<String> = Vec::new();
                     if full_in_place {
-                        if let Err(e) = self.call_work(
-                            "POST",
-                            &format!("/v1/versions/{src_version_id}/reorder-pages"),
-                            Some(json!({ "page_ids": src_before_ids })),
-                        ) {
-                            failure = Some(e);
-                        }
+                        steps.push(ChainStep {
+                            method: "POST".to_string(),
+                            path: format!("/v1/versions/{src_version_id}/reorder-pages"),
+                            body: Some(json!({ "page_ids": src_before_ids })),
+                            cont: false,
+                        });
                     } else {
                         for leg in &legs {
                             if leg.dst_created_unit {
                                 created_units.push(leg.dst_unit_id.clone());
                                 continue;
                             }
-                            if let Err(e) = self.call_work(
-                                "POST",
-                                &format!("/v1/versions/{}/remove-pages", leg.dst_version_id),
-                                Some(json!({ "page_ids": leg.page_ids })),
-                            ) {
-                                failure = Some(e);
-                                break;
-                            }
+                            steps.push(ChainStep {
+                                method: "POST".to_string(),
+                                path: format!(
+                                    "/v1/versions/{}/remove-pages",
+                                    leg.dst_version_id
+                                ),
+                                body: Some(json!({ "page_ids": leg.page_ids })),
+                                cont: false,
+                            });
                         }
-                        if failure.is_none() {
-                            for snap in &moved {
-                                if let Err(e) = self.call_work(
-                                    "POST",
-                                    &format!("/v1/versions/{src_version_id}/insert-pages"),
-                                    Some(json!({
-                                        "at": snap.slot,
-                                        "data_base64": snap.frag_b64.clone(),
-                                    })),
-                                ) {
-                                    failure = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        if failure.is_none() && !created_units.is_empty() {
-                            if let Err(e) =
-                                self.undo_trash_created("unit", &created_units)
-                            {
-                                failure = Some(e);
-                            }
+                        for snap in &moved {
+                            steps.push(ChainStep {
+                                method: "POST".to_string(),
+                                path: format!(
+                                    "/v1/versions/{src_version_id}/insert-pages"
+                                ),
+                                body: Some(json!({
+                                    "at": snap.slot,
+                                    "data_base64": snap.frag_b64.clone(),
+                                })),
+                                cont: false,
+                            });
                         }
                     }
-                    match failure {
-                        None => {
-                            self.reload_unit_detail_if_open(&src_unit_id);
-                            for leg in &legs {
-                                if leg.dst_unit_id != src_unit_id {
-                                    self.reload_unit_detail_if_open(&leg.dst_unit_id);
-                                }
-                            }
-                            Ok((
-                                if created_units.is_empty() {
-                                    vec![Change::Units]
-                                } else {
-                                    vec![Change::Units, Change::Trash]
-                                },
-                                Some(RedoEntry {
-                                    label: label.clone(),
-                                    action: RedoAction::MovedVersionPages {
-                                        src_version_id: src_version_id.clone(),
-                                        src_unit_id: src_unit_id.clone(),
-                                        src_before_ids: src_before_ids.clone(),
-                                        moved: moved.clone(),
-                                        legs: legs.clone(),
-                                    },
-                                }),
-                            ))
-                        }
-                        Some(e) => Err(e),
+                    let stop_steps = steps.len();
+                    for uid in &created_units {
+                        steps.push(ChainStep {
+                            method: "POST".to_string(),
+                            path: "/v1/trash".to_string(),
+                            body: Some(json!({ "kind": "unit", "object_id": uid })),
+                            cont: true,
+                        });
                     }
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::MovedVersionPages {
+                            src_version_id: src_version_id.clone(),
+                            src_unit_id: src_unit_id.clone(),
+                            src_before_ids: src_before_ids.clone(),
+                            moved: moved.clone(),
+                            legs: legs.clone(),
+                        },
+                    };
+                    let leg_units: Vec<String> =
+                        legs.iter().map(|l| l.dst_unit_id.clone()).collect();
+                    return self.undo_submit(
+                        steps,
+                        UndoChainCtx {
+                            label: label.clone(),
+                            arm: UndoChainArm::MovedUndo {
+                                redo,
+                                src_unit_id,
+                                leg_units,
+                                created_units,
+                                stop_steps,
+                            },
+                        },
+                    );
                 }
             }
 
@@ -1172,53 +1784,43 @@ impl App {
                     // restore would be worse than a short one,
                     // and the removed pages' entities persist
                     // in the store either way.
-                    let mut failure: Option<String> = None;
-                    for snap in &removed {
-                        if let Err(e) = self.call_work(
-                            "POST",
-                            &format!("/v1/versions/{version_id}/insert-pages"),
-                            Some(json!({
+                    // Async P3: the insertions ride one chain
+                    // in that order; the landing reloads and
+                    // builds this arm's result. The redo entry
+                    // is the same snapshot: the pair is its
+                    // own inverse.
+                    let steps: Vec<ChainStep> = removed
+                        .iter()
+                        .map(|snap| ChainStep {
+                            method: "POST".to_string(),
+                            path: format!("/v1/versions/{version_id}/insert-pages"),
+                            body: Some(json!({
                                 "at": snap.slot,
                                 "data_base64": snap.frag_b64.clone(),
                             })),
-                        ) {
-                            failure = Some(e);
-                            break;
-                        }
-                    }
-                    match failure {
-                        None => {
-                            self.reload_unit_detail_if_open(&unit_id);
-                            Ok((
-                                vec![Change::Units],
-                                Some(RedoEntry {
-                                    label: label.clone(),
-                                    action: RedoAction::RemoveVersionPages {
-                                        version_id: version_id.clone(),
-                                        unit_id: unit_id.clone(),
-                                        before_ids: before_ids.clone(),
-                                        removed: removed.clone(),
-                                    },
-                                }),
-                            ))
-                        }
-                        Some(e) => Err(e),
-                    }
+                            cont: false,
+                        })
+                        .collect();
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::RemoveVersionPages {
+                            version_id: version_id.clone(),
+                            unit_id: unit_id.clone(),
+                            before_ids: before_ids.clone(),
+                            removed: removed.clone(),
+                        },
+                    };
+                    return self.undo_submit(
+                        steps,
+                        UndoChainCtx {
+                            label: label.clone(),
+                            arm: UndoChainArm::RemoveUndo { redo, unit_id },
+                        },
+                    );
                 }
             }
         };
-        match result {
-            Ok((changes, redo)) => {
-                if let Some(redo) = redo {
-                    self.push_redo(redo);
-                }
-                for c in changes {
-                    self.changed(c);
-                }
-                self.say(format!("已撤回：{label}"));
-            }
-            Err(e) => self.say(format!("无法撤回「{label}」：{e}")),
-        }
+        self.undo_finish(label, result);
     }
 
     /// Ctrl+Y / Ctrl+Shift+Z: re-apply the newest redo entry.
@@ -1643,32 +2245,22 @@ impl App {
                 // Two steps, mirroring the undo's own shape
                 // (trash one side, restore the other): re-trash
                 // the original, then restore the split blocks.
-                match self.undo_trash_created("unit", std::slice::from_ref(&original_id)) {
-                    Ok(()) => match &self.local {
-                        Some(local) => {
-                            // Counter-capture: the original's
-                            // fresh trash row, minted by the
-                            // re-trash just above.
-                            let counter = local
-                                .undo_trash_find("unit", &original_id)
-                                .map(|row| UndoAction::Ungroup {
-                                    created: created_rows
-                                        .iter()
-                                        .map(|r| r.object_id.clone())
-                                        .collect(),
-                                    original: row,
-                                });
-                            match local.undo_trash_restore(&created_rows) {
-                                Ok(()) => {
-                                    Ok((vec![Change::Units, Change::Trash], counter))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        None => Err("本地库不可用".into()),
+                // Async P3: the re-trash rides a one-step
+                // chain; the counter-capture (the original's
+                // fresh row) and the split blocks' local
+                // restore run at the landing, in this order.
+                let steps =
+                    Self::chain_trash_steps("unit", std::slice::from_ref(&original_id));
+                return self.redo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::UngroupRedo {
+                            created_rows,
+                            original_id,
+                        },
                     },
-                    Err(e) => Err(e),
-                }
+                );
             }
             RedoAction::ReorderDraft {
                 version_id,
@@ -1677,7 +2269,9 @@ impl App {
             } => {
                 // Counter-capture: the draft's CURRENT page
                 // sequence (the post-undo order) is what an
-                // undo of this redo restores.
+                // undo of this redo restores. (Async P3: taken
+                // at submission, where the synchronous arm
+                // took it — before its reorder ran.)
                 let counter = self.local.as_ref().and_then(|local| {
                     local
                         .redo_snapshot_version_page_ids(&version_id)
@@ -1687,32 +2281,39 @@ impl App {
                             old_page_ids,
                         })
                 });
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/versions/{version_id}/reorder-pages"),
-                    Some(json!({ "page_ids": new_page_ids })),
-                ) {
-                    Ok(_) => {
-                        let open_unit = match self.content.stack.top() {
-                            ContentFrame::Unit(st) => st.unit_id == unit_id,
-                            _ => false,
-                        };
-                        if open_unit {
-                            self.reload_unit_detail(&unit_id);
-                        }
-                        Ok((vec![Change::Units], counter))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the one reorder POST rides a chain.
+                return self.redo_submit(
+                    vec![ChainStep {
+                        method: "POST".to_string(),
+                        path: format!("/v1/versions/{version_id}/reorder-pages"),
+                        body: Some(json!({ "page_ids": new_page_ids })),
+                        cont: false,
+                    }],
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::ReorderRedo { unit_id, counter },
+                    },
+                );
             }
             RedoAction::VersionLang { entries } => {
                 let counter = UndoAction::VersionLang {
                     entries: entries.clone(),
                 };
-                match self.apply_version_lang_snaps(&entries, true) {
-                    Ok(changes) => Ok((changes, Some(counter))),
-                    Err(e) => Err(e),
-                }
+                // Async P3: one language write per snap, all
+                // attempted on the chain; the landing judges
+                // by the first failure, as
+                // `apply_version_lang_snaps` did.
+                let steps = Self::chain_lang_steps(&entries, true);
+                return self.redo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::LangRedo {
+                            entries,
+                            counter: Some(counter),
+                        },
+                    },
+                );
             }
             RedoAction::FolderCreated { folder } => match &self.local {
                 Some(local) => match local.redo_restore_folder_row(&folder) {
@@ -1736,17 +2337,19 @@ impl App {
                         }
                     })
                 });
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/folders/{id}/rename"),
-                    Some(json!({ "name": new_name })),
-                ) {
-                    Ok(_) => {
-                        self.reload_folders();
-                        Ok((vec![Change::Folders], counter))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the rename POST rides a chain.
+                return self.redo_submit(
+                    vec![ChainStep {
+                        method: "POST".to_string(),
+                        path: format!("/v1/folders/{id}/rename"),
+                        body: Some(json!({ "name": new_name })),
+                        cont: false,
+                    }],
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::FolderRedo { counter },
+                    },
+                );
             }
             RedoAction::FolderNote { id, new_note } => {
                 // Counter-capture: the folder's CURRENT note.
@@ -1758,17 +2361,19 @@ impl App {
                         }
                     })
                 });
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/folders/{id}/note"),
-                    Some(json!({ "note": new_note })),
-                ) {
-                    Ok(_) => {
-                        self.reload_folders();
-                        Ok((vec![Change::Folders], counter))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the note POST rides a chain.
+                return self.redo_submit(
+                    vec![ChainStep {
+                        method: "POST".to_string(),
+                        path: format!("/v1/folders/{id}/note"),
+                        body: Some(json!({ "note": new_note })),
+                        cont: false,
+                    }],
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::FolderRedo { counter },
+                    },
+                );
             }
             RedoAction::FolderMoved { positions, post } => match &self.local {
                 Some(local) => {
@@ -1840,10 +2445,19 @@ impl App {
                         .map(|(id, _)| (id.clone(), self.index_folder_of(id)))
                         .collect(),
                 };
-                match self.set_index_folders(&entries) {
-                    Ok(()) => Ok((vec![Change::Indexes], Some(counter))),
-                    Err(e) => Err(e),
-                }
+                // Async P3: the filing POSTs ride one chain,
+                // in entry order, stopping at the first
+                // failure — `set_index_folders`' own shape.
+                let steps = Self::chain_index_folder_steps(&entries);
+                return self.redo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::IndexFiledRedo {
+                            counter: Some(counter),
+                        },
+                    },
+                );
             }
             RedoAction::FolderDeleted { snap } => match &self.local {
                 Some(local) => match local.redo_folder_delete(&snap) {
@@ -1868,36 +2482,26 @@ impl App {
                 added,
                 removed_ids,
             } => {
-                // Counter-capture: the rows the undo restored
-                // (named by removed_ids) as they currently stand
-                // are the counter-entry's `removed`; the swap's
-                // minted ids for the re-created `added` rows
-                // become its `added_ids`. All-or-nothing, as in
-                // the undo arm.
-                let current = self.fetch_page_bindings(&unit_id).unwrap_or_default();
-                let removed_now: Vec<Value> = current
-                    .iter()
-                    .filter(|b| removed_ids.contains(&s(b, "id")))
-                    .cloned()
-                    .collect();
-                match self.swap_page_bindings(&unit_id, &removed_ids, &added) {
-                    Ok(minted) => {
-                        self.reload_unit_detail_if_open(&unit_id);
-                        let counter = if removed_now.len() == removed_ids.len()
-                            && minted.len() == added.len()
-                        {
-                            Some(UndoAction::PageBindings {
-                                unit_id: unit_id.clone(),
-                                removed: removed_now,
-                                added_ids: minted,
-                            })
-                        } else {
-                            None
-                        };
-                        Ok((vec![Change::Units], counter))
-                    }
-                    Err(e) => Err(e),
-                }
+                // Async P3: the counter-capture's read and
+                // the whole swap ride one chain (see
+                // `chain_bindings_steps`); the landing
+                // recomputes the removed-row capture and the
+                // swap's minted ids from the step payloads
+                // and builds the counter under the same
+                // all-or-nothing rule the synchronous arm
+                // applied.
+                let steps = self.chain_bindings_steps(&unit_id, &removed_ids, &added);
+                return self.redo_submit(
+                    steps,
+                    UndoChainCtx {
+                        label: label.clone(),
+                        arm: UndoChainArm::BindingsRedo {
+                            unit_id,
+                            added,
+                            removed_ids,
+                        },
+                    },
+                );
             }
             RedoAction::MovedVersionPages {
                 src_version_id,
@@ -1975,6 +2579,15 @@ impl App {
                             }
                         }
                     }
+                    // Async P3: from here the arm rides ONE
+                    // chain — a restore failure above already
+                    // settled the arm synchronously (the
+                    // synchronous seat likewise ran the
+                    // restore before any move and spoke its
+                    // failure without moving anything).
+                    if let Some(e) = failure {
+                        return self.redo_finish(label, Err(e));
+                    }
                     // Re-apply through the same atomic
                     // primitive, leg by leg (an in-place leg
                     // re-runs the primitive's same-version
@@ -1983,21 +2596,22 @@ impl App {
                     // the state the guard just verified).
                     // Restored created legs are skipped:
                     // their pages are already home.
-                    if failure.is_none() {
-                        for leg in &legs {
-                            if restored_units.contains(&leg.dst_unit_id) {
-                                continue;
-                            }
-                            if let Err(e) = self.call_move_pages(
-                                &src_version_id,
-                                &leg.dst_version_id,
-                                &leg.page_ids,
-                                Some(leg.dst_pos),
-                            ) {
-                                failure = Some(e);
-                                break;
-                            }
+                    let mut steps: Vec<ChainStep> = Vec::new();
+                    for leg in &legs {
+                        if restored_units.contains(&leg.dst_unit_id) {
+                            continue;
                         }
+                        steps.push(ChainStep {
+                            method: "POST".to_string(),
+                            path: "/v1/versions/move-pages".to_string(),
+                            body: Some(json!({
+                                "src_version_id": src_version_id,
+                                "dst_version_id": leg.dst_version_id,
+                                "page_ids": leg.page_ids,
+                                "dst_pos": Some(leg.dst_pos),
+                            })),
+                            cont: false,
+                        });
                     }
                     // The restored legs' pages leave the
                     // source through the governed removal
@@ -2005,45 +2619,40 @@ impl App {
                     // source keeps at least one page (the
                     // gesture's own precondition, and the
                     // guard verified its pre-move list).
-                    if failure.is_none() && !restored_units.is_empty() {
+                    if !restored_units.is_empty() {
                         let page_ids: Vec<String> = legs
                             .iter()
                             .filter(|l| restored_units.contains(&l.dst_unit_id))
                             .flat_map(|l| l.page_ids.iter().cloned())
                             .collect();
-                        if let Err(e) = self.call_work(
-                            "POST",
-                            &format!("/v1/versions/{src_version_id}/remove-pages"),
-                            Some(json!({ "page_ids": page_ids })),
-                        ) {
-                            failure = Some(e);
-                        }
+                        steps.push(ChainStep {
+                            method: "POST".to_string(),
+                            path: format!("/v1/versions/{src_version_id}/remove-pages"),
+                            body: Some(json!({ "page_ids": page_ids })),
+                            cont: false,
+                        });
                     }
-                    match failure {
-                        None => {
-                            self.reload_unit_detail_if_open(&src_unit_id);
-                            for leg in &legs {
-                                if leg.dst_unit_id != src_unit_id {
-                                    self.reload_unit_detail_if_open(&leg.dst_unit_id);
-                                }
-                            }
-                            Ok((
-                                if restored_units.is_empty() {
-                                    vec![Change::Units]
-                                } else {
-                                    vec![Change::Units, Change::Trash]
-                                },
-                                Some(UndoAction::MovedVersionPages {
-                                    src_version_id: src_version_id.clone(),
-                                    src_unit_id: src_unit_id.clone(),
-                                    src_before_ids: src_before_ids.clone(),
-                                    moved: moved.clone(),
-                                    legs: legs.clone(),
-                                }),
-                            ))
-                        }
-                        Some(e) => Err(e),
-                    }
+                    let counter = UndoAction::MovedVersionPages {
+                        src_version_id: src_version_id.clone(),
+                        src_unit_id: src_unit_id.clone(),
+                        src_before_ids: src_before_ids.clone(),
+                        moved: moved.clone(),
+                        legs: legs.clone(),
+                    };
+                    let leg_units: Vec<String> =
+                        legs.iter().map(|l| l.dst_unit_id.clone()).collect();
+                    return self.redo_submit(
+                        steps,
+                        UndoChainCtx {
+                            label: label.clone(),
+                            arm: UndoChainArm::MovedRedo {
+                                counter,
+                                src_unit_id,
+                                leg_units,
+                                restored_units,
+                            },
+                        },
+                    );
                 }
             }
 
@@ -2066,41 +2675,34 @@ impl App {
                 if !guard_ok {
                     Err("该版本的页面已变化，无法重做删除".into())
                 } else {
+                    // Async P3: the one removal POST rides a
+                    // chain; the landing reloads and builds
+                    // this arm's result. The counter-entry is
+                    // the same snapshot: the pair is its own
+                    // inverse.
                     let page_ids: Vec<String> =
                         removed.iter().map(|r| r.page_id.clone()).collect();
-                    match self.call_work(
-                        "POST",
-                        &format!("/v1/versions/{version_id}/remove-pages"),
-                        Some(json!({ "page_ids": page_ids })),
-                    ) {
-                        Ok(_) => {
-                            self.reload_unit_detail_if_open(&unit_id);
-                            Ok((
-                                vec![Change::Units],
-                                Some(UndoAction::RemoveVersionPages {
-                                    version_id: version_id.clone(),
-                                    unit_id: unit_id.clone(),
-                                    before_ids: before_ids.clone(),
-                                    removed: removed.clone(),
-                                }),
-                            ))
-                        }
-                        Err(e) => Err(e),
-                    }
+                    let counter = UndoAction::RemoveVersionPages {
+                        version_id: version_id.clone(),
+                        unit_id: unit_id.clone(),
+                        before_ids: before_ids.clone(),
+                        removed: removed.clone(),
+                    };
+                    return self.redo_submit(
+                        vec![ChainStep {
+                            method: "POST".to_string(),
+                            path: format!("/v1/versions/{version_id}/remove-pages"),
+                            body: Some(json!({ "page_ids": page_ids })),
+                            cont: false,
+                        }],
+                        UndoChainCtx {
+                            label: label.clone(),
+                            arm: UndoChainArm::RemoveRedo { counter, unit_id },
+                        },
+                    );
                 }
             }
         };
-        match result {
-            Ok((changes, counter)) => {
-                if let Some(counter) = counter {
-                    self.push_undo_counter(label.clone(), counter);
-                }
-                for c in changes {
-                    self.changed(c);
-                }
-                self.say(format!("已重做：{label}"));
-            }
-            Err(e) => self.say(format!("无法重做「{label}」：{e}")),
-        }
+        self.redo_finish(label, result);
     }
 }

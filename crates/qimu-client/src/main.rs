@@ -41,6 +41,7 @@ mod migration;
 mod full_editor;
 mod palette;
 mod present;
+mod produce;
 mod products_ui;
 mod prototype_dialogs;
 mod refresh;
@@ -122,7 +123,10 @@ use drag::*;
 use ext_open::*;
 use fonts::*;
 use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx};
+use org_copy::{MatCtx, MatJob};
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
+use produce::{ExtDoor, ProduceCtx, ProduceJob};
+use prototype_dialogs::{DialogCtx, NameProbeSite};
 use index_lineage::IndexGraphs;
 use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
@@ -149,7 +153,7 @@ use widgets::*;
 use workspace_controls::{
     palette_color, query_component, WorkspaceControls, ENGLISH_UI, LIGHT_THEME,
 };
-use products_ui::{ProductDetailState, ProductsFrame, ProductsState};
+use products_ui::{PdCacheCtx, ProductDetailState, ProductsFrame, ProductsState};
 use media_ui::MediaState;
 use settings_ui::SettingsState;
 
@@ -690,6 +694,34 @@ struct App {
     /// submission withdrawal (see review.rs). Same Pending
     /// discipline as the org writes.
     review_write_ctx: std::collections::HashMap<u64, ReviewWriteCtx>,
+    /// In-flight undo/redo replay chains (async P3): TM
+    /// token → the replayed arm's continuation (see
+    /// trash/undo.rs). The entry retires when its event
+    /// lands (or is voided at the drain's door).
+    undo_ctx: std::collections::HashMap<u64, UndoChainCtx>,
+    /// In-flight materialization pipelines (async P3): TM
+    /// token → the waiting entrances' continuations (see
+    /// org_copy.rs). Several entrances can ride one flight
+    /// (attach-or-submit); the entry retires at landing.
+    mat_ctx: std::collections::HashMap<u64, MatCtx>,
+    /// Attach-or-submit bookkeeping for materialization
+    /// (async P3): showroom item id → the in-flight TM token
+    /// whose `mat_ctx` entry collects the continuations.
+    mat_in_flight: std::collections::HashMap<String, u64>,
+    /// In-flight byte-production pipelines (async P3): TM
+    /// token → the export/share landing context (see
+    /// produce.rs). Same retire-at-landing discipline.
+    produce_ctx: std::collections::HashMap<u64, ProduceCtx>,
+    /// In-flight dialog pipelines (async P3): TM token →
+    /// the share-resolve / push-open / server-probe landing
+    /// context (see prototype_dialogs.rs and session.rs).
+    dialog_ctx: std::collections::HashMap<u64, DialogCtx>,
+    /// Async P3: view-constructor supplementary-read
+    /// continuations, keyed by flight token (showroom.rs).
+    ctor_ctx: std::collections::HashMap<u64, CtorCtx>,
+    /// Async P3: product-cache two-leg continuations, keyed
+    /// by flight token (products_ui.rs).
+    pd_cache_ctx: std::collections::HashMap<u64, PdCacheCtx>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -1363,6 +1395,13 @@ impl App {
             index_submit_ctx: std::collections::HashMap::new(),
             org_write_ctx: std::collections::HashMap::new(),
             review_write_ctx: std::collections::HashMap::new(),
+            undo_ctx: std::collections::HashMap::new(),
+            mat_ctx: std::collections::HashMap::new(),
+            mat_in_flight: std::collections::HashMap::new(),
+            produce_ctx: std::collections::HashMap::new(),
+            dialog_ctx: std::collections::HashMap::new(),
+            ctor_ctx: std::collections::HashMap::new(),
+            pd_cache_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),
