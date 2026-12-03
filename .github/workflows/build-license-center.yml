@@ -7,9 +7,16 @@
 #
 # glibc 口径（2026-12-03 部署实测补）：部署主机（宝塔）glibc 为
 # 2.32，ubuntu-latest 原生构建的二进制要求 GLIBC 2.33/2.34、在
-# 主机上加载即退。故构建改在 ubuntu:20.04 容器内进行（glibc
-# 2.31 ≤ 2.32），产物可在主机直接运行。本 crate 不依赖 vendor
-# 子模块，checkout 不拉 submodules（容器内无 git，走 API 归档）。
+# 主机上加载即退。
+#
+# 路线变更（2026-12-03 二修）：原 ubuntu:20.04 容器路线两度卡死在
+# 「Install base tools」——取消后读 job 日志坐实根因：容器里
+# apt 装包拉入 tzdata，其 postinst 以 Readline 前端交互式询问时区
+# （TERM 未设），apt 在 stdin 上无限干等，与软件源无关。故放弃
+# 容器路线，改宿主 cargo-zigbuild 交叉编译 glibc 2.32 目标
+# （NexTrade 后端已验证配方）：全程不经 apt 装包，无此问题面。
+# 本 crate 无 openssl 依赖（rusqlite 为 bundled 自带 SQLite，
+# 由 zig cc 编译），不需要后端配方的 OPENSSL/CFLAGS 环境变量。
 
 name: build-license-center
 
@@ -19,42 +26,42 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: ubuntu:20.04
     steps:
-      - name: Install base tools
-        run: |
-          # The security pocket's default host (security.ubuntu.com)
-          # is unreachable from some runner placements (AWS EC2) and
-          # apt then hangs with no timeout — the first container run
-          # sat in this step for 36+ minutes. Same remedy as
-          # check-rust.yml: point the security pocket at the same
-          # regional archive mirror the main pockets use. (The
-          # container runs as root, so no sudo here.)
-          MAIN_MIRROR=$(grep -rhoE 'https?://[a-z0-9.-]*archive\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | head -n 1)
-          if [ -n "$MAIN_MIRROR" ]; then
-            sed -i "s|https\?://security\.ubuntu\.com|$MAIN_MIRROR|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
-          fi
-          apt-get update
-          apt-get install -y curl build-essential pkg-config ca-certificates
-
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
-      - name: Install Rust
+      - name: Install Rust (gnu target)
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95"
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install zig (pip ziglang) + cargo-zigbuild
+        run: |
+          python3 -m pip install --user ziglang
+          # Put a `zig` shim on PATH so cargo-zigbuild finds zig no
+          # matter how it probes (bare `zig` binary, or python module).
+          mkdir -p "$HOME/zig-shim"
+          printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/zig-shim/zig"
+          chmod +x "$HOME/zig-shim/zig"
+          echo "$HOME/zig-shim" >> "$GITHUB_PATH"
+          export PATH="$HOME/zig-shim:$PATH"
+          zig version
+          cargo install cargo-zigbuild --locked
+          cargo zigbuild --version
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: qimu-license-center-20.04
+          shared-key: qimu-license-center-zigbuild
 
-      - name: Cargo build (license center, staging profile)
-        run: cargo build --profile staging -p qimu-license-center
+      - name: Cargo zigbuild (license center, release, glibc 2.32 target)
+        run: cargo zigbuild --release -p qimu-license-center --target x86_64-unknown-linux-gnu.2.32
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: qimu-license-center
-          path: target/staging/qimu-license-center
+          path: target/x86_64-unknown-linux-gnu/release/qimu-license-center
           if-no-files-found: error
