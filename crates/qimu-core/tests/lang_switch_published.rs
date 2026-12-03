@@ -110,10 +110,15 @@ fn same_number_wins_over_newer() {
 }
 
 /// No same number in the target line: the CLOSEST number
-/// wins, not the latest — English 2.9.0 (Δ minor 1) beats
-/// the newer English 4.0.0 (Δ major 1) for a 3.0.0
-/// anchor. This is the "language added after publish"
-/// case: the line grew both ways around the set.
+/// wins, not the latest — for a 2.5.0 anchor, English
+/// 2.4.0 (Δ minor 1) beats English 3.0.0 (Δ major 1,
+/// minor 5), the higher and later number. This is the
+/// "language added after publish" case: the line grew
+/// around the set, and the set member is the near one.
+/// The distance caliber is the standing lexicographic
+/// component order — the same one the snapshot face's
+/// `semver_distance` weights — so the published faces
+/// never disagree about "closest".
 #[test]
 fn closest_number_wins_over_latest() {
     let root = temp_root("closest");
@@ -126,16 +131,16 @@ fn closest_number_wins_over_latest() {
              {}
              {}
              {}",
-            version_sql("v-zh3", "r-zh", "3.0.0", 1, &["pg_a"], "zh"),
-            version_sql("v-en29", "r-en", "2.9.0", 2, &["pg_a_en29"], "en"),
-            version_sql("v-en4", "r-en", "4.0.0", 3, &["pg_a_en4"], "en"),
+            version_sql("v-zh25", "r-zh", "2.5.0", 1, &["pg_a"], "zh"),
+            version_sql("v-en30", "r-en", "3.0.0", 2, &["pg_a_en30"], "en"),
+            version_sql("v-en24", "r-en", "2.4.0", 3, &["pg_a_en24"], "en"),
         ),
     );
     let store = Store::open(&root).unwrap();
-    let out = store.lang_switch_resolve_published(&[item("v-zh3")], "en", "zh");
+    let out = store.lang_switch_resolve_published(&[item("v-zh25")], "en", "zh");
     let r = &out.entries[0];
     assert_eq!(r.state, "bound");
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en29");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en24");
     assert!(r.pairs.iter().all(|p| !p.marked_missing));
 }
 
