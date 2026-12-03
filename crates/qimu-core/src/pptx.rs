@@ -19,11 +19,13 @@
 //! check must roll back the whole import.
 
 mod editor_extended;
+mod integrity;
 use editor_extended::{
     add_element, add_picture_relationship, change_preset, group_inner_span, line_color,
     replace_element_fill, reset_run_style, set_line_color, span_at, valid_rgb,
 };
 pub use editor_extended::{append_blank_slides, editor_preset_allowed, NewSlideElement};
+pub use integrity::{integrity_errors, integrity_issues, IntegrityIssue, IntegrityScope};
 
 use craft_xml::{El, Local, Node};
 use serde::{Deserialize, Serialize};
@@ -981,86 +983,12 @@ pub fn reassemble(fragments: &[Package]) -> PptxResult<Package> {
 }
 
 /// Structural integrity: every non-external relationship target exists,
-/// and every part is covered by [Content_Types].xml.
+/// and every part is covered by [Content_Types].xml. This is the
+/// Structural scope of the unified checker in [`integrity`] — the
+/// import safety net's verdict, kept deliberately tolerant of other
+/// tools' imperfect decks (see the module docs there).
 pub fn structural_errors(pkg: &Package) -> Vec<String> {
-    let mut errors = Vec::new();
-    // Content-type coverage (craft-opc: Override by part name, then
-    // Default by extension, both case-insensitive).
-    let content_types = pkg
-        .parts
-        .get(CONTENT_TYPES)
-        .map(|bytes| craft_opc::ContentTypes::parse(bytes))
-        .unwrap_or_default();
-    for name in pkg.parts.keys() {
-        if name == CONTENT_TYPES {
-            continue;
-        }
-        if content_types.of(name).is_none() {
-            errors.push(format!("part {name} not covered by [Content_Types].xml"));
-        }
-    }
-    // Relationship targets exist.
-    for (name, bytes) in &pkg.parts {
-        if !name.ends_with(".rels") {
-            continue;
-        }
-        let described = described_part(name);
-        let text = String::from_utf8_lossy(bytes);
-        for rel in parse_rels(&text) {
-            if rel.external {
-                continue;
-            }
-            let target = resolve_target(&described, &rel.target);
-            if !pkg.parts.contains_key(&target) {
-                errors.push(format!(
-                    "{name}: relationship {} -> missing part {target}",
-                    rel.id
-                ));
-            }
-        }
-    }
-    // Referenced relationships are defined (the reverse direction):
-    // every `r:*` attribute in an XML part names a relationship id,
-    // and that id must be defined by the part's own .rels. A .rels
-    // table can be perfectly resolvable while the XML still points
-    // at an id that pruning removed — the split defect behind the
-    // rejected single-page exports (presentation.xml kept a second
-    // sldMasterId and a tags reference whose relationships the
-    // fragment no longer carried). Parts that do not parse are
-    // skipped: their readability is other layers' verdict, this
-    // check is about reference integrity only.
-    for name in pkg.parts.keys() {
-        if !name.ends_with(".xml") || name == CONTENT_TYPES {
-            continue;
-        }
-        let Ok(text) = pkg.get_text(name) else {
-            continue;
-        };
-        let Ok(root) = parse_xml(&text, name) else {
-            continue;
-        };
-        let rels_name = rels_part_name(name);
-        let defined: BTreeSet<String> = pkg
-            .parts
-            .get(&rels_name)
-            .map(|bytes| {
-                parse_rels(&String::from_utf8_lossy(bytes))
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut refs: BTreeSet<String> = BTreeSet::new();
-        collect_ref_ids(&root, &mut refs);
-        for rid in refs {
-            if !defined.contains(&rid) {
-                errors.push(format!(
-                    "{name}: reference r:id=\"{rid}\" is not defined in {rels_name}"
-                ));
-            }
-        }
-    }
-    errors
+    integrity::integrity_errors(pkg, IntegrityScope::Structural)
 }
 
 /// Every relationship id referenced by `r:*` attributes in the
@@ -1165,211 +1093,16 @@ pub(crate) fn strip_empty_ref_attrs(el: &mut El) {
     }
 }
 
-/// Export-only consistency between the bookkeeping parts and the
-/// deck they describe — the two ways an assembled package used to
-/// contradict itself and reach PowerPoint, which answers a
-/// self-contradicting file with its repair flow (and the repair
-/// deletes content):
-///
-/// * `docProps/app.xml` is a cache the authoring application
-///   maintains. Assembly carried the base fragment's copy verbatim,
-///   so it described the fragment's SOURCE deck: a two-slide
-///   export claiming sixteen slides, five notes and a forty-entry
-///   titles vector. Here: the Slides count and the slide-titles
-///   heading count must equal the deck's slide count, and the
-///   TitlesOfParts vector must agree with the HeadingPairs counts
-///   (size attribute, entry count and category sum all equal).
-/// * A `p14:sectionLst`, when one exists, must partition the
-///   deck: every id it names must be a slide of the deck, and
-///   every slide must appear in exactly one section. Assembly
-///   once rewrote only the base fragment's sections, leaving
-///   imported slides in no section at all.
-/// * No bookkeeping list (`*IdLst`) may stand empty: the list
-///   declares a master, and an empty declaration is a missing
-///   master to a strict reader even though nothing references
-///   it. Assembly's pruning once emptied the base deck's
-///   `handoutMasterIdLst` that way and shipped the shell.
-///
-/// These checks live in the export gate only, NOT in
-/// `structural_errors`: that check is the import safety net's as
-/// well, and neither a hint layer (sections — see `deck_sections`)
-/// nor a reader-recomputed cache (app.xml) may start failing
-/// imports of decks other tools wrote imperfectly. An export,
-/// though, is this program's own product: it must not ship a
-/// contradiction the gate could have caught.
-fn export_metadata_errors(pkg: &Package) -> Vec<String> {
-    let mut errors = Vec::new();
-    let Ok(pres_text) = pkg.get_text(PRESENTATION) else {
-        return errors;
-    };
-    let Ok(pres_root) = parse_xml(&pres_text, PRESENTATION) else {
-        return errors;
-    };
-    let sld_ids: Vec<String> = pres_root
-        .find(Local("sldIdLst"))
-        .map(|lst| {
-            lst.children(Local("sldId"))
-                .filter_map(|el| el.attr("id").map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let slide_count = sld_ids.len();
-
-    // ---- docProps/app.xml against the deck ----
-    const APP_PROPS: &str = "docProps/app.xml";
-    if pkg.parts.contains_key(APP_PROPS) {
-        match pkg
-            .get_text(APP_PROPS)
-            .ok()
-            .and_then(|t| parse_xml(&t, APP_PROPS).ok())
-        {
-            None => errors.push("docProps/app.xml 不是可读的 XML".to_string()),
-            Some(root) => {
-                if let Some(el) = root.child(Local("Slides")) {
-                    let v = el.text().trim().to_string();
-                    if v.parse::<usize>() != Ok(slide_count) {
-                        errors.push(format!(
-                            "docProps/app.xml 的 Slides 计数为 {v}，与实际页数 {slide_count} 不一致"
-                        ));
-                    }
-                }
-                // HeadingPairs categories: (name, count) pairs.
-                let mut pairs: Vec<(String, i64)> = Vec::new();
-                let mut pairs_readable = true;
-                if let Some(vec) = root
-                    .child(Local("HeadingPairs"))
-                    .and_then(|hp| hp.child(Local("vector")))
-                {
-                    let variants: Vec<&El> = vec.children(Local("variant")).collect();
-                    for pair in variants.chunks(2) {
-                        if pair.len() == 2 {
-                            match pair[1].deep_text().trim().parse::<i64>() {
-                                Ok(n) => pairs.push((pair[0].deep_text(), n)),
-                                Err(_) => pairs_readable = false,
-                            }
-                        }
-                    }
-                }
-                let has_pairs = root.child(Local("HeadingPairs")).is_some();
-                let titles_part = root.child(Local("TitlesOfParts"));
-                if has_pairs && !pairs_readable {
-                    errors.push("docProps/app.xml 的 HeadingPairs 计数不可读".to_string());
-                }
-                if has_pairs && titles_part.is_none() {
-                    errors.push(
-                        "docProps/app.xml 有 HeadingPairs 却缺少 TitlesOfParts".to_string(),
-                    );
-                }
-                if let (true, Some(tp)) = (has_pairs && pairs_readable, titles_part) {
-                    if let Some(seg) = pairs.iter().find(|(n, _)| {
-                        n == "幻灯片标题" || n.eq_ignore_ascii_case("Slide Titles")
-                    }) {
-                        if seg.1 != slide_count as i64 {
-                            errors.push(format!(
-                                "docProps/app.xml 的幻灯片标题段计数为 {}，与实际页数 {slide_count} 不一致",
-                                seg.1
-                            ));
-                        }
-                    }
-                    let sum: i64 = pairs.iter().map(|(_, n)| *n).sum();
-                    if let Some(vec) = tp.child(Local("vector")) {
-                        let actual = vec.children(Local("lpstr")).count() as i64;
-                        let size: Option<i64> = vec.attr("size").and_then(|s| s.parse().ok());
-                        if actual != sum || size.is_some_and(|s| s != actual) {
-                            errors.push(format!(
-                                "docProps/app.xml 的 TitlesOfParts 向量（size={}，实际 {actual} 条）与 HeadingPairs 计数总和 {sum} 不一致",
-                                size.map(|s| s.to_string()).unwrap_or_else(|| "无".into())
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- sectionLst must partition the deck ----
-    let mut sectioned = false;
-    let mut occurrences: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut dangling: Vec<&str> = Vec::new();
-    let id_set: BTreeSet<&str> = sld_ids.iter().map(|s| s.as_str()).collect();
-    for ext_lst in pres_root.children(Local("extLst")) {
-        for ext in ext_lst.children(Local("ext")) {
-            for lst in ext.children(Local("sectionLst")) {
-                sectioned = true;
-                for sec in lst.children(Local("section")) {
-                    if let Some(id_lst) = sec.children(Local("sldIdLst")).next() {
-                        for el in id_lst.children(Local("sldId")) {
-                            if let Some(id) = el.attr("id") {
-                                if id_set.contains(id) {
-                                    *occurrences.entry(id).or_insert(0) += 1;
-                                } else if !dangling.contains(&id) {
-                                    dangling.push(id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if sectioned {
-        if !dangling.is_empty() {
-            errors.push(format!(
-                "presentation.xml 的 sectionLst 引用了不存在的幻灯片 id：{}",
-                dangling.join("、")
-            ));
-        }
-        let bad: Vec<&str> = sld_ids
-            .iter()
-            .map(|s| s.as_str())
-            .filter(|id| occurrences.get(id).copied().unwrap_or(0) != 1)
-            .collect();
-        if !bad.is_empty() {
-            errors.push(format!(
-                "presentation.xml 的 sectionLst 中以下幻灯片的出现次数不是恰好 1 次：{}",
-                bad.join("、")
-            ));
-        }
-    }
-
-    // ---- no empty bookkeeping lists ----
-    // A `*IdLst` element with no entries declares a master the
-    // package does not carry. It is not a dangling reference (it
-    // references nothing at all), so no reference check can see
-    // it — but PowerPoint reads the declaration as a missing
-    // master, fails the deck at load and repairs it by
-    // synthesizing one (a WPS source deck's handout master list,
-    // emptied when assembly pruned its entry, is the case that
-    // shipped). The assembly exits drop emptied lists; this gate
-    // is the net for every other route to the export boundary.
-    let mut empty_lists: Vec<String> = Vec::new();
-    collect_empty_id_lists(&pres_root, &mut empty_lists);
-    for name in empty_lists {
-        errors.push(format!(
-            "presentation.xml 的 {name} 是空元素：列表已声明却没有任何条目，严格阅读器会判定其声明的母版缺失并要求修复"
-        ));
-    }
-    errors
-}
-
-/// Qualified names of `*IdLst` elements in the tree that hold no
-/// element child — the export-gate counterpart of
-/// `drop_empty_id_lists`, with the same exclusions (the
-/// always-required `sldIdLst` / `sldMasterIdLst`: an empty one of
-/// those is a different defect, not a phantom declaration).
-fn collect_empty_id_lists(el: &El, out: &mut Vec<String>) {
-    for child in el.elements() {
-        let local = local_name(&child.name);
-        if local.ends_with("IdLst")
-            && local != "sldIdLst"
-            && local != "sldMasterIdLst"
-            && child.elements().next().is_none()
-        {
-            out.push(child.name.clone());
-        }
-        collect_empty_id_lists(child, out);
-    }
-}
+/// The export-only consistency families that used to live here —
+/// docProps counts, section partitioning, empty bookkeeping lists —
+/// are check families of the unified checker in [`integrity`],
+/// which `check_exportable` runs at Export scope. They stay out of
+/// `structural_errors` on purpose: that check is the import safety
+/// net's as well, and neither a hint layer (sections) nor a
+/// reader-recomputed cache (app.xml) may start failing imports of
+/// decks other tools wrote imperfectly. An export, though, is this
+/// program's own product: it must not ship a contradiction the
+/// gate could have caught.
 
 /// The export gate: the finished deck bytes, exactly as they
 /// would be written to disk, must be structurally sound — every
@@ -1380,8 +1113,7 @@ fn collect_empty_id_lists(el: &El, out: &mut Vec<String>) {
 /// saving a broken file.
 pub fn check_exportable(deck: &[u8]) -> PptxResult<()> {
     let pkg = Package::load(deck)?;
-    let mut errs = structural_errors(&pkg);
-    errs.extend(export_metadata_errors(&pkg));
+    let errs = integrity::integrity_errors(&pkg, IntegrityScope::Export);
     if errs.is_empty() {
         Ok(())
     } else {
@@ -1651,22 +1383,28 @@ mod tests {
         );
     }
 
-    #[test]
+        #[test]
     fn empty_id_lists_fail_the_export_gate() {
         let xml = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:handoutMasterIdLst/><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
         let pkg = pkg_with_presentation(xml);
-        let errs = export_metadata_errors(&pkg);
+        let errs = integrity::integrity_errors(&pkg, IntegrityScope::Export);
         assert!(
             errs.iter().any(|e| e.contains("handoutMasterIdLst")),
             "gate missed the empty handout list: {errs:?}"
         );
-        // The same deck without the shell is clean.
+        // The same deck without the shell is clean for the three
+        // metadata families this test has always covered (the bare
+        // fixture is not a complete deck, so the structural and
+        // chain families are out of scope here by construction).
         let xml = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
         let pkg = pkg_with_presentation(xml);
-        let errs = export_metadata_errors(&pkg);
-        assert!(errs.is_empty(), "false positives: {errs:?}");
+        let metadata: Vec<String> = integrity::integrity_issues(&pkg, IntegrityScope::Export)
+            .into_iter()
+            .filter(|issue| matches!(issue.check, "docprops" | "sections" | "empty-list"))
+            .map(|issue| issue.detail)
+            .collect();
+        assert!(metadata.is_empty(), "false positives: {metadata:?}");
     }
-
     #[test]
     fn deck_sections_none_without_section_list() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
