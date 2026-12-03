@@ -1,0 +1,77 @@
+# 启幕回归测试门 —— 让仓库里几十个测试的断言真跑起来（用户
+# 2026-12-03 21:49 批准立项：CI 测试 job + PPTX 验证体系一起开工）。
+#
+# 背景：此前 CI 只有 check-rust（cargo check 只验编译、断言从不
+# 执行）与 build-windows，回收站孤儿修复曾因此被后续整文件推送回
+# 退、测试在仓里红着也无人察觉。本门在宿主目标（ubuntu）上真跑
+# cargo test：windows-gnu 交叉二进制在 ubuntu runner 上执行不了，
+# 所以测试不走 check-rust 的交叉目标，走宿主目标真编译真执行。
+#
+# 口径：
+# - 失败必须让 job 红：不用 continue-on-error、不吞失败。
+# - 与 check-rust 同工具链（1.95）、同 staging profile、同
+#   submodules 口径；字体口径同为系统字体、无字体门。
+# - client 的测试二进制在 Linux 上链接 GUI 栈（eframe 的
+#   wayland/x11 + rfd 的 gtk3 + fontique 的 fontconfig），需要一
+#   组系统 -dev 包，只装在测试门里、不进 check/build 门。
+# - 暂不加 --locked：仓库 Cargo.lock 正在由 check-rust 的工件导
+#   出回填（2026-12-03），回填后再议。
+#
+# 落仓须知：本文件经 PAT Contents API 写入（GitHub App 无 workflows
+# 写权限）。
+
+name: test-rust
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # client 测试二进制的链接面前置：eframe(winit wayland/x11)
+      # 需要 wayland/xkbcommon 的 .so 链接名，rfd 在 Linux 走 gtk3
+      # 后端，fontique 的 system 后端走 fontconfig。
+      - name: Install Linux link deps (client test binary)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev
+
+      - name: Install Rust (host target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+
+      # 与 check 门独立 shared-key：test 要全量 codegen + 链接，
+      # 产物形态与 check 不同，混用只会互相挤占缓存。
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-test-rust
+
+      # 主体：core 的集成测试（tests/ 17 个文件）+ 单元测试。
+      - name: Cargo test (qimu-core)
+        run: cargo test --profile staging -p qimu-core
+
+      # 非 GUI 的其余自有 crate：服务端 / CLI / 渲染 / 桥（非
+      # Windows 目标是 StubBridge）/ 授权中心。
+      - name: Cargo test (server / cli / render / bridge / license-center)
+        run: cargo test --profile staging -p qimu-server -p qimu-cli -p qimu-render -p qimu-bridge -p qimu-license-center
+
+      # GUI 客户端：测试二进制只链接不启窗，单元测试真跑。
+      - name: Cargo test (qimu-client)
+        run: cargo test --profile staging -p qimu-client
