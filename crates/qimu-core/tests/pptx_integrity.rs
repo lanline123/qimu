@@ -140,7 +140,7 @@ fn build_deck(spec: &DeckSpec) -> Package {
     let slide_count = spec.titles.len();
     let has_notes = spec.notes_on.is_some();
     let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut put = |parts: &mut BTreeMap<String, Vec<u8>>, name: &str, text: String| {
+    let put = |parts: &mut BTreeMap<String, Vec<u8>>, name: &str, text: String| {
         parts.insert(name.to_string(), text.into_bytes());
     };
 
@@ -149,7 +149,7 @@ fn build_deck(spec: &DeckSpec) -> Package {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>"#,
     );
-    let mut ovr = |ct: &mut String, part: &str, ty: &str| {
+    let ovr = |ct: &mut String, part: &str, ty: &str| {
         *ct += &format!(
             "<Override PartName=\"/{part}\" ContentType=\"application/vnd.openxmlformats-officedocument.{ty}\"/>"
         );
