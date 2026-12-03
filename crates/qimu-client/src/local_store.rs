@@ -914,14 +914,16 @@ impl LocalStore {
         store.redo_merge(source, pre, post)
     }
 
-    /// Whole-card merge into a new draft (user ruling
-    /// 2026-12-02): the undo deletes the born draft and
-    /// resurrects the source; the redo re-inserts the
-    /// draft verbatim and dissolves the source again.
+    /// Whole-card merge into new drafts (user ruling
+    /// 2026-12-02; one draft per source language line
+    /// since 2026-12-03): the undo deletes the born
+    /// drafts and resurrects the source; the redo
+    /// re-inserts the drafts verbatim and dissolves the
+    /// source again.
     pub fn undo_merge_new_draft(
         &self,
         source: &UnitSnapshot,
-        created: &VersionRowSnap,
+        created: &[VersionRowSnap],
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.undo_merge_new_draft(source, created)
@@ -930,7 +932,7 @@ impl LocalStore {
     pub fn redo_merge_new_draft(
         &self,
         source: &UnitSnapshot,
-        created: &VersionRowSnap,
+        created: &[VersionRowSnap],
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.redo_merge_new_draft(source, created)

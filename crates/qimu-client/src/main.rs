@@ -2644,7 +2644,7 @@ impl App {
                         self.overlays.last(),
                         Some(Overlay::Light(l)) if l.note_edit.is_some()
                     );
-                    // An armed drag-bind takes the Esc next
+                    // An armed rail drag takes the Esc next
                     // (drag-bind design §3.2): it cancels the
                     // drag and the press is consumed here, so
                     // one Esc never both cancels a drag AND
@@ -2655,7 +2655,7 @@ impl App {
                     let dragging = matches!(
                         self.overlays.last(),
                         Some(Overlay::Light(l)) if l
-                            .bind_press
+                            .rail_press
                             .as_ref()
                             .is_some_and(|p| p.gate.armed)
                     );
@@ -2670,7 +2670,7 @@ impl App {
                         }
                     } else if dragging {
                         if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
-                            l.bind_press = None;
+                            l.rail_press = None;
                         }
                     } else if lang_menu {
                         if let Some(Overlay::Light(l)) = self.overlays.last_mut() {

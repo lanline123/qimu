@@ -3032,14 +3032,16 @@ impl App {
     }
 
     /// Perform a card drag's merge: the source unit's pages
-    /// are born as a NEW numbered draft of the target and the
-    /// source dissolves (see Store::merge_unit_into_new_draft
-    /// — the source does NOT go to the trash; what moved was
-    /// the reference layer, and its page entities stay in the
-    /// page store). Nothing the target already holds is
-    /// touched: its displayed version keeps exactly the pages
-    /// it had, and the dragged pages arrive as a separate
-    /// draft card in its version line.
+    /// are born as NEW numbered drafts of the target — one
+    /// per source language line, each stamped with its own
+    /// line's language — and the source dissolves (see
+    /// Store::merge_unit_into_new_draft — the source does
+    /// NOT go to the trash; what moved was the reference
+    /// layer, and its page entities stay in the page store).
+    /// Nothing the target already holds is touched: its
+    /// displayed version keeps exactly the pages it had, and
+    /// the dragged pages arrive as separate draft cards in
+    /// its version line.
     pub(super) fn card_drag_merge(&mut self, source: &str, target: &str, w: &mut WallState) {
         if !self.need_identity_local("并入页面") {
             return;
@@ -3057,9 +3059,10 @@ impl App {
         // pre-image (the merge dissolves it). No target
         // pre-image is taken — the merge touches no target
         // row, so the undo's target side is the created
-        // draft's own post-image, grabbed after the call. If
-        // the snapshot is unavailable the merge still runs —
-        // it simply records no undo entry.
+        // drafts' own post-images (one per source language
+        // line since 2026-12-03), grabbed after the call.
+        // If any snapshot is unavailable the merge still
+        // runs — it simply records no undo entry.
         let undo_snap = self
             .local
             .as_ref()
@@ -3072,18 +3075,27 @@ impl App {
         match merge_resp {
             Ok(v) => {
                 if let (Some(local), Some(src_snap)) = (self.local.clone(), undo_snap) {
-                    let post_id = v
-                        .get("version")
-                        .map(|ver| s(ver, "id"))
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or_else(|| s(&v, "id"));
-                    if let Some(created_snap) = local.undo_snapshot_version(&post_id) {
+                    let created_ids: Vec<String> = v
+                        .get("versions")
+                        .and_then(|vs| vs.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|ver| s(ver, "id"))
+                                .filter(|id| !id.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let created_snaps: Vec<_> = created_ids
+                        .iter()
+                        .filter_map(|id| local.undo_snapshot_version(id))
+                        .collect();
+                    if !created_ids.is_empty() && created_snaps.len() == created_ids.len() {
                         self.push_undo(
                             format!("并入页面到《{target_name}》"),
                             UndoAction::MergeNewDraft {
                                 target_id: target.to_string(),
                                 source: src_snap,
-                                created: created_snap,
+                                created: created_snaps,
                             },
                         );
                     }

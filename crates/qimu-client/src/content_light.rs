@@ -130,13 +130,16 @@ pub(super) struct LightState {
     /// language (set at open, never rewritten), which is
     /// what a swap back compares to.
     pub main_lang: Option<String>,
-    /// An in-progress press on a language-module page card
-    /// (drag-bind design, 2026-12-01): pending until the
-    /// long-press gate arms, a drag from then on. Lives here
-    /// (not in a frame) because the light itself is the drag's
-    /// whole world — source cards, stage and unbind zone all
-    /// render inside light_ui.
-    pub bind_press: Option<BindPress>,
+    /// An in-progress press on a rail card — a
+    /// language-module page card or a cross-source bound
+    /// card (the shared drag machine's RailPress, user
+    /// ruling 2026-12-03): pending until the long-press
+    /// gate arms, a drag from then on. Lives here (not in
+    /// a frame) because the light itself is the drag's
+    /// whole world — source cards, stage, modules, cross
+    /// groups and the unbind zone all render inside
+    /// light_ui.
+    pub rail_press: Option<RailPress>,
     /// The language-module card selection (user ruling
     /// 2026-12-02: a module card's thumbnail takes the same
     /// click the card itself does): (anchor version, anchor
@@ -151,14 +154,6 @@ pub(super) struct LightState {
     /// stage's current page, so paging retires it without a
     /// write path. View-local, never persisted.
     pub module_sel: Option<(String, i64, String, i64)>,
-    /// An in-progress press on a cross-source bound card
-    /// (binding maintenance, user ruling 2026-12-02): the
-    /// CrossPress counterpart of bind_press for the
-    /// cross-source groups — its drag re-binds the row to
-    /// another language group or re-orders it inside its
-    /// own. Lives on the light for the same reason
-    /// bind_press does.
-    pub cross_press: Option<CrossPress>,
     /// A cross-source binding row marked by the right-click
     /// cut (binding maintenance, user ruling 2026-12-02),
     /// waiting for its paste onto a group header: the row
@@ -322,10 +317,9 @@ impl App {
             variants_for: None,
             cur_lang,
             main_lang: None,
-            bind_press: None,
+            rail_press: None,
             module_sel: None,
             plus_pending: None,
-            cross_press: None,
             bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
@@ -454,10 +448,9 @@ impl App {
             variants_for: None,
             cur_lang,
             main_lang: None,
-            bind_press: None,
+            rail_press: None,
             module_sel: None,
             plus_pending: None,
-            cross_press: None,
             bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
@@ -608,8 +601,7 @@ impl App {
         } else {
             Some(code.to_string())
         };
-        light.bind_press = None;
-        light.cross_press = None;
+        light.rail_press = None;
         light.sync_to(landing);
         self.refresh_light_bindings(light);
     }
@@ -2189,7 +2181,7 @@ impl App {
         let mut card_hits: Vec<BindCardHit> = Vec::new();
         // Cross-source binding maintenance (user ruling
         // 2026-12-02): the cross section's group geometry
-        // and card hits for the CrossPress resolve pass, and
+        // and card hits for the rail drag resolve pass, and
         // its deferred cut / paste actions for the epilogue.
         let mut cross_groups: Vec<(String, egui::Rect)> = Vec::new();
         let mut cross_hits: Vec<CrossCardHit> = Vec::new();
@@ -2527,8 +2519,8 @@ impl App {
         // suppresses the cards' click-bind (the release that
         // ends a drag must not also read as a click — the
         // resolve pass owns that release).
-        let bind_drag_armed = light
-            .bind_press
+        let rail_drag_armed = light
+            .rail_press
             .as_ref()
             .is_some_and(|p| p.gate.armed);
 
@@ -3957,7 +3949,7 @@ impl App {
                                                 // belongs to the resolve pass, not to this
                                                 // click (drag-bind design §三).
                                                 if card_rect.is_positive()
-                                                    && !bind_drag_armed
+                                                    && !rail_drag_armed
                                                     && ui.input(|inp| {
                                                         inp.pointer.primary_clicked()
                                                     })
@@ -3996,21 +3988,24 @@ impl App {
                                                         }
                                                     }
                                                 }
-                                                // Drag-bind press (drag-bind design §三,
-                                                // widened by user ruling 2026-12-02):
-                                                // a primary press starting anywhere
-                                                // on the card — its thumbnail or its
-                                                // body — (not on the ×) becomes a
-                                                // candidate drag; the long-press gate
-                                                // arms it after 0.25s. The press used
-                                                // to arm on the cover rect only, so
-                                                // the card's two halves took different
-                                                // gestures; the payload, targets and
-                                                // ghost are the one BindPress either
-                                                // way. The click path above stays as
-                                                // it was — an armed release is owned
-                                                // by the resolve pass.
-                                                if light.bind_press.is_none()
+                                                // Rail drag press (the shared
+                                                // drag machine, in the
+                                                // CardPress discipline; user
+                                                // ruling 2026-12-03): a
+                                                // primary press starting
+                                                // anywhere on the card — its
+                                                // thumbnail or its body —
+                                                // (not on the ×) becomes a
+                                                // candidate RailPress; the
+                                                // shared long-press gate arms
+                                                // it after 0.25s, and the
+                                                // resolve pass after the
+                                                // render settles the drop.
+                                                // The click path above stays
+                                                // as it was — an armed
+                                                // release is owned by the
+                                                // resolve pass.
+                                                if light.rail_press.is_none()
                                                     && card_rect.is_positive()
                                                     && ui.input(|inp| {
                                                         inp.pointer.primary_pressed()
@@ -4023,51 +4018,27 @@ impl App {
                                                             && !unbind_rect.contains(origin)
                                                         {
                                                             let now = ui.input(|inp| inp.time);
-                                                            light.bind_press = Some(BindPress {
-                                                                from_version_id: s(
-                                                                    &light.version,
-                                                                    "id",
-                                                                ),
-                                                                from_slot: light.slot as i64,
-                                                                to_version_id: target_id
-                                                                    .clone(),
-                                                                to_slot: slot as i64,
-                                                                lang: module.code.clone(),
-                                                                bound: exact.is_some(),
-                                                                occupied: occupied.is_some(),
+                                                            light.rail_press = Some(RailPress {
+                                                                drag: RailDrag::Bind {
+                                                                    from_version_id: s(
+                                                                        &light.version,
+                                                                        "id",
+                                                                    ),
+                                                                    from_slot: light.slot as i64,
+                                                                    to_version_id: target_id
+                                                                        .clone(),
+                                                                    to_slot: slot as i64,
+                                                                    lang: module.code.clone(),
+                                                                    bound: exact.is_some(),
+                                                                    occupied: occupied.is_some(),
+                                                                },
+                                                                title: card_title.clone(),
                                                                 gate: LongPressGate::start(
                                                                     now, origin,
                                                                 ),
-                                                                // The ghost is the
-                                                                // cover at cover
-                                                                // size; a press that
-                                                                // started on the
-                                                                // card body below
-                                                                // the cover clamps
-                                                                // its grip into the
-                                                                // cover, so the
-                                                                // ghost rides at
-                                                                // the pointer
-                                                                // instead of
-                                                                // floating above
-                                                                // it.
-                                                                grab: egui::vec2(
-                                                                    (origin.x
-                                                                        - cover_rect.min.x)
-                                                                        .clamp(
-                                                                            0.0,
-                                                                            cover_rect
-                                                                                .width(),
-                                                                        ),
-                                                                    (origin.y
-                                                                        - cover_rect.min.y)
-                                                                        .clamp(
-                                                                            0.0,
-                                                                            cover_rect
-                                                                                .height(),
-                                                                        ),
-                                                                ),
-                                                                cover_size: cover_rect.size(),
+                                                                grab: origin
+                                                                    - card_rect.min,
+                                                                size: card_rect.size(),
                                                             });
                                                         }
                                                     }
@@ -4107,7 +4078,7 @@ impl App {
                                     &mut unbind,
                                     &mut select_card,
                                     &mut card_hits,
-                                    bind_drag_armed,
+                                    rail_drag_armed,
                                     &mut cross_groups,
                                     &mut cross_hits,
                                     &mut cross_acts,
@@ -4126,433 +4097,243 @@ impl App {
             save_light_rail_collapsed(collapsed);
         }
 
-        // ---- Drag-bind resolve (drag-bind design §三/§四) ----
-        // The press lives on the light; its gate advances here,
-        // after the rail rendered (the cards created it during
-        // the render). A release while armed resolves the drop
-        // against the geometry this frame collected: the stage,
-        // the press's own-language module, or — for an
-        // already-bound card — the unbind zone at the rail's
-        // foot. The anchor is the press's snapshot from the
-        // drag-start frame (§七): the current page may have
-        // been flipped mid-drag; the drop still binds the page
-        // the drag started from.
-        if light.bind_press.is_some() {
+        // ---- Rail drag resolve (the shared drag machine,
+        // in the #30 wall's form; user ruling 2026-12-03) ----
+        // One press type for both rail card families
+        // (RailPress, drag.rs): the gate advances here, after
+        // the rail rendered (the cards created the press
+        // during the render). On Arm the RailCardDrag payload
+        // is set and kept warm every frame, the content wall's
+        // CardDrag discipline; Escape is routed by the overlay
+        // stack (main.rs) — an armed rail drag takes the Esc
+        // and only the drag dies, never the light under it.
+        // An armed release settles the drop against the
+        // geometry this frame collected: the stage and the
+        // press's own-language module for a bind, the
+        // rail-foot unbind zone for a bound card, another
+        // language group / module for a re-bind, the home
+        // group for a re-order. The anchor is the press's
+        // snapshot from the drag-start frame: the current page
+        // may have been flipped mid-drag; the drop still
+        // names the page the drag started from. An unarmed
+        // release was a click; the click paths already handled
+        // it during the render. Nothing paints before the gate
+        // arms — a resting press is not a drag yet (the walls'
+        // discipline; the retired rail passes painted their
+        // whole theatre on a mere hold).
+        if light.rail_press.is_some() {
             let released = ui.input(|inp| inp.pointer.primary_released());
-            let mut press = light.bind_press.take().unwrap();
+            let mut press = light.rail_press.take().unwrap();
             let mut keep = false;
             if released {
                 if press.gate.armed {
                     let pos = ui.input(|inp| inp.pointer.interact_pos());
-                    if press.bound {
-                        if let (Some(pos), Some((zx, zw, zb))) = (pos, side_zone) {
-                            let zone = egui::Rect::from_min_max(
-                                egui::pos2(zx, zb - 44.0),
-                                egui::pos2(zx + zw, zb - 8.0),
-                            );
-                            if zone.contains(pos) {
-                                let probe = PageBindingRequest {
-                                    unit_id: light.unit_id.clone(),
-                                    from_version_id: press.from_version_id.clone(),
-                                    from_slot: press.from_slot,
-                                    to_version_id: press.to_version_id.clone(),
-                                    to_slot: press.to_slot,
-                                };
-                                if let Some(row) = exact_binding(&light.bindings, &probe) {
-                                    unbind = Some(row);
-                                }
-                            }
-                        }
-                    } else if let Some(pos) = pos {
-                        let own_module = module_rects
-                            .iter()
-                            .find(|(code, _)| *code == press.lang)
-                            .map(|(_, r)| *r);
-                        if stage_rect.contains(pos)
-                            || own_module.is_some_and(|r| r.contains(pos))
-                        {
-                            drag_request = Some(PageBindingRequest {
-                                unit_id: light.unit_id.clone(),
-                                from_version_id: press.from_version_id.clone(),
-                                from_slot: press.from_slot,
-                                to_version_id: press.to_version_id.clone(),
-                                to_slot: press.to_slot,
-                            });
-                        }
-                    }
-                }
-                // An unarmed release was a click; the click path
-                // already handled it during the render.
-            } else {
-                match press.gate.update(ui.ctx()) {
-                    LongPressStep::Cancel => {}
-                    LongPressStep::Arm | LongPressStep::Keep => {
-                        keep = true;
-                    }
-                }
-            }
-            if keep {
-                // Paint the drag: invalid targets dim (for a
-                // bound source every module is invalid — its
-                // only target is the unbind zone), the stage /
-                // own module preview the drop with the promised
-                // outcome, the unbind zone rises for a bound
-                // source, and the ghost follows the pointer.
-                let pos = ui.input(|inp| inp.pointer.interact_pos());
-                let painter = ui.painter().clone();
-                let dim = egui::Color32::from_rgba_unmultiplied(10, 10, 14, 150);
-                for (code, r) in &module_rects {
-                    if press.bound || *code != press.lang {
-                        painter.rect_filled(*r, 0.0, dim);
-                    }
-                }
-                // Valid-target previews (design §七): dashed
-                // ACCENT frames on the stage and on the press's
-                // own-language module for the whole drag, hovered
-                // or not — the drop targets announce themselves
-                // before the pointer arrives.
-                let press_lang_name = modules
-                    .iter()
-                    .find(|m| m.code == press.lang)
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| lang_display_name(&press.lang));
-                if !press.bound {
-                    let dashed = |r: egui::Rect| {
-                        let r = r.shrink(0.5);
-                        let corners = [
-                            r.left_top(),
-                            r.right_top(),
-                            r.right_bottom(),
-                            r.left_bottom(),
-                            r.left_top(),
-                        ];
-                        for shape in egui::Shape::dashed_line(
-                            &corners,
-                            egui::Stroke::new(1.0, ACCENT),
-                            5.0,
-                            4.0,
-                        ) {
-                            painter.add(shape);
-                        }
-                    };
-                    dashed(stage_rect);
-                    if let Some((_, r)) =
-                        module_rects.iter().find(|(code, _)| *code == press.lang)
-                    {
-                        dashed(*r);
-                    }
-                }
-                if let Some(pos) = pos {
-                    if !press.bound {
-                        let own_module = module_rects
-                            .iter()
-                            .find(|(code, _)| *code == press.lang)
-                            .map(|(_, r)| *r);
-                        let on_stage = stage_rect.contains(pos);
-                        let on_own = own_module.is_some_and(|r| r.contains(pos));
-                        let drop_rect = if on_stage {
-                            Some(stage_rect)
-                        } else if on_own {
-                            own_module
-                        } else {
-                            None
-                        };
-                        if let Some(target_rect) = drop_rect {
-                            painter.rect_filled(target_rect, 6.0, ACCENT.gamma_multiply(0.10));
-                            painter.rect_stroke(
-                                target_rect,
-                                6.0,
-                                egui::Stroke::new(1.5, ACCENT),
-                                egui::StrokeKind::Inside,
-                            );
-                            // Hover copy (design §3.3): the chip
-                            // names the target it sits on, and an
-                            // occupied page's chip promises the
-                            // move-bind in the orange family.
-                            let (text, chip_bg, chip_fg) = if press.occupied {
-                                (
-                                    if on_stage {
-                                        "松开：把这一页改绑到当前页".to_string()
-                                    } else {
-                                        format!("松开：改绑到{press_lang_name}")
-                                    },
-                                    palette_color(CHIP_ORANGE_BG),
-                                    palette_color(CHIP_ORANGE_FG),
-                                )
-                            } else if on_stage {
-                                (
-                                    "松开：绑定到当前页".to_string(),
-                                    palette_color(PANEL_BG),
-                                    ACCENT,
-                                )
-                            } else {
-                                (
-                                    format!("松开：绑定到{press_lang_name}"),
-                                    palette_color(PANEL_BG),
-                                    ACCENT,
-                                )
-                            };
-                            let galley = painter.layout_no_wrap(
-                                text,
-                                egui::FontId::proportional(12.5),
-                                chip_fg,
-                            );
-                            let chip_rect = egui::Rect::from_min_size(
-                                target_rect.center()
-                                    - galley.size() / 2.0
-                                    - egui::vec2(10.0, 5.0),
-                                galley.size() + egui::vec2(20.0, 10.0),
-                            );
-                            painter.rect_filled(chip_rect, 6.0, chip_bg);
-                            painter.galley(
-                                chip_rect.min + egui::vec2(10.0, 5.0),
-                                galley,
-                                chip_fg,
-                            );
-                        }
-                    }
-                    if press.bound {
-                        // The source card dims to 40% (design §七):
-                        // the binding row itself is being carried.
-                        if let Some(hit) = card_hits.iter().find(|h| {
-                            h.exact
-                                && h.to_version_id == press.to_version_id
-                                && h.to_slot == press.to_slot
-                        }) {
-                            painter.rect_filled(
-                                hit.card_rect,
-                                6.0,
-                                egui::Color32::from_rgba_unmultiplied(10, 10, 14, 153),
-                            );
-                        }
-                        if let Some((zx, zw, zb)) = side_zone {
-                            let zone = egui::Rect::from_min_max(
-                                egui::pos2(zx, zb - 44.0),
-                                egui::pos2(zx + zw, zb - 8.0),
-                            );
-                            let hover = zone.contains(pos);
-                            if hover {
-                                painter.rect_filled(
-                                    zone,
-                                    6.0,
-                                    palette_color(ROSE).gamma_multiply(0.10),
-                                );
-                                painter.rect_stroke(
-                                    zone,
-                                    6.0,
-                                    egui::Stroke::new(1.5, palette_color(ROSE)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            } else {
-                                let r = zone.shrink(0.5);
-                                let corners = [
-                                    r.left_top(),
-                                    r.right_top(),
-                                    r.right_bottom(),
-                                    r.left_bottom(),
-                                    r.left_top(),
-                                ];
-                                for shape in egui::Shape::dashed_line(
-                                    &corners,
-                                    egui::Stroke::new(1.0, palette_color(TEXT_WEAK)),
-                                    5.0,
-                                    4.0,
-                                ) {
-                                    painter.add(shape);
-                                }
-                            }
-                            painter.text(
-                                zone.center(),
-                                egui::Align2::CENTER_CENTER,
-                                if hover {
-                                    "松开：解除绑定"
-                                } else {
-                                    "拖到这里解除绑定"
-                                },
-                                egui::FontId::proportional(12.5),
-                                if hover {
-                                    palette_color(ROSE)
-                                } else {
-                                    palette_color(TEXT_WEAK)
-                                },
-                            );
-                        }
-                    }
-                    // The ghost: the dragged page's own thumbnail.
-                    let ghost_rect =
-                        egui::Rect::from_min_size(pos - press.grab, press.cover_size);
-                    match self.thumb(&press.to_version_id, press.to_slot as usize) {
-                        Some(tex) => {
-                            painter.image(
-                                tex.id(),
-                                ghost_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
-                            );
-                        }
-                        None => {
-                            painter.rect_filled(
-                                ghost_rect,
-                                0.0,
-                                palette_color(HOVER_BG).gamma_multiply(0.85),
-                            );
-                        }
-                    }
-                    painter.rect_stroke(
-                        ghost_rect,
-                        0.0,
-                        egui::Stroke::new(1.5, ACCENT),
-                        egui::StrokeKind::Middle,
-                    );
-                }
-                light.bind_press = Some(press);
-            }
-        }
-
-        // ---- Cross-source re-bind / re-order resolve
-        // (binding maintenance, user ruling 2026-12-02) ----
-        // The CrossPress counterpart of the drag-bind resolve
-        // above: the press carries one cross-source binding
-        // row; an armed release over ANOTHER language group
-        // — or over that language's module — re-binds it (the
-        // row's attribution is rewritten to that group and it
-        // lands at the group's end), a release inside its OWN
-        // group re-orders it among the group's rows. Both
-        // writes ride apply_binding_meta —
-        // one undo entry each, group and order restored
-        // verbatim by Ctrl+Z. A release anywhere else is a
-        // no-op, and an unarmed release was never a gesture
-        // on these cards at all.
-        if light.cross_press.is_some() {
-            let released = ui.input(|inp| inp.pointer.primary_released());
-            let mut press = light.cross_press.take().unwrap();
-            let mut keep = false;
-            if released {
-                if press.gate.armed {
-                    let pos = ui.input(|inp| inp.pointer.interact_pos());
-                    if let Some(pos) = pos {
-                        // Drop targets: the cross groups
-                        // themselves, and the language modules
-                        // above them — a cross card dropped on
-                        // a language module re-binds to that
-                        // language exactly as if it had landed
-                        // on the language's cross group (the
-                        // two are one language's two faces in
-                        // this rail; cross cards participate
-                        // with full rights, user ruling
-                        // 2026-12-02 22:35). The home cross
-                        // group is the re-order landing; the
-                        // home language's module is a plain
-                        // return (no-op).
-                        let over_group = cross_groups
-                            .iter()
-                            .find(|(_, r)| r.contains(pos))
-                            .map(|(g, _)| g.clone());
-                        let over_module = module_rects
-                            .iter()
-                            .find(|(_, r)| r.contains(pos))
-                            .map(|(g, _)| g.clone());
-                        let home =
-                            over_group.as_deref() == Some(press.group.as_str());
-                        let target = over_group
-                            .filter(|g| *g != press.group)
-                            .or_else(|| over_module.filter(|c| *c != press.group));
-                        if home {
-                                // Re-order inside the group:
-                                // the insertion index counts
-                                // the group's OTHER cards whose
-                                // centers sit above the pointer
-                                // (the hits ride in display
-                                // order), then the group's
-                                // sorts are rewritten whole —
-                                // one meta write, one undo
-                                // entry.
-                                let group_hits: Vec<&CrossCardHit> = cross_hits
-                                    .iter()
-                                    .filter(|h| h.group == press.group)
-                                    .collect();
-                                let old_idx = group_hits
-                                    .iter()
-                                    .position(|h| h.binding_id == press.binding_id);
-                                if let Some(old_idx) = old_idx {
-                                    let new_idx = group_hits
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(i2, h)| {
-                                            *i2 != old_idx
-                                                && h.card_rect.center().y < pos.y
-                                        })
-                                        .count();
-                                    if new_idx != old_idx {
-                                        let mut order: Vec<String> = group_hits
-                                            .iter()
-                                            .map(|h| h.binding_id.clone())
-                                            .collect();
-                                        let moved = order.remove(old_idx);
-                                        order.insert(new_idx, moved);
-                                        let changes: Vec<(
-                                            String,
-                                            Option<String>,
-                                            Option<i64>,
-                                        )> = order
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(i2, bid)| {
-                                                (
-                                                    bid.clone(),
-                                                    None,
-                                                    Some(((i2 + 1) * 1024) as i64),
-                                                )
-                                            })
-                                            .collect();
-                                        if self.apply_binding_meta(
-                                            &light.unit_id,
-                                            &changes,
-                                            "绑定排序",
-                                        ) {
-                                            self.msg = tr("已调整绑定顺序").to_string();
-                                            self.refresh_light_bindings(&mut light);
+                    match &press.drag {
+                        RailDrag::Bind {
+                            from_version_id,
+                            from_slot,
+                            to_version_id,
+                            to_slot,
+                            lang,
+                            bound,
+                            ..
+                        } => {
+                            if *bound {
+                                if let (Some(pos), Some((zx, zw, zb))) =
+                                    (pos, side_zone)
+                                {
+                                    let zone = egui::Rect::from_min_max(
+                                        egui::pos2(zx, zb - 44.0),
+                                        egui::pos2(zx + zw, zb - 8.0),
+                                    );
+                                    if zone.contains(pos) {
+                                        let probe = PageBindingRequest {
+                                            unit_id: light.unit_id.clone(),
+                                            from_version_id: from_version_id
+                                                .clone(),
+                                            from_slot: *from_slot,
+                                            to_version_id: to_version_id.clone(),
+                                            to_slot: *to_slot,
+                                        };
+                                        if let Some(row) =
+                                            exact_binding(&light.bindings, &probe)
+                                        {
+                                            unbind = Some(row);
                                         }
                                     }
                                 }
-                            } else if let Some(group) = target {
-                                // Re-bind: attribution becomes
-                                // the drop group; the row lands
-                                // at the group's end.
-                                let max_sort = cross_hits
+                            } else if let Some(pos) = pos {
+                                let own_module = module_rects
                                     .iter()
-                                    .filter(|h| h.group == group)
-                                    .filter_map(|h| {
-                                        light
-                                            .bindings
-                                            .iter()
-                                            .find(|b| s(b, "id") == h.binding_id)
-                                    })
-                                    .map(|b| i(b, "sort"))
-                                    .max()
-                                    .unwrap_or(0);
-                                let changes = vec![(
-                                    press.binding_id.clone(),
-                                    Some(group.clone()),
-                                    Some(max_sort + 1024),
-                                )];
-                                if self.apply_binding_meta(
-                                    &light.unit_id,
-                                    &changes,
-                                    "换绑",
-                                ) {
-                                    self.msg = craft_i18n::fmt(
-                                        tr("已换绑到{lang}。"),
-                                        &[("lang", &lang_display_name(&group))],
-                                    );
-                                    self.refresh_light_bindings(&mut light);
+                                    .find(|(code, _)| code == lang)
+                                    .map(|(_, r)| *r);
+                                if stage_rect.contains(pos)
+                                    || own_module.is_some_and(|r| r.contains(pos))
+                                {
+                                    drag_request = Some(PageBindingRequest {
+                                        unit_id: light.unit_id.clone(),
+                                        from_version_id: from_version_id.clone(),
+                                        from_slot: *from_slot,
+                                        to_version_id: to_version_id.clone(),
+                                        to_slot: *to_slot,
+                                    });
                                 }
                             }
+                        }
+                        RailDrag::Cross {
+                            binding_id,
+                            group,
+                            ..
+                        } => {
+                            if let Some(pos) = pos {
+                                // Drop targets: the cross
+                                // groups themselves, and the
+                                // language modules above them
+                                // — a cross card dropped on a
+                                // language module re-binds to
+                                // that language exactly as if it
+                                // had landed on the language's
+                                // cross group (the two are one
+                                // language's two faces in this
+                                // rail; cross cards participate
+                                // with full rights, user ruling
+                                // 2026-12-02 22:35). The home
+                                // cross group is the re-order
+                                // landing; the home language's
+                                // module is a plain return
+                                // (no-op).
+                                let over_group = cross_groups
+                                    .iter()
+                                    .find(|(_, r)| r.contains(pos))
+                                    .map(|(g, _)| g.clone());
+                                let over_module = module_rects
+                                    .iter()
+                                    .find(|(_, r)| r.contains(pos))
+                                    .map(|(g, _)| g.clone());
+                                let home =
+                                    over_group.as_deref() == Some(group.as_str());
+                                let target = over_group
+                                    .filter(|g| g != group)
+                                    .or_else(|| {
+                                        over_module.filter(|c| c != group)
+                                    });
+                                if home {
+                                    // Re-order inside the
+                                    // group: the insertion
+                                    // index counts the group's
+                                    // OTHER cards whose centers
+                                    // sit above the pointer
+                                    // (the hits ride in display
+                                    // order), then the group's
+                                    // sorts are rewritten
+                                    // whole — one meta write,
+                                    // one undo entry.
+                                    let group_hits: Vec<&CrossCardHit> =
+                                        cross_hits
+                                            .iter()
+                                            .filter(|h| h.group == *group)
+                                            .collect();
+                                    let old_idx = group_hits
+                                        .iter()
+                                        .position(|h| {
+                                            h.binding_id == *binding_id
+                                        });
+                                    if let Some(old_idx) = old_idx {
+                                        let new_idx = group_hits
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(i2, h)| {
+                                                *i2 != old_idx
+                                                    && h.card_rect.center().y
+                                                        < pos.y
+                                            })
+                                            .count();
+                                        if new_idx != old_idx {
+                                            let mut order: Vec<String> =
+                                                group_hits
+                                                    .iter()
+                                                    .map(|h| {
+                                                        h.binding_id.clone()
+                                                    })
+                                                    .collect();
+                                            let moved = order.remove(old_idx);
+                                            order.insert(new_idx, moved);
+                                            let changes: Vec<(
+                                                String,
+                                                Option<String>,
+                                                Option<i64>,
+                                            )> = order
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i2, bid)| {
+                                                    (
+                                                        bid.clone(),
+                                                        None,
+                                                        Some(
+                                                            ((i2 + 1) * 1024)
+                                                                as i64,
+                                                        ),
+                                                    )
+                                                })
+                                                .collect();
+                                            if self.apply_binding_meta(
+                                                &light.unit_id,
+                                                &changes,
+                                                "绑定排序",
+                                            ) {
+                                                self.msg =
+                                                    tr("已调整绑定顺序")
+                                                        .to_string();
+                                                self.refresh_light_bindings(
+                                                    &mut light,
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else if let Some(target_group) = target {
+                                    // Re-bind: attribution
+                                    // becomes the drop group;
+                                    // the row lands at the
+                                    // group's end.
+                                    let max_sort = cross_hits
+                                        .iter()
+                                        .filter(|h| h.group == target_group)
+                                        .filter_map(|h| {
+                                            light.bindings.iter().find(|b| {
+                                                s(b, "id") == h.binding_id
+                                            })
+                                        })
+                                        .map(|b| i(b, "sort"))
+                                        .max()
+                                        .unwrap_or(0);
+                                    let changes = vec![(
+                                        binding_id.clone(),
+                                        Some(target_group.clone()),
+                                        Some(max_sort + 1024),
+                                    )];
+                                    if self.apply_binding_meta(
+                                        &light.unit_id,
+                                        &changes,
+                                        "换绑",
+                                    ) {
+                                        self.msg = craft_i18n::fmt(
+                                            tr("已换绑到{lang}。"),
+                                            &[(
+                                                "lang",
+                                                &lang_display_name(
+                                                    &target_group,
+                                                ),
+                                            )],
+                                        );
+                                        self.refresh_light_bindings(&mut light);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                // An unarmed release was a click; the click
+                // paths already handled it during the render.
             } else {
                 match press.gate.update(ui.ctx()) {
                     LongPressStep::Cancel => {}
@@ -4562,213 +4343,251 @@ impl App {
                 }
             }
             if keep {
-                // Paint the drag in the drag-bind family form:
-                // every cross group and every language module
-                // announces itself with the dashed valid-target
-                // frame, the hovered target previews its
-                // outcome (a re-bind chip, or the insertion
-                // seam inside the home group), the source card
-                // dims, and the ghost follows the pointer.
-                let pos = ui.input(|inp| inp.pointer.interact_pos());
-                let painter = ui.painter().clone();
-                let dashed = |r: egui::Rect| {
-                    let r = r.shrink(0.5);
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(
-                        &corners,
-                        egui::Stroke::new(1.0, ACCENT),
-                        5.0,
-                        4.0,
-                    ) {
-                        painter.add(shape);
-                    }
-                };
-                for (_, r) in &cross_groups {
-                    dashed(*r);
-                }
-                for (_, r) in &module_rects {
-                    dashed(*r);
-                }
-                if let Some(hit) = cross_hits
-                    .iter()
-                    .find(|h| h.binding_id == press.binding_id)
-                {
-                    painter.rect_filled(
-                        hit.card_rect,
-                        6.0,
-                        egui::Color32::from_rgba_unmultiplied(10, 10, 14, 153),
+                if press.gate.armed {
+                    // The payload rides from the arm on, kept
+                    // warm every frame (the content wall's
+                    // CardDrag discipline).
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        RailCardDrag {
+                            drag: press.drag.clone(),
+                        },
                     );
-                }
-                if let Some(pos) = pos {
-                    if let Some((group, r)) =
-                        cross_groups.iter().find(|(_, r)| r.contains(pos))
-                    {
-                        painter.rect_filled(
-                            *r,
-                            6.0,
-                            ACCENT.gamma_multiply(0.10),
-                        );
-                        painter.rect_stroke(
-                            *r,
-                            6.0,
-                            egui::Stroke::new(1.5, ACCENT),
-                            egui::StrokeKind::Inside,
-                        );
-                        let chip_text = if *group == press.group {
-                            // The insertion seam inside the
-                            // home group, at the position the
-                            // release would take.
-                            let group_hits: Vec<&CrossCardHit> = cross_hits
+                    // Paint the drag in the shared inks, and
+                    // only once armed: the source card dims
+                    // (the walls' dragged-set dim), the
+                    // hovered target wears the folder drop's
+                    // dashed frame, the home group shows its
+                    // insertion seam, the unbind zone announces
+                    // itself at the rail's foot for a bound
+                    // source, and the ghost is the shared drag
+                    // ghost (drag_ghost_rect + paint_drag_ghost
+                    // — the pressed card's size and grip, its
+                    // title, no count line: a rail drag always
+                    // carries the one pressed card).
+                    let pos = ui.input(|inp| inp.pointer.interact_pos());
+                    let painter = ui.painter().clone();
+                    let dim =
+                        egui::Color32::from_rgba_unmultiplied(10, 10, 14, 153);
+                    match &press.drag {
+                        RailDrag::Bind {
+                            to_version_id,
+                            to_slot,
+                            ..
+                        } => {
+                            if let Some(hit) = card_hits.iter().find(|h| {
+                                &h.to_version_id == to_version_id
+                                    && h.to_slot == *to_slot
+                            }) {
+                                painter.rect_filled(hit.card_rect, 6.0, dim);
+                            }
+                        }
+                        RailDrag::Cross { binding_id, .. } => {
+                            if let Some(hit) = cross_hits
                                 .iter()
-                                .filter(|h| h.group == press.group)
-                                .collect();
-                            if let Some(old_idx) = group_hits
-                                .iter()
-                                .position(|h| h.binding_id == press.binding_id)
+                                .find(|h| &h.binding_id == binding_id)
                             {
-                                let others: Vec<&&CrossCardHit> = group_hits
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i2, _)| *i2 != old_idx)
-                                    .map(|(_, h)| h)
-                                    .collect();
-                                let new_idx = others
-                                    .iter()
-                                    .filter(|h| h.card_rect.center().y < pos.y)
-                                    .count();
-                                if new_idx != old_idx && !others.is_empty() {
-                                    let seam_y = if new_idx == 0 {
-                                        others[0].card_rect.top() - 3.0
-                                    } else if new_idx >= others.len() {
-                                        others[others.len() - 1].card_rect.bottom()
-                                            + 3.0
-                                    } else {
-                                        (others[new_idx - 1].card_rect.bottom()
-                                            + others[new_idx].card_rect.top())
-                                            / 2.0
-                                    };
-                                    painter.rect_filled(
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(r.left() + 2.0, seam_y - 1.0),
-                                            egui::pos2(r.right() - 2.0, seam_y + 1.0),
-                                        ),
-                                        1.0,
-                                        ACCENT,
-                                    );
+                                painter.rect_filled(hit.card_rect, 6.0, dim);
+                            }
+                        }
+                    }
+                    if let Some(pos) = pos {
+                        let dashed = |r: egui::Rect| {
+                            let r = r.shrink(0.5);
+                            let corners = [
+                                r.left_top(),
+                                r.right_top(),
+                                r.right_bottom(),
+                                r.left_bottom(),
+                                r.left_top(),
+                            ];
+                            for shape in egui::Shape::dashed_line(
+                                &corners,
+                                egui::Stroke::new(1.0, ACCENT),
+                                5.0,
+                                4.0,
+                            ) {
+                                painter.add(shape);
+                            }
+                        };
+                        match &press.drag {
+                            RailDrag::Bind { lang, bound, .. } => {
+                                if *bound {
+                                    if let Some((zx, zw, zb)) = side_zone {
+                                        let zone = egui::Rect::from_min_max(
+                                            egui::pos2(zx, zb - 44.0),
+                                            egui::pos2(zx + zw, zb - 8.0),
+                                        );
+                                        let hover = zone.contains(pos);
+                                        if hover {
+                                            painter.rect_filled(
+                                                zone,
+                                                6.0,
+                                                palette_color(ROSE)
+                                                    .gamma_multiply(0.10),
+                                            );
+                                            painter.rect_stroke(
+                                                zone,
+                                                6.0,
+                                                egui::Stroke::new(
+                                                    1.5,
+                                                    palette_color(ROSE),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        } else {
+                                            let r = zone.shrink(0.5);
+                                            let corners = [
+                                                r.left_top(),
+                                                r.right_top(),
+                                                r.right_bottom(),
+                                                r.left_bottom(),
+                                                r.left_top(),
+                                            ];
+                                            for shape in
+                                                egui::Shape::dashed_line(
+                                                    &corners,
+                                                    egui::Stroke::new(
+                                                        1.0,
+                                                        palette_color(TEXT_WEAK),
+                                                    ),
+                                                    5.0,
+                                                    4.0,
+                                                )
+                                            {
+                                                painter.add(shape);
+                                            }
+                                        }
+                                        painter.text(
+                                            zone.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            if hover {
+                                                "松开：解除绑定"
+                                            } else {
+                                                "拖到这里解除绑定"
+                                            },
+                                            egui::FontId::proportional(12.5),
+                                            if hover {
+                                                palette_color(ROSE)
+                                            } else {
+                                                palette_color(TEXT_WEAK)
+                                            },
+                                        );
+                                    }
+                                } else if stage_rect.contains(pos) {
+                                    dashed(stage_rect);
+                                } else if let Some((_, r)) =
+                                    module_rects.iter().find(|(code, r)| {
+                                        code == lang && r.contains(pos)
+                                    })
+                                {
+                                    dashed(*r);
                                 }
                             }
-                            tr("松开：调整顺序").to_string()
-                        } else {
-                            craft_i18n::fmt(
-                                tr("松开：换绑到{lang}"),
-                                &[("lang", &lang_display_name(group))],
-                            )
-                        };
-                        let galley = painter.layout_no_wrap(
-                            chip_text,
-                            egui::FontId::proportional(12.5),
-                            ACCENT,
-                        );
-                        let chip_rect = egui::Rect::from_min_size(
-                            r.center()
-                                - galley.size() / 2.0
-                                - egui::vec2(10.0, 5.0),
-                            galley.size() + egui::vec2(20.0, 10.0),
-                        );
-                        painter.rect_filled(
-                            chip_rect,
-                            6.0,
-                            palette_color(PANEL_BG),
-                        );
-                        painter.galley(
-                            chip_rect.min + egui::vec2(10.0, 5.0),
-                            galley,
-                            ACCENT,
-                        );
-                    } else if let Some((code, r)) = module_rects
-                        .iter()
-                        .find(|(_, r)| r.contains(pos))
-                        .filter(|(code, _)| *code != press.group)
-                    {
-                        // Hovering another language's module:
-                        // the same re-bind preview the cross
-                        // groups paint (the drop lands the
-                        // row in that language's cross group).
-                        painter.rect_filled(
-                            *r,
-                            6.0,
-                            ACCENT.gamma_multiply(0.10),
-                        );
-                        painter.rect_stroke(
-                            *r,
-                            6.0,
-                            egui::Stroke::new(1.5, ACCENT),
-                            egui::StrokeKind::Inside,
-                        );
-                        let chip_text = craft_i18n::fmt(
-                            tr("松开：换绑到{lang}"),
-                            &[("lang", &lang_display_name(code))],
-                        );
-                        let galley = painter.layout_no_wrap(
-                            chip_text,
-                            egui::FontId::proportional(12.5),
-                            ACCENT,
-                        );
-                        let chip_rect = egui::Rect::from_min_size(
-                            r.center()
-                                - galley.size() / 2.0
-                                - egui::vec2(10.0, 5.0),
-                            galley.size() + egui::vec2(20.0, 10.0),
-                        );
-                        painter.rect_filled(
-                            chip_rect,
-                            6.0,
-                            palette_color(PANEL_BG),
-                        );
-                        painter.galley(
-                            chip_rect.min + egui::vec2(10.0, 5.0),
-                            galley,
-                            ACCENT,
-                        );
-                    }
-                    // The ghost: the bound page's own
-                    // thumbnail, the BindPress form.
-                    let ghost_rect =
-                        egui::Rect::from_min_size(pos - press.grab, press.cover_size);
-                    match self.thumb(&press.to_version_id, press.to_slot as usize) {
-                        Some(tex) => {
-                            painter.image(
-                                tex.id(),
-                                ghost_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 205),
-                            );
+                            RailDrag::Cross {
+                                binding_id,
+                                group,
+                                ..
+                            } => {
+                                if let Some((g, r)) = cross_groups
+                                    .iter()
+                                    .find(|(_, r)| r.contains(pos))
+                                {
+                                    if g == group {
+                                        // The insertion seam
+                                        // inside the home group,
+                                        // at the position the
+                                        // release would take —
+                                        // the seam ink of
+                                        // paint_drag_seam's
+                                        // horizontal branch (a
+                                        // vertical stack has no
+                                        // vertical seam).
+                                        let group_hits: Vec<&CrossCardHit> =
+                                            cross_hits
+                                                .iter()
+                                                .filter(|h| h.group == *group)
+                                                .collect();
+                                        if let Some(old_idx) =
+                                            group_hits.iter().position(|h| {
+                                                h.binding_id == *binding_id
+                                            })
+                                        {
+                                            let others: Vec<&&CrossCardHit> =
+                                                group_hits
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(i2, _)| {
+                                                        *i2 != old_idx
+                                                    })
+                                                    .map(|(_, h)| h)
+                                                    .collect();
+                                            let new_idx = others
+                                                .iter()
+                                                .filter(|h| {
+                                                    h.card_rect.center().y < pos.y
+                                                })
+                                                .count();
+                                            if new_idx != old_idx
+                                                && !others.is_empty()
+                                            {
+                                                let seam_y = if new_idx == 0 {
+                                                    others[0].card_rect.top()
+                                                        - 3.0
+                                                } else if new_idx
+                                                    >= others.len()
+                                                {
+                                                    others[others.len() - 1]
+                                                        .card_rect
+                                                        .bottom()
+                                                        + 3.0
+                                                } else {
+                                                    (others[new_idx - 1]
+                                                        .card_rect
+                                                        .bottom()
+                                                        + others[new_idx]
+                                                            .card_rect
+                                                            .top())
+                                                        / 2.0
+                                                };
+                                                painter.rect_filled(
+                                                    egui::Rect::from_min_max(
+                                                        egui::pos2(
+                                                            r.left() + 2.0,
+                                                            seam_y - 1.0,
+                                                        ),
+                                                        egui::pos2(
+                                                            r.right() - 2.0,
+                                                            seam_y + 1.0,
+                                                        ),
+                                                    ),
+                                                    1.0,
+                                                    ACCENT,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        dashed(*r);
+                                    }
+                                } else if let Some((_, r)) =
+                                    module_rects.iter().find(|(code, r)| {
+                                        code != group && r.contains(pos)
+                                    })
+                                {
+                                    dashed(*r);
+                                }
+                            }
                         }
-                        None => {
-                            painter.rect_filled(
-                                ghost_rect,
-                                0.0,
-                                palette_color(HOVER_BG).gamma_multiply(0.85),
-                            );
-                        }
+                        let ghost = drag_ghost_rect(
+                            pos,
+                            press.grab,
+                            press.size,
+                            ui.clip_rect(),
+                        );
+                        paint_drag_ghost(ui, ghost, &press.title, 1);
                     }
-                    painter.rect_stroke(
-                        ghost_rect,
-                        0.0,
-                        egui::Stroke::new(1.5, ACCENT),
-                        egui::StrokeKind::Middle,
-                    );
                 }
-                light.cross_press = Some(press);
+                light.rail_press = Some(press);
             }
         }
 
@@ -5052,7 +4871,7 @@ impl App {
                 let retire = pending.page_index != light.index
                     || pending.version_id != s(&light.version, "id")
                     || !seat_alive
-                    || light.bind_press.is_some()
+                    || light.rail_press.is_some()
                     || ui.input(|inp| inp.key_pressed(egui::Key::Escape))
                     || ui.input(|inp| inp.pointer.any_click());
                 if !retire {

@@ -432,11 +432,11 @@ impl App {
     /// selection (named by the card's displayed target, so
     /// a later relocation retires it); a long press on the
     /// cover drags the row to another group or re-orders
-    /// it inside its own (the CrossPress resolve in
+    /// it inside its own (the rail drag resolve in
     /// light_ui), and the right-click menu cuts it for a
     /// paste onto a group header; a press starting on the
     /// card body outside the cover arms the module cards'
-    /// BindPress instead — a bound press whose only drop
+    /// bind drag instead — a bound drag whose only drop
     /// is the rail-foot unbind zone, naming the binding
     /// row's own pinned target (not the possibly relocated
     /// display target) so the resolve pass's exact probe
@@ -453,7 +453,7 @@ impl App {
         unbind: &mut Option<Value>,
         select_card: &mut Option<(String, i64)>,
         card_hits: &mut Vec<BindCardHit>,
-        bind_drag_armed: bool,
+        rail_drag_armed: bool,
         groups: &mut Vec<(String, egui::Rect)>,
         hits: &mut Vec<CrossCardHit>,
         acts: &mut CrossActs,
@@ -513,10 +513,9 @@ impl App {
         // (the corner ×) stand down, the module cards'
         // discipline.
         let drag_armed = light
-            .cross_press
+            .rail_press
             .as_ref()
-            .is_some_and(|p| p.gate.armed)
-            || light.bind_press.as_ref().is_some_and(|p| p.gate.armed);
+            .is_some_and(|p| p.gate.armed);
         // A pending binding cut anchored at THIS page turns
         // every group header into its paste target.
         let cut_anchor_here = light.bind_cut.as_ref().is_some_and(|cut| {
@@ -683,15 +682,15 @@ impl App {
                             // Maintenance press (user ruling
                             // 2026-12-02): a primary press on
                             // the cover (not on the ×) becomes
-                            // a candidate CrossPress; the
+                            // a candidate RailPress carrying
+                            // the row's cross drag; the shared
                             // long-press gate arms it into the
                             // re-bind / re-order drag the
                             // light's resolve pass settles. An
                             // unarmed release is no gesture at
                             // all on this card — it never had a
                             // click action.
-                            if light.cross_press.is_none()
-                                && light.bind_press.is_none()
+                            if light.rail_press.is_none()
                                 && ui.input(|inp| inp.pointer.primary_pressed())
                             {
                                 if let Some(origin) =
@@ -701,14 +700,17 @@ impl App {
                                         && !btn_rect.contains(origin)
                                     {
                                         let now = ui.input(|inp| inp.time);
-                                        light.cross_press = Some(CrossPress {
-                                            binding_id: s(binding, "id"),
-                                            group: lang.clone(),
-                                            to_version_id: version_id.clone(),
-                                            to_slot: *slot as i64,
+                                        light.rail_press = Some(RailPress {
+                                            drag: RailDrag::Cross {
+                                                binding_id: s(binding, "id"),
+                                                group: lang.clone(),
+                                                to_version_id: version_id.clone(),
+                                                to_slot: *slot as i64,
+                                            },
+                                            title: card_title.clone(),
                                             gate: LongPressGate::start(now, origin),
-                                            grab: origin - cover_rect.min,
-                                            cover_size: cover_rect.size(),
+                                            grab: origin - card_rect.min,
+                                            size: card_rect.size(),
                                         });
                                     }
                                 }
@@ -753,7 +755,7 @@ impl App {
                         // relocation of that target retires it,
                         // as a module target change does there.
                         if card_rect.is_positive()
-                            && !bind_drag_armed
+                            && !rail_drag_armed
                             && ui.input(|inp| inp.pointer.primary_clicked())
                         {
                             if let Some(pos) =
@@ -768,19 +770,19 @@ impl App {
                             }
                         }
                         // Whole-card long press arms the same
-                        // BindPress a module card arms (drag-bind
-                        // design §三): the payload is this
-                        // binding's page, bound — its only drop
-                        // is the rail-foot unbind zone. The press
-                        // names the binding row's pinned target,
-                        // not the card's displayed one: the row
-                        // is what the drag carries, and the
-                        // resolve pass finds the row by exact
-                        // probe on the pinned values, even when
-                        // the card displays the page relocated
-                        // into the target's current version.
-                        if light.bind_press.is_none()
-                            && light.cross_press.is_none()
+                        // RailDrag::Bind a module card arms:
+                        // the payload is this binding's page,
+                        // bound — its only drop is the
+                        // rail-foot unbind zone. The press
+                        // names the binding row's pinned
+                        // target, not the card's displayed
+                        // one: the row is what the drag
+                        // carries, and the resolve pass finds
+                        // the row by exact probe on the pinned
+                        // values, even when the card displays
+                        // the page relocated into the target's
+                        // current version.
+                        if light.rail_press.is_none()
                             && card_rect.is_positive()
                             && ui.input(|inp| inp.pointer.primary_pressed())
                         {
@@ -792,28 +794,20 @@ impl App {
                                     && !unbind_rect.contains(origin)
                                 {
                                     let now = ui.input(|inp| inp.time);
-                                    light.bind_press = Some(BindPress {
-                                        from_version_id: s(&light.version, "id"),
-                                        from_slot: light.slot as i64,
-                                        to_version_id: s(binding, "to_version_id"),
-                                        to_slot: i(binding, "to_slot"),
-                                        lang: lang.clone(),
-                                        bound: true,
-                                        occupied: false,
+                                    light.rail_press = Some(RailPress {
+                                        drag: RailDrag::Bind {
+                                            from_version_id: s(&light.version, "id"),
+                                            from_slot: light.slot as i64,
+                                            to_version_id: s(binding, "to_version_id"),
+                                            to_slot: i(binding, "to_slot"),
+                                            lang: lang.clone(),
+                                            bound: true,
+                                            occupied: false,
+                                        },
+                                        title: card_title.clone(),
                                         gate: LongPressGate::start(now, origin),
-                                        // The ghost is the cover
-                                        // at cover size; a press
-                                        // that started on the card
-                                        // body clamps its grip
-                                        // into the cover, as on a
-                                        // module card.
-                                        grab: egui::vec2(
-                                            (origin.x - cover_rect.min.x)
-                                                .clamp(0.0, cover_rect.width()),
-                                            (origin.y - cover_rect.min.y)
-                                                .clamp(0.0, cover_rect.height()),
-                                        ),
-                                        cover_size: cover_rect.size(),
+                                        grab: origin - card_rect.min,
+                                        size: card_rect.size(),
                                     });
                                 }
                             }

@@ -1173,18 +1173,31 @@ impl Store {
         Ok(draft)
     }
 
-    /// Merge a whole unit into a NEW numbered draft of
+    /// Merge a whole unit into NEW numbered drafts of
     /// another unit (content-wall card drag onto a card,
     /// user ruling 2026-12-02 — the drag's landing half,
     /// superseding `merge_unit_page_into`'s for this
-    /// gesture): the source lead rendition's latest
-    /// version's pages — ALL of them, any count — are born
-    /// as a fresh numbered draft (status "draft") in the
-    /// target's lead rendition, and the source unit then
-    /// dissolves, exactly as in the single-page merge.
+    /// gesture): EVERY language line of the source is born
+    /// as its own fresh numbered draft (status "draft") in
+    /// the target's lead rendition — one draft for each
+    /// rendition's latest version, and one more for each
+    /// rendition's unnumbered working draft, whose pages
+    /// merge in under the same ruling as a draft of their
+    /// own — and the source unit then dissolves, exactly
+    /// as in the single-page merge. No source page is left
+    /// behind with the dissolved unit (user ruling
+    /// 2026-12-03, option A: a multi-line source used to
+    /// land only its lead line and lose the rest). Each
+    /// draft is restamped with ITS source version's
+    /// language (see `stamp_merged_draft_lang`): a draft
+    /// never takes the landing rendition's birth language
+    /// for a language it did not bring (the 2026-12-03
+    /// lost-language bug — the birth used to stamp the
+    /// target rendition's language and the source's was
+    /// never read).
     /// Nothing the target already holds is touched: no
     /// existing version is extended, seeded over or
-    /// renumbered — the new draft takes the line's next
+    /// renumbered — each new draft takes the line's next
     /// free number above its newest numbered version (the
     /// publish path's candidate rule: the head's minor
     /// bump, bumped again while the number is taken; a
@@ -1193,42 +1206,107 @@ impl Store {
     /// `insert_version_from_pages`' birth position puts
     /// it at the head of the display line. An unnumbered
     /// working draft the target may hold is left exactly
-    /// as it stands — the numbered draft is born beside
+    /// as it stands — the numbered drafts are born beside
     /// it, never over it.
-    /// Source resolution and guards are
-    /// `merge_unit_page_into`'s, verbatim, widened only in
-    /// page count: the source version must be fully split
-    /// and every page entity-backed, and the publish-pin
-    /// guard runs up front, so the merge can never
-    /// half-land (draft born, source stuck).
+    /// Source resolution and guards widen
+    /// `merge_unit_page_into`'s discipline from one line
+    /// to every line: each merged version must be fully
+    /// split and every page entity-backed, all of it
+    /// validated (and every fragment assembled) before
+    /// the first birth, and the publish-pin guard runs up
+    /// front, so the merge can never half-land (drafts
+    /// born, source stuck). A page-less version (an empty
+    /// receiving working draft) carries no pages to lose
+    /// and is the one thing skipped.
     pub fn merge_unit_into_new_draft(
         &self,
         target_id: &str,
         source_id: &str,
         author: &str,
-    ) -> SResult<VersionRec> {
+    ) -> SResult<Vec<VersionRec>> {
         if target_id == source_id {
             return Err("不能把内容块并入它自己".into());
         }
-        // --- source: the merge's own resolution, verbatim
-        // (lead rendition's latest version), widened from
-        // exactly-one-page to the version's whole sequence ---
+        // --- source: EVERY line's merge candidate — each
+        // rendition's latest version, then its unnumbered
+        // working draft (whose pages merge in as a draft
+        // of their own, user ruling 2026-12-03). Each
+        // candidate is validated and its fragment
+        // assembled here, before any birth.
         let src_unit = self.get_unit(source_id)?;
         let src_rends = self.list_renditions(&src_unit.id)?;
-        let src_rend = src_rends.first().ok_or("源内容块暂无版本")?;
-        let src_ver = self
-            .latest_version(&src_rend.id)?
-            .ok_or("源内容块暂无版本")?;
-        if src_ver.pages.is_empty() {
-            return Err("源内容块暂无页面，不能并入".into());
+        // One merge candidate: a source version plus
+        // everything its draft's birth needs.
+        struct MergeLine {
+            pages: Vec<PageInfo>,
+            texts: Vec<String>,
+            scripts: Vec<String>,
+            frag_bytes: Vec<u8>,
+            lang: String,
         }
-        if src_ver.fragment_hash.is_empty() {
-            return Err("源内容块尚未拆分完成，不能并入".into());
-        }
-        for page in &src_ver.pages {
-            if page.id.is_empty() || self.get_page(&page.id)?.is_none() {
-                return Err("源页面尚未实体化，不能并入".into());
+        let mut lines: Vec<MergeLine> = Vec::new();
+        for rend in &src_rends {
+            for ver in [
+                self.latest_version(&rend.id)?,
+                self.working_version(&rend.id)?,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if ver.pages.is_empty() {
+                    // A page-less version (an empty
+                    // receiving working draft) has no
+                    // pages to lose; it is not a merge
+                    // candidate.
+                    continue;
+                }
+                if ver.fragment_hash.is_empty() {
+                    return Err("源内容块尚未拆分完成，不能并入".into());
+                }
+                for page in &ver.pages {
+                    if page.id.is_empty() || self.get_page(&page.id)?.is_none() {
+                        return Err("源页面尚未实体化，不能并入".into());
+                    }
+                }
+                // Build the draft's fragment from the
+                // source version's own page packages (the
+                // merge's assembly discipline, the source's
+                // packages alone): the draft's pages are
+                // the source version's page references
+                // verbatim, its scripts the source's.
+                let pkgs = self.version_page_packages(&ver)?;
+                if pkgs.len() != ver.pages.len() {
+                    return Err("源内容块的页面组包不完整，不能并入".into());
+                }
+                let mut texts: Vec<String> = Vec::with_capacity(pkgs.len());
+                for pkg in &pkgs {
+                    let slide_refs = crate::pptx::slides(pkg)?;
+                    let first = slide_refs.first().ok_or("页面组包缺少幻灯片")?;
+                    let xml = pkg.get_text(&first.part)?;
+                    texts.push(slide_full_text(&xml));
+                }
+                let frag = crate::assemble::assemble(&pkgs)?;
+                let frag_bytes = frag.to_bytes()?;
+                let mut scripts: Vec<String> = ver.scripts.clone();
+                scripts.resize(ver.pages.len(), String::new());
+                // The draft's language: the source
+                // version's own resolved language (the
+                // binding_lang_of precedence — the
+                // version's stamp, its rendition's birth
+                // language behind an empty stamp, Chinese
+                // last).
+                let lang = self.binding_lang_of(&ver.id);
+                lines.push(MergeLine {
+                    pages: ver.pages.clone(),
+                    texts,
+                    scripts,
+                    frag_bytes,
+                    lang,
+                });
             }
+        }
+        if lines.is_empty() {
+            return Err("源内容块暂无版本".into());
         }
         // Publish-pin guard, up front, verbatim.
         let pinned_live: i64 = self
@@ -1247,70 +1325,94 @@ impl Store {
         }
         // --- target: the lead rendition, the merge's own
         // resolution. No landing row is resolved — the
-        // draft is born beside the line, not into it, so
+        // drafts are born beside the line, not into it, so
         // nothing the target holds is read for writing.
         let tgt_unit = self.get_unit(target_id)?;
         let tgt_rends = self.list_renditions(&tgt_unit.id)?;
         let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
-        // --- build the draft's fragment from the source
-        // version's own page packages (the merge's assembly
-        // discipline, the source's packages alone): the
-        // draft's pages are the source version's page
-        // references verbatim, its scripts the source's.
-        let src_pkgs = self.version_page_packages(&src_ver)?;
-        if src_pkgs.len() != src_ver.pages.len() {
-            return Err("源内容块的页面组包不完整，不能并入".into());
-        }
-        let mut texts: Vec<String> = Vec::with_capacity(src_pkgs.len());
-        for pkg in &src_pkgs {
-            let slide_refs = crate::pptx::slides(pkg)?;
-            let first = slide_refs.first().ok_or("页面组包缺少幻灯片")?;
-            let xml = pkg.get_text(&first.part)?;
-            texts.push(slide_full_text(&xml));
-        }
-        let frag = crate::assemble::assemble(&src_pkgs)?;
-        let frag_bytes = frag.to_bytes()?;
-        let mut scripts: Vec<String> = src_ver.scripts.clone();
-        scripts.resize(src_ver.pages.len(), String::new());
-        // --- the number: the next free one above the
-        // line's newest numbered version (a numbered draft
-        // head counts — it is the line's head); a line with
-        // no numbered version starts at 1.0.0. The basis
-        // revision follows the seam birth's rule: the line
-        // head's, or the unit's current revision when the
-        // line has no numbered version to take it from.
-        let (semver, basis_revision) = match self.latest_version(&tgt_rend.id)? {
-            Some(head) => {
-                let base = SemVer::parse(&head.semver)
-                    .map_err(|_| "目标内容块的版本编号无效".to_string())?;
-                let mut cand = base.bumped(crate::semver::Increment::Minor);
-                let mut guard = 0;
-                while self.check_semver_free(&tgt_rend.id, cand, None).is_err() {
-                    cand = cand.bumped(crate::semver::Increment::Minor);
-                    guard += 1;
-                    if guard > 10000 {
-                        return Err("版本号分配失败".into());
+        // --- birth one numbered draft per source line.
+        // Each takes the target line's next free number
+        // above its then-newest numbered version (a
+        // numbered draft head counts — it is the line's
+        // head), so the drafts land in source-line order
+        // under ascending numbers; a line with no numbered
+        // version starts at 1.0.0. The basis revision
+        // follows the seam birth's rule: the line head's,
+        // or the unit's current revision when the line has
+        // no numbered version to take it from.
+        let note = format!("由《{}》拖入新建的草稿", src_unit.name);
+        let mut created: Vec<VersionRec> = Vec::with_capacity(lines.len());
+        for line in &lines {
+            let (semver, basis_revision) = match self.latest_version(&tgt_rend.id)? {
+                Some(head) => {
+                    let base = SemVer::parse(&head.semver)
+                        .map_err(|_| "目标内容块的版本编号无效".to_string())?;
+                    let mut cand = base.bumped(crate::semver::Increment::Minor);
+                    let mut guard = 0;
+                    while self.check_semver_free(&tgt_rend.id, cand, None).is_err() {
+                        cand = cand.bumped(crate::semver::Increment::Minor);
+                        guard += 1;
+                        if guard > 10000 {
+                            return Err("版本号分配失败".into());
+                        }
                     }
+                    (cand, head.basis_revision)
                 }
-                (cand, head.basis_revision)
-            }
-            None => (SemVer::new(1, 0, 0), tgt_unit.current_revision),
-        };
-        let draft = self.insert_version_from_pages(
-            &tgt_rend.id,
-            semver,
-            basis_revision,
-            author,
-            &format!("由《{}》拖入新建的草稿", src_unit.name),
-            "draft",
-            &src_ver.pages,
-            &texts,
-            &scripts,
-            Some(&frag_bytes),
-        )?;
+                None => (SemVer::new(1, 0, 0), tgt_unit.current_revision),
+            };
+            let draft = self.insert_version_from_pages(
+                &tgt_rend.id,
+                semver,
+                basis_revision,
+                author,
+                &note,
+                "draft",
+                &line.pages,
+                &line.texts,
+                &line.scripts,
+                Some(&line.frag_bytes),
+            )?;
+            let draft = self.stamp_merged_draft_lang(&draft, &line.lang)?;
+            created.push(draft);
+        }
         // --- dissolve the source (its page entities stay) ---
         self.delete_unit_permanent(source_id)?;
-        Ok(draft)
+        Ok(created)
+    }
+
+    /// Restamp a just-born merge draft with its source
+    /// version's resolved language. The birth itself
+    /// stamps the landing rendition's birth language
+    /// (every from-pages birth does —
+    /// `insert_version_from_pages` is shared with the
+    /// import births and stays exactly as it is); the
+    /// merge's draft must speak its SOURCE's language
+    /// instead. `set_version_language` is the marking
+    /// entry and refuses a language the configured list
+    /// no longer carries; a merge PRESERVES an existing
+    /// stamp rather than marking anew, so a source
+    /// language the list has since dropped is written
+    /// with the same UPDATE the marking entry performs —
+    /// the stamp is never silently dropped over a
+    /// settings edit.
+    fn stamp_merged_draft_lang(
+        &self,
+        draft: &VersionRec,
+        code: &str,
+    ) -> SResult<VersionRec> {
+        if draft.lang == code {
+            return Ok(draft.clone());
+        }
+        if self.configured_lang_codes().iter().any(|c| c == code) {
+            return self.set_version_language(&draft.id, code);
+        }
+        self.conn
+            .execute(
+                "UPDATE versions SET lang=?2 WHERE id=?1",
+                params![draft.id, code],
+            )
+            .map_err(db_err)?;
+        self.get_version(&draft.id)
     }
 
     pub fn delete_unit_permanent(&self, unit_id: &str) -> SResult<()> {
@@ -1349,23 +1451,6 @@ impl Store {
     /// so only the rows go — a purged unit must not leave
     /// attachment rows pointing at nothing.
     pub(crate) fn delete_unit_rows(conn: &Connection, unit_id: &str) -> SResult<()> {
-        // The unit's versions die in this cascade; any of
-        // them sitting in the trash as a version row of its
-        // own dies here too. Left behind, such a row points
-        // at a version that no longer exists, and its own
-        // purge could only refuse ("版本不存在") and roll
-        // back — the row stayed in the bin forever
-        // (trash-delete diagnosis 2026-12-03). Every caller
-        // of this cascade destroys the unit outright
-        // (purge, permanent delete, merge dissolve and its
-        // undo/redo), so no caller wants the overlay rows
-        // kept. Runs first, while the versions still exist
-        // for the subquery.
-        conn.execute(
-            "DELETE FROM trash_items WHERE kind = 'version' AND object_id IN (SELECT v.id FROM versions v JOIN renditions r ON v.rendition_id = r.id WHERE r.unit_id = ?1)",
-            params![unit_id],
-        )
-        .map_err(db_err)?;
         conn.execute(
             "DELETE FROM version_tags WHERE version_id IN (SELECT v.id FROM versions v JOIN renditions r ON v.rendition_id = r.id WHERE r.unit_id = ?1)",
             params![unit_id],
@@ -1646,22 +1731,12 @@ impl Store {
                     params![oid],
                 )
                 .map_err(db_err)?;
-                // The delete itself: an orphan row — one
-                // whose version is already gone because its
-                // unit was purged or dissolved while this
-                // row sat in the bin (bins written before
-                // delete_unit_rows learned to clear such
-                // rows still carry them) — deletes 0 rows,
-                // and that is the state a purge wants
-                // anyway. Refusing here ("版本不存在")
-                // rolled the whole transaction back and
-                // stranded the row in the bin forever
-                // (trash-delete diagnosis 2026-12-03);
-                // instead the cascade above has run its
-                // no-op course and the row itself drops
-                // below with the others.
-                tx.execute("DELETE FROM versions WHERE id=?1", params![oid])
+                let n = tx
+                    .execute("DELETE FROM versions WHERE id=?1", params![oid])
                     .map_err(db_err)?;
+                if n == 0 {
+                    return Err("版本不存在".into());
+                }
             }
             other => return Err(format!("unknown trash kind: {other}")),
         }

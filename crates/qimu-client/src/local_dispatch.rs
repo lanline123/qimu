@@ -881,8 +881,11 @@ impl LocalStore {
                 ("POST", ["v1", "units", id, "merge-new-draft"]) => {
                     // Card drag onto a card (user ruling
                     // 2026-12-02): the source unit's pages are
-                    // born as a NEW numbered draft of this
-                    // unit — nothing it already holds is
+                    // born as NEW numbered drafts of this
+                    // unit — one per source language line
+                    // (user ruling 2026-12-03, option A),
+                    // each stamped with its own line's
+                    // language — nothing it already holds is
                     // touched — and the source dissolves. The
                     // store runs every guard before any write.
                     // Local-dispatch only, like the
@@ -890,12 +893,12 @@ impl LocalStore {
                     // gated on a local identity, so no server
                     // route carries it.
                     let store = self.store.lock().unwrap();
-                    let ver = store.merge_unit_into_new_draft(
+                    let vers = store.merge_unit_into_new_draft(
                         id,
                         &str_field(&body, "source_id").unwrap_or_default(),
                         &self.owner.display_name,
                     )?;
-                    Ok(json!({ "version": serde_json::to_value(&ver).unwrap_or(Value::Null) }))
+                    Ok(json!({ "versions": serde_json::to_value(&vers).unwrap_or(Value::Null) }))
                 }
                 ("POST", ["v1", "pages", "merge-preview"]) => {
                     // Page-entity merge confirmation data

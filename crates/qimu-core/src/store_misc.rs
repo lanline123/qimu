@@ -1172,45 +1172,54 @@ impl Store {
     }
 
     /// Undo a `merge_unit_into_new_draft`: delete the
-    /// numbered draft the merge borned in the target and
-    /// resurrect the dissolved source unit from its
-    /// snapshot. The target's own versions were never
-    /// touched, so there is no target row to restore —
-    /// `created` is the undo's whole guard image: it must
-    /// still equal its snapshot (a draft edited after the
-    /// merge refuses — deleting it would silently discard
-    /// that edit) and it must not have gained bindings or
-    /// tags. The source resurrection is undo_merge's,
-    /// verbatim.
+    /// numbered drafts the merge borned in the target (one
+    /// per source language line since the 2026-12-03
+    /// option-A widening) and resurrect the dissolved
+    /// source unit from its snapshot. The target's own
+    /// versions were never touched, so there is no target
+    /// row to restore — `created` is the undo's whole
+    /// guard image: EVERY created row must still equal
+    /// its snapshot (a draft edited after the merge
+    /// refuses — deleting it would silently discard that
+    /// edit) and none may have gained bindings or tags;
+    /// all rows are checked before any is deleted, inside
+    /// the one transaction. The source resurrection is
+    /// undo_merge's, verbatim — the snapshot names every
+    /// rendition and version the source owned, working
+    /// drafts included, so the whole unit comes back.
     pub fn undo_merge_new_draft(
         &self,
         source: &UnitSnapshot,
-        created: &VersionRowSnap,
+        created: &[VersionRowSnap],
     ) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        let cur = Self::version_snap_on(&tx, &created.id)?.ok_or(
-            "并入生成的草稿已不存在，无法撤回并入".to_string(),
-        )?;
-        if !Self::version_snap_same(&cur, created) {
-            return Err(
-                "并入生成的草稿在并入后又被修改，无法撤回并入；请先处理草稿的后续修改"
-                    .into(),
-            );
+        for row in created {
+            let cur = Self::version_snap_on(&tx, &row.id)?.ok_or(
+                "并入生成的草稿已不存在，无法撤回并入".to_string(),
+            )?;
+            if !Self::version_snap_same(&cur, row) {
+                return Err(
+                    "并入生成的草稿在并入后又被修改，无法撤回并入；请先处理草稿的后续修改"
+                        .into(),
+                );
+            }
+            let refs: i64 = tx
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if refs > 0 {
+                return Err(
+                    "并入生成的草稿已被引用（页面绑定或标签），无法撤回并入".into(),
+                );
+            }
         }
-        let refs: i64 = tx
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
-                params![created.id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if refs > 0 {
-            return Err(
-                "并入生成的草稿已被引用（页面绑定或标签），无法撤回并入".into(),
-            );
+        for row in created {
+            tx.execute("DELETE FROM versions WHERE id=?1", params![row.id])
+                .map_err(db_err)?;
         }
-        tx.execute("DELETE FROM versions WHERE id=?1", params![created.id])
-            .map_err(db_err)?;
         // Resurrect the source: every id it owned must still
         // be free (undo_merge's rule, verbatim).
         if Self::object_exists_on(&tx, "unit", &source.unit.id)? {
@@ -1228,21 +1237,24 @@ impl Store {
 
     /// Redo a `merge_unit_into_new_draft` that
     /// `undo_merge_new_draft` reversed (Ctrl+Y): re-insert
-    /// the created draft row verbatim and dissolve the
-    /// source unit again. Guards mirror redo_merge's: the
-    /// created row's id must still be free; the resurrected
-    /// source must still match its snapshot (an edit to it
-    /// after the undo refuses — dissolving would destroy
-    /// it); and the publish-pin guard the forward merge
-    /// carries is re-checked, since a version could have
-    /// been pinned while the source lived again.
+    /// the created draft rows verbatim and dissolve the
+    /// source unit again. Guards mirror redo_merge's:
+    /// every created row's id must still be free; the
+    /// resurrected source must still match its snapshot
+    /// (an edit to it after the undo refuses — dissolving
+    /// would destroy it); and the publish-pin guard the
+    /// forward merge carries is re-checked, since a
+    /// version could have been pinned while the source
+    /// lived again.
     pub fn redo_merge_new_draft(
         &self,
         source: &UnitSnapshot,
-        created: &VersionRowSnap,
+        created: &[VersionRowSnap],
     ) -> SResult<()> {
-        if Self::version_snap_on(&self.conn, &created.id)?.is_some() {
-            return Err("并入生成的草稿已重新存在，无法重做并入".into());
+        for row in created {
+            if Self::version_snap_on(&self.conn, &row.id)?.is_some() {
+                return Err("并入生成的草稿已重新存在，无法重做并入".into());
+            }
         }
         if !Self::object_exists_on(&self.conn, "unit", &source.unit.id)? {
             return Err("源内容块已不存在，无法重做并入".into());
@@ -1268,39 +1280,41 @@ impl Store {
             );
         }
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        // The row returns verbatim (redo_merge's re-insert,
+        // The rows return verbatim (redo_merge's re-insert,
         // same column set and the same published-stamp rule:
         // a draft's stamp is 0).
-        tx.execute(
-            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-            params![
-                created.id,
-                created.rendition_id,
-                created.semver,
-                created.major,
-                created.minor,
-                created.patch,
-                created.basis_revision,
-                created.author,
-                created.note,
-                created.created_ms,
-                created.fragment_hash,
-                created.page_count,
-                created.pages_json,
-                created.text_all,
-                created.status,
-                created.scripts_json,
-                if created.status == "normal" || created.status == "recalled" {
-                    created.created_ms
-                } else {
-                    0
-                },
-                // The row's own language stamp, restored
-                // verbatim from the snapshot.
-                created.lang.clone()
-            ],
-        )
-        .map_err(db_err)?;
+        for row in created {
+            tx.execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                params![
+                    row.id,
+                    row.rendition_id,
+                    row.semver,
+                    row.major,
+                    row.minor,
+                    row.patch,
+                    row.basis_revision,
+                    row.author,
+                    row.note,
+                    row.created_ms,
+                    row.fragment_hash,
+                    row.page_count,
+                    row.pages_json,
+                    row.text_all,
+                    row.status,
+                    row.scripts_json,
+                    if row.status == "normal" || row.status == "recalled" {
+                        row.created_ms
+                    } else {
+                        0
+                    },
+                    // The row's own language stamp, restored
+                    // verbatim from the snapshot.
+                    row.lang.clone()
+                ],
+            )
+            .map_err(db_err)?;
+        }
         Self::delete_unit_rows(&tx, &source.unit.id)?;
         tx.commit().map_err(db_err)?;
         Ok(())
