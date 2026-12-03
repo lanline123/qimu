@@ -1,5 +1,47 @@
 fn main() {
+    emit_build_stamp();
     embed_exe_icon();
+}
+
+// ---------------------------------------------------------------------------
+// Build stamp for the perf log header (P4): the client stamps its
+// perf log with the build that produced it, so logs from different
+// packages can be told apart. Injected as the QIMU_BUILD_SHA rustc
+// env var, read at compile time via option_env!.
+//
+// Best effort, like the icon: CI passes GITHUB_SHA; a local git
+// checkout answers via rev-parse; anything else degrades to no
+// stamp (the client then writes "unknown"). Never fails the build.
+// ---------------------------------------------------------------------------
+
+fn emit_build_stamp() {
+    let sha = std::env::var("GITHUB_SHA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(git_head_sha);
+    if let Some(sha) = sha {
+        let short: String = sha.trim().chars().take(8).collect();
+        if !short.is_empty() {
+            println!("cargo:rustc-env=QIMU_BUILD_SHA={short}");
+        }
+    }
+}
+
+fn git_head_sha() -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?;
+    let s = s.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------

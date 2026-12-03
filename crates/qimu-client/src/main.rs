@@ -2015,6 +2015,60 @@ impl App {
     }
 }
 
+impl App {
+    /// P4 foreground attribution for the M5 frame line: the
+    /// surface this frame is about to render, as a (view, zone)
+    /// pair of static tags — view is the page number where the
+    /// numbering has one, zone the coarse region (wall / detail /
+    /// editor / present / view / light / page). Topmost surface
+    /// wins: a hosted show owns the window outright, then the
+    /// overlay stack's interactive kinds, then the App-level
+    /// view slots, then the current page's drill stack. Called
+    /// once per frame from App::ui and only when the perf
+    /// switch is on; the result is two &'static str, so the
+    /// steady-state cost is a handful of matches.
+    fn perf_foreground(&self) -> (&'static str, &'static str) {
+        if self.view_slots.show.is_some() {
+            return ("show", "present");
+        }
+        match self.overlays.last() {
+            Some(Overlay::PageEdit(_)) => return ("106", "editor"),
+            Some(Overlay::Present(_)) => return ("present", "present"),
+            Some(Overlay::Light(_)) => return ("105", "light"),
+            _ => {}
+        }
+        if self.view_slots.normal.is_some() {
+            return ("104", "view");
+        }
+        if self.view_slots.thumbnails.is_some() {
+            return ("100", "view");
+        }
+        if self.view_slots.notes.is_some() {
+            return ("101", "view");
+        }
+        match self.page {
+            Page::Content => match self.content.stack.top() {
+                ContentFrame::Wall(_) => ("30", "wall"),
+                ContentFrame::Unit(_) => ("31", "detail"),
+            },
+            Page::Index => match self.index.stack.top() {
+                IndexFrame::Overview(_) => ("20", "wall"),
+                IndexFrame::Detail(_) => ("20.1", "detail"),
+            },
+            Page::Showroom => match self.showroom.stack.top() {
+                SrFrame::Wall => ("10", "wall"),
+                SrFrame::Deck(_) => ("10", "detail"),
+            },
+            Page::Home => ("90", "page"),
+            Page::Products => ("40", "wall"),
+            Page::Trash => ("91", "page"),
+            Page::Settings => ("92", "page"),
+            Page::Messages => ("93", "page"),
+            Page::Media => ("107", "page"),
+        }
+    }
+}
+
 impl eframe::App for App {
     /// T2 frame forwarding, part 1: while a hosted show runs, the
     /// guest SlideApp's logic drives the frame (show clocks, media
@@ -2044,8 +2098,14 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // M5 frame timer (design §4.1): logs frames over 50ms.
-        let _perf_frame = PerfFrame::new();
+        // M5 frame timer (design §4.1): logs frames over 50ms,
+        // tagged with the foreground surface (P4 attribution).
+        let (pv, pz) = if perf_enabled() {
+            self.perf_foreground()
+        } else {
+            ("", "")
+        };
+        let _perf_frame = PerfFrame::new(pv, pz);
         // T2 hosted show: while the guest show is live it owns the
         // whole window (SlideApp::ui short-circuits to the show, so
         // no guest editor chrome is drawn either) and qimu's own
@@ -3391,6 +3451,29 @@ pub(crate) fn perf_log(msg: &str) {
     if !perf_enabled() {
         return;
     }
+    perf_header_once();
+    perf_append(msg);
+}
+
+/// P4: one header line per process, written at the perf log's
+/// first use — the build stamp (build.rs injects QIMU_BUILD_SHA
+/// from the CI GITHUB_SHA or a local git HEAD; "unknown" when
+/// neither answered) plus the crate version, so a log file can
+/// be aligned with the package that produced it. The file
+/// appends across runs, so each run's segment opens with its
+/// own header.
+fn perf_header_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        perf_append(&format!(
+            "perf build={} version={}",
+            option_env!("QIMU_BUILD_SHA").unwrap_or("unknown"),
+            env!("CARGO_PKG_VERSION")
+        ));
+    });
+}
+
+fn perf_append(msg: &str) {
     let dir = qimu_home();
     let _ = std::fs::create_dir_all(&dir);
     let secs = std::time::SystemTime::now()
@@ -3452,20 +3535,40 @@ fn perf_refresh_summary(
 
 /// M5 frame timer: logs `frame <ms>` on drop when the frame
 /// exceeded 50ms, so slow frames can be aligned by timestamp
-/// with the M1–M4 lines that caused them.
-struct PerfFrame(std::time::Instant);
+/// with the M1–M4 lines that caused them. P4: the line also
+/// carries the foreground surface the frame rendered
+/// (`view`/`zone`, captured at frame start in App::ui), so a
+/// run of slow frames can be attributed to a page instead of
+/// standing unexplained. The tags are two static strings —
+/// no allocation, no formatting — and when the perf switch
+/// is off nothing is captured or measured at all.
+struct PerfFrame {
+    start: std::time::Instant,
+    view: &'static str,
+    zone: &'static str,
+}
 
 impl PerfFrame {
-    fn new() -> Self {
-        Self(std::time::Instant::now())
+    fn new(view: &'static str, zone: &'static str) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            view,
+            zone,
+        }
     }
 }
 
 impl Drop for PerfFrame {
     fn drop(&mut self) {
-        let ms = self.0.elapsed().as_millis();
+        if !perf_enabled() {
+            return;
+        }
+        let ms = self.start.elapsed().as_millis();
         if ms > 50 {
-            perf_log(&format!("frame {ms}ms"));
+            perf_log(&format!(
+                "frame {ms}ms view={} zone={}",
+                self.view, self.zone
+            ));
         }
     }
 }

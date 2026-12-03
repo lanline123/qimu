@@ -110,6 +110,16 @@ pub(super) struct PageEditState {
     /// asks nothing. Set by the contention dialog's
     /// 只读打开； a normal open always constructs false.
     pub(super) readonly: bool,
+    /// P4 perf attribution: whether this session's first
+    /// core.ui draw has been logged (`editor.first_ui`), and
+    /// the running aggregate behind the sampled `editor.ui`
+    /// lines — total draw ms and draw count since the last
+    /// flush, and when that window opened. All four are only
+    /// touched while the perf switch is on.
+    pub(super) ui_first_done: bool,
+    pub(super) ui_agg_ms: u128,
+    pub(super) ui_agg_frames: u64,
+    pub(super) ui_agg_since: std::time::Instant,
 }
 
 /// The base a 106 session opened on, remembered for the
@@ -1380,6 +1390,10 @@ impl App {
             beat_in_flight: None,
             lock_lost: false,
             readonly,
+            ui_first_done: false,
+            ui_agg_ms: 0,
+            ui_agg_frames: 0,
+            ui_agg_since: std::time::Instant::now(),
         }));
         if damage.lost_slides > 0 || damage.import_warnings > 0 {
             self.msg = format!(
@@ -1409,7 +1423,38 @@ impl App {
                     .fill(palette_color(PANEL_BG))
                     .show(ui, |ui| {
                         ui.set_min_size(screen.size());
-                        pe.core.ui(ui);
+                        if crate::perf_enabled() {
+                            // P4 editor draw attribution: the
+                            // session's first draw gets its own
+                            // `editor.first_ui` line; later draws
+                            // fold into an aggregate flushed at
+                            // most once per 5s (`editor.ui`),
+                            // never per frame. Perf off keeps the
+                            // bare call below, untouched.
+                            let t = std::time::Instant::now();
+                            pe.core.ui(ui);
+                            let ms = t.elapsed().as_millis();
+                            if !pe.ui_first_done {
+                                pe.ui_first_done = true;
+                                crate::perf_log(&format!("editor.first_ui ms={ms}"));
+                            }
+                            pe.ui_agg_ms += ms;
+                            pe.ui_agg_frames += 1;
+                            let win = pe.ui_agg_since.elapsed();
+                            if win >= std::time::Duration::from_secs(5) {
+                                crate::perf_log(&format!(
+                                    "editor.ui total_ms={} frames={} window_ms={}",
+                                    pe.ui_agg_ms,
+                                    pe.ui_agg_frames,
+                                    win.as_millis()
+                                ));
+                                pe.ui_agg_ms = 0;
+                                pe.ui_agg_frames = 0;
+                                pe.ui_agg_since = std::time::Instant::now();
+                            }
+                        } else {
+                            pe.core.ui(ui);
+                        }
                     });
                 if pe.save_as_open && !pe.readonly {
                     // The §8 bump + note strip (the normal
