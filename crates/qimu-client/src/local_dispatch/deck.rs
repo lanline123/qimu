@@ -702,33 +702,42 @@ fn resolved_entries_at_impl(
             let mut lang = rend.as_ref().map(|r| r.lang.clone());
             let mut lang_presented = false;
             let mut lang_missing = false;
-            if let (Some(anchor), Some((target, top))) = (&resolved, lang_pick) {
-                if let Some((v, f, l, fell_back)) =
+            // The pick runs inside the anchor borrow's
+            // scope and returns owned data; the rewrite
+            // applies after the borrow ends.
+            let pick = match (&resolved, lang_pick) {
+                (Some(anchor), Some((target, top))) => {
                     store.snapshot_lang_counterpart(&anchor.id, target, top)
-                {
-                    if v.id != anchor.id {
-                        form = Some(f);
-                        lang = Some(l);
-                        substituted = false;
-                        resolved = Some(v);
-                    }
-                    if fell_back {
-                        // The block holds nothing in the
-                        // target language: what presents is
-                        // the first-priority language's
-                        // content, and the row says so — the
-                        // face marks it with the standing
-                        // missing-translation chip (user
-                        // correction 2026-12-04 01:09). The
-                        // fallback can land on the anchor
-                        // itself (it already stands in the
-                        // top language); the mark rides
-                        // either way.
-                        lang_missing = true;
-                    }
-                    if fell_back || v.id != anchor.id {
-                        lang_presented = true;
-                    }
+                }
+                _ => None,
+            };
+            if let Some((v, f, l, fell_back)) = pick {
+                let differs = resolved
+                    .as_ref()
+                    .map(|a| a.id != v.id)
+                    .unwrap_or(false);
+                if differs {
+                    form = Some(f);
+                    lang = Some(l);
+                    substituted = false;
+                    resolved = Some(v);
+                }
+                if fell_back {
+                    // The block holds nothing in the
+                    // target language: what presents is
+                    // the first-priority language's
+                    // content, and the row says so — the
+                    // face marks it with the standing
+                    // missing-translation chip (user
+                    // correction 2026-12-04 01:09). The
+                    // fallback can land on the anchor
+                    // itself (it already stands in the
+                    // top language); the mark rides
+                    // either way.
+                    lang_missing = true;
+                }
+                if fell_back || differs {
+                    lang_presented = true;
                 }
             }
             let mut row = json!({
