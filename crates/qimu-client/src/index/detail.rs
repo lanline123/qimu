@@ -1957,6 +1957,21 @@ impl App {
         if edit_commit && self.idx_edit_commit(st) {
             *action = Some(IndexDetailAction::Reload);
         }
+        // #20.1.5 lifetime (interact audit C1): the
+        // lineage face's positioning pin and compare arm
+        // live in this state and die with the face — any
+        // frame that does not render the lineage face
+        // (another tab's face, or a snapshot/compare face
+        // standing over it) retires both, so an arm can
+        // never survive a round trip to another face and
+        // pair with a later pick.
+        if st.view != IndexDetailView::Lineage
+            || st.snapshot.is_some()
+            || st.compare.is_some()
+        {
+            st.lineage_pos = None;
+            st.lineage_cmp_pick = None;
+        }
         // Snapshot / compare faces (snapshot design §2):
         // while either is open it replaces the tabbed faces
         // below wholesale — the prototype's showOldPage hides
@@ -2381,7 +2396,7 @@ impl App {
             }
             // ── Drag (long-press) + blank-click resolution ──
             // Same gate numbers as the card drag on the content
-            // wall: a press arms after 400 ms held within a
+            // wall: a press arms after 250 ms held within a
             // 10 pt tolerance; earlier movement past the
             // tolerance reads as a scroll and drops the
             // candidate. Esc cancels an armed drag.

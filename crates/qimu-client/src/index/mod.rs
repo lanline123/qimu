@@ -490,6 +490,20 @@ pub(super) struct IndexDetailState {
     /// graph / lineage faces; a compare pick on a different
     /// commit opens the compare face with the pair.
     pub(super) compare_pick: Option<String>,
+    /// #20.1.5 positioning pin: the commit the lineage
+    /// graph is positioned on. Lives in this state, not
+    /// egui temp data (interact audit C1): the detail
+    /// body clears it on any frame that does not render
+    /// the lineage face, so leaving the face really
+    /// drops it — as the face's own comment always
+    /// claimed.
+    pub(super) lineage_pos: Option<String>,
+    /// #20.1.5 compare arm: the first 对比 pick on the
+    /// lineage face; a pick on another version completes
+    /// the pair. Same home and lifetime as `lineage_pos`
+    /// — an arm must never survive a round trip to
+    /// another face and pair with a later pick.
+    pub(super) lineage_cmp_pick: Option<String>,
     pub(super) more_action: Option<IndexMoreAction>,
     pub(super) view: IndexDetailView,
     pub(super) selected_commit: Option<String>,
@@ -630,6 +644,8 @@ impl IndexDetailState {
             snapshot: None,
             compare: None,
             compare_pick: None,
+            lineage_pos: None,
+            lineage_cmp_pick: None,
             more_action: None,
             view: IndexDetailView::Wall,
             selected_commit: None,

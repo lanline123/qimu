@@ -151,7 +151,14 @@ impl App {
             }
         };
         self.graph_origin(ui, &st.index_id, graph, action);
-        match lineage_detail_graph(ui, &st.index_id, graph, Some(&st.branch)) {
+        match lineage_detail_graph(
+            ui,
+            &st.index_id,
+            graph,
+            Some(&st.branch),
+            &mut st.lineage_pos,
+            &mut st.lineage_cmp_pick,
+        ) {
             Some(LineageHit::Target(target)) => {
                 if let Some((a, b)) = target.compare {
                     *action = Some(IndexDetailAction::OpenCompare { a, b });
@@ -895,6 +902,8 @@ fn lineage_detail_graph(
     index_id: &str,
     graph: &IndexGraph,
     current: Option<&str>,
+    pos_state: &mut Option<String>,
+    cmp_state: &mut Option<String>,
 ) -> Option<LineageHit> {
     if graph.branches.is_empty() {
         ui.label(
@@ -904,12 +913,15 @@ fn lineage_detail_graph(
         );
         return None;
     }
-    // Positioning state, kept in per-index temp data (the
-    // face's own lifetime: leaving the face drops it, as
-    // the prototype's re-render drops its .rg-pos classes).
-    // A branch switch also releases the pin — the
-    // prototype re-renders the whole view on a switch.
-    let pos_id = egui::Id::new(("lin-pos", index_id));
+    // Positioning state, kept in the detail state (the
+    // face's own lifetime: the detail body clears it on
+    // any frame that does not render this face, so
+    // leaving the face drops it, as the prototype's
+    // re-render drops its .rg-pos classes — interact
+    // audit C1; it used to live in egui temp data, which
+    // no face switch ever cleared). A branch switch also
+    // releases the pin — the prototype re-renders the
+    // whole view on a switch.
     let branch_id = egui::Id::new(("lin-branch", index_id));
     let cur_branch = current.unwrap_or("main");
     let prev_branch: Option<String> = ui.data_mut(|data| data.get_temp(branch_id));
@@ -917,27 +929,26 @@ fn lineage_detail_graph(
     if branch_changed {
         ui.data_mut(|data| {
             data.insert_temp(branch_id, cur_branch.to_string());
-            data.remove_temp::<String>(pos_id);
         });
+        *pos_state = None;
     }
     let mut pos_commit: Option<String> = if branch_changed {
         None
     } else {
-        ui.data_mut(|data| data.get_temp(pos_id))
+        pos_state.clone()
     };
     // Compare pick state (snapshot design §2.2), kept in
-    // the same per-index temp home as the positioning pin:
+    // the same detail-state home as the positioning pin:
     // a 对比 pick on one vernode arms it, a pick on another
-    // vernode completes the pair, and a branch switch or a
-    // face refresh releases it.
-    let cmp_id = egui::Id::new(("snap-cmp", index_id));
+    // vernode completes the pair, and a branch switch or
+    // leaving the face releases it.
     if branch_changed {
-        ui.data_mut(|data| data.remove_temp::<String>(cmp_id));
+        *cmp_state = None;
     }
     let cmp_pick: Option<String> = if branch_changed {
         None
     } else {
-        ui.data_mut(|data| data.get_temp(cmp_id))
+        cmp_state.clone()
     };
     // Main-line tags in TIME order (positions into
     // graph.tags), the one order every consumer below
@@ -1266,11 +1277,11 @@ fn lineage_detail_graph(
                 }
                 if clicked {
                     if pinned {
-                        ui.data_mut(|data| data.remove_temp::<String>(pos_id));
+                        *pos_state = None;
                         pos_commit = None;
                         lin_toast(ui, index_id, tr("已回到主线最新位置。").to_string());
                     } else {
-                        ui.data_mut(|data| data.insert_temp(pos_id, (*cid).to_string()));
+                        *pos_state = Some((*cid).to_string());
                         pos_commit = Some((*cid).to_string());
                         // The prototype's rgPosition toast:
                         // the branches forked at or before
@@ -1580,7 +1591,7 @@ fn lineage_detail_graph(
     if let Some(response) = &head_response {
         ui.data_mut(|data| data.insert_temp(head_hover_id, response.hovered()));
         if response.clicked() {
-            ui.data_mut(|data| data.remove_temp::<String>(pos_id));
+            *pos_state = None;
             selection = Some(GraphTarget {
                 branch: "main".into(),
                 commit: None,
@@ -1698,9 +1709,7 @@ fn lineage_detail_graph(
                     } else {
                         match cmp_pick.as_deref() {
                             Some(p) if p != tag.commit_id => {
-                                ui.data_mut(|data| {
-                                    data.remove_temp::<String>(cmp_id)
-                                });
+                                *cmp_state = None;
                                 selection = Some(GraphTarget {
                                     branch: tag.branch.clone(),
                                     commit: Some(tag.commit_id.clone()),
@@ -1712,26 +1721,20 @@ fn lineage_detail_graph(
                                 });
                             }
                             Some(_) => {
-                                ui.data_mut(|data| {
-                                    data.remove_temp::<String>(cmp_id)
-                                });
+                                *cmp_state = None;
                             }
                             None => {
-                                ui.data_mut(|data| {
-                                    data.insert_temp(cmp_id, tag.commit_id.clone())
-                                });
+                                *cmp_state = Some(tag.commit_id.clone());
                             }
                         }
                     }
                 }
                 if out.row {
                     if positioned {
-                        ui.data_mut(|data| data.remove_temp::<String>(pos_id));
+                        *pos_state = None;
                         lin_toast(ui, index_id, tr("已回到主线最新位置。").to_string());
                     } else {
-                        ui.data_mut(|data| {
-                            data.insert_temp(pos_id, tag.commit_id.clone())
-                        });
+                        *pos_state = Some(tag.commit_id.clone());
                         // The prototype's rgPosition toast,
                         // same line as the canvas pill's:
                         // the branches forked from this

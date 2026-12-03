@@ -182,6 +182,43 @@ impl App {
         }
     }
 
+    /// Whether a single-object export production is
+    /// currently in flight, per kind — (pdf, pptx). The
+    /// export seats parked in `produce_ctx` are the
+    /// flight's whole lifetime (inserted at submit,
+    /// removed at landing), the same seat
+    /// `export_batch_step` reads for its BatchStep.
+    /// BatchStep belongs to the batch gate, and the
+    /// share / ext-open seats are not exports: neither
+    /// counts here. The deck bar's export pair reads
+    /// this to grey out while a single export flies
+    /// (interact audit D1) — the batch pair's discipline,
+    /// extended to the single-object entrances.
+    pub(super) fn single_export_in_flight(&self) -> (bool, bool) {
+        let mut pdf = false;
+        let mut pptx = false;
+        for ctx in self.produce_ctx.values() {
+            match ctx {
+                ProduceCtx::ShowroomPdfServer { .. }
+                | ProduceCtx::ShowroomPdfRender { .. }
+                | ProduceCtx::IndexBarPdf { .. } => pdf = true,
+                ProduceCtx::ShowroomExport { .. }
+                | ProduceCtx::IndexBarPptx { .. }
+                | ProduceCtx::IndexFile { .. } => pptx = true,
+                ProduceCtx::UnitPages { pdf: p, .. }
+                | ProduceCtx::EntrySet { pdf: p, .. } => {
+                    if *p {
+                        pdf = true;
+                    } else {
+                        pptx = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (pdf, pptx)
+    }
+
     /// The production landing: run the waiting entrance's
     /// finish with the produced report (or the flight's
     /// failure, rendered into the report's error seat).

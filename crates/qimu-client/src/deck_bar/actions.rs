@@ -931,18 +931,31 @@ impl App {
         } else {
             Vec::new()
         };
+        // Single-object exports gate the pair exactly
+        // like a running batch (interact audit D1): while
+        // one flies, both buttons grey out and the flying
+        // kind reads 导出中… — a second click can no
+        // longer queue a second full production (and a
+        // second save dialog) behind the first.
+        let (single_pdf, single_pptx) = self.single_export_in_flight();
         let export_enabled = self.export_batch.is_none()
+            && !single_pdf
+            && !single_pptx
             && (deck_open
                 || !wall_items.is_empty()
                 || detail_index.is_some()
                 || index_wall_has_targets
                 || unit_ctx.is_some());
-        let pdf_label = if matches!(&self.export_batch, Some(b) if b.kind == "pdf") {
+        let pdf_label = if single_pdf
+            || matches!(&self.export_batch, Some(b) if b.kind == "pdf")
+        {
             "导出中…"
         } else {
             "导出 PDF"
         };
-        let pptx_label = if matches!(&self.export_batch, Some(b) if b.kind == "pptx") {
+        let pptx_label = if single_pptx
+            || matches!(&self.export_batch, Some(b) if b.kind == "pptx")
+        {
             "导出中…"
         } else {
             "导出 PPTX"
