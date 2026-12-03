@@ -4647,11 +4647,11 @@ impl App {
     /// The per-page bind bar (SPEC §4, bindBarHtml @2744): one
     /// chip per language this page stands in a binding
     /// relation with, in the .lang-chip form enlarged for the
-    /// thumb bar (min-width 32, height 24), then the
-    /// panel-open pill (.bind-open @683 — its CSS and handler
-    /// exist in the prototype build but no element emits it
-    /// there; the pill is restored here to its CSS spec so
-    /// the panel is reachable, and the user ruled it kept).
+    /// thumb bar (min-width 32, height 24). (The .bind-open
+    /// panel-open pill that followed the chips was removed
+    /// by user ruling 2026-12-03; the panel stays reachable
+    /// through the chip-click fallback below and other
+    /// entries.)
     /// The chip set was the full content-language set until
     /// the user ruling of 2026-12-03 took the unbound
     /// languages off the card: Bound and Missing are both
@@ -4781,67 +4781,12 @@ impl App {
                 }
             }
         }
-        // .bind-open pill: opens (or closes) the panel for this
-        // page; accent-filled while the panel serves this page.
-        let panel_here = st
-            .bind_panel
-            .as_ref()
-            .is_some_and(|p| p.page == slot);
-        let pill = egui::Button::new(
-            egui::RichText::new(tr("绑定"))
-                .size(11.0)
-                .strong()
-                .color(if panel_here {
-                    egui::Color32::WHITE
-                } else {
-                    palette_color(TEXT_MAIN)
-                }),
-        )
-        .fill(if panel_here {
-            ACCENT
-        } else {
-            palette_color(HOVER_BG)
-        })
-        .stroke(if panel_here {
-            egui::Stroke::new(1.0, ACCENT)
-        } else {
-            egui::Stroke::new(1.0, palette_color(LINE_34))
-        })
-        .corner_radius(6)
-        .min_size(egui::vec2(0.0, 24.0));
-        if ui.add(pill).clicked() && !picking {
-            if panel_here {
-                st.bind_panel = None;
-            } else {
-                // Default language: the first with no entry at
-                // all (prototype @2620), else the first code.
-                let default_lang = lang_codes
-                    .iter()
-                    .find(|code| {
-                        targets
-                            .iter()
-                            .find(|t| &t.lang == *code)
-                            .is_none_or(|t| {
-                                matches!(
-                                    page_bind_state(
-                                        &st.bindings,
-                                        &version_id,
-                                        slot,
-                                        &s(&t.version, "id")
-                                    ),
-                                    PageBindState::Unbound
-                                )
-                            })
-                    })
-                    .cloned()
-                    .or_else(|| lang_codes.first().cloned())
-                    .unwrap_or_else(|| "en".to_string());
-                st.bind_panel = Some(BindPanelState {
-                    page: slot,
-                    lang: default_lang,
-                });
-            }
-        }
+        // The .bind-open pill that used to sit here was
+        // removed by user ruling 2026-12-03 (the 「绑定」
+        // button leaves the page thumbnail cards). The bind
+        // panel itself is untouched and stays reachable
+        // through the chip-click fallback above and the
+        // other entries (e.g. #105).
     }
 }
 
