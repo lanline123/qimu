@@ -269,17 +269,104 @@ pub(super) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Val
         .or_else(|| rends.first())
 }
 
-/// Whether a wall item's displayed rendition has a latest
+/// The version a #30 wall card may show for one rendition
+/// row — its cover, version chip and page count source: the
+/// line's IN-USE formal version, in the version line's own
+/// terms (the `row_using_version` policy of #31,
+/// content_detail.rs): the user's use marker (`use_sel`)
+/// when it names a version of the row, else the first
+/// `normal` in the payload's semver-descending `versions`.
+/// Drafts never qualify (user ruling 2026-12-03: a #31
+/// draft must not appear on the #30 card): the unnumbered
+/// working draft rides its own `working` field and is never
+/// in `versions`, a numbered draft (status "draft") is
+/// skipped both in the use-marker match and in the head
+/// pick, and the payload `latest` — whose core derivation
+/// counts a numbered draft as latest — is not consulted
+/// while `versions` is filled. When `versions` is empty
+/// (the server REST list face sends []), `latest` is the
+/// fallback, still gated on the status the payload carries:
+/// a "draft" latest yields no cover version.
+pub(super) fn wall_cover_version(row: &Value) -> Option<Value> {
+    let versions = row
+        .get("versions")
+        .and_then(Value::as_array)
+        .filter(|v| !v.is_empty());
+    if let Some(versions) = versions {
+        if let Some(sel) = row.get("use_sel").and_then(Value::as_str) {
+            if let Some(v) = versions
+                .iter()
+                .find(|v| s(v, "id") == sel && s(v, "status") == "normal")
+            {
+                return Some(v.clone());
+            }
+        }
+        return versions
+            .iter()
+            .find(|v| s(v, "status") == "normal")
+            .cloned();
+    }
+    let latest = row.get("latest")?;
+    if latest.is_object() && s(latest, "status") != "draft" {
+        Some(latest.clone())
+    } else {
+        None
+    }
+}
+
+/// Rendition rows in the wall card's cover-walk order:
+/// language priority first (the global list walked in
+/// order, the `wall_display_rendition` matching), then the
+/// remaining rows in payload order.
+fn wall_rows_by_priority<'a>(order_codes: &[String], rends: &'a [Value]) -> Vec<&'a Value> {
+    let mut ordered: Vec<&'a Value> = Vec::with_capacity(rends.len());
+    for code in order_codes {
+        for row in rends {
+            let lang = row
+                .get("rendition")
+                .map(|rend| s(rend, "lang"))
+                .unwrap_or_default();
+            if lang_code_of(&lang) == *code && !ordered.iter().any(|o| std::ptr::eq(*o, row)) {
+                ordered.push(row);
+            }
+        }
+    }
+    for row in rends {
+        if !ordered.iter().any(|o| std::ptr::eq(*o, row)) {
+            ordered.push(row);
+        }
+    }
+    ordered
+}
+
+/// The rendition row a #30 wall card takes its face from,
+/// with the version it shows: the first line down the
+/// priority walk that has an in-use formal version (user
+/// ruling 2026-12-03 — a line holding only drafts must not
+/// leave the card coverless while a lower-priority line has
+/// a formal version, and the walk must never land on a
+/// draft). Row and version ride together so the card's
+/// cover, version chip, language chip and page count stay
+/// on one line. None when no line has a formal version in
+/// use (a draft-only block: the card keeps its empty cover).
+pub(super) fn wall_cover_row<'a>(
+    order_codes: &[String],
+    rends: &'a [Value],
+) -> Option<(&'a Value, Value)> {
+    wall_rows_by_priority(order_codes, rends)
+        .into_iter()
+        .find_map(|row| wall_cover_version(row).map(|v| (row, v)))
+}
+
+/// Whether a wall item's card shows an in-use formal
 /// version — the card-variant key of the flow metrics. Must
-/// agree with the `latest` extraction in
-/// `App::flow_unit_card` (both read the display rendition,
-/// language priority, user ruling 2026-12-02).
+/// agree with the cover-version resolution in
+/// `App::flow_unit_card` (both run the same priority walk,
+/// user rulings 2026-12-02 and 2026-12-03).
 pub(super) fn flow_item_has_version(item: &Value, order_codes: &[String]) -> bool {
     item.get("renditions")
         .and_then(|r| r.as_array())
-        .and_then(|a| wall_display_rendition(order_codes, a))
-        .and_then(|r| r.get("latest"))
-        .is_some_and(|l| l.is_object())
+        .is_some_and(|a| wall_cover_row(order_codes, a).is_some())
 }
 
 /// Which header meta field the inline editor is standing in
@@ -3328,14 +3415,23 @@ impl App {
         // language chip and page count below all read this
         // one row, so the card never mixes lines.
         let order_codes = self.lang_priority_codes();
-        let display_row = wall_display_rendition(&order_codes, &rends).cloned();
-        let latest = display_row
+        // The version the card's face reads: the displayed
+        // line's IN-USE formal version, never a draft (user
+        // ruling 2026-12-03, see wall_cover_version). When
+        // the priority line has no formal version in use,
+        // the face drops to the next line down the priority
+        // walk that has one (wall_cover_row) — the display
+        // row follows the version, so the face still reads
+        // one line. A block with no formal version anywhere
+        // keeps the plain priority row and an empty cover.
+        let cover_pick = wall_cover_row(&order_codes, &rends);
+        let display_row = cover_pick
             .as_ref()
-            .and_then(|r| r.get("latest"))
-            .cloned()
-            .unwrap_or(Value::Null);
+            .map(|(row, _)| (*row).clone())
+            .or_else(|| wall_display_rendition(&order_codes, &rends).cloned());
+        let cover_ver = cover_pick.map(|(_, v)| v).unwrap_or(Value::Null);
         let title = s(&unit, "name");
-        let cover = s(&latest, "id");
+        let cover = s(&cover_ver, "id");
         // Lazy import: a wrapper whose page has not split yet is
         // display-only — it renders (its cover comes from the
         // backing deck) but is not usable: no selection ring, no
@@ -3383,10 +3479,10 @@ impl App {
                             CHIP_ORANGE_BG,
                         );
                     }
-                    if latest.is_object() {
+                    if cover_ver.is_object() {
                         chip(
                             ui,
-                            &format!("v{}", s(&latest, "semver")),
+                            &format!("v{}", s(&cover_ver, "semver")),
                             palette_color(ACCENT_DEEP),
                             CHIP_BLUE_BG,
                         );
@@ -3423,7 +3519,7 @@ impl App {
                             );
                             if let Some(bound) = item
                                 .get("bound_langs")
-                                .and_then(|m| m.get(&s(&latest, "id")))
+                                .and_then(|m| m.get(&s(&cover_ver, "id")))
                                 .and_then(Value::as_array)
                             {
                                 for code in bound.iter().filter_map(Value::as_str) {
@@ -3441,8 +3537,8 @@ impl App {
                         // Page count only on multi-page cards
                         // (user ruling 2026-12-01): a 1-page
                         // block's card shows no "{n} 页" text.
-                        if i(&latest, "page_count") > 1 {
-                            let count = i(&latest, "page_count").to_string();
+                        if i(&cover_ver, "page_count") > 1 {
+                            let count = i(&cover_ver, "page_count").to_string();
                             ui.label(
                                 egui::RichText::new(craft_i18n::fmt(
                                     tr("{n} 页"),
@@ -3512,9 +3608,9 @@ impl App {
         );
         // Feed the folder-flow virtualization's card metric:
         // this card's height over its cover, filed under its
-        // variant (pick-insert mode × has a latest version).
+        // variant (pick-insert mode × has a cover version).
         let insert = matches!(self.pick, Some(PickState::Insert { .. }));
-        w.flow_metrics.card_body[insert as usize][latest.is_object() as usize] =
+        w.flow_metrics.card_body[insert as usize][cover_ver.is_object() as usize] =
             Some(outer.response.rect.height() - card_w * 9.0 / 16.0);
         // Card drag bookkeeping: register this card's rect for
         // the drop resolution after the render, and dim the
