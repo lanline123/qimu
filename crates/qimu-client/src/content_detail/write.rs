@@ -88,7 +88,7 @@ impl App {
         body: Option<Value>,
     ) -> Result<u64, String> {
         let lane = format!("unit:{}", ctx.unit_id);
-        match self.remote_submit_work(kind, &lane, "POST", path, body) {
+        match self.remote_submit_work(kind, &lane, "POST", path, body, None) {
             SubmitResult::Flight(token) => {
                 self.content_write_ctx.insert(token, ctx);
                 Ok(token)

@@ -1596,6 +1596,7 @@ impl App {
                         "POST",
                         format!("/v1/products/{}/cache", ctx.id),
                         Some(body),
+                        None,
                     ) {
                         SubmitResult::Flight(tok) => {
                             self.pd_cache_ctx.insert(

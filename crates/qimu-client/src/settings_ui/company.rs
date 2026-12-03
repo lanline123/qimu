@@ -216,7 +216,7 @@ impl App {
                         "PUT",
                         "/v1/company-profile".to_string(),
                         Some(json!({ "fields": fields })),
-                        OrgWriteCtx::new("settings:company").say("公司公共资料已保存"),
+                        OrgWriteCtx::new("settings:company").say("公司公共资料已保存").mergeable(),
                     );
                 }
             }

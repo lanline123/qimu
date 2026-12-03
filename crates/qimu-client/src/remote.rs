@@ -931,6 +931,37 @@ struct QueuedWrite {
     req: CallReq,
     kind: RemoteKind,
     res_key: String,
+    /// The coalescing key when this write is one of the
+    /// audited full-overwrite saves (write coalescing line):
+    /// a newer save carrying the same key supersedes this
+    /// write while it is still queued — it never flies, and
+    /// its fill-in context settles at once as Superseded
+    /// instead of waiting out the staleness bound. `None`
+    /// for every other write: a `None` write never merges
+    /// and is never merged away.
+    merge_key: Option<String>,
+}
+
+/// Whether a queued write may be superseded by a newer
+/// submission (write coalescing line): same merge key, same
+/// session generation (a write from a dead identity is the
+/// lane pump's stale drop, never a merge), and the same
+/// road — a Rest leg and a Work leg answer to different
+/// stores even when their paths spell the same, so they
+/// never merge.
+fn writes_coalesce(old: &QueuedWrite, new: &QueuedWrite) -> bool {
+    match (&old.merge_key, &new.merge_key) {
+        (Some(a), Some(b)) => {
+            a == b
+                && old.snap.session_gen == new.snap.session_gen
+                && matches!(
+                    (&old.req, &new.req),
+                    (CallReq::Rest { .. }, CallReq::Rest { .. })
+                        | (CallReq::Work { .. }, CallReq::Work { .. })
+                )
+        }
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -952,7 +983,10 @@ struct WriteLane {
 /// face's save buttons submit unguarded meanwhile).
 /// Submissions past the bound are refused at the
 /// submission point: nothing already accepted is
-/// dropped, merged or reordered.
+/// dropped or reordered. (Coalescing is accounted
+/// before the bound: a save that supersedes a queued
+/// same-key save does not grow the room, so it is
+/// measured against the room as it will stand.)
 const MAX_QUEUED_WRITES_PER_LANE: usize = 32;
 
 /// The TaskManager's UI-thread half: the pooled client, the
@@ -978,6 +1012,15 @@ pub(super) struct RemoteHub {
     /// (governance line A): they head the next drain's
     /// queue, in original order — deferred, never dropped.
     pending_events: VecDeque<RemoteEvent>,
+    /// Tokens of queued writes a newer same-key save
+    /// superseded before they ever flew (write coalescing
+    /// line): each one's fabricated event rides
+    /// `pending_events`, and `handle_remote_event` checks
+    /// this set at its door so the landing settles as
+    /// Superseded — context retired at once, the kind's
+    /// fill-in never run — instead of dispatching an
+    /// outcome the write never earned.
+    superseded_tokens: std::collections::HashSet<u64>,
 }
 
 impl RemoteHub {
@@ -993,6 +1036,7 @@ impl RemoteHub {
             get_flights: HashMap::new(),
             write_lanes: HashMap::new(),
             pending_events: VecDeque::new(),
+            superseded_tokens: std::collections::HashSet::new(),
         }
     }
 
@@ -1096,30 +1140,122 @@ impl App {
         SubmitResult::Flight(token)
     }
 
-    /// The backlog bound's submission-point verdict
-    /// (governance line B): a refusal when the lane's
-    /// waiting room is already full. Callers land it
-    /// exactly like the identity guards' refusals — on
-    /// the spot, with nothing queued and nothing already
-    /// accepted disturbed.
-    fn write_lane_refusal(&self, res_key: &str) -> Option<SubmitResult> {
-        let waiting = self.remote.write_lanes.get(res_key)?.queue.len();
-        if waiting < MAX_QUEUED_WRITES_PER_LANE {
-            return None;
+    /// Enqueue one write on its lane — the three write
+    /// submissions' shared tail (governance line B's bound
+    /// and the coalescing line's merge, in that order of
+    /// accounting):
+    ///
+    /// 1. When the new write carries a merge key, every
+    ///    still-queued write it coalesces with (same key,
+    ///    same generation, same road — `writes_coalesce`)
+    ///    is counted: those writes are the new save's own
+    ///    earlier drafts of the same resource, and the
+    ///    room they occupy is the new save's to reuse.
+    /// 2. The backlog bound is measured against the room
+    ///    as it will stand (queued minus coalesced): past
+    ///    it, the submission is refused here and NOTHING
+    ///    already accepted is disturbed — the coalesced
+    ///    writes stay queued, exactly as a plain refusal
+    ///    leaves them.
+    /// 3. Only then are the coalesced writes actually
+    ///    retired (returned to the caller for their
+    ///    Superseded settle) and the new write pushed at
+    ///    the lane's back: the merged group executes at
+    ///    the LAST save's position, with the last save's
+    ///    payload — and every non-coalescing write keeps
+    ///    its place and its order, accepted writes are
+    ///    never dropped or reordered.
+    fn enqueue_write(
+        &mut self,
+        qw: QueuedWrite,
+    ) -> Result<Vec<QueuedWrite>, SubmitResult> {
+        let res_key = qw.res_key.clone();
+        let matches: Vec<bool> = {
+            let lane = self.remote.write_lanes.entry(res_key.clone()).or_default();
+            lane.queue
+                .iter()
+                .map(|old| writes_coalesce(old, &qw))
+                .collect()
+        };
+        let coalesced = matches.iter().filter(|m| **m).count();
+        let waiting = {
+            let lane = self.remote.write_lanes.get(&res_key).unwrap();
+            lane.queue.len() - coalesced
+        };
+        if waiting >= MAX_QUEUED_WRITES_PER_LANE {
+            perf_log(&format!(
+                "remote lane backlog refusal lane={res_key} waiting={waiting} cap={MAX_QUEUED_WRITES_PER_LANE}"
+            ));
+            return Err(SubmitResult::Refused(CallFail::Transport(format!(
+                "remote: write lane {res_key} backlog is full ({waiting} writes waiting); submission refused, nothing was queued"
+            ))));
         }
+        let mut superseded: Vec<QueuedWrite> = Vec::new();
+        {
+            let lane = self.remote.write_lanes.get_mut(&res_key).unwrap();
+            let mut kept: VecDeque<QueuedWrite> =
+                VecDeque::with_capacity(lane.queue.len() - coalesced + 1);
+            for (old, m) in lane.queue.drain(..).zip(matches.iter()) {
+                if *m {
+                    superseded.push(old);
+                } else {
+                    kept.push_back(old);
+                }
+            }
+            kept.push_back(qw);
+            lane.queue = kept;
+        }
+        Ok(superseded)
+    }
+
+    /// Settle the writes a coalescing submission retired
+    /// (write coalescing line): each gets a fabricated
+    /// landing at the head of the next drain. The drain's
+    /// door retires its fill-in context at once — the
+    /// immediate settle the 150 s staleness bound used to
+    /// postpone — and the Superseded branch lands it
+    /// without the kind's fill-in ever running: the write
+    /// neither succeeded (nothing of it reached the
+    /// server) nor failed (the user's intent rides on in
+    /// the surviving save, whose own landing speaks for
+    /// the surface). The perf line is the audit trail:
+    /// lane, key, how many saves were superseded, and the
+    /// token of the save that replaced them.
+    fn settle_superseded(&mut self, superseded: Vec<QueuedWrite>, by_token: u64) {
+        if superseded.is_empty() {
+            return;
+        }
+        let lane = superseded[0].res_key.clone();
+        let key = superseded[0].merge_key.clone().unwrap_or_default();
         perf_log(&format!(
-            "remote lane backlog refusal lane={res_key} waiting={waiting} cap={MAX_QUEUED_WRITES_PER_LANE}"
+            "remote lane merge lane={lane} key={key} superseded={} by_token={by_token}",
+            superseded.len()
         ));
-        Some(SubmitResult::Refused(CallFail::Transport(format!(
-            "remote: write lane {res_key} backlog is full ({waiting} writes waiting); submission refused, nothing was queued"
-        ))))
+        for old in superseded {
+            self.remote.superseded_tokens.insert(old.token);
+            self.remote.pending_events.push_back(RemoteEvent {
+                token: old.token,
+                kind: old.kind,
+                res_key: old.res_key.clone(),
+                session_gen: old.snap.session_gen,
+                knocked: false,
+                // Never consumed: the Superseded branch
+                // intercepts the event before any fill-in
+                // can read an outcome.
+                outcome: Ok(Value::Null),
+            });
+        }
     }
 
     /// Submit a work call (local-first semantics) through the
     /// TM, serialized per resource (DESIGN §2.3): while a write
     /// for the same `ResKey` is in flight, later writes for
     /// that resource queue in submission order; writes for
-    /// other resources proceed concurrently.
+    /// other resources proceed concurrently. `merge_key`
+    /// marks an audited full-overwrite save (write coalescing
+    /// line): a still-queued write with the same key is
+    /// superseded by this one; every other caller passes
+    /// `None` and never merges.
     pub(super) fn remote_submit_work(
         &mut self,
         kind: RemoteKind,
@@ -1127,40 +1263,39 @@ impl App {
         method: &str,
         path: String,
         body: Option<Value>,
+        merge_key: Option<&str>,
     ) -> SubmitResult {
         if self.active.is_none() {
             return SubmitResult::Refused(CallFail::Transport(
                 "remote: no active connection".into(),
             ));
         }
-        if let Some(refusal) = self.write_lane_refusal(res_key) {
-            return refusal;
-        }
         let snap = self.route_snap();
+        let gen = snap.session_gen;
         let token = self.remote.alloc_token();
-        perf_log(&format!(
-            "remote submit token={token} kind={kind:?} gen={} {method} {path}",
-            snap.session_gen
-        ));
         let qw = QueuedWrite {
             token,
             snap,
             req: CallReq::Work {
                 method: method.to_string(),
-                path,
+                path: path.clone(),
                 body,
             },
             kind,
             res_key: res_key.to_string(),
+            merge_key: merge_key.map(str::to_string),
         };
-        self.remote
-            .write_lanes
-            .entry(res_key.to_string())
-            .or_default()
-            .queue
-            .push_back(qw);
-        self.pump_write_lane(res_key);
-        SubmitResult::Flight(token)
+        match self.enqueue_write(qw) {
+            Ok(superseded) => {
+                perf_log(&format!(
+                    "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
+                ));
+                self.settle_superseded(superseded, token);
+                self.pump_write_lane(res_key);
+                SubmitResult::Flight(token)
+            }
+            Err(refusal) => refusal,
+        }
     }
 
     /// Submit a pure-REST write through the TM, serialized
@@ -1173,7 +1308,8 @@ impl App {
     /// of async P2-B is the first rider). Guards mirror the
     /// Work write's: no active connection refuses at the
     /// submission point; writes are never backoff-gated (a
-    /// user action knocks at once, DESIGN §2.5.2).
+    /// user action knocks at once, DESIGN §2.5.2). The
+    /// `merge_key` contract is `remote_submit_work`'s.
     pub(super) fn remote_submit_rest(
         &mut self,
         kind: RemoteKind,
@@ -1181,40 +1317,39 @@ impl App {
         method: &str,
         path: String,
         body: Option<Value>,
+        merge_key: Option<&str>,
     ) -> SubmitResult {
         if self.active.is_none() {
             return SubmitResult::Refused(CallFail::Transport(
                 "remote: no active connection".into(),
             ));
         }
-        if let Some(refusal) = self.write_lane_refusal(res_key) {
-            return refusal;
-        }
         let snap = self.route_snap();
+        let gen = snap.session_gen;
         let token = self.remote.alloc_token();
-        perf_log(&format!(
-            "remote submit token={token} kind={kind:?} gen={} {method} {path}",
-            snap.session_gen
-        ));
         let qw = QueuedWrite {
             token,
             snap,
             req: CallReq::Rest {
                 method: method.to_string(),
-                path,
+                path: path.clone(),
                 body,
             },
             kind,
             res_key: res_key.to_string(),
+            merge_key: merge_key.map(str::to_string),
         };
-        self.remote
-            .write_lanes
-            .entry(res_key.to_string())
-            .or_default()
-            .queue
-            .push_back(qw);
-        self.pump_write_lane(res_key);
-        SubmitResult::Flight(token)
+        match self.enqueue_write(qw) {
+            Ok(superseded) => {
+                perf_log(&format!(
+                    "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
+                ));
+                self.settle_superseded(superseded, token);
+                self.pump_write_lane(res_key);
+                SubmitResult::Flight(token)
+            }
+            Err(refusal) => refusal,
+        }
     }
 
     /// Submit a work write (local-first semantics) through
@@ -1228,7 +1363,8 @@ impl App {
     /// attached). Refusal therefore requires BOTH stores
     /// absent, mirroring `remote_submit_work_get`; every
     /// other rule is the work write's own (per-resource lane,
-    /// no backoff gate, no retry).
+    /// no backoff gate, no retry). The `merge_key` contract
+    /// is `remote_submit_work`'s.
     pub(super) fn remote_submit_work_any(
         &mut self,
         kind: RemoteKind,
@@ -1236,40 +1372,39 @@ impl App {
         method: &str,
         path: String,
         body: Option<Value>,
+        merge_key: Option<&str>,
     ) -> SubmitResult {
         if self.local.is_none() && self.active.is_none() {
             return SubmitResult::Refused(CallFail::Transport(
                 "remote: no local library and no active connection".into(),
             ));
         }
-        if let Some(refusal) = self.write_lane_refusal(res_key) {
-            return refusal;
-        }
         let snap = self.route_snap();
+        let gen = snap.session_gen;
         let token = self.remote.alloc_token();
-        perf_log(&format!(
-            "remote submit token={token} kind={kind:?} gen={} {method} {path}",
-            snap.session_gen
-        ));
         let qw = QueuedWrite {
             token,
             snap,
             req: CallReq::Work {
                 method: method.to_string(),
-                path,
+                path: path.clone(),
                 body,
             },
             kind,
             res_key: res_key.to_string(),
+            merge_key: merge_key.map(str::to_string),
         };
-        self.remote
-            .write_lanes
-            .entry(res_key.to_string())
-            .or_default()
-            .queue
-            .push_back(qw);
-        self.pump_write_lane(res_key);
-        SubmitResult::Flight(token)
+        match self.enqueue_write(qw) {
+            Ok(superseded) => {
+                perf_log(&format!(
+                    "remote submit token={token} kind={kind:?} gen={gen} {method} {path}"
+                ));
+                self.settle_superseded(superseded, token);
+                self.pump_write_lane(res_key);
+                SubmitResult::Flight(token)
+            }
+            Err(refusal) => refusal,
+        }
     }
 
     /// Submit a GET through the TM WITHOUT the in-flight
@@ -1765,11 +1900,35 @@ impl App {
         } else {
             None
         };
+        // A superseded write's fabricated landing (write
+        // coalescing line) announces itself here, beside
+        // the context take-outs: the token leaves the set
+        // at the door either way — a landing the generation
+        // check below voids has nothing further to settle,
+        // and a live one settles in the branch after it.
+        let superseded = self.remote.superseded_tokens.remove(&ev.token);
         if ev.session_gen != self.session_gen {
             perf_log(&format!(
                 "remote drop token={} kind={:?} gen={} (current {})",
                 ev.token, ev.kind, ev.session_gen, self.session_gen
             ));
+            return;
+        }
+        if superseded {
+            // The Superseded settle (write coalescing
+            // line): the write never flew, so there is no
+            // knock to feed the latch with and no outcome
+            // for a fill-in to replay — its context retired
+            // at the door above, and the org settle is its
+            // whole landing (only org writes carry merge
+            // keys, so only an org context can ride here;
+            // every other family's slot is empty by
+            // construction).
+            perf_log(&format!(
+                "remote superseded token={} kind={:?}",
+                ev.token, ev.kind
+            ));
+            self.on_org_write_superseded(org_ctx);
             return;
         }
         if ev.knocked {
@@ -2005,5 +2164,67 @@ mod tests {
         assert_eq!(http.into_string(), "服务器忙");
         let transport = CallFail::Transport("请求失败: boom".to_string());
         assert_ne!(transport.into_string(), "请求失败: boom");
+    }
+
+    fn queued_write(
+        gen: u64,
+        merge_key: Option<&str>,
+        rest: bool,
+    ) -> QueuedWrite {
+        let snap = RouteSnap {
+            local: None,
+            server: String::new(),
+            token: None,
+            session_gen: gen,
+        };
+        let req = if rest {
+            CallReq::Rest {
+                method: "PUT".to_string(),
+                path: "/v1/settings/glossary".to_string(),
+                body: None,
+            }
+        } else {
+            CallReq::Work {
+                method: "PUT".to_string(),
+                path: "/v1/settings/glossary".to_string(),
+                body: None,
+            }
+        };
+        QueuedWrite {
+            token: 0,
+            snap,
+            req,
+            kind: RemoteKind::OrgRestWrite,
+            res_key: "settings:glossary".to_string(),
+            merge_key: merge_key.map(str::to_string),
+        }
+    }
+
+    /// The coalescing match rules (write coalescing line):
+    /// a queued save is superseded only by a newer save of
+    /// the same resource — same merge key, same session
+    /// generation, same road. Anything else (no key, a
+    /// different resource, a dead identity's write, the
+    /// other road) never merges.
+    #[test]
+    fn write_coalescing_match_rules() {
+        let key = Some("settings:glossary|PUT|/v1/settings/glossary");
+        let old = queued_write(7, key, true);
+        assert!(writes_coalesce(&old, &queued_write(7, key, true)));
+        // A different resource's save never merges.
+        assert!(!writes_coalesce(
+            &old,
+            &queued_write(7, Some("settings:ai|PUT|/v1/settings/ai"), true)
+        ));
+        // An unmarked write neither merges nor is merged away.
+        assert!(!writes_coalesce(&old, &queued_write(7, None, true)));
+        assert!(!writes_coalesce(
+            &queued_write(7, None, true),
+            &queued_write(7, key, true)
+        ));
+        // A stale-generation write is the pump's drop, not a merge.
+        assert!(!writes_coalesce(&old, &queued_write(8, key, true)));
+        // The other road (Work vs Rest) never merges.
+        assert!(!writes_coalesce(&old, &queued_write(7, key, false)));
     }
 }

@@ -162,7 +162,8 @@ impl App {
                     })),
                     OrgWriteCtx::new("settings:enterprise")
                         .say("企业订阅设置已保存")
-                        .refresh(OrgRefresh::EntStatus),
+                        .refresh(OrgRefresh::EntStatus)
+                        .mergeable(),
                 );
             }
         });

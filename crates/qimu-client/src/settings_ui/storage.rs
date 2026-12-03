@@ -701,7 +701,8 @@ impl App {
                             "minor_edit_mode": self.settings.pub_minor_mode,
                         })),
                         OrgWriteCtx::new("settings:submissions")
-                            .say("全局高级功能与投稿设置已保存"),
+                            .say("全局高级功能与投稿设置已保存")
+                            .mergeable(),
                     );
                 }
             });
@@ -851,6 +852,7 @@ impl App {
                         })),
                         OrgWriteCtx::new("settings:cache-policy")
                             .say("离线缓存策略已保存")
+                            .mergeable()
                             .shape(OrgShape::CachePolicy {
                                 allowed,
                                 mode: next_mode.clone(),

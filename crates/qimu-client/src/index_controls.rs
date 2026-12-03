@@ -860,6 +860,7 @@ impl App {
             "POST",
             path.to_string(),
             Some(body),
+            None,
         ) {
             SubmitResult::Flight(token) => {
                 self.index_submit_ctx.insert(token, ctx);

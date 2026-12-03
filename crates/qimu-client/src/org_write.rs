@@ -19,7 +19,13 @@
 //! refusal); a write submitted during transport backoff
 //! knocks at once rather than queueing (only GETs gate);
 //! a queued write whose session generation went stale is
-//! dropped unexecuted by the lane pump (L0). The review
+//! dropped unexecuted by the lane pump (L0). The audited
+//! full-overwrite saves additionally coalesce (write
+//! coalescing line): a newer save of the same resource
+//! supersedes a still-queued one, which settles at once
+//! as Superseded — never flown, never spoken for —
+//! instead of flying stale state behind its replacement.
+//! The review
 //! acts' contexts live in review.rs (`ReviewWriteCtx`); the
 //! dialog-state landings for the share and push dialogs
 //! live in prototype_dialogs.rs, whose state fields are
@@ -152,6 +158,16 @@ pub(super) struct OrgWriteCtx {
     pub(super) lane: String,
     pub(super) started: std::time::Instant,
     pub(super) shape: OrgShape,
+    /// Whether this write is one of the audited
+    /// full-overwrite saves (write coalescing line): its
+    /// payload is the addressed resource's complete new
+    /// state, so a newer save of the same resource may
+    /// supersede it while it is still queued. The submit
+    /// builds the merge key from lane + method + path —
+    /// two saves coalesce only when all three agree, so
+    /// different resources sharing a lane (and different
+    /// operations sharing a resource) can never merge.
+    pub(super) merge: bool,
     /// The success line, when the landing speaks one.
     pub(super) ok_text: Option<String>,
     /// Whether the success line goes through `say` (toast
@@ -174,6 +190,7 @@ impl OrgWriteCtx {
             lane: lane.to_string(),
             started: std::time::Instant::now(),
             shape: OrgShape::Plain,
+            merge: false,
             ok_text: None,
             ok_say: false,
             refresh: OrgRefresh::None,
@@ -213,6 +230,15 @@ impl OrgWriteCtx {
         self.shape = shape;
         self
     }
+
+    /// Mark this write as an audited full-overwrite save
+    /// (see the `merge` field): while it is still queued,
+    /// a newer save of the same resource supersedes it and
+    /// it settles as Superseded instead of flying.
+    pub(super) fn mergeable(mut self) -> Self {
+        self.merge = true;
+        self
+    }
 }
 
 impl App {
@@ -234,6 +260,12 @@ impl App {
         ctx: OrgWriteCtx,
     ) {
         let lane = ctx.lane.clone();
+        // The coalescing key of an audited full-overwrite
+        // save (write coalescing line); every other org
+        // write passes `None` and never merges.
+        let merge_key = ctx
+            .merge
+            .then(|| format!("{lane}|{method}|{path}"));
         let submitted = match channel {
             OrgChannel::Rest => self.remote_submit_rest(
                 RemoteKind::OrgRestWrite,
@@ -241,6 +273,7 @@ impl App {
                 method,
                 path,
                 body,
+                merge_key.as_deref(),
             ),
             OrgChannel::Work => self.remote_submit_work(
                 RemoteKind::OrgWorkWrite,
@@ -248,6 +281,7 @@ impl App {
                 method,
                 path,
                 body,
+                merge_key.as_deref(),
             ),
             OrgChannel::WorkAny => self.remote_submit_work_any(
                 RemoteKind::OrgWorkWrite,
@@ -255,6 +289,7 @@ impl App {
                 method,
                 path,
                 body,
+                merge_key.as_deref(),
             ),
         };
         match submitted {
@@ -430,6 +465,26 @@ impl App {
             },
         }
     }
+
+    /// The Superseded landing of an org write (write
+    /// coalescing line): a queued full-overwrite save that
+    /// a newer save of the same resource replaced before
+    /// it ever flew. Its context has already retired at
+    /// the drain's door — that retirement is the unlock —
+    /// and this settle is its whole landing, deliberately
+    /// silent. The write neither succeeded (nothing of it
+    /// reached the server) nor failed (the user's intent
+    /// rides on in the surviving save, whose own landing
+    /// clears, refreshes and speaks exactly as a lone
+    /// save's would). Any shape side effect here would
+    /// misreport: a success branch would speak for a value
+    /// the server has not seen, a failure branch would
+    /// file PlazaFolder's local mapping for an assignment
+    /// that was never refused, and LangMgmtSave's re-read
+    /// would verify a world its write never touched. The
+    /// seat exists so the outcome has a name and a home if
+    /// a surface ever needs to speak it.
+    pub(super) fn on_org_write_superseded(&mut self, _ctx: Option<OrgWriteCtx>) {}
 
     /// The failure line of an org write: the bare error, or
     /// the surface's own prefix formatted around it — the

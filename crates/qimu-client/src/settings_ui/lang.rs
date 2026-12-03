@@ -118,7 +118,8 @@ impl App {
             "/v1/settings/languages".to_string(),
             Some(json!({ "languages": names })),
             OrgWriteCtx::new("settings:languages")
-                .shape(OrgShape::LangMgmtSave { work_route }),
+                .shape(OrgShape::LangMgmtSave { work_route })
+                .mergeable(),
         );
     }
 
@@ -399,7 +400,7 @@ impl App {
                 "PUT",
                 "/v1/settings/languages".to_string(),
                 Some(json!({ "languages": langs })),
-                OrgWriteCtx::new("settings:languages").refresh(OrgRefresh::All),
+                OrgWriteCtx::new("settings:languages").refresh(OrgRefresh::All).mergeable(),
             );
         }
     }
@@ -644,7 +645,7 @@ impl App {
                         "PUT",
                         "/v1/settings/glossary".to_string(),
                         Some(json!({ "pairs": pairs })),
-                        OrgWriteCtx::new("settings:glossary").say("术语表已保存"),
+                        OrgWriteCtx::new("settings:glossary").say("术语表已保存").mergeable(),
                     );
                 }
             } else {

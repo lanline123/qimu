@@ -178,6 +178,7 @@ impl App {
                     "POST",
                     "/v1/local-messages/merge".to_string(),
                     Some(json!({ "items": items })),
+                    None,
                 );
             }
             Err(_) => self.refresh_messages(),

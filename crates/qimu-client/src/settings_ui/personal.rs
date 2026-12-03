@@ -575,7 +575,7 @@ impl App {
                 "PUT",
                 "/v1/me/profile".to_string(),
                 Some(json!({ "fields": fields })),
-                OrgWriteCtx::new("settings:me").say("个人资料已保存"),
+                OrgWriteCtx::new("settings:me").say("个人资料已保存").mergeable(),
             );
         }
 
