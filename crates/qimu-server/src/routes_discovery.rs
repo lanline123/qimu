@@ -374,7 +374,7 @@ mod collaboration_tests {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
         assert!(!live_code.chars().any(|c| "0O1IL".contains(c)));
         let bob_spaces = group_space_items(&store, &bob).unwrap();
-        assert_eq!(bob_spaces[0]["items"].len(), 1);
+        assert_eq!(bob_spaces[0]["items"].as_array().unwrap().len(), 1);
         assert_eq!(bob_spaces[0]["items"][0]["code"], live_code);
 
         // An already-expired share is closed from birth:
@@ -394,7 +394,7 @@ mod collaboration_tests {
             .unwrap();
         assert_ne!(live_code, dead_code);
         let bob_spaces = group_space_items(&store, &bob).unwrap();
-        assert_eq!(bob_spaces[0]["items"].len(), 1);
+        assert_eq!(bob_spaces[0]["items"].as_array().unwrap().len(), 1);
         let shares = store.list_shares().unwrap();
         let dead = shares.iter().find(|s| s["id"] == dead_id).unwrap();
         assert!(share_expired(dead));
@@ -418,7 +418,7 @@ mod collaboration_tests {
             .create_index("索引", None, &group.id, "admin", "private", Vec::new())
             .unwrap();
         let main_tag = store.create_tag(&index.id, "main", "1.0.0").unwrap();
-        store.create_branch(&index.id, "draft", "main").unwrap();
+        store.create_branch(&index.id, "draft", "main", "admin").unwrap();
         let draft_tag = store.create_tag(&index.id, "draft", "1.0.0").unwrap();
 
         assert_eq!(
