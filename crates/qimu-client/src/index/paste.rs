@@ -341,6 +341,16 @@ impl App {
         split_into_blocks: bool,
         at: Option<usize>,
     ) {
+        // Paste publishes blocks before it commits
+        // entries, so the commit gate alone would leave a
+        // half-landed write: the switched view refuses the
+        // paste here, at the funnel every paste route
+        // into the open detail lands through (langswitch
+        // line B read-only discipline).
+        if self.idx_view_switched() {
+            self.say("语言切换查看中：请先切回原文再粘贴");
+            return;
+        }
         let Some(bytes) = self.clip_source_bytes() else {
             return;
         };
@@ -503,6 +513,14 @@ impl App {
     /// internalclip fix 2026-12-02) — the landing consumes
     /// the record's OWN pages, never a fresh take.
     pub(crate) fn copy_cut_into_index_detail(&mut self, cut: &PendingCut, split_into_blocks: bool) {
+        // The deferred-cut landing into the open detail
+        // writes entries like every other paste route:
+        // the switched view refuses it (langswitch line
+        // B read-only discipline).
+        if self.idx_view_switched() {
+            self.say("语言切换查看中：请先切回原文再粘贴");
+            return;
+        }
         paste_log(
             "clip_paste",
             &format!(

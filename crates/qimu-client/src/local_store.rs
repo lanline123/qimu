@@ -938,46 +938,6 @@ impl LocalStore {
         store.redo_merge_new_draft(source, created)
     }
 
-    /// The dragged card's binding group (the mixed
-    /// card-drag split's undo pre-image scope): every unit
-    /// joined to it by page-binding rows, the dragged unit
-    /// first — see Store::binding_group_of. Empty when the
-    /// store cannot answer, in which case the caller takes
-    /// no pre-images and the gesture records no undo.
-    pub fn binding_group_unit_ids(&self, unit_id: &str) -> Vec<String> {
-        let store = self.store.lock().unwrap();
-        store.binding_group_of(unit_id).unwrap_or_default()
-    }
-
-    /// Mixed-language card-drag split (user ruling
-    /// 2026-12-03): the undo reverses all three effects
-    /// (merge drafts, split-out blocks, binding rows) and
-    /// resurrects the dissolved units; the redo
-    /// re-applies them. See Store::undo_drag_mix_bind.
-    #[allow(clippy::too_many_arguments)]
-    pub fn undo_drag_mix_bind(
-        &self,
-        dissolved: &[UnitSnapshot],
-        created_versions: &[VersionRowSnap],
-        created_units: &[UnitSnapshot],
-        added_bindings: &[PageBindingRec],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_drag_mix_bind(dissolved, created_versions, created_units, added_bindings)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn redo_drag_mix_bind(
-        &self,
-        dissolved: &[UnitSnapshot],
-        created_versions: &[VersionRowSnap],
-        created_units: &[UnitSnapshot],
-        added_bindings: &[PageBindingRec],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_drag_mix_bind(dissolved, created_versions, created_units, added_bindings)
-    }
-
     /// Version-card merge (user ruling 2026-12-03): the
     /// source version's full undo capture — row, tags and
     /// bindings — taken before the merge dissolves it.

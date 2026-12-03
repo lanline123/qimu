@@ -203,8 +203,6 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("PATCH", ["v1", "units", _])
             | ("POST", ["v1", "units", _, "merge-page"])
             | ("POST", ["v1", "units", _, "merge-new-draft"])
-            | ("POST", ["v1", "units", _, "drag-bind"])
-            | ("POST", ["v1", "units", _, "drag-mix-bind"])
             | ("POST", ["v1", "pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
@@ -902,53 +900,6 @@ impl LocalStore {
                         &self.owner.display_name,
                     )?;
                     Ok(json!({ "versions": serde_json::to_value(&vers).unwrap_or(Value::Null) }))
-                }
-                ("POST", ["v1", "units", id, "drag-bind"]) => {
-                    // Card drag onto a card, the direct-binding
-                    // branch (user ruling 2026-12-03): a source
-                    // sharing no language with this unit, both
-                    // sides single cards, binds by reference
-                    // instead of merging — the store decides
-                    // (premise and pairing live in
-                    // Store::drag_bind_unit) and reports
-                    // bound=false for every decline, on which
-                    // the client falls back to the
-                    // merge-new-draft arm above. Local-dispatch
-                    // only, like the merge arm: the gesture is
-                    // gated on a local identity, so no server
-                    // route carries it.
-                    let store = self.store.lock().unwrap();
-                    let outcome = store.drag_bind_unit(
-                        id,
-                        &str_field(&body, "source_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "units", id, "drag-mix-bind"]) => {
-                    // Card drag onto a card, the mixed-language
-                    // split branch (user ruling 2026-12-03):
-                    // a source group carrying both a shared
-                    // language line and a foreign one splits —
-                    // shared lines are born as new drafts of
-                    // this unit, foreign lines bind by
-                    // reference (split out into new blocks
-                    // first where they shared a unit with a
-                    // shared line) — see
-                    // Store::drag_mix_bind_unit. The store
-                    // decides and reports landed=false for
-                    // every decline, on which the client falls
-                    // back to the merge-new-draft arm above.
-                    // Local-dispatch only, like the drag-bind
-                    // arm: the gesture is gated on a local
-                    // identity, so no server route carries it.
-                    let store = self.store.lock().unwrap();
-                    let outcome = store.drag_mix_bind_unit(
-                        id,
-                        &str_field(&body, "source_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
                 }
                 ("POST", ["v1", "pages", "merge-preview"]) => {
                     // Page-entity merge confirmation data

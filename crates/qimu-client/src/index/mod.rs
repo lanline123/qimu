@@ -249,6 +249,32 @@ pub(super) enum IdxEditKind {
     Note,
 }
 
+/// One entry row's disposition in a switched language
+/// view (langswitch line B): how the counterpart
+/// resolution (POST /v1/lang-resolve) disposed of the
+/// entry. The wall renders the mark beside the row's own
+/// chips; the detail payload is never touched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LangSwitchMark {
+    /// Fully switched: the row shows the counterpart's
+    /// home version. `backtracked` = at least one page's
+    /// counterpart was borrowed from an earlier bound
+    /// state along the version history (user ruling
+    /// 2026-12-03: 沿版本回溯用旧对偶）.
+    Bound { backtracked: bool },
+    /// No usable counterpart: the row stays in its own
+    /// language in place. `scattered` = counterparts exist
+    /// but do not share one home version; `marked` = at
+    /// least one page carries an explicit
+    /// missing-translation mark (distinct from never
+    /// having been bound, PLAN §二.2 甲）.
+    Missing { scattered: bool, marked: bool },
+    /// Already standing in the target language, or the
+    /// entry's source version does not stand in the local
+    /// library: the original row, no chip.
+    Kept,
+}
+
 /// 索引详情帧状态：一个打开的索引的全部工作状态，随帧销毁。
 pub(super) struct IndexDetailState {
     pub(super) index_id: String,
@@ -351,6 +377,32 @@ pub(super) struct IndexDetailState {
     pub(super) unit_rendition_lang: std::collections::HashMap<String, String>,
     pub(super) merge_dialog: Option<index_merge::MergeDialogState>,
     pub(super) include_notes: bool,
+    /// Whole-index language switch (langswitch line B,
+    /// user rulings 2026-12-03): the language the entry
+    /// wall currently shows — None = the entries' own
+    /// resolution, Some(code) = the switched view in that
+    /// language. Pure view state: never written back, the
+    /// detail payload untouched, dies with the frame, and
+    /// every detail reload clears it (refresh_lang_switch
+    /// runs from load_index_related) — the switch is not
+    /// remembered.
+    pub(super) view_lang: Option<String>,
+    /// The switch probe for this detail load: the
+    /// languages the entries can be viewed in (own ∪
+    /// bound, discovery order), each with the number of
+    /// entries that language's view covers (None when the
+    /// language was only discovered as another call's
+    /// far end and never probed as a target itself), or
+    /// the reason the local lang-resolve route could not
+    /// answer. None until the first related load probes.
+    pub(super) switch_probe: Option<Result<Vec<(String, Option<usize>)>, String>>,
+    /// While switched: the synthetic resolved_entries the
+    /// wall renders (aligned with the detail's own rows —
+    /// bound rows carry the counterpart home version,
+    /// missing / kept rows are the originals) and each
+    /// row's switch mark. Both clear with view_lang.
+    pub(super) switched_rows: Option<Vec<Value>>,
+    pub(super) switch_marks: Vec<LangSwitchMark>,
     /// Set by in-frame close actions; the dispatcher pops.
     pub(super) closed: bool,
 }
@@ -390,6 +442,10 @@ impl IndexDetailState {
             unit_rendition_lang: Default::default(),
             merge_dialog: None,
             include_notes: true,
+            view_lang: None,
+            switch_probe: None,
+            switched_rows: None,
+            switch_marks: Vec::new(),
             closed: false,
         }
     }

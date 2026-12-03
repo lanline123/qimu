@@ -356,6 +356,52 @@ pub(super) struct DeckState {
     /// is taken out of the stack while it renders, so opening
     /// the copy's deck must wait until it is put back).
     pub(super) jump_to: Option<Value>,
+    /// 整份语言切换 (lang-switch line C, user rulings
+    /// 2026-12-03 14:19 / 14:32 / 14:41): this deck viewed in
+    /// a counterpart language. A VIEW state only — the item
+    /// payload, its publish pins and the store are never
+    /// written; closing the frame forgets the switch (no
+    /// memory across openings). While `view_lang` is set the
+    /// detail page is read-only (its write actions grey out)
+    /// and `pages` holds the switched sequence; `pages_orig`
+    /// keeps the pre-switch sequence verbatim for the switch
+    /// back.
+    pub(super) view_lang: Option<String>,
+    pub(super) pages_orig: Option<Vec<ShowroomPage>>,
+    /// The per-entry resolve inputs for the switch (the
+    /// lang-resolve route's `items`, built from the item
+    /// payload's resolved entries at open) with `lang_spans`
+    /// giving each entry's (start, len) segment of the page
+    /// sequence. None when the deck's pages did not come
+    /// from the item payload itself (source-index / cache
+    /// fallback decks) — those decks cannot be switched
+    /// entry-wise and their Swap slot renders disabled.
+    pub(super) lang_src: Option<Vec<Value>>,
+    pub(super) lang_spans: Vec<(usize, usize)>,
+    /// The open-time probe's available languages (codes in
+    /// discovery order; the toolbar sorts them by the global
+    /// priority list). None = the probe itself went
+    /// unanswered (the deck's pages are not in this library —
+    /// an organization deck): the Swap slot renders disabled.
+    pub(super) lang_avail: Option<Vec<String>>,
+    /// Per-entry kept-original flags under the current
+    /// switch (parallel to lang_src): true where the entry
+    /// stayed in its original language because no usable
+    /// counterpart exists (missing / unavailable) — the wall
+    /// marks those pages 缺译. `lang_scattered` is the
+    /// subset whose pages DO have counterparts, just not
+    /// co-located in one version （对偶散居）.
+    pub(super) lang_kept: Vec<bool>,
+    pub(super) lang_scattered: Vec<bool>,
+    /// Counterpart versions' full scripts arrays, fetched at
+    /// switch time: the note base the deck's views merge
+    /// over the item payload's own map (which only covers
+    /// the original versions).
+    pub(super) lang_scripts: std::collections::HashMap<String, Vec<String>>,
+    /// Per-page titles under the switch, parallel to
+    /// `pages` while switched (the item payload's titles
+    /// belong to the original pages).
+    pub(super) lang_titles: Vec<String>,
 }
 
 /// 普通视图状态（用户裁定 2026-11-30「页码按视图定」：普通视图是
@@ -542,6 +588,99 @@ pub(super) fn showroom_pages(deck: &Value) -> Vec<ShowroomPage> {
         }));
     }
     pages
+}
+
+/// The deck's own language (lang-switch line C): the first
+/// resolved entry's language — its row stamp first, the
+/// resolved version's stamp behind it — normalized to a
+/// code. A deck's entries ride one source index, so the
+/// first entry names the deck; the zh fallback only covers
+/// payloads that carry no language at all.
+pub(super) fn deck_own_lang(item: &Value) -> String {
+    for entry in item["resolved_entries"].as_array().into_iter().flatten() {
+        let code = lang_code_of(&s(entry, "lang"));
+        if !code.is_empty() {
+            return code;
+        }
+        let code = lang_code_of(&s(&entry["resolved"], "lang"));
+        if !code.is_empty() {
+            return code;
+        }
+    }
+    "zh".to_string()
+}
+
+/// Build the language-switch resolve inputs from a deck
+/// payload (line C, the lang-resolve contract's C-side
+/// assembly): one item per resolved entry — its pinned
+/// version id and the entry's page entity ids in view
+/// order — plus the (start, len) segment each entry's
+/// pages occupy in the flattened sequence. Returns None
+/// when the items cannot address the pages exactly: an
+/// entry whose page entity ids the payload does not carry,
+/// or a flattened sequence that does not reproduce
+/// `pages` — the pages then came from a fallback payload,
+/// not this item, and the deck is not switchable.
+pub(super) fn deck_lang_src(
+    item: &Value,
+    pages: &[ShowroomPage],
+) -> Option<(Vec<Value>, Vec<(usize, usize)>)> {
+    let mut items = Vec::new();
+    let mut spans = Vec::new();
+    let mut flat: Vec<(String, usize)> = Vec::new();
+    for entry in item["resolved_entries"].as_array().into_iter().flatten() {
+        let version = &entry["resolved"];
+        let version_id = s(version, "id");
+        if version_id.is_empty() {
+            continue;
+        }
+        let total = i(version, "page_count").max(0) as usize;
+        let slots = match entry["entry"]["excerpt_slots"].as_array() {
+            Some(slots) => excerpt_positions_json(version, slots),
+            None => (0..total).collect(),
+        };
+        let start = flat.len();
+        let mut ids = Vec::new();
+        for &slot in &slots {
+            let pid = version["pages"].get(slot).map(|p| s(p, "id")).unwrap_or_default();
+            if pid.is_empty() {
+                return None;
+            }
+            ids.push(pid);
+            flat.push((version_id.clone(), slot));
+        }
+        spans.push((start, slots.len()));
+        items.push(json!({ "version_id": version_id, "pages": ids }));
+    }
+    if flat.len() != pages.len()
+        || flat
+            .iter()
+            .zip(pages.iter())
+            .any(|((v, slot), p)| v != &p.version_id || slot != &p.slot)
+    {
+        return None;
+    }
+    Some((items, spans))
+}
+
+/// Whether the page at `index` stayed in the deck's
+/// original language under the current switch (line C):
+/// Some(scattered) for a kept entry's page — the wall
+/// marks it 缺译， or 对偶散居 when `scattered` — and None
+/// for switched pages and for the unswitched deck.
+pub(super) fn deck_page_missing(st: &DeckState, index: usize) -> Option<bool> {
+    if st.view_lang.is_none() {
+        return None;
+    }
+    let entry = st
+        .lang_spans
+        .iter()
+        .position(|(start, len)| index >= *start && index < start + len)?;
+    if st.lang_kept.get(entry).copied().unwrap_or(false) {
+        Some(st.lang_scattered.get(entry).copied().unwrap_or(false))
+    } else {
+        None
+    }
 }
 
 /// The flattened page sequence of SELECTED resolved
@@ -795,7 +934,22 @@ impl App {
                 page_press: None,
                 page_drag: None,
                 jump_to: None,
+                view_lang: None,
+                pages_orig: None,
+                lang_src: None,
+                lang_spans: Vec::new(),
+                lang_avail: None,
+                lang_kept: Vec::new(),
+                lang_scattered: Vec::new(),
+                lang_scripts: std::collections::HashMap::new(),
+                lang_titles: Vec::new(),
             }));
+            // The cache bundle's pages are not this synthetic
+            // item's resolved entries, so the probe's own
+            // validation leaves the deck unswitchable — it
+            // runs anyway so every deck frame's lang state is
+            // built by the one path.
+            self.probe_deck_lang();
         }
     }
 
@@ -844,6 +998,15 @@ impl App {
             page_press: None,
             page_drag: None,
             jump_to: None,
+            view_lang: None,
+            pages_orig: None,
+            lang_src: None,
+            lang_spans: Vec::new(),
+            lang_avail: None,
+            lang_kept: Vec::new(),
+            lang_scattered: Vec::new(),
+            lang_scripts: std::collections::HashMap::new(),
+            lang_titles: Vec::new(),
         }));
         let item_pages = showroom_pages(item);
         if !item_pages.is_empty() {
@@ -881,6 +1044,272 @@ impl App {
                 d.pages = pages;
             }
         }
+        // 整份语言切换 (line C): with the pages settled, probe
+        // the deck's switchable languages once, here at open —
+        // the toolbar's Swap slot reads the stored outcome
+        // and never calls from a render.
+        self.probe_deck_lang();
+    }
+
+    /// Probe the top deck frame's switchable languages
+    /// (lang-switch line C): build the resolve inputs from
+    /// the item payload, then one lang-resolve call with no
+    /// target language — the contract's harvest call. The
+    /// outcome rides the frame (lang_src / lang_spans /
+    /// lang_avail); a deck whose pages did not come from its
+    /// item payload keeps lang_src None, and a probe the
+    /// local route does not answer (the deck's pages are not
+    /// in this library — an organization deck) keeps
+    /// lang_avail None. The toolbar renders the two states
+    /// as their own disabled wordings.
+    pub(super) fn probe_deck_lang(&mut self) {
+        let (item, pages) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
+            _ => return,
+        };
+        let Some((items, spans)) = deck_lang_src(&item, &pages) else {
+            return;
+        };
+        let avail = if items.is_empty() {
+            Some(Vec::new())
+        } else {
+            self.call_work(
+                "POST",
+                "/v1/lang-resolve",
+                Some(json!({ "items": items.clone() })),
+            )
+            .ok()
+            .map(|out| {
+                let mut codes: Vec<String> = Vec::new();
+                for c in out["available_langs"].as_array().into_iter().flatten() {
+                    let code = lang_code_of(c.as_str().unwrap_or_default());
+                    if !code.is_empty() && !codes.contains(&code) {
+                        codes.push(code);
+                    }
+                }
+                codes
+            })
+        };
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            d.lang_src = Some(items);
+            d.lang_spans = spans;
+            d.lang_avail = avail;
+        }
+    }
+
+    /// Apply (or, with None, clear) the top deck's whole-deck
+    /// language switch (lang-switch line C): the pages are
+    /// rebuilt per the lang-resolve outcome — a bound entry
+    /// lands on its counterpart's home version, a kept entry
+    /// stays verbatim — always over the ORIGINAL sequence
+    /// (lang_src / lang_spans address the pre-switch pages,
+    /// so switching between two foreign languages resolves
+    /// from the same source). Nothing is written: the item,
+    /// its pins and the store are untouched, and clearing
+    /// restores pages_orig exactly.
+    pub(super) fn deck_lang_switch(&mut self, target: Option<String>) {
+        let deck_id = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => s(&d.item, "id"),
+            _ => return,
+        };
+        // This deck's open notes opening retires first: its
+        // pages are the pre-switch sequence and its script
+        // saves belong to it. The close folds its saved
+        // scripts back into the deck frame before the pages
+        // move, so nothing it wrote is lost to the switch.
+        if matches!(self.view_slots.notes.as_ref(),
+            Some(n) if matches!(n.host, NotesHost::Deck) && s(&n.item, "id") == deck_id)
+        {
+            self.close_notes_view();
+        }
+        let Some(target) = target else {
+            if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                if let Some(orig) = d.pages_orig.take() {
+                    d.pages = orig;
+                }
+                d.view_lang = None;
+                d.lang_kept = Vec::new();
+                d.lang_scattered = Vec::new();
+                d.lang_scripts = std::collections::HashMap::new();
+                d.lang_titles = Vec::new();
+                d.reorder = None;
+                d.page_press = None;
+                d.page_drag = None;
+                if let Some(sel) = d.selected_page {
+                    d.selected_page = Some(sel.min(d.pages.len().saturating_sub(1)));
+                }
+            }
+            self.say("已切回原文");
+            return;
+        };
+        let (item, items, spans, base) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (
+                d.item.clone(),
+                d.lang_src.clone(),
+                d.lang_spans.clone(),
+                d.pages_orig.clone().unwrap_or_else(|| d.pages.clone()),
+            ),
+            _ => return,
+        };
+        let Some(items) = items else { return };
+        let out = match self.call_work(
+            "POST",
+            "/v1/lang-resolve",
+            Some(json!({ "lang": target, "items": items.clone() })),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("语言切换失败：{e}");
+                return;
+            }
+        };
+        let results = out["entries"].as_array().cloned().unwrap_or_default();
+        if results.len() != spans.len() {
+            self.msg = "语言切换失败：解析结果不完整".into();
+            return;
+        }
+        // The counterpart versions' scripts and page titles —
+        // the note base and the captions the deck's views
+        // read — fetched per home unit through the unit
+        // detail the rest of the client reads. A home that
+        // cannot be fetched leaves its pages' notes empty
+        // rather than blocking the switch.
+        let mut wanted: Vec<String> = Vec::new();
+        let mut home_units: Vec<String> = Vec::new();
+        for res in &results {
+            if res["state"].as_str() == Some("bound") {
+                let hv = s(&res["home"], "version_id");
+                if !hv.is_empty() && !wanted.contains(&hv) {
+                    wanted.push(hv);
+                }
+                let hu = s(&res["home"], "unit_id");
+                if !hu.is_empty() && !home_units.contains(&hu) {
+                    home_units.push(hu);
+                }
+            }
+        }
+        let mut scripts: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut home_titles: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for uid in &home_units {
+            let Ok(detail) = self.call_work("GET", &format!("/v1/units/{uid}"), None)
+            else {
+                continue;
+            };
+            for row in rendition_rows(&detail) {
+                let versions = row
+                    .working
+                    .iter()
+                    .chain(row.latest.iter())
+                    .chain(row.versions.iter());
+                for v in versions {
+                    let vid = s(v, "id");
+                    if !wanted.contains(&vid) || scripts.contains_key(&vid) {
+                        continue;
+                    }
+                    let total = i(v, "page_count").max(0) as usize;
+                    let mut arr: Vec<String> = v["scripts"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| x.as_str().unwrap_or_default().to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    arr.resize(total, String::new());
+                    scripts.insert(vid.clone(), arr);
+                    let mut titles: Vec<String> = (0..total)
+                        .map(|slot| {
+                            v["pages"]
+                                .get(slot)
+                                .map(|p| s(p, "title"))
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    titles.resize(total, String::new());
+                    home_titles.insert(vid, titles);
+                }
+            }
+        }
+        let orig_titles = showroom_page_titles(&item);
+        let mut new_pages: Vec<ShowroomPage> = Vec::with_capacity(base.len());
+        let mut new_titles: Vec<String> = Vec::with_capacity(base.len());
+        let mut kept: Vec<bool> = Vec::new();
+        let mut scattered: Vec<bool> = Vec::new();
+        for (idx, (start, len)) in spans.iter().enumerate() {
+            let seg = &base[*start..start + len];
+            let res = &results[idx];
+            let state = res["state"].as_str().unwrap_or_default();
+            if state == "bound" {
+                let hv = s(&res["home"], "version_id");
+                let hscripts = scripts.get(&hv);
+                let htitles = home_titles.get(&hv);
+                for (j, page) in seg.iter().enumerate() {
+                    let src_id = items[idx]["pages"][j].as_str().unwrap_or_default();
+                    let pair = res["pairs"]
+                        .as_array()
+                        .and_then(|ps| ps.iter().find(|p| s(p, "from_page_id") == src_id));
+                    let to_slot = pair.map(|p| i(p, "to_slot")).unwrap_or(-1);
+                    if hv.is_empty() || to_slot < 0 {
+                        // The contract gives a bound entry a
+                        // pair per page; a gap keeps the
+                        // original page rather than inventing
+                        // a landing.
+                        new_pages.push(page.clone());
+                        new_titles
+                            .push(orig_titles.get(start + j).cloned().unwrap_or_default());
+                    } else {
+                        let to_slot = to_slot as usize;
+                        new_pages.push(ShowroomPage {
+                            version_id: hv.clone(),
+                            slot: to_slot,
+                            note: hscripts
+                                .and_then(|a| a.get(to_slot))
+                                .cloned()
+                                .unwrap_or_default(),
+                        });
+                        new_titles.push(
+                            htitles
+                                .and_then(|a| a.get(to_slot))
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                    }
+                }
+                kept.push(false);
+                scattered.push(false);
+            } else {
+                new_pages.extend(seg.iter().cloned());
+                for j in 0..*len {
+                    new_titles.push(orig_titles.get(start + j).cloned().unwrap_or_default());
+                }
+                // kept = the entry already wears the target
+                // language (no chip); missing / unavailable
+                // stay in a foreign-to-target language and
+                // take the 缺译 mark.
+                kept.push(state != "kept");
+                scattered.push(res["scattered"].as_bool().unwrap_or(false));
+            }
+        }
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            if d.pages_orig.is_none() {
+                d.pages_orig = Some(base);
+            }
+            d.pages = new_pages;
+            d.view_lang = Some(target.clone());
+            d.lang_kept = kept;
+            d.lang_scattered = scattered;
+            d.lang_scripts = scripts;
+            d.lang_titles = new_titles;
+            d.reorder = None;
+            d.page_press = None;
+            d.page_drag = None;
+            if let Some(sel) = d.selected_page {
+                d.selected_page = Some(sel.min(d.pages.len().saturating_sub(1)));
+            }
+        }
+        self.say(format!("已切换为{}视图（只读）", self.lang_list_name(&target)));
     }
 
     /// Open the 普通视图 page (#216) for the deck frame on
@@ -909,16 +1338,22 @@ impl App {
     /// fully before the old one closes — a failed build
     /// leaves the open view exactly as it was).
     pub(super) fn build_deck_normal(&mut self) -> Option<SrNormalState> {
-        let (item, pages, selected, rail_w, notes_h) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => (
-                d.item.clone(),
-                deck_display_pages(d),
-                d.selected_page.unwrap_or(0),
-                d.normal_rail_w,
-                d.normal_notes_h,
-            ),
-            _ => return None,
-        };
+        let (item, pages, selected, rail_w, notes_h, lang_scripts) =
+            match self.showroom.stack.top() {
+                SrFrame::Deck(d) => (
+                    d.item.clone(),
+                    deck_display_pages(d),
+                    d.selected_page.unwrap_or(0),
+                    d.normal_rail_w,
+                    d.normal_notes_h,
+                    if d.view_lang.is_some() {
+                        d.lang_scripts.clone()
+                    } else {
+                        std::collections::HashMap::new()
+                    },
+                ),
+                _ => return None,
+            };
         if pages.is_empty() {
             self.msg = "该稿件暂无可查看的页面".into();
             return None;
@@ -948,6 +1383,15 @@ impl App {
                     }
                 }
             }
+        }
+        // 整份语言切换 (line C): a switched deck's pages
+        // include counterpart versions the item payload's
+        // map cannot cover — the scripts fetched at switch
+        // time ride the frame for exactly this merge, so the
+        // counterpart pages' notes box reads (and saves
+        // against) their own versions' scripts.
+        for (k, arr) in lang_scripts {
+            scripts.entry(k).or_insert(arr);
         }
         let selected_page = selected.min(pages.len() - 1);
         Some(SrNormalState {
@@ -1704,10 +2148,19 @@ impl App {
         if self.normal_here() {
             return;
         }
-        let (item, reorder_changed, saved_copy) = match self.showroom.stack.top() {
-            SrFrame::Deck(st) => (st.item.clone(), deck_reorder_changed(st), st.saved_copy.clone()),
-            SrFrame::Wall => return,
-        };
+        let (item, reorder_changed, saved_copy, view_lang, lang_src_ok, lang_avail) =
+            match self.showroom.stack.top() {
+                SrFrame::Deck(st) => (
+                    st.item.clone(),
+                    deck_reorder_changed(st),
+                    st.saved_copy.clone(),
+                    st.view_lang.clone(),
+                    st.lang_src.is_some(),
+                    st.lang_avail.clone(),
+                ),
+                SrFrame::Wall => return,
+            };
+        let switched = view_lang.is_some();
         let item_id = s(&item, "id");
         let in_library = self
             .library_refs
@@ -1719,9 +2172,88 @@ impl App {
                 .local_showroom
                 .iter()
                 .any(|item| s(item, "id") == item_id);
+        // 整份语言切换 (lang-switch line C, user ruling
+        // 2026-12-03 14:32: the tool row's Swap slot + a
+        // language menu, the index detail's own form): the
+        // menu lists the deck's bound-language union in
+        // global priority order with the current language
+        // check-marked (the slot itself cannot show it — the
+        // known cost of the icon form). Availability is the
+        // open-time probe's stored outcome; each disabled
+        // state names its own reason. Entering a switch is
+        // also gated on a clean page order: a pending
+        // reorder addresses the original pages, so it is
+        // saved or restored first, never carried across.
+        {
+            let own_lang = deck_own_lang(&item);
+            let cur_lang = view_lang.clone().unwrap_or_else(|| own_lang.clone());
+            let prio = self.lang_priority_codes();
+            let mut avail_sorted: Vec<String> = lang_avail.clone().unwrap_or_default();
+            avail_sorted.sort_by_key(|c| {
+                prio.iter().position(|p| p == c).unwrap_or(usize::MAX)
+            });
+            avail_sorted.dedup();
+            if switched && !own_lang.is_empty() && !avail_sorted.contains(&own_lang) {
+                // The switch back must always be reachable,
+                // even if a later probe's union lost the
+                // deck's own language.
+                avail_sorted.insert(0, own_lang.clone());
+            }
+            let foreign = avail_sorted.iter().any(|c| *c != own_lang);
+            let (swap_enabled, swap_label) = if !lang_src_ok {
+                (false, "切换语言：此演示的页面不可逐条对位，暂不可切换")
+            } else if lang_avail.is_none() {
+                (false, "切换语言：页面不在本地库，暂不可切换")
+            } else if !switched && !foreign {
+                (false, "切换语言：暂无其他语言的绑定页")
+            } else if !switched && reorder_changed {
+                (false, "切换语言：请先另存或恢复未保存的页序调整")
+            } else {
+                (true, "切换语言")
+            };
+            let mut lang_pick: Option<Option<String>> = None;
+            if swap_enabled {
+                let resp = self.tool_slot_sized(
+                    ui,
+                    true,
+                    switched,
+                    swap_label,
+                    ChromeIcon::Swap,
+                    24.0,
+                );
+                egui::Popup::menu(&resp).show(|ui| {
+                    ui.set_min_width(156.0);
+                    for code in &avail_sorted {
+                        let name = self.lang_list_name(code);
+                        let label = if *code == cur_lang {
+                            format!("✓ {name}")
+                        } else if *code == own_lang {
+                            format!("{name}（原文）")
+                        } else {
+                            name
+                        };
+                        if ui.add(egui::Button::new(label)).clicked() {
+                            lang_pick = Some(if *code == own_lang {
+                                None
+                            } else {
+                                Some(code.clone())
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            } else {
+                self.tool_slot(ui, false, false, swap_label, ChromeIcon::Swap);
+            }
+            if let Some(pick) = lang_pick {
+                if pick != view_lang {
+                    self.deck_lang_switch(pick);
+                }
+            }
+        }
         if self.tool_slot(
             ui,
-            from_org && !in_library,
+            from_org && !in_library && !switched,
             false,
             "保存到我的库",
             ChromeIcon::Download,
@@ -1731,7 +2263,7 @@ impl App {
         if reorder_changed {
             if self.tool_slot(
                 ui,
-                true,
+                !switched,
                 false,
                 "另存为我的演示",
                 ChromeIcon::CopyPpt,
@@ -1797,15 +2329,29 @@ impl App {
         // ruling 2026-12-01): the cache cluster below is this
         // page's own right-side element, filled through the
         // component's right closure.
-        self.std_title(ui, &mut st.item, |_app, ui| {
+        // 整份语言切换 (line C): in the switched view the
+        // title's rename editor never opens (the None
+        // channel — the row renders in its standing form),
+        // and the cache buttons grey out: a cache written
+        // now would file the counterpart pages under this
+        // deck's own key.
+        let rename = if st.view_lang.is_some() {
+            StdTitleRename::None
+        } else {
+            StdTitleRename::Deck
+        };
+        let switched = st.view_lang.is_some();
+        self.std_title_chan(ui, &mut st.item, rename, |_app, ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if in_library && already_cached {
-                if btn_primary(ui, "已缓存（点击更新缓存）").clicked() {
+            ui.add_enabled_ui(!switched, |ui| {
+                if in_library && already_cached {
+                    if btn_primary(ui, "已缓存（点击更新缓存）").clicked() {
+                        act = Some("cache");
+                    }
+                } else if in_library && btn_default(ui, "缓存").clicked() {
                     act = Some("cache");
                 }
-            } else if in_library && btn_default(ui, "缓存").clicked() {
-                act = Some("cache");
-            }
+            });
             // No view-page switch or page count on this
             // title row (user order 2026-11-30): the
             // segmented control （逐页缩略图 / 普通视图 /
@@ -1923,6 +2469,22 @@ impl App {
                                         .size(11.0)
                                         .color(palette_color(TEXT_FAINT)),
                                 );
+                                // 整份语言切换 (line C): a
+                                // page whose entry kept its
+                                // original language under
+                                // the switch says so on its
+                                // card — 缺译 where no usable
+                                // counterpart exists, 对偶散居
+                                // where counterparts exist but
+                                // share no single version.
+                                if let Some(scattered) = deck_page_missing(st, index) {
+                                    chip(
+                                        ui,
+                                        if scattered { "对偶散居" } else { "缺译" },
+                                        CHIP_ORANGE_FG,
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
                             });
                         }
                     });
@@ -1937,7 +2499,12 @@ impl App {
                 }
                 if let Some(pos) = pointer {
                     if primary_down && st.page_drag.is_none() {
+                        // 整份语言切换 (line C): the switched
+                        // view is read-only — its pages never
+                        // arm the reorder drag (the working
+                        // order addresses the original pages).
                         if st.page_press.is_none()
+                            && st.view_lang.is_none()
                             && ui.input(|i| i.pointer.primary_pressed())
                         {
                             if let Some(origin) =

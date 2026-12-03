@@ -89,11 +89,33 @@ impl App {
     /// over it and closing the slot restores it exactly
     /// (drill standard: 浮层关闭回发起帧、状态恢复）.
     pub(crate) fn open_deck_notes(&mut self) {
-        let (item, pages) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
+        let (item, pages, lang_scripts, lang_titles) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (
+                d.item.clone(),
+                d.pages.clone(),
+                if d.view_lang.is_some() {
+                    d.lang_scripts.clone()
+                } else {
+                    std::collections::HashMap::new()
+                },
+                d.lang_titles.clone(),
+            ),
             _ => return,
         };
-        if let Some(st) = self.build_deck_notes(&item, &pages) {
+        if let Some(mut st) = self.build_deck_notes(&item, &pages) {
+            // 整份语言切换 (lang-switch line C): a switched
+            // deck's counterpart versions are covered by
+            // neither the item payload nor its fallbacks —
+            // the scripts fetched at switch time ride the
+            // deck frame for this merge, and the captions
+            // follow the switched pages, not the originals.
+            for (k, arr) in lang_scripts {
+                st.scripts.entry(k).or_insert(arr);
+            }
+            if !lang_titles.is_empty() {
+                st.titles = lang_titles;
+                st.titles.resize(st.pages.len(), String::new());
+            }
             self.install_notes_slot(st);
         }
     }

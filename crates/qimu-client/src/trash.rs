@@ -159,23 +159,6 @@ pub(super) enum UndoAction {
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
     },
-    /// Mixed-language card-drag split (user ruling
-    /// 2026-12-03): ONE entry reversing all three effects
-    /// of the composite gesture — the merge drafts born in
-    /// the target (`created_versions`), the split-out
-    /// foreign blocks (`created_units`, post-images), and
-    /// the binding rows the gesture wrote
-    /// (`added_bindings`) are deleted, and every unit the
-    /// gesture dissolved (`dissolved`, pre-images) is
-    /// resurrected. The redo re-applies the recorded
-    /// gesture under core's own guards.
-    DragMixBind {
-        target_id: String,
-        dissolved: Vec<UnitSnapshot>,
-        created_versions: Vec<VersionRowSnap>,
-        created_units: Vec<UnitSnapshot>,
-        added_bindings: Vec<PageBindingRec>,
-    },
     /// Version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same
     /// language): the source version's pages were appended
@@ -433,19 +416,6 @@ pub(super) enum RedoAction {
         target_id: String,
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
-    },
-    /// Mixed-language card-drag split: re-apply — the
-    /// created draft rows and split-out units are
-    /// re-inserted verbatim, the gesture's binding rows
-    /// are re-written verbatim, and the dissolved units
-    /// (resurrected by the undo, verified unchanged
-    /// against their snapshots) dissolve again.
-    DragMixBind {
-        target_id: String,
-        dissolved: Vec<UnitSnapshot>,
-        created_versions: Vec<VersionRowSnap>,
-        created_units: Vec<UnitSnapshot>,
-        added_bindings: Vec<PageBindingRec>,
     },
     /// Version-card merge: re-apply — the target endpoint
     /// returns to its post-merge row and the source version
@@ -1103,54 +1073,6 @@ impl App {
                         },
                     };
                     match local.undo_merge_new_draft(&source, &created) {
-                        Ok(()) => {
-                            let open_target = match self.content.stack.top() {
-                                ContentFrame::Unit(st) => st.unit_id == target_id,
-                                _ => false,
-                            };
-                            if open_target {
-                                self.reload_unit_detail(&target_id);
-                            }
-                            Ok((vec![Change::Units], Some(redo)))
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                None => Err("本地库不可用".into()),
-            },
-            UndoAction::DragMixBind {
-                target_id,
-                dissolved,
-                created_versions,
-                created_units,
-                added_bindings,
-            } => match &self.local {
-                Some(local) => {
-                    // Redo capture: the undo entry itself
-                    // names the gesture's whole product (the
-                    // created drafts, the split-out units,
-                    // the binding rows and the dissolved
-                    // units' pre-images are exactly what
-                    // re-applying needs), so no fresh grab is
-                    // taken — the redo re-applies the recorded
-                    // gesture under redo_drag_mix_bind's own
-                    // guards (the MergeNewDraft discipline).
-                    let redo = RedoEntry {
-                        label: label.clone(),
-                        action: RedoAction::DragMixBind {
-                            target_id: target_id.clone(),
-                            dissolved: dissolved.clone(),
-                            created_versions: created_versions.clone(),
-                            created_units: created_units.clone(),
-                            added_bindings: added_bindings.clone(),
-                        },
-                    };
-                    match local.undo_drag_mix_bind(
-                        &dissolved,
-                        &created_versions,
-                        &created_units,
-                        &added_bindings,
-                    ) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -2106,67 +2028,6 @@ impl App {
                         }
                     });
                     match local.redo_merge_new_draft(&source, &created) {
-                        Ok(()) => {
-                            let open_target = match self.content.stack.top() {
-                                ContentFrame::Unit(st) => st.unit_id == target_id,
-                                _ => false,
-                            };
-                            if open_target {
-                                self.reload_unit_detail(&target_id);
-                            }
-                            Ok((vec![Change::Units], counter))
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                None => Err("本地库不可用".into()),
-            },
-            RedoAction::DragMixBind {
-                target_id,
-                dissolved,
-                created_versions,
-                created_units,
-                added_bindings,
-            } => match &self.local {
-                Some(local) => {
-                    // Counter-capture: the resurrected units'
-                    // snapshots, re-read so they name the
-                    // state the redo actually found (all or
-                    // nothing — a partial capture skips the
-                    // counter-entry rather than letting it
-                    // restore a subset), and the entry's own
-                    // created/binding images: the redo
-                    // re-inserts exactly those rows, so they
-                    // ARE the state the redo produces (the
-                    // MergedVersion redo's discipline).
-                    let mut fresh: Vec<UnitSnapshot> = Vec::with_capacity(dissolved.len());
-                    let mut complete = true;
-                    for snap in dissolved.iter() {
-                        match local.undo_snapshot_unit(&snap.unit.id) {
-                            Some(s) => fresh.push(s),
-                            None => {
-                                complete = false;
-                                break;
-                            }
-                        }
-                    }
-                    let counter = if complete {
-                        Some(UndoAction::DragMixBind {
-                            target_id: target_id.clone(),
-                            dissolved: fresh,
-                            created_versions: created_versions.clone(),
-                            created_units: created_units.clone(),
-                            added_bindings: added_bindings.clone(),
-                        })
-                    } else {
-                        None
-                    };
-                    match local.redo_drag_mix_bind(
-                        &dissolved,
-                        &created_versions,
-                        &created_units,
-                        &added_bindings,
-                    ) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,

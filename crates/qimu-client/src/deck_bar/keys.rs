@@ -424,7 +424,10 @@ impl App {
         // Index-detail entry selection takes the key first:
         // Delete removes the selected entries from the index
         // (the sdDel slot's precedence, same here).
-        if self.page == Page::Index && !self.idx_entry_targets().is_empty() {
+        if self.page == Page::Index
+            && !self.idx_view_switched()
+            && !self.idx_entry_targets().is_empty()
+        {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
             self.idx_remove_selected_entries();
             return;

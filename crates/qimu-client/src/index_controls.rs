@@ -247,11 +247,92 @@ impl App {
         } else {
             (false, "")
         };
+        // Whole-index language switch (langswitch line B,
+        // user rulings 2026-12-03): the open detail's probe
+        // and view state, read once here like the merge /
+        // tag readiness above. `switch_current` is the
+        // language the switch menu checks — the switched
+        // target while a switched view stands, else the
+        // entries' own standing language (idx_origin_lang).
+        let switch_switched = editor
+            && matches!(self.index.stack.top(), IndexFrame::Detail(d) if d.view_lang.is_some());
+        let switch_origin = if editor {
+            self.idx_origin_lang()
+        } else {
+            String::new()
+        };
+        let switch_current = if switch_switched {
+            match self.index.stack.top() {
+                IndexFrame::Detail(d) => {
+                    d.view_lang.clone().unwrap_or_else(|| switch_origin.clone())
+                }
+                _ => switch_origin.clone(),
+            }
+        } else {
+            switch_origin.clone()
+        };
+        let switch_probe = if editor {
+            match self.index.stack.top() {
+                IndexFrame::Detail(d) => d.switch_probe.clone(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // The menu's languages in global priority order
+        // (codes the list does not carry keep discovery
+        // order at the tail). The origin language is
+        // always present while switched — it is the way
+        // back, even if the probe somehow missed it.
+        let mut switch_langs: Vec<(String, Option<usize>)> = match &switch_probe {
+            Some(Ok(langs)) => langs.clone(),
+            _ => Vec::new(),
+        };
+        if switch_switched && !switch_langs.iter().any(|(c, _)| *c == switch_origin) {
+            switch_langs.push((switch_origin.clone(), None));
+        }
+        let prio = self.lang_priority_codes();
+        switch_langs
+            .sort_by_key(|(c, _)| prio.iter().position(|p| p == c).unwrap_or(usize::MAX));
+        let switch_total = if editor {
+            match self.index.stack.top() {
+                IndexFrame::Detail(d) => d.entry_count(),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        // Why the Swap button cannot open its menu, when it
+        // cannot: no detail open, no probe answer yet, the
+        // local-only route failing (no local library, no
+        // switch), or no language other than the one
+        // already standing (nothing is bound anywhere).
+        let switch_tip: Option<&'static str> = if !editor {
+            Some("先打开一个索引")
+        } else {
+            match &switch_probe {
+                None => Some("正在读取可切换语言…"),
+                Some(Err(_)) => Some("语言切换只走本地库，当前不可用"),
+                Some(Ok(_))
+                    if !switch_langs.iter().any(|(c, _)| *c != switch_current) =>
+                {
+                    Some("条目页尚无其他语言绑定，暂无可切换的语言")
+                }
+                Some(Ok(_)) => None,
+            }
+        };
         let icons = ChromeIcons;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let more = icons.tool(ui, ChromeIcon::More, "更多操作", editor, false, true);
+            let more = icons.tool(
+                ui,
+                ChromeIcon::More,
+                "更多操作",
+                editor && !switch_switched,
+                false,
+                true,
+            );
             let mut selected = None;
-            if editor {
+            if editor && !switch_switched {
                 egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(156.0);
                     for (index, label) in ["制作英文版", "移动到其他文件夹", "转为历史", "删除索引"]
@@ -271,7 +352,17 @@ impl App {
                     }
                 });
             }
-            let merge = if merge_ready || !on_index {
+            let merge = if switch_switched {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Merge,
+                    "发起合并",
+                    "语言切换查看中，请先切回原文",
+                    false,
+                    false,
+                    true,
+                )
+            } else if merge_ready || !on_index {
                 icons.tool(ui, ChromeIcon::Merge, "发起合并", merge_ready, false, true)
             } else {
                 icons.tool_with_tip(
@@ -285,7 +376,17 @@ impl App {
                 )
             }
             .clicked();
-            let publish = if tag_ready || !on_index {
+            let publish = if switch_switched {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Publish,
+                    "打 tag 发布新版本",
+                    "语言切换查看中，请先切回原文",
+                    false,
+                    false,
+                    true,
+                )
+            } else if tag_ready || !on_index {
                 icons.tool(
                     ui,
                     ChromeIcon::Publish,
@@ -306,9 +407,20 @@ impl App {
                 )
             }
             .clicked();
-            let push = icons
-                .tool(ui, ChromeIcon::Push, "提交到演示", on_index, false, true)
-                .clicked();
+            let push = if switch_switched {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Push,
+                    "提交到演示",
+                    "语言切换查看中，请先切回原文",
+                    false,
+                    false,
+                    true,
+                )
+            } else {
+                icons.tool(ui, ChromeIcon::Push, "提交到演示", on_index, false, true)
+            }
+            .clicked();
             if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                 if let Some(selected) = selected {
                     let index = &st.detail["index"];
@@ -350,6 +462,72 @@ impl App {
             }
             if push {
                 self.submit_top_indexes_to_local_showroom();
+            }
+            // Language switch (langswitch line B): the
+            // Swap button + language menu. The button face
+            // never names the current language — the known
+            // cost of the tool-row placement (user ruling
+            // 2026-12-03) — the menu carries the check, and
+            // each row's hover carries its coverage. While
+            // a switched view stands this button stays
+            // live (active face): it is the way back, and
+            // the write buttons above all grey out.
+            let mut lang_pick: Option<Option<String>> = None;
+            let swap = if let Some(tip) = switch_tip {
+                icons.tool_with_tip(
+                    ui,
+                    ChromeIcon::Swap,
+                    "切换语言",
+                    tip,
+                    false,
+                    switch_switched,
+                    true,
+                )
+            } else {
+                icons.tool(
+                    ui,
+                    ChromeIcon::Swap,
+                    "切换语言",
+                    editor,
+                    switch_switched,
+                    true,
+                )
+            };
+            if editor && switch_tip.is_none() {
+                egui::Popup::menu(&swap).show(|ui| {
+                    ui.set_min_width(156.0);
+                    for (code, covered) in &switch_langs {
+                        let name = self.lang_list_name(code);
+                        let label = if *code == switch_current {
+                            format!("✓ {name}")
+                        } else {
+                            name.clone()
+                        };
+                        let resp = ui.button(label);
+                        let resp = match covered {
+                            Some(n) => resp.on_hover_text(format!(
+                                "{switch_total} 个条目中 {n} 个可切到{name}版"
+                            )),
+                            None => resp,
+                        };
+                        if resp.clicked() {
+                            if *code != switch_current {
+                                lang_pick = Some(if *code == switch_origin {
+                                    None
+                                } else {
+                                    Some(code.clone())
+                                });
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if let Some(pick) = lang_pick {
+                match pick {
+                    Some(code) => self.apply_lang_switch(&code),
+                    None => self.clear_lang_switch(),
+                }
             }
             tool_vsep(ui);
             self.index.overview_controls.ui(ui, icons, overview);

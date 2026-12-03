@@ -164,7 +164,14 @@ impl App {
         // frame, its entry wall's effective selection is a
         // deck-bar target set of its own — the count, clear,
         // delete, cut and copy slots act on it.
-        let entry_targets: Vec<usize> = if self.page == Page::Index {
+        // In a switched language view (langswitch line B)
+        // the entry wall is read-only: the set reads empty
+        // while switched, so the count / clear / copy /
+        // cut / delete slots that key off it all grey out
+        // together — the selection itself is also retired
+        // by the switch, this is the belt to that brace.
+        let entry_targets: Vec<usize> = if self.page == Page::Index && !self.idx_view_switched()
+        {
             self.idx_entry_targets()
         } else {
             Vec::new()

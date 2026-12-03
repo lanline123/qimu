@@ -200,9 +200,347 @@ impl App {
             d.commit_graph = None;
             d.tag_snapshots.clear();
         }
+        // Every detail (re)load funnels through here
+        // (open, reload, branch change): re-probe the
+        // language switch for the fresh resolution — any
+        // switched view dies with the reload it rode in
+        // on (langswitch line B).
+        self.refresh_lang_switch();
+    }
+
+    /// The lang-resolve items for the open detail's
+    /// current resolution (langswitch line B): one per
+    /// resolved entry, in wall order — the entry's
+    /// resolved version id plus its excerpt page ids when
+    /// it carries an excerpt (the route's contract: pages
+    /// omitted = the version's full page order). A row
+    /// with no resolved version sends an empty id and
+    /// resolves to `unavailable` in the outcome, aligned
+    /// like every other row.
+    fn lang_switch_items(&self) -> Vec<Value> {
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => &d.detail,
+            _ => return Vec::new(),
+        };
+        detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        let ver = row.get("resolved").cloned().unwrap_or(Value::Null);
+                        let mut item = json!({ "version_id": s(&ver, "id") });
+                        if let Some(slots) = row
+                            .get("entry")
+                            .and_then(|e| e.get("excerpt_slots"))
+                            .and_then(|x| x.as_array())
+                            .filter(|a| !a.is_empty())
+                        {
+                            item["pages"] = Value::Array(slots.clone());
+                        }
+                        item
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// (Re)probe the open index's switchable languages
+    /// and reset any switched view (langswitch line B).
+    /// Runs from load_index_related, which every detail
+    /// (re)load funnels through — a reload always lands
+    /// back on the entries' own language (the switch is
+    /// not remembered) and re-reads what can be switched
+    /// to. The probe is one local lang-resolve call per
+    /// language on the global list: a call only walks the
+    /// bindings of entries whose own language differs
+    /// from its target, so the union of every call's
+    /// available_langs is the full own ∪ bound set (an
+    /// empty-target probe would report own languages
+    /// only). A failed call marks the probe failed — the
+    /// route is local-only, so a failure means the local
+    /// library cannot serve the switch and the toolbar
+    /// greys the button.
+    pub(super) fn refresh_lang_switch(&mut self) {
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.view_lang = None;
+            d.switched_rows = None;
+            d.switch_marks = Vec::new();
+            d.switch_probe = None;
+        }
+        let items = self.lang_switch_items();
+        if items.is_empty() {
+            if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                d.switch_probe = Some(Ok(Vec::new()));
+            }
+            return;
+        }
+        let items = Value::Array(items);
+        let mut langs: Vec<(String, Option<usize>)> = Vec::new();
+        let mut failure: Option<String> = None;
+        for code in self.lang_priority_codes() {
+            let out = match self.call_work(
+                "POST",
+                "/v1/lang-resolve",
+                Some(json!({ "lang": code, "items": items.clone() })),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            };
+            if let Some(av) = out.get("available_langs").and_then(|a| a.as_array()) {
+                for c in av.iter().filter_map(|c| c.as_str()) {
+                    if !langs.iter().any(|(x, _)| x.as_str() == c) {
+                        langs.push((c.to_string(), None));
+                    }
+                }
+            }
+            // Coverage for THIS language's view: the
+            // entries its own call switched (bound) or
+            // already stood in it (kept).
+            let covered = out
+                .get("entries")
+                .and_then(|e| e.as_array())
+                .map(|es| {
+                    es.iter()
+                        .filter(|e| {
+                            matches!(
+                                e.get("state").and_then(|s| s.as_str()),
+                                Some("bound" | "kept")
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if let Some(slot) = langs.iter_mut().find(|(x, _)| x.as_str() == code.as_str()) {
+                slot.1 = Some(covered);
+            }
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.switch_probe = Some(match failure {
+                Some(e) => Err(e),
+                None => Ok(langs),
+            });
+        }
+    }
+
+    /// Whether the open index detail currently stands in
+    /// a switched language view (langswitch line B): the
+    /// read-only gate every index write path checks.
+    pub(crate) fn idx_view_switched(&self) -> bool {
+        matches!(self.index.stack.top(), IndexFrame::Detail(d) if d.view_lang.is_some())
+    }
+
+    /// The language the open detail's wall stands in
+    /// before any switch (langswitch line B): the first
+    /// entry's own line language under the #20.1.1 anchor
+    /// caliber — its creation stamp when it carries one,
+    /// else the language of the version it resolves to.
+    /// The toolbar checks this language in the switch
+    /// menu while unswitched.
+    pub(crate) fn idx_origin_lang(&self) -> String {
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => &d.detail,
+            _ => return "zh".to_string(),
+        };
+        if let Some(row) = detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .and_then(|rows| rows.first())
+        {
+            let entry = row.get("entry").cloned().unwrap_or(json!({}));
+            let stamp = lang_code_client(&s(&entry, "lang"));
+            if !stamp.is_empty() {
+                return stamp;
+            }
+            let ver = row.get("resolved").cloned().unwrap_or(Value::Null);
+            let birth = row.get("lang").and_then(|x| x.as_str()).unwrap_or("");
+            return version_line_lang(&ver, birth);
+        }
+        "zh".to_string()
+    }
+
+    /// Switch the open detail's wall to `target`'s
+    /// counterparts (langswitch line B): one local
+    /// lang-resolve call, then the wall's rows are
+    /// rebuilt — bound entries land on the counterpart's
+    /// home version (fetched whole from its unit payload,
+    /// the same shape the wall already renders), missing
+    /// / kept / unavailable entries keep their original
+    /// rows. Nothing is written anywhere: the detail
+    /// payload itself is untouched, only the view rows
+    /// and marks on the frame change. Interaction state
+    /// that addressed the original rows (selection, drag,
+    /// insert seams, an armed removal, a name edit) is
+    /// retired with the switch.
+    pub(crate) fn apply_lang_switch(&mut self, target: &str) {
+        let items = self.lang_switch_items();
+        let out = match self.call_work(
+            "POST",
+            "/v1/lang-resolve",
+            Some(json!({ "lang": target, "items": Value::Array(items) })),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.msg = format!("语言切换失败：{e}");
+                return;
+            }
+        };
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.detail.clone(),
+            _ => return,
+        };
+        let orig_rows = detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let results = out
+            .get("entries")
+            .and_then(|e| e.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut rows: Vec<Value> = Vec::new();
+        let mut marks: Vec<LangSwitchMark> = Vec::new();
+        let mut unit_cache: std::collections::HashMap<String, Value> = Default::default();
+        for (pos, orig) in orig_rows.iter().enumerate() {
+            let res = results.get(pos).cloned().unwrap_or(Value::Null);
+            match res.get("state").and_then(|x| x.as_str()).unwrap_or("") {
+                "bound" => {
+                    let home = res.get("home").cloned().unwrap_or(Value::Null);
+                    let hu = s(&home, "unit_id");
+                    let hv = s(&home, "version_id");
+                    let payload = unit_cache
+                        .entry(hu.clone())
+                        .or_insert_with(|| {
+                            self.call_work("GET", &format!("/v1/units/{hu}"), None)
+                                .unwrap_or(Value::Null)
+                        })
+                        .clone();
+                    // The home version's whole object out
+                    // of the unit payload (renditions →
+                    // versions), plus its rendition's form.
+                    let mut ver_found: Option<Value> = None;
+                    let mut form = String::new();
+                    if let Some(rends) = payload.get("renditions").and_then(|r| r.as_array()) {
+                        for r in rends {
+                            if let Some(vs) = r.get("versions").and_then(|v| v.as_array()) {
+                                if let Some(v) = vs.iter().find(|v| s(v, "id") == hv) {
+                                    ver_found = Some(v.clone());
+                                    form = r
+                                        .get("rendition")
+                                        .map(|x| s(x, "form"))
+                                        .unwrap_or_default();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match ver_found {
+                        Some(ver) => {
+                            let backtracked = res
+                                .get("pairs")
+                                .and_then(|p| p.as_array())
+                                .map(|ps| {
+                                    ps.iter().any(|p| {
+                                        p.get("backtracked").and_then(|b| b.as_bool())
+                                            == Some(true)
+                                    })
+                                })
+                                .unwrap_or(false);
+                            rows.push(json!({
+                                "entry": res.get("entry").cloned().unwrap_or(json!({})),
+                                "unit_name": self.unit_name(&hu),
+                                "form": form,
+                                "lang": target,
+                                "resolved": ver,
+                                "substituted": false,
+                            }));
+                            marks.push(LangSwitchMark::Bound { backtracked });
+                        }
+                        // The core resolved the home from
+                        // this same library, so a miss here
+                        // is defensive only: keep the
+                        // original row and mark it missing
+                        // rather than dropping the entry.
+                        None => {
+                            rows.push(orig.clone());
+                            marks.push(LangSwitchMark::Missing {
+                                scattered: false,
+                                marked: false,
+                            });
+                        }
+                    }
+                }
+                "missing" => {
+                    rows.push(orig.clone());
+                    let marked = res
+                        .get("pairs")
+                        .and_then(|p| p.as_array())
+                        .map(|ps| {
+                            ps.iter().any(|p| {
+                                p.get("marked_missing").and_then(|b| b.as_bool()) == Some(true)
+                            })
+                        })
+                        .unwrap_or(false);
+                    marks.push(LangSwitchMark::Missing {
+                        scattered: res
+                            .get("scattered")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false),
+                        marked,
+                    });
+                }
+                _ => {
+                    rows.push(orig.clone());
+                    marks.push(LangSwitchMark::Kept);
+                }
+            }
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.view_lang = Some(target.to_string());
+            d.switched_rows = Some(rows);
+            d.switch_marks = marks;
+            d.entry_anchor = None;
+            d.entry_sel.clear();
+            d.entry_press = None;
+            d.entry_drag = None;
+            d.confirm_remove_entry = None;
+            d.insert_choice = None;
+            d.pinned_seam = None;
+            d.idx_edit = None;
+        }
+    }
+
+    /// Leave the switched view (langswitch line B): the
+    /// wall falls back to the detail's own resolution;
+    /// the interaction retirements match the switch's.
+    pub(crate) fn clear_lang_switch(&mut self) {
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.view_lang = None;
+            d.switched_rows = None;
+            d.switch_marks = Vec::new();
+            d.entry_anchor = None;
+            d.entry_sel.clear();
+            d.entry_press = None;
+            d.entry_drag = None;
+            d.confirm_remove_entry = None;
+            d.insert_choice = None;
+            d.pinned_seam = None;
+        }
     }
 
     pub(super) fn commit_entries(&mut self, entries: Vec<Value>, message: &str) {
+        // The switched language view is read-only
+        // (langswitch line B): every entry commit — from
+        // whichever surface produced it — stands down
+        // until the user switches back to the original.
+        if self.idx_view_switched() {
+            self.say("语言切换查看中：请先切回原文再修改");
+            return;
+        }
         let (id, branch) = match self.index.stack.top() {
             IndexFrame::Detail(d) => (
                 d.index_id.clone(),
@@ -343,11 +681,28 @@ impl App {
     ) {
         let detail = st.detail.clone();
         let index = detail.get("index").cloned().unwrap_or(json!({}));
-        let resolved = detail
-            .get("resolved_entries")
-            .and_then(|r| r.as_array())
-            .cloned()
-            .unwrap_or_default();
+        // Language switch (langswitch line B): while a
+        // switched view stands, the wall renders the
+        // synthetic rows apply_lang_switch built — the
+        // detail payload itself is never touched. Every
+        // write affordance below keys off `read_only`:
+        // the switched view is for looking, not editing.
+        let read_only = st.view_lang.is_some();
+        let resolved = if read_only {
+            st.switched_rows.clone().unwrap_or_else(|| {
+                detail
+                    .get("resolved_entries")
+                    .and_then(|r| r.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        } else {
+            detail
+                .get("resolved_entries")
+                .and_then(|r| r.as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
         // (The folder-coordinate / scope / branch-fork precompute
         // that used to sit here served only the coordbar and
         // lineagebar below; both bars were removed in the
@@ -431,7 +786,7 @@ impl App {
                                     galley,
                                     palette_color(TEXT_MAIN),
                                 );
-                                if resp.double_clicked() {
+                                if resp.double_clicked() && !read_only {
                                     st.idx_edit = Some((IdxEditKind::Name, name));
                                     st.idx_edit_focus = true;
                                 }
@@ -453,7 +808,7 @@ impl App {
                                 };
                                 if ui
                                     .add_enabled(
-                                        repick.is_some(),
+                                        repick.is_some() && !read_only,
                                         egui::Button::new(
                                             egui::RichText::new("重选页面").size(12.5),
                                         )
@@ -669,12 +1024,21 @@ impl App {
             // 计算 columns_width，set_min_width/set_width 直接用
             // card_inner_width。
             let thumb_gap = ui.spacing().item_spacing.x;
-            let first_insert =
-                insert_bar(ui, 0, action, st.insert_choice, st.pinned_seam == Some(0));
-            insert_rects.push((0, first_insert));
-            content_rects.push(first_insert);
+            // Insert strips are write affordances: the
+            // switched view renders none (langswitch
+            // line B read-only discipline).
+            if !read_only {
+                let first_insert =
+                    insert_bar(ui, 0, action, st.insert_choice, st.pinned_seam == Some(0));
+                insert_rects.push((0, first_insert));
+                content_rects.push(first_insert);
+            }
             for (pos, re) in resolved.iter().enumerate() {
                 let entry = re.get("entry").cloned().unwrap_or(json!({}));
+                // This row's switch disposition (langswitch
+                // line B), copied out before the card body
+                // starts borrowing the frame mutably.
+                let switch_mark = st.switch_marks.get(pos).copied();
                 let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
                 let locked = entry
                     .get("policy")
@@ -896,10 +1260,13 @@ impl App {
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         let delete_resp = ui
-                                            .button(
-                                                egui::RichText::new("删除")
-                                                    .size(11.5)
-                                                    .color(palette_color(ROSE)),
+                                            .add_enabled(
+                                                !read_only,
+                                                egui::Button::new(
+                                                    egui::RichText::new("删除")
+                                                        .size(11.5)
+                                                        .color(palette_color(ROSE)),
+                                                ),
                                             )
                                             .on_hover_text("从这个索引移除这个条目（内容块保留）");
                                         blocked_rects.push(delete_resp.rect);
@@ -921,8 +1288,11 @@ impl App {
                                             return;
                                         }
                                         if locked {
-                                            let follow_resp = ui.button(
-                                                egui::RichText::new(&follow_label).size(11.5),
+                                            let follow_resp = ui.add_enabled(
+                                                !read_only,
+                                                egui::Button::new(
+                                                    egui::RichText::new(&follow_label).size(11.5),
+                                                ),
                                             );
                                             blocked_rects.push(follow_resp.rect);
                                             if follow_resp.clicked() {
@@ -946,10 +1316,13 @@ impl App {
                                             blocked_rects.push(follow_resp.rect);
                                         }
                                         let version_resp = ui
-                                            .button(
-                                                egui::RichText::new(tr("更换版本"))
-                                                    .size(11.5)
-                                                    .color(palette_color(ACCENT_DEEP)),
+                                            .add_enabled(
+                                                !read_only,
+                                                egui::Button::new(
+                                                    egui::RichText::new(tr("更换版本"))
+                                                        .size(11.5)
+                                                        .color(palette_color(ACCENT_DEEP)),
+                                                ),
                                             )
                                             .on_hover_text(tr("打开版本管理，切换这个条目引用的版本"));
                                         blocked_rects.push(version_resp.rect);
@@ -969,6 +1342,38 @@ impl App {
                                 // 只是界面上不再打这个标签。
                                 if re.get("substituted").and_then(|x| x.as_bool()) == Some(true) {
                                     chip(ui, tr("原版已删 · 已替代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                }
+                                // Language-switch marks
+                                // (langswitch line B): an
+                                // unswitched row says why it
+                                // stayed — never bound (gray
+                                // 缺译）, explicitly marked
+                                // missing (orange 已标缺译）,
+                                // or counterparts scattered
+                                // across versions; a switched
+                                // row whose counterpart was
+                                // borrowed from an earlier
+                                // bound state says so (旧版
+                                // 对偶）, so an older
+                                // counterpart never passes
+                                // for the current one.
+                                match switch_mark {
+                                    Some(LangSwitchMark::Missing {
+                                        scattered: true,
+                                        ..
+                                    }) => {
+                                        chip(ui, tr("对偶散居"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                                    }
+                                    Some(LangSwitchMark::Missing { marked: true, .. }) => {
+                                        chip(ui, tr("已标缺译"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                    }
+                                    Some(LangSwitchMark::Missing { .. }) => {
+                                        chip(ui, tr("缺译"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                                    }
+                                    Some(LangSwitchMark::Bound { backtracked: true }) => {
+                                        chip(ui, tr("旧版对偶"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                                    }
+                                    _ => {}
                                 }
                             });
                             if st.confirm_remove_entry == Some(pos) {
@@ -1089,7 +1494,7 @@ impl App {
                                                         lang_input: String::new(),
                                                     },
                                                 ));
-                                            } else if thumb_resp.clicked() {
+                                            } else if thumb_resp.clicked() && !read_only {
                                                 let is_latest = vid == latest_id;
                                                 *action = Some(IndexDetailAction::SwitchVersion(
                                                     pos, vid, s(v, "semver"), is_latest,
@@ -1118,7 +1523,7 @@ impl App {
                                             )],
                                         ));
                                         blocked_rects.push(more_resp.rect);
-                                        if more_resp.clicked() {
+                                        if more_resp.clicked() && !read_only {
                                             self.overlays.push(Overlay::AllVersions {
                                                 entry_pos: pos,
                                                 index_id: st.index_id.clone(),
@@ -1239,15 +1644,17 @@ impl App {
                     }
                 }
                 ui.add_space(4.0);
-                let next_insert = insert_bar(
-                    ui,
-                    pos + 1,
-                    action,
-                    st.insert_choice,
-                    st.pinned_seam == Some(pos + 1),
-                );
-                insert_rects.push((pos + 1, next_insert));
-                content_rects.push(next_insert);
+                if !read_only {
+                    let next_insert = insert_bar(
+                        ui,
+                        pos + 1,
+                        action,
+                        st.insert_choice,
+                        st.pinned_seam == Some(pos + 1),
+                    );
+                    insert_rects.push((pos + 1, next_insert));
+                    content_rects.push(next_insert);
+                }
                 ui.add_space(4.0);
             }
             // ── Drag (long-press) + blank-click resolution ──
@@ -1406,7 +1813,16 @@ impl App {
                     st.entry_drag = Some(moving);
                     st.entry_suppress_click = true;
                 }
-                if st.entry_press.is_none() && ui.input(|i| i.pointer.primary_pressed()) {
+                // The switched view arms no drag
+                // (langswitch line B read-only): with no
+                // press candidate the armed-drag branch
+                // above stays unreachable — the switch also
+                // retired any standing press / drag when
+                // the view changed (apply_lang_switch).
+                if !read_only
+                    && st.entry_press.is_none()
+                    && ui.input(|i| i.pointer.primary_pressed())
+                {
                     if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                         if let Some((cp, rect)) = card_rects
                             .iter()

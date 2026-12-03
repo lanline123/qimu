@@ -174,6 +174,14 @@ impl App {
             },
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
+                    // 整份语言切换 (lang-switch line C): the
+                    // switched view is read-only — the deck's
+                    // delete target retires while it lasts
+                    // (the bar button and the Delete key read
+                    // these same targets).
+                    if st.view_lang.is_some() {
+                        return Vec::new();
+                    }
                     let id = s(&st.item, "id");
                     if id.is_empty() {
                         Vec::new()
