@@ -5543,28 +5543,30 @@ impl App {
         }
     }
 
-    /// The per-page bind bar (SPEC §4, bindBarHtml @2744): one
-    /// chip per language this page stands in a binding
-    /// relation with, in the .lang-chip form enlarged for the
-    /// thumb bar (min-width 32, height 24). (The .bind-open
-    /// panel-open pill that followed the chips was removed
-    /// by user ruling 2026-12-03; the panel stays reachable
-    /// through the chip-click fallback below and other
-    /// entries.)
+    /// The per-page bind bar (SPEC §4, bindBarHtml @2744):
+    /// after the two user rulings of 2026-12-03 below, the
+    /// only chips left on it are the Missing ones, in the
+    /// .lang-chip form enlarged for the thumb bar
+    /// (min-width 32, height 24). (The .bind-open panel-open
+    /// pill that followed the chips was removed by user
+    /// ruling 2026-12-03; the panel stays reachable through
+    /// other entries.)
     /// The chip set was the full content-language set until
-    /// the user ruling of 2026-12-03 took the unbound
-    /// languages off the card: Bound and Missing are both
-    /// rows of the binding table itself, so those chips stay;
-    /// Unbound and no-version languages render no chip, and
-    /// the full set now lives only in the bind panel. Chip
-    /// click is the prototype's DIRECT TOGGLE (@5026): bound
-    /// → unbind, missing → unmark, unbound → bind to the
-    /// same-index page (an occupied target goes through the
-    /// move-confirm overlay); when the same-index bind is
-    /// impossible (no version in that language, or the page
-    /// has no counterpart), the click opens the panel
-    /// instead — the unbound arms stand in the handler but
-    /// no longer have a chip to be clicked from this bar.
+    /// the first ruling of 2026-12-03 took the unbound
+    /// languages off the card, leaving Bound and Missing.
+    /// The second ruling of 2026-12-03 took the Bound chips
+    /// off too: as pure display they repeated the tag row's
+    /// bound-language labels (bound_langs_of already lists
+    /// every language bound to this page), so a bound
+    /// language showed its name twice on one card, and the
+    /// chip's click-to-unbind was ruled useless — unbinding
+    /// lives in the bind panel and #105. A Missing mark is
+    /// the one binding state the tag row does NOT show
+    /// (bound_langs_of skips kind="missing" rows), so the
+    /// Missing chips stay, with their click-to-unmark below
+    /// untouched. The Bound arms stand in the colour /
+    /// tooltip / click matches below but no longer have a
+    /// chip to be rendered or clicked from this bar.
     /// While a pick runs the bar renders but is inert.
     #[allow(clippy::too_many_arguments)]
     fn bind_bar_ui(
@@ -5584,29 +5586,30 @@ impl App {
             let state = target.map(|t| {
                 page_bind_state(&st.bindings, &version_id, slot, &s(&t.version, "id"))
             });
-            // Only languages this page stands in a binding
-            // relation with keep a chip on the card (user
-            // ruling 2026-12-03: the unbound language buttons
-            // leave the card — the full bindable set lives in
-            // the bind panel alone). Bound and Missing are
-            // both rows of the binding table itself (a
-            // missing-translation mark is a kind="missing"
-            // binding row, read by the same page_bind_state),
-            // so both stay, with their toggle clicks below
-            // untouched; Unbound and no-version languages
-            // render nothing here, and their one-click
-            // direct-bind shortcut goes with them.
-            if !matches!(
-                &state,
-                Some(PageBindState::Bound(_)) | Some(PageBindState::Missing(_))
-            ) {
+            // Only a Missing mark keeps a chip on this bar
+            // (user rulings 2026-12-03: the unbound language
+            // buttons left the card — the full bindable set
+            // lives in the bind panel alone — and the Bound
+            // chips left too, repeating the tag row's
+            // bound-language labels with a click-to-unbind
+            // the user ruled useless). A missing-translation
+            // mark is a kind="missing" binding row, read by
+            // the same page_bind_state; it is the one
+            // binding state the tag row never shows, so its
+            // chip stays, with its toggle click below
+            // untouched. Bound, Unbound and no-version
+            // languages render nothing here.
+            if !matches!(&state, Some(PageBindState::Missing(_))) {
                 continue;
             }
             // Chip form follows the #30 chip() spec
             // (tag-style alignment 2026-12-03): no stroke
-            // on any state — the Bound state's accent fill
-            // and the Missing state's orange pair carry the
-            // states on their own.
+            // on any state — the Missing state's orange
+            // pair carries the state on its own. (The
+            // Bound arm of the colour match below is
+            // unreachable since the 2026-12-03 ruling
+            // took the Bound chips off this bar; it
+            // stands with the other Bound arms.)
             let (fill, stroke, fg) = match &state {
                 Some(PageBindState::Bound(_)) => {
                     (ACCENT, egui::Stroke::NONE, egui::Color32::WHITE)
@@ -5656,6 +5659,10 @@ impl App {
             .min_size(egui::vec2(32.0, 20.0));
             if ui.add(chip).on_hover_text(tip).clicked() && !picking {
                 match (target, state) {
+                    // Unreachable from this bar since the
+                    // 2026-12-03 ruling (Bound chips no
+                    // longer render here); unbinding is
+                    // done in the bind panel and #105.
                     (Some(_), Some(PageBindState::Bound(b))) => {
                         acts.push(DetailAct::Unbind {
                             binding_id: s(&b, "id"),

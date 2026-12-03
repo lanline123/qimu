@@ -2996,23 +2996,57 @@ impl App {
                 ConfirmAction::PurgeTrashMany(ids) => {
                     let mut ok = 0usize;
                     let mut org_blocked = 0usize;
+                    let mut failed: Vec<(String, String)> = Vec::new();
                     for id in &ids {
                         // Same org-row gate as the batch restore.
                         if self.trash_row_is_org(id) && !self.org_online() {
                             org_blocked += 1;
                             continue;
                         }
-                        if self
-                            .call_work("POST", &format!("/v1/trash/{id}/purge"), Some(json!({})))
-                            .is_ok()
-                        {
-                            ok += 1;
+                        // Failures are collected, not
+                        // swallowed: the report below names
+                        // the kept rows and their reason
+                        // categories (trash-delete diagnosis
+                        // 2026-12-03 — a bare success count
+                        // made pin-guard and permission
+                        // refusals read as "deleted, then
+                        // back again").
+                        match self.call_work(
+                            "POST",
+                            &format!("/v1/trash/{id}/purge"),
+                            Some(json!({})),
+                        ) {
+                            Ok(_) => ok += 1,
+                            Err(e) => failed.push((self.trash_row_title(id), e)),
                         }
                     }
                     self.msg = format!("{} {} {}", tr("已彻底删除"), ok, tr("项"));
                     if org_blocked > 0 {
                         self.msg +=
                             &format!("；{org_blocked} 项组织内容需要连接服务器后才能彻底删除");
+                    }
+                    if !failed.is_empty() {
+                        let names: Vec<String> = failed
+                            .iter()
+                            .map(|(t, _)| t.clone())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        if names.len() == failed.len() && failed.len() <= 3 {
+                            let quoted: Vec<String> =
+                                names.iter().map(|t| format!("《{t}》")).collect();
+                            self.msg += &format!(
+                                "；{} 项未能删除，仍保留在回收站中：{}（{}）",
+                                failed.len(),
+                                quoted.join("、"),
+                                Self::purge_fail_summary(&failed)
+                            );
+                        } else {
+                            self.msg += &format!(
+                                "；{} 项未能删除，仍保留在回收站中（{}）",
+                                failed.len(),
+                                Self::purge_fail_summary(&failed)
+                            );
+                        }
                     }
                     if let TrashFrame::List(ls) = self.trash.stack.top_mut() {
                         ls.selected.clear();
@@ -3049,39 +3083,71 @@ impl App {
                         Vec::new()
                     };
                     match self.call_work("POST", "/v1/trash/purge-all", Some(json!({}))) {
-                        Ok(_) => {
-                            // Offline, an org row cannot be purged
-                            // at all: count it as kept (it needs a
-                            // connection) instead of burning one
-                            // connect timeout per row on REST calls
-                            // whose errors were swallowed while the
-                            // bin claimed to be empty (user ruling
-                            // 2026-11-30). The rows stay on the
-                            // server and re-merge on the next load;
-                            // the message says exactly that.
-                            let mut org_kept = 0usize;
+                        Ok(v) => {
+                            // Read back what purge-all actually
+                            // did: both faces now return the
+                            // rows they kept, by name and reason
+                            // (pin guard locally, permission
+                            // gate on the server). The bin is
+                            // announced empty only when nothing
+                            // stayed (trash-delete diagnosis
+                            // 2026-12-03 — the old code took
+                            // Ok for an empty bin and the kept
+                            // rows silently reappeared on the
+                            // next load).
+                            let mut purged = v
+                                .get("purged")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0) as usize;
+                            let mut failed: Vec<(String, String)> = v
+                                .get("failed")
+                                .and_then(|x| x.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .map(|f| (s(f, "title"), s(f, "error")))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            // Offline, an org row cannot be
+                            // purged at all: count it as kept
+                            // (it needs a connection) instead of
+                            // burning one connect timeout per
+                            // row on REST calls whose errors
+                            // were swallowed while the bin
+                            // claimed to be empty (user ruling
+                            // 2026-11-30). Online, a failed
+                            // REST purge keeps its real error —
+                            // a 403 is reported as permission,
+                            // never folded into the connection
+                            // bucket (trash-delete diagnosis
+                            // 2026-12-03).
                             for id in &org_ids {
                                 if !self.org_online() {
-                                    org_kept += 1;
+                                    failed.push((
+                                        self.trash_row_title(id),
+                                        "服务器不可达".to_string(),
+                                    ));
                                     continue;
                                 }
-                                if self
-                                    .call(
-                                        "POST",
-                                        &format!("/v1/trash/{id}/purge"),
-                                        Some(json!({})),
-                                    )
-                                    .is_err()
-                                {
-                                    org_kept += 1;
+                                match self.call(
+                                    "POST",
+                                    &format!("/v1/trash/{id}/purge"),
+                                    Some(json!({})),
+                                ) {
+                                    Ok(_) => purged += 1,
+                                    Err(e) => {
+                                        failed.push((self.trash_row_title(id), e))
+                                    }
                                 }
                             }
-                            self.msg = if org_kept > 0 {
-                                format!(
-                                    "本地回收站已清空；{org_kept} 项组织内容需要连接服务器后才能彻底删除，仍保留在回收站中"
-                                )
-                            } else {
+                            self.msg = if failed.is_empty() {
                                 "已清空回收站".into()
+                            } else {
+                                format!(
+                                    "已彻底删除 {purged} 项；{} 项未能删除，仍保留在回收站中（{}）",
+                                    failed.len(),
+                                    Self::purge_fail_summary(&failed)
+                                )
                             };
                             self.trash.stack = NavStack::new(TrashFrame::List(TrashListState {
                                 filter: 0,

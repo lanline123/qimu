@@ -730,15 +730,34 @@ pub(crate) async fn purge_all_trash(State(st): State<St>, headers: HeaderMap) ->
         store.trash_list().map_err(bad)?
     };
     let mut purged = 0usize;
+    let mut failed: Vec<Value> = Vec::new();
     for row in rows {
-        if trash_row_cap(&st, &user, &row).is_ok() {
+        // Cap and purge failures are reported per row, not
+        // swallowed: the client's EmptyTrash reads the list
+        // back and tells the user which rows stayed and why
+        // — a permission refusal must not read as an empty
+        // bin (trash-delete diagnosis 2026-12-03). The
+        // error text is the same body a single-row purge
+        // would have answered with.
+        let attempt = trash_row_cap(&st, &user, &row).and_then(|_| {
             let store = st.store.lock().unwrap();
-            if store.trash_purge(&row.id).is_ok() {
-                purged += 1;
-            }
+            store.trash_purge(&row.id).map_err(bad)
+        });
+        match attempt {
+            Ok(_) => purged += 1,
+            Err((_, body)) => failed.push(json!({
+                "id": row.id,
+                "kind": row.kind,
+                "title": row.title,
+                "error": body
+                    .0
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or_default(),
+            })),
         }
     }
-    Ok(Json(json!({ "purged": purged })))
+    Ok(Json(json!({ "purged": purged, "failed": failed })))
 }
 
 // ---------------- page-level visual editing ----------------

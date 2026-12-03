@@ -2146,12 +2146,25 @@ impl LocalStore {
                     let store = self.store.lock().unwrap();
                     let rows = store.trash_list()?;
                     let mut purged = 0usize;
+                    let mut failed: Vec<Value> = Vec::new();
                     for row in rows {
-                        if store.trash_purge(&row.id).is_ok() {
-                            purged += 1;
+                        match store.trash_purge(&row.id) {
+                            Ok(_) => purged += 1,
+                            Err(e) => failed.push(json!({
+                                "id": row.id,
+                                "kind": row.kind,
+                                "title": row.title,
+                                "error": e,
+                            })),
                         }
                     }
-                    Ok(json!({ "purged": purged }))
+                    // The failures ride along by name and
+                    // reason: the caller (EmptyTrash) reports
+                    // which rows stayed and why instead of
+                    // announcing an empty bin over rows the
+                    // pin guard kept (trash-delete diagnosis
+                    // 2026-12-03).
+                    Ok(json!({ "purged": purged, "failed": failed }))
                 }
                 ("POST", ["v1", "trash", id, "restore"]) => {
                     let store = self.store.lock().unwrap();

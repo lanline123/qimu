@@ -3027,6 +3027,69 @@ impl App {
         }
     }
 
+    /// The loaded title of one trash row, for failure
+    /// reports that name the rows they kept.
+    pub(super) fn trash_row_title(&self, trash_id: &str) -> String {
+        self.trash
+            .items
+            .iter()
+            .find(|t| s(t, "id") == trash_id)
+            .map(|t| s(t, "title"))
+            .unwrap_or_default()
+    }
+
+    /// Classify one failed purge's error text for the
+    /// batch / empty-bin reports, which name reason
+    /// categories instead of raw errors (trash-delete
+    /// diagnosis 2026-12-03). The texts matched are the
+    /// stable verdicts of the layers below: core's
+    /// pin-guard wording, the server's permission body,
+    /// and the humanized transport sentence. A permission
+    /// refusal must never be bucketed as a connection
+    /// problem — that misreport is half of what made kept
+    /// rows look undeletable.
+    pub(super) fn purge_fail_kind(error: &str) -> &'static str {
+        if error.contains("钉为正式版") {
+            "pinned"
+        } else if error.contains("没有权限") {
+            "permission"
+        } else if error.contains("服务器不可达") {
+            "connection"
+        } else {
+            "other"
+        }
+    }
+
+    /// The category counts of a set of failed purges,
+    /// rendered for the status line:
+    /// "2 项被演示钉版、1 项无权限" style.
+    pub(super) fn purge_fail_summary(fails: &[(String, String)]) -> String {
+        let (mut pinned, mut permission, mut connection, mut other) =
+            (0usize, 0usize, 0usize, 0usize);
+        for (_, e) in fails {
+            match Self::purge_fail_kind(e) {
+                "pinned" => pinned += 1,
+                "permission" => permission += 1,
+                "connection" => connection += 1,
+                _ => other += 1,
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if pinned > 0 {
+            parts.push(format!("{pinned} 项被演示钉版"));
+        }
+        if permission > 0 {
+            parts.push(format!("{permission} 项无权限"));
+        }
+        if connection > 0 {
+            parts.push(format!("{connection} 项连接失败"));
+        }
+        if other > 0 {
+            parts.push(format!("{other} 项其他原因"));
+        }
+        parts.join("、")
+    }
+
     pub(super) fn trash_purge(&mut self, trash_id: &str) {
         // Same org-row gate as trash_restore.
         if self.trash_row_is_org(trash_id) && !self.org_online() {
