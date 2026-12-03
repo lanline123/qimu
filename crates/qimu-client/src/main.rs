@@ -44,6 +44,7 @@ mod present;
 mod products_ui;
 mod prototype_dialogs;
 mod refresh;
+mod remote;
 mod review;
 mod select;
 mod seq_thumbs;
@@ -76,6 +77,7 @@ use index::*;
 use local_env::*;
 use messages::*;
 use migration::*;
+use remote::*;
 use full_editor::*;
 #[allow(dead_code)] // T2 spike: hosted-show shell, no call sites yet
 mod hosted_show;
@@ -485,6 +487,19 @@ struct App {
     /// the update-check / LAN-discovery channel shape): carries
     /// the probed URL and whether the server answered at all.
     org_probe_rx: Option<std::sync::mpsc::Receiver<(String, bool)>>,
+    /// The async TaskManager's UI-thread hub (async L0, DESIGN
+    /// §2): every TM-managed remote call submits through it and
+    /// its completions drain from it (remote.rs owns the whole
+    /// mechanism; the sync ureq funnel above stays for the
+    /// not-yet-migrated surfaces until P4).
+    remote: RemoteHub,
+    /// Session generation (async L0, DESIGN §2.3): bumped by
+    /// every identity-context change — the bump funnels through
+    /// `clear_account_state`, which every login / logout /
+    /// connection switch / anonymous re-entry passes through —
+    /// and stamped onto every TM submission; a result stamped
+    /// with an older generation is void on arrival.
+    session_gen: u64,
     add_url: String,
     add_name: String,
     add_user: String,
@@ -632,6 +647,11 @@ struct App {
     messages: Vec<Value>,
     msg_filter: Option<String>,
     msg_pull_since: i64,
+    /// The notification pull's TM slot (async L0): `Pending`
+    /// while a pull is in flight — the org sweep re-enters
+    /// `pull_notifications` every cycle, and the in-flight pull
+    /// serves those beats instead of stacking a second one.
+    msg_pull_state: CallState<()>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -1249,6 +1269,8 @@ impl App {
             org_cooldown_until: std::cell::Cell::new(None),
             org_cooldown_strikes: std::cell::Cell::new(0),
             org_probe_rx: None,
+            remote: RemoteHub::new(cc.egui_ctx.clone()),
+            session_gen: 0,
             add_url: String::new(),
             add_name: String::new(),
             add_user: String::new(),
@@ -1297,6 +1319,7 @@ impl App {
             messages: vec![],
             msg_filter: None,
             msg_pull_since: 0,
+            msg_pull_state: CallState::Idle,
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),
@@ -2545,6 +2568,15 @@ impl eframe::App for App {
         if self.local.is_some() {
             ctx.request_repaint_after(EXT_POLL_INTERVAL);
         }
+        // Async L0 (DESIGN §2.2): TM completions land at the
+        // same fixed point as the other channel drains, BEFORE
+        // apply_dirty, so a fill-in's data writes and dirty
+        // marks are consumed by this frame's apply pass. The
+        // drain is budgeted (16 events / 4 ms); the rest stays
+        // queued for the next frame.
+        if self.drain_remote_events() {
+            ctx.request_repaint();
+        }
         // Dead-server backoff (2026-12-02 freeze fix): fire a
         // due liveness re-probe and drain a landed verdict
         // BEFORE this frame's drain, so a reachable verdict's
@@ -3674,7 +3706,12 @@ fn main() {
         viewport,
         ..Default::default()
     };
-    match eframe::run_native("启幕", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+    let run_result = eframe::run_native("启幕", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    // Async L0: the TM runtime outlives no frame — shut it
+    // down in an orderly, bounded way now that the UI loop has
+    // ended, whichever way it ended.
+    remote::shutdown_runtime();
+    match run_result {
         Ok(()) => startup_log("qimu-client exited normally"),
         Err(e) => {
             // Previously main returned this Err and the process died

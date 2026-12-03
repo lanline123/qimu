@@ -161,6 +161,7 @@ pub(super) fn issue_guest_token(url: &str) -> Option<String> {
 /// DNS / timeout), so the box is unreachable right now. The
 /// carried string is byte-identical to the error `raw_call`
 /// has always returned.
+#[derive(Clone)]
 pub(super) enum CallFail {
     Http(String),
     Transport(String),
@@ -183,6 +184,24 @@ impl CallFail {
             CallFail::Transport(s) => humanize_transport_error(&s),
         }
     }
+}
+
+/// The business-error text of a non-success response body:
+/// the server's `error` field when the body is JSON carrying
+/// one, else the raw body. Shared by the ureq pipeline above
+/// and the reqwest pipeline (remote.rs, async L0) so both
+/// engines word a server verdict identically — the extraction
+/// is the equivalence contract, so it lives in exactly one
+/// place.
+pub(super) fn http_error_text(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| text.to_string())
 }
 
 /// Translate a transport failure into the one human sentence
@@ -295,14 +314,7 @@ pub(super) fn raw_call_k_impl(
         Ok(r) => r.into_json::<Value>().map_err(|e| CallFail::Http(e.to_string())),
         Err(ureq::Error::Status(_, r)) => {
             let text = r.into_string().unwrap_or_default();
-            Err(CallFail::Http(serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(|e| e.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or(text)))
+            Err(CallFail::Http(http_error_text(&text)))
         }
         Err(e) => Err(CallFail::Transport(format!("请求失败: {e}"))),
     }

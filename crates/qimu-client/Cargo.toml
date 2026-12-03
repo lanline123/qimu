@@ -36,6 +36,14 @@ winit = "0.30"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 ureq = { version = "2", features = ["json"] }
+# Async L0 (DESIGN §2; engine ruling 2026-12-03: 甲): the
+# TaskManager's engine — one process-wide Tokio runtime plus
+# a pooled reqwest client (remote.rs). The TLS stack is
+# rustls (already in the graph through ureq, ring included),
+# so no native TLS dependency joins the build. The sync ureq
+# pipeline stays untouched until the P4 cleanup.
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 base64 = "0.22"
 rfd = "0.15"
 # Same spec as qimu-core's rusqlite: used read-only by the library

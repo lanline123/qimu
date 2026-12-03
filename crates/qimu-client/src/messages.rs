@@ -110,12 +110,61 @@ impl App {
     /// and the merge dedupes the overlap by id and honors the
     /// local tombstones. Logged out, there is nothing to pull;
     /// the local list still refreshes.
+    ///
+    /// Async L0 (DESIGN §2, the pattern surface): the pull
+    /// rides the TaskManager — the GET is a TM flight and the
+    /// mirror merge a TM work write on the `messages` lane;
+    /// what used to run inline after the synchronous call now
+    /// runs in the fill-in handlers below
+    /// (`on_notifications_pulled` / `on_notifications_merged`)
+    /// when the results land. Timing, cursor rule, unread
+    /// derivation and failure presentation are unchanged: a
+    /// failed or gated pull still ends in the mirror re-read.
     pub(super) fn pull_notifications(&mut self) {
         if self.user.is_some() {
+            // The sweep re-enters here every cycle: a pull
+            // already in flight serves this beat too (stacking
+            // a second one would only race the cursor), and the
+            // mirror still re-reads, as it did. An overdue slot
+            // (past every timeout the engine carries) is the
+            // one exception — fall through and re-submit; a
+            // late event for the overwritten slot is harmless
+            // (the cursor only advances, the merge dedupes).
+            if let CallState::Pending { started, .. } = self.msg_pull_state {
+                if started.elapsed() < std::time::Duration::from_secs(150) {
+                    self.refresh_messages();
+                    return;
+                }
+            }
             let since = (self.msg_pull_since - 60_000).max(0);
-            if let Ok(v) =
-                self.call("GET", &format!("/v1/notifications?since={since}"), None)
-            {
+            let path = format!("/v1/notifications?since={since}");
+            match self.remote_submit_get(RemoteKind::MessagesPull, "messages", path) {
+                SubmitResult::Flight(token) => {
+                    self.msg_pull_state = CallState::Pending {
+                        token,
+                        started: std::time::Instant::now(),
+                    };
+                    return;
+                }
+                SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                    self.msg_pull_state = CallState::Failed {
+                        err: fail,
+                        retry: None,
+                    };
+                }
+            }
+        }
+        self.refresh_messages();
+    }
+
+    /// Fill-in for the pull's first leg (async L0): the cursor
+    /// advance and the merge submission that used to sit after
+    /// the synchronous GET. On failure the mirror re-read still
+    /// runs — the synchronous version's tail, unchanged.
+    pub(super) fn on_notifications_pulled(&mut self, outcome: Result<Value, CallFail>) {
+        self.msg_pull_state = CallState::Idle;
+        match outcome {
+            Ok(v) => {
                 let items = v.get("items").cloned().unwrap_or(json!([]));
                 if let Some(arr) = items.as_array() {
                     let max_ms = arr.iter().map(|m| i(m, "created_ms")).max().unwrap_or(0);
@@ -123,13 +172,22 @@ impl App {
                         self.msg_pull_since = max_ms;
                     }
                 }
-                let _ = self.call_work(
+                let _ = self.remote_submit_work(
+                    RemoteKind::MessagesMerge,
+                    "messages",
                     "POST",
-                    "/v1/local-messages/merge",
+                    "/v1/local-messages/merge".to_string(),
                     Some(json!({ "items": items })),
                 );
             }
+            Err(_) => self.refresh_messages(),
         }
+    }
+
+    /// Fill-in for the merge leg: the merge verdict was ignored
+    /// by the synchronous version too (`let _ =`); the mirror
+    /// re-read is the landing either way.
+    pub(super) fn on_notifications_merged(&mut self, _outcome: Result<Value, CallFail>) {
         self.refresh_messages();
     }
 

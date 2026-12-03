@@ -1056,6 +1056,17 @@ impl App {
     /// context that spawned them and are closed out here as well
     /// (audits H1 / M2 / N4).
     pub(super) fn clear_account_state(&mut self) {
+        // Async L0 (DESIGN §2.3): this is the one funnel every
+        // identity-context change passes through (login,
+        // logout, connection switch, anonymous re-entry, the
+        // org settings reset) — so the session generation bumps
+        // here, once, and no change point can be missed. TM
+        // results stamped with the old generation are void on
+        // arrival; the messages pull slot belonged to the old
+        // context too and resets with it (its in-flight event
+        // will be dropped by the generation check).
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.msg_pull_state = CallState::Idle;
         // Credential drafts typed for the previous context.
         self.password.clear();
         self.add_pass.clear();

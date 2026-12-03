@@ -1,0 +1,718 @@
+//! 远程任务域（远程调用全面异步化 L0 地基，DESIGN
+//! ~/workspace/qimu-async/DESIGN.md §2）：统一任务管理器
+//! TaskManager —— 进程级单一 Tokio Runtime + reqwest 引擎
+//! （用户 2026-12-03 选型裁定：甲）、RemoteEvent 通道回填、
+//! 双层代次防过期（会话代次 + 槽位 token）、GET 合流、按资源
+//! 写串行。旧 ureq 同步管线（http.rs）原样保留，P4 才清理；
+//! 本模块只新增，不删旧。
+//!
+//! 分工红线（DESIGN §2.1/§2.5）：发起判定永远在 UI 线程的
+//! 发起点（未登录零访问、退避门、架构墙谓词都在这里过）；
+//! 工人只执行、只回传 CallFail 种类；可达性闩与退避梯只许
+//! UI 线程在回填点喂养（`knocked` 标记哪次任务真的敲了门）。
+
+use super::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+// ----------------------------------------------------------------
+// Slot state (DESIGN §2.1)
+// ----------------------------------------------------------------
+
+/// One asynchronous call's slot state: it lives on the
+/// consuming surface (a page, a dialog, a wall), never in a
+/// global table — when the surface dies, the slot and any late
+/// result die with it. `Ready` is the fill-in's hand-off: the
+/// surface takes the value out and resets to `Idle`.
+pub(super) enum CallState<T> {
+    Idle,
+    Pending { token: u64, started: Instant },
+    Ready(T),
+    Failed { err: CallFail, retry: Option<RetrySpec> },
+}
+
+/// The re-submission shape a failed slot may offer (DESIGN
+/// §2.4): the surface can hang a manual retry entry on it.
+/// Writes are never auto-retried (decision 2 of the design's
+/// ruling list) — a spec exists for the manual entry only.
+pub(super) struct RetrySpec {
+    pub(super) method: String,
+    pub(super) path: String,
+}
+
+// ----------------------------------------------------------------
+// Routing snapshot & requests (DESIGN §2.1)
+// ----------------------------------------------------------------
+
+/// The routing snapshot captured at submission time on the UI
+/// thread: the request executes under the identity of the
+/// moment it was submitted, and its result is validated
+/// against the session generation before it may land — a
+/// result that arrives after a logout / server switch /
+/// anonymous re-entry is void (DESIGN §2.3, the cross-account
+/// hard line).
+#[derive(Clone)]
+pub(super) struct RouteSnap {
+    pub(super) local: Option<std::sync::Arc<local_store::LocalStore>>,
+    pub(super) server: String,
+    pub(super) token: Option<String>,
+    pub(super) session_gen: u64,
+}
+
+/// What a TM task executes on the worker.
+pub(super) enum CallReq {
+    /// Pure REST through the reqwest engine.
+    Rest {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    },
+    /// `call_work` semantics on the worker: local dispatch
+    /// first, REST fallback — the `work_call_thread` body with
+    /// its engine swapped (and, like it, never touching the
+    /// reachability latch, which is UI-thread state).
+    Work {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    },
+}
+
+// ----------------------------------------------------------------
+// Events (DESIGN §2.2)
+// ----------------------------------------------------------------
+
+/// Which business surface a completion belongs to. The drain
+/// dispatches on this to the surface's fill-in handler (its
+/// ThenAction — the code that used to sit after the synchronous
+/// call), which runs on the UI thread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RemoteKind {
+    /// messages 拉取 first leg: GET /v1/notifications.
+    MessagesPull,
+    /// messages 拉取 second leg: the local mirror merge write.
+    MessagesMerge,
+}
+
+/// One landed task result, as dispatched to its surface.
+pub(super) struct RemoteEvent {
+    pub(super) token: u64,
+    pub(super) kind: RemoteKind,
+    pub(super) res_key: String,
+    pub(super) session_gen: u64,
+    /// Whether executing this task actually knocked on the
+    /// server (a REST leg ran). Only real knocks feed the
+    /// reachability latch at the fill-in point — a locally
+    /// answered Work task must not, exactly as `call_work`'s
+    /// dispatch-answered path never reaches `call`.
+    pub(super) knocked: bool,
+    pub(super) outcome: Result<Value, CallFail>,
+}
+
+/// How a submission resolved at the submission point itself.
+pub(super) enum SubmitResult {
+    /// In flight (or attached to an identical in-flight GET);
+    /// the surface's slot tracks this token.
+    Flight(u64),
+    /// The read backoff gate answered at once, without a knock
+    /// and without feeding anything (DESIGN §2.5.2) — the same
+    /// Transport verdict `call_k`'s gate returns.
+    Gated(CallFail),
+    /// Refused at the submission point (no active connection —
+    /// the zero-access guard of DESIGN §2.5.1).
+    Refused(CallFail),
+}
+
+// ----------------------------------------------------------------
+// The reqwest engine (DESIGN §4, engine 甲)
+// ----------------------------------------------------------------
+
+/// The long-lived reqwest client: one connection pool for the
+/// whole process, timeouts mirroring the ureq pipeline's
+/// standing values (5 s connect, 120 s read inactivity — the
+/// read bound is an inactivity window, not a total cap, on
+/// both engines).
+#[derive(Clone)]
+pub(super) struct RemoteClient {
+    inner: reqwest::Client,
+}
+
+impl RemoteClient {
+    pub(super) fn new() -> Self {
+        let inner = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(8)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        RemoteClient { inner }
+    }
+
+    /// The kind-carrying REST call, the reqwest counterpart of
+    /// `raw_call_k`: same perf instrumentation (M3), same
+    /// Authorization shape, same CallFail classification (see
+    /// the equivalence note on `call_impl`).
+    pub(super) async fn call(
+        &self,
+        server: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CallFail> {
+        if !perf_enabled() {
+            return self.call_impl(server, token, method, path, body).await;
+        }
+        let t = Instant::now();
+        let r = self.call_impl(server, token, method, path, body).await;
+        let ms = t.elapsed().as_millis();
+        perf_rest_note(ms);
+        perf_log(&format!("rest {method} {path} {ms}ms"));
+        r
+    }
+
+    /// Error-semantics equivalence with the ureq pipeline
+    /// (async L0's hard gate for engine 甲), branch by branch:
+    /// - success status → body parsed as JSON; a parse failure
+    ///   is `Http` with the parse error's text (ureq:
+    ///   `into_json` mapped the same way);
+    /// - non-success status → `Http` with the server's verdict
+    ///   text, extracted by the SHARED `http_error_text` (the
+    ///   `error` field when the body is JSON carrying one, else
+    ///   the raw body) — one extraction function for both
+    ///   engines, so the wording cannot drift;
+    /// - the send itself failing (connect / DNS / timeout /
+    ///   request build) → `Transport` with the same
+    ///   `请求失败: {e}` wrap as ureq's catch-all non-Status
+    ///   arm. The inner renderings differ (hyper vs ureq) —
+    ///   that text is log-only by standing ruling
+    ///   (`CallFail::into_string` humanizes Transport before
+    ///   anything reaches the screen), so the category is the
+    ///   contract, and the category matches.
+    async fn call_impl(
+        &self,
+        server: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CallFail> {
+        let full = format!("{}{}", normalize_url(server), path);
+        let mut req = match method {
+            "GET" => self.inner.get(&full),
+            "PUT" => self.inner.put(&full),
+            "PATCH" => self.inner.patch(&full),
+            "DELETE" => self.inner.delete(&full),
+            _ => self.inner.post(&full),
+        };
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let sent = match body {
+            Some(b) => req.json(&b).send().await,
+            None => req.send().await,
+        };
+        match sent {
+            Ok(r) => {
+                if r.status().is_success() {
+                    r.json::<Value>()
+                        .await
+                        .map_err(|e| CallFail::Http(e.to_string()))
+                } else {
+                    // A body that dies mid-read degrades to the
+                    // empty body here — ureq's arm does the same
+                    // (`into_string().unwrap_or_default()`), and
+                    // the verdict stays Http either way.
+                    let text = r.text().await.unwrap_or_default();
+                    Err(CallFail::Http(http_error_text(&text)))
+                }
+            }
+            Err(e) => Err(CallFail::Transport(format!("请求失败: {e}"))),
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// The one runtime (DESIGN §2)
+// ----------------------------------------------------------------
+
+/// The process-wide Tokio runtime: built lazily on the first
+/// TM submission (a purely local session never pays for it),
+/// shut down explicitly from `main` once `run_native` returns
+/// (`shutdown_runtime`) — no task outlives the process, and the
+/// shutdown is bounded so a stuck request cannot hang exit.
+static RUNTIME: std::sync::Mutex<Option<tokio::runtime::Runtime>> =
+    std::sync::Mutex::new(None);
+
+fn runtime_handle() -> tokio::runtime::Handle {
+    let mut slot = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("qimu-remote")
+            .enable_all()
+            .build()
+            .expect("qimu remote runtime");
+        *slot = Some(rt);
+    }
+    slot.as_ref().unwrap().handle().clone()
+}
+
+/// Orderly exit for the runtime (called from `main` after the
+/// UI loop ends): in-flight tasks get a short grace window to
+/// land their events, then the runtime stops regardless.
+pub(super) fn shutdown_runtime() {
+    let rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(rt) = rt {
+        rt.shutdown_timeout(Duration::from_millis(500));
+        startup_log("remote runtime shut down");
+    }
+}
+
+// ----------------------------------------------------------------
+// Worker execution
+// ----------------------------------------------------------------
+
+/// Execute one request off the UI thread; returns whether the
+/// server was actually knocked, beside the outcome.
+async fn exec_on_worker(
+    client: RemoteClient,
+    snap: RouteSnap,
+    req: CallReq,
+) -> (bool, Result<Value, CallFail>) {
+    match req {
+        CallReq::Rest { method, path, body } => {
+            let r = client
+                .call(&snap.server, snap.token.as_deref(), &method, &path, body)
+                .await;
+            (true, r)
+        }
+        CallReq::Work { method, path, body } => {
+            if let Some(local) = &snap.local {
+                // Local dispatch is blocking SQLite work: it
+                // runs on the runtime's blocking pool, never on
+                // an async worker thread. `dispatch` is the
+                // worker seat (busy-retry), the same seat
+                // `work_call_thread` takes.
+                let local = local.clone();
+                let (m, p, b) = (method.clone(), path.clone(), body.clone());
+                let joined =
+                    tokio::task::spawn_blocking(move || local.dispatch(&m, &p, b.as_ref()))
+                        .await;
+                match joined {
+                    // A local verdict is an answered call: the
+                    // local engine's error string is a business
+                    // verdict, hence the Http kind.
+                    Ok(Some(r)) => return (false, r.map_err(CallFail::Http)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return (
+                            false,
+                            Err(CallFail::Transport(format!(
+                                "local dispatch task failed: {e}"
+                            ))),
+                        )
+                    }
+                }
+            } else if crate::local_dispatch::claimed_write(&method, &path) {
+                // The architecture wall, at the worker seat with
+                // the same wording `work_call_thread` refuses
+                // with (the submission point's own checks mirror
+                // it for the shapes it knows are local).
+                return (
+                    false,
+                    Err(CallFail::Http(
+                        tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string(),
+                    )),
+                );
+            }
+            let r = client
+                .call(&snap.server, snap.token.as_deref(), &method, &path, body)
+                .await;
+            (true, r)
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// The hub (UI-thread bookkeeping)
+// ----------------------------------------------------------------
+
+struct Flight {
+    session_gen: u64,
+    res_key: String,
+    is_write: bool,
+    /// The dedup key when this flight is a GET: (path, gen).
+    get_key: Option<(String, u64)>,
+    waiters: Vec<(RemoteKind, String)>,
+}
+
+struct QueuedWrite {
+    token: u64,
+    snap: RouteSnap,
+    req: CallReq,
+    kind: RemoteKind,
+    res_key: String,
+}
+
+#[derive(Default)]
+struct WriteLane {
+    busy: bool,
+    queue: VecDeque<QueuedWrite>,
+}
+
+/// The TaskManager's UI-thread half: the pooled client, the
+/// completion channel, and the flight/lane bookkeeping. All of
+/// it is touched only from `App` methods on the frame thread;
+/// workers hold nothing but the client, the route snapshot and
+/// a channel sender (DESIGN §2.5: cross-thread producers never
+/// touch UI state, they post through the channel and the drain
+/// acts on their behalf — the DirtySet rule, applied to TM).
+pub(super) struct RemoteHub {
+    client: RemoteClient,
+    /// Stored so a landed completion can wake the frame loop at
+    /// once instead of waiting for the next poll tick.
+    egui_ctx: egui::Context,
+    tx: mpsc::Sender<(u64, bool, Result<Value, CallFail>)>,
+    rx: mpsc::Receiver<(u64, bool, Result<Value, CallFail>)>,
+    next_token: u64,
+    flights: HashMap<u64, Flight>,
+    get_flights: HashMap<(String, u64), u64>,
+    write_lanes: HashMap<String, WriteLane>,
+}
+
+impl RemoteHub {
+    pub(super) fn new(egui_ctx: egui::Context) -> Self {
+        let (tx, rx) = mpsc::channel();
+        RemoteHub {
+            client: RemoteClient::new(),
+            egui_ctx,
+            tx,
+            rx,
+            next_token: 0,
+            flights: HashMap::new(),
+            get_flights: HashMap::new(),
+            write_lanes: HashMap::new(),
+        }
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
+    }
+
+    fn spawn_flight(&self, token: u64, snap: RouteSnap, req: CallReq) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        runtime_handle().spawn(async move {
+            let (knocked, outcome) = exec_on_worker(client, snap, req).await;
+            let _ = tx.send((token, knocked, outcome));
+            ctx.request_repaint();
+        });
+    }
+}
+
+// ----------------------------------------------------------------
+// Submission & drain (App side)
+// ----------------------------------------------------------------
+
+impl App {
+    /// The identity this moment's submissions execute under.
+    fn route_snap(&self) -> RouteSnap {
+        RouteSnap {
+            local: self.local.clone(),
+            server: self.server.clone(),
+            token: self.token.clone(),
+            session_gen: self.session_gen,
+        }
+    }
+
+    /// Submit a GET through the TM (DESIGN §2.3): identical
+    /// in-flight GETs (same path, same session generation)
+    /// merge — the later surface attaches as a co-waiter of the
+    /// running flight instead of knocking twice.
+    pub(super) fn remote_submit_get(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        path: String,
+    ) -> SubmitResult {
+        // Zero-access guard (DESIGN §2.5.1): with no active
+        // connection there is no lawful knock at all; surfaces
+        // keep their own stricter gates on top (the messages
+        // pull still only submits inside a named session).
+        if self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no active connection".into(),
+            ));
+        }
+        // Backoff gate (DESIGN §2.5.2): the same predicate and
+        // the same verdict wording as `call_k`'s gate; nothing
+        // is fed and nothing is cleared — recovery stays with
+        // the patrol's expiry probe and any answered call.
+        if self.org_cooldown_active() {
+            return SubmitResult::Gated(CallFail::Transport(format!(
+                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
+            )));
+        }
+        let snap = self.route_snap();
+        let key = (path.clone(), snap.session_gen);
+        if let Some(&token) = self.remote.get_flights.get(&key) {
+            if let Some(f) = self.remote.flights.get_mut(&token) {
+                f.waiters.push((kind, res_key.to_string()));
+                perf_log(&format!(
+                    "remote dedup token={token} kind={kind:?} gen={}",
+                    snap.session_gen
+                ));
+                return SubmitResult::Flight(token);
+            }
+        }
+        let token = self.remote.alloc_token();
+        self.remote.flights.insert(
+            token,
+            Flight {
+                session_gen: snap.session_gen,
+                res_key: res_key.to_string(),
+                is_write: false,
+                get_key: Some(key.clone()),
+                waiters: vec![(kind, res_key.to_string())],
+            },
+        );
+        self.remote.get_flights.insert(key, token);
+        perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={} GET {path}",
+            snap.session_gen
+        ));
+        self.remote.spawn_flight(
+            token,
+            snap,
+            CallReq::Rest {
+                method: "GET".to_string(),
+                path,
+                body: None,
+            },
+        );
+        SubmitResult::Flight(token)
+    }
+
+    /// Submit a work call (local-first semantics) through the
+    /// TM, serialized per resource (DESIGN §2.3): while a write
+    /// for the same `ResKey` is in flight, later writes for
+    /// that resource queue in submission order; writes for
+    /// other resources proceed concurrently.
+    pub(super) fn remote_submit_work(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        method: &str,
+        path: String,
+        body: Option<Value>,
+    ) -> SubmitResult {
+        if self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no active connection".into(),
+            ));
+        }
+        let snap = self.route_snap();
+        let token = self.remote.alloc_token();
+        perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={} {method} {path}",
+            snap.session_gen
+        ));
+        let qw = QueuedWrite {
+            token,
+            snap,
+            req: CallReq::Work {
+                method: method.to_string(),
+                path,
+                body,
+            },
+            kind,
+            res_key: res_key.to_string(),
+        };
+        self.remote
+            .write_lanes
+            .entry(res_key.to_string())
+            .or_default()
+            .queue
+            .push_back(qw);
+        self.pump_write_lane(res_key);
+        SubmitResult::Flight(token)
+    }
+
+    /// Start the next queued write on a free lane. A queued
+    /// write whose session generation has gone stale while it
+    /// waited is dropped, never executed: it would run under a
+    /// dead identity (its surface state was wiped by the
+    /// context change that bumped the generation).
+    fn pump_write_lane(&mut self, res_key: &str) {
+        loop {
+            let next = {
+                let Some(lane) = self.remote.write_lanes.get_mut(res_key) else {
+                    return;
+                };
+                if lane.busy {
+                    return;
+                }
+                lane.queue.pop_front()
+            };
+            let Some(qw) = next else { return };
+            if qw.snap.session_gen != self.session_gen {
+                perf_log(&format!(
+                    "remote drop queued token={} kind={:?} gen={} (current {})",
+                    qw.token, qw.kind, qw.snap.session_gen, self.session_gen
+                ));
+                continue;
+            }
+            if let Some(lane) = self.remote.write_lanes.get_mut(res_key) {
+                lane.busy = true;
+            }
+            self.remote.flights.insert(
+                qw.token,
+                Flight {
+                    session_gen: qw.snap.session_gen,
+                    res_key: qw.res_key.clone(),
+                    is_write: true,
+                    get_key: None,
+                    waiters: vec![(qw.kind, qw.res_key.clone())],
+                },
+            );
+            self.remote.spawn_flight(qw.token, qw.snap, qw.req);
+            return;
+        }
+    }
+
+    /// The frame-point consumer (DESIGN §2.2): called once per
+    /// frame with the other channel drains, BEFORE
+    /// `apply_dirty`, so a fill-in's data writes and dirty
+    /// marks are consumed by the same frame's apply pass.
+    /// Budget: at most 16 events or 4 ms per frame, whichever
+    /// comes first; the remainder stays queued for the next
+    /// frame (never dropped). Returns whether anything landed.
+    pub(super) fn drain_remote_events(&mut self) -> bool {
+        let t0 = Instant::now();
+        let mut consumed = 0usize;
+        let mut events: Vec<RemoteEvent> = Vec::new();
+        while consumed < 16 {
+            if consumed > 0 && t0.elapsed() >= Duration::from_millis(4) {
+                break;
+            }
+            let Ok((token, knocked, outcome)) = self.remote.rx.try_recv() else {
+                break;
+            };
+            consumed += 1;
+            let Some(flight) = self.remote.flights.remove(&token) else {
+                continue;
+            };
+            if let Some(key) = &flight.get_key {
+                self.remote.get_flights.remove(key);
+            }
+            if flight.is_write {
+                if let Some(lane) = self.remote.write_lanes.get_mut(&flight.res_key) {
+                    lane.busy = false;
+                }
+            }
+            for (kind, res_key) in &flight.waiters {
+                events.push(RemoteEvent {
+                    token,
+                    kind: *kind,
+                    res_key: res_key.clone(),
+                    session_gen: flight.session_gen,
+                    knocked,
+                    outcome: outcome.clone(),
+                });
+            }
+            if flight.is_write {
+                let rk = flight.res_key.clone();
+                self.pump_write_lane(&rk);
+            }
+        }
+        for ev in events {
+            self.handle_remote_event(ev);
+        }
+        consumed > 0
+    }
+
+    /// One landed event: generation validation first (a stale
+    /// result is silently void — the cross-account hard line),
+    /// then the reachability latch is fed exactly as `call_k`
+    /// feeds it (only for real knocks), then the surface's
+    /// fill-in handler runs.
+    fn handle_remote_event(&mut self, ev: RemoteEvent) {
+        if ev.session_gen != self.session_gen {
+            perf_log(&format!(
+                "remote drop token={} kind={:?} gen={} (current {})",
+                ev.token, ev.kind, ev.session_gen, self.session_gen
+            ));
+            return;
+        }
+        if ev.knocked {
+            match &ev.outcome {
+                Ok(_) | Err(CallFail::Http(_)) => {
+                    self.org_unreachable.set(false);
+                    self.org_cooldown_until.set(None);
+                    self.org_cooldown_strikes.set(0);
+                }
+                Err(CallFail::Transport(_)) => {
+                    self.org_unreachable.set(true);
+                    self.note_org_transport_failure();
+                }
+            }
+        }
+        perf_log(&format!(
+            "remote landed token={} kind={:?} knocked={} outcome={}",
+            ev.token,
+            ev.kind,
+            ev.knocked,
+            match &ev.outcome {
+                Ok(_) => "ok",
+                Err(CallFail::Http(_)) => "http",
+                Err(CallFail::Transport(_)) => "transport",
+            }
+        ));
+        match ev.kind {
+            RemoteKind::MessagesPull => self.on_notifications_pulled(ev.outcome),
+            RemoteKind::MessagesMerge => self.on_notifications_merged(ev.outcome),
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// Equivalence tests (compile-only under CI: there is no test
+// job; the mapping table in this line's REPORT is the record)
+// ----------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shared status-verdict extraction both engines use:
+    /// the server's `error` field wins when present, else the
+    /// raw body stands (http.rs's ureq arm and remote.rs's
+    /// reqwest arm must word a verdict identically).
+    #[test]
+    fn status_error_text_extraction() {
+        assert_eq!(
+            http_error_text(r#"{"error":"服务器忙"}"#),
+            "服务器忙"
+        );
+        assert_eq!(http_error_text(r#"{"x":1}"#), r#"{"x":1}"#);
+        assert_eq!(http_error_text("plain verdict"), "plain verdict");
+        assert_eq!(http_error_text(""), "");
+    }
+
+    /// The category contract of DESIGN §4's equivalence table:
+    /// a JSON-shaped success body parses to a value; the two
+    /// failure kinds stay distinct through the display
+    /// conversion (Http keeps its wording, Transport is
+    /// humanized off the raw text).
+    #[test]
+    fn call_fail_kinds_stay_distinct() {
+        let http = CallFail::Http("服务器忙".to_string());
+        assert_eq!(http.into_string(), "服务器忙");
+        let transport = CallFail::Transport("请求失败: boom".to_string());
+        assert_ne!(transport.into_string(), "请求失败: boom");
+    }
+}
