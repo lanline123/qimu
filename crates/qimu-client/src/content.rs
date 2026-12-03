@@ -3641,6 +3641,7 @@ impl App {
                 min_height: card_h,
                 title: &title,
                 cover: &cover,
+                cover_page: 0,
                 selected: !unsplit
                     && if matches!(self.pick, Some(PickState::Insert { .. })) {
                         self.insert_pick_selected(&uid)
@@ -4696,6 +4697,33 @@ impl App {
             MetaField::Description => json!({ "description": text }),
         };
         let uid = st.unit_id.clone();
+        // The org-copy gate (the #31 funnels' locality rule,
+        // 2026-12-03): a server-owned block's header edit
+        // lands on its materialized copy, never the server
+        // original. The copy is established through any of
+        // the versions the open detail carries; when none
+        // resolves, the edit fails with the honest reason
+        // and nothing is written anywhere.
+        let mut candidates: Vec<String> = Vec::new();
+        for row in rendition_rows(&st.detail) {
+            for v in &row.versions {
+                candidates.push(s(v, "id"));
+            }
+            if let Some(w) = &row.working {
+                candidates.push(s(w, "id"));
+            }
+            if let Some(l) = &row.latest {
+                candidates.push(s(l, "id"));
+            }
+        }
+        candidates.retain(|x| !x.is_empty());
+        let uid = match self.org_resolve_unit(&uid, &candidates) {
+            Ok(uid) => uid,
+            Err(e) => {
+                self.msg = format!("保存失败：{e}");
+                return;
+            }
+        };
         match self.call_work("PATCH", &format!("/v1/units/{uid}"), Some(body)) {
             Ok(_) => {
                 self.reload_unit_detail(&uid);

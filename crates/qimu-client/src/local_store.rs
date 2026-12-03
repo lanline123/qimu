@@ -413,6 +413,37 @@ impl LocalStore {
         matches!(store.get_showroom(id), Ok(Some(_)))
     }
 
+    /// Unit-level twin of the probe above: does THIS
+    /// library hold this content block? The #31 write
+    /// funnels' locality gate (content_detail.rs) reads the
+    /// store itself through here — the same fact the
+    /// dispatcher's ownership arms decide on
+    /// (Store::get_unit) — so the funnel and the dispatcher
+    /// can never disagree about which side owns a block.
+    pub fn has_local_unit(&self, id: &str) -> bool {
+        let store = self.store.lock().unwrap();
+        store.get_unit(id).is_ok()
+    }
+
+    /// Version-level twin: does THIS library hold this
+    /// version row? (Store::get_version — the ownership
+    /// fact of every version-keyed dispatch arm.)
+    pub fn has_local_version(&self, id: &str) -> bool {
+        let store = self.store.lock().unwrap();
+        store.get_version(id).is_ok()
+    }
+
+    /// The unit a held version belongs to (version →
+    /// rendition → unit, the store's own chain), for the
+    /// org-copy id remap: a materialized copy's version
+    /// names its local unit through here.
+    pub fn local_unit_of_version(&self, version_id: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        let version = store.get_version(version_id).ok()?;
+        let rendition = store.get_rendition(&version.rendition_id).ok()?;
+        Some(rendition.unit_id)
+    }
+
     /// Whole-sequence duplicate lookup for the paste
     /// channels (paste phase 2): the first existing index
     /// whose branch head — or a published tag — resolves

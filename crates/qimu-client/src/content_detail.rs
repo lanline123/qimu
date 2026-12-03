@@ -140,6 +140,49 @@ pub(super) fn row_shown_version(row: &RendRow) -> Option<Value> {
         .or_else(|| row.latest.clone())
 }
 
+/// row_shown_version under a language-group pin (the
+/// segctl landing, see UnitState::wall_lang_pin): the
+/// pinned version when it belongs to the row — except that
+/// a working draft of the PINNED language still wins, as
+/// that group's own edit head (the standing rule that a
+/// governed wall edit must never read as lost applies
+/// within the group being viewed). A pin naming no version
+/// of the row lapses to the plain chain.
+pub(super) fn row_shown_version_pinned(row: &RendRow, pin: Option<&str>) -> Option<Value> {
+    if let Some(pin_id) = pin {
+        if let Some(pinned) = row
+            .working
+            .iter()
+            .chain(row.versions.iter())
+            .find(|v| s(v, "id") == pin_id)
+        {
+            if let Some(w) = &row.working {
+                if s(w, "id") != pin_id
+                    && lang_code_of(&version_own_lang(w, &row.lang))
+                        == lang_code_of(&version_own_lang(pinned, &row.lang))
+                {
+                    return Some(w.clone());
+                }
+            }
+            return Some(pinned.clone());
+        }
+    }
+    row_shown_version(row)
+}
+
+/// The frame's language-group pin for the shown
+/// derivation: suppressed while a per-page bind pick is
+/// live on the frame — the pick pins the wall to its own
+/// target line, and the switch stands down for its whole
+/// run (the same dormancy the segctl render gate keeps).
+fn wall_lang_pin_of(st: &UnitState) -> Option<&str> {
+    if st.bind_pick.is_some() {
+        None
+    } else {
+        st.wall_lang_pin.as_deref()
+    }
+}
+
 /// The version the #101 page wall shows: the selected
 /// rendition's row_shown_version — unit_101_body's
 /// derivation, shared with the paste landing so the two can
@@ -151,7 +194,7 @@ pub(super) fn unit_wall_shown_version(st: &UnitState) -> Option<Value> {
         .as_ref()
         .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
         .or_else(|| rows.first())?;
-    row_shown_version(row)
+    row_shown_version_pinned(row, wall_lang_pin_of(st))
 }
 
 /// The history line's display order for one rendition. When
@@ -965,7 +1008,339 @@ pub(crate) enum DetailAct {
 
 impl App {
 
+    /// The open detail for a unit, from memory when the unit's
+    /// frame is on top (the acts drain from its draw, so this
+    /// is the normal case) — no fetch, so the locality gate
+    /// below can read it offline. Falls back to a fresh read
+    /// through the standing snapshot seat.
+    fn detail_frame_detail(&mut self, unit_id: &str) -> Option<Value> {
+        if let ContentFrame::Unit(st) = self.content.stack.top() {
+            if st.unit_id == unit_id {
+                return Some(st.detail.clone());
+            }
+        }
+        self.unit_detail_snapshot(unit_id)
+    }
+
+    /// Locality gate for the #31 write acts (the org-copy
+    /// rule, user ruling 2026-12-02, extended to #31 by the
+    /// language-marking diagnosis 2026-12-03): a detail
+    /// opened on a SERVER-owned block must not write the
+    /// server original. For the re-keyable acts the gate
+    /// materializes the block's deck into a local copy
+    /// (org_copy.rs's front door) and re-keys the act onto
+    /// the copy — unit, version and rendition ids remapped;
+    /// page entity ids are content-derived, identical on
+    /// both sides, and are validated against the copy's page
+    /// sets rather than translated. A re-keyable act whose
+    /// version has no counterpart in the copy fails here
+    /// with the honest reason and writes nothing anywhere.
+    /// Acts whose machinery cannot be re-keyed — the
+    /// binding family (binding rows are not materialized
+    /// content), the working-draft acts (a copy holds no
+    /// mirror of the server's working draft), and the
+    /// drag / clipboard machines (they carry their own
+    /// local-store snapshot guards) — pass through with
+    /// their standing behavior; the line report catalogues
+    /// each of them.
+    fn localize_detail_act(
+        &mut self,
+        unit_id: &str,
+        act: DetailAct,
+    ) -> Result<(String, DetailAct), String> {
+        let Some(local) = self.local.clone() else {
+            return Ok((unit_id.to_string(), act));
+        };
+        if local.has_local_unit(unit_id) {
+            return Ok((unit_id.to_string(), act));
+        }
+        // The versions the re-keyable variants write; None
+        // for any other variant, which passes through
+        // untouched (fn doc).
+        let required: Option<Vec<String>> = match &act {
+            DetailAct::PublishDraft { version_id, .. }
+            | DetailAct::DropVersion(version_id)
+            | DetailAct::RenumberVersion { version_id, .. }
+            | DetailAct::LangMount { version_id, .. }
+            | DetailAct::MarkLangPages { version_id, .. }
+            | DetailAct::ReorderPages { version_id, .. } => {
+                Some(vec![version_id.clone()])
+            }
+            DetailAct::ReorderLine { version_ids, .. } => {
+                Some(version_ids.clone())
+            }
+            DetailAct::UseSel {
+                version_id: Some(vid),
+                ..
+            } => Some(vec![vid.clone()]),
+            DetailAct::UseSel {
+                version_id: None,
+                rendition_id,
+                ..
+            } => {
+                // No version rides along: the target line's
+                // own versions are the resolution candidates
+                // (they establish the copy and its unit; the
+                // rendition itself pairs by form + lang
+                // below).
+                let detail = self
+                    .detail_frame_detail(unit_id)
+                    .ok_or_else(|| {
+                        tr("无法读取这个内容块的版本线，操作未执行").to_string()
+                    })?;
+                let mut ids: Vec<String> = Vec::new();
+                for row in rendition_rows(&detail) {
+                    if row.rendition_id == *rendition_id {
+                        ids.extend(row.versions.iter().map(|v| s(v, "id")));
+                        if let Some(w) = &row.working {
+                            ids.push(s(w, "id"));
+                        }
+                    }
+                }
+                ids.retain(|x| !x.is_empty());
+                if ids.is_empty() {
+                    return Err(tr("这个版本线在本机副本中没有对应版本，操作未执行").to_string());
+                }
+                Some(ids)
+            }
+            _ => None,
+        };
+        let Some(required) = required else {
+            return Ok((unit_id.to_string(), act));
+        };
+        // UseSel's clear form writes only the unit + line, so
+        // its candidates resolve leniently — one resolved
+        // version establishes the copy; the strict map below
+        // serves the acts that write specific versions.
+        let lenient = matches!(
+            act,
+            DetailAct::UseSel {
+                version_id: None,
+                ..
+            }
+        );
+        let vmap = if lenient {
+            self.org_resolve_version_map_lenient(unit_id, &required)?
+        } else {
+            self.org_resolve_version_map(unit_id, &required)?
+        };
+        // The copy's unit: any resolved version names it.
+        let local_unit = vmap
+            .values()
+            .next()
+            .and_then(|vid| local.local_unit_of_version(vid))
+            .ok_or_else(|| {
+                tr("本地副本建立后无法定位内容块，操作未执行").to_string()
+            })?;
+        // The copy's detail, answered by the local arm (the
+        // store holds the unit now): rendition pairing and
+        // page-set validation read it.
+        let local_detail = self
+            .call_work("GET", &format!("/v1/units/{local_unit}"), None)
+            .map_err(|_| {
+                tr("本地副本建立后读取失败，操作未执行").to_string()
+            })?;
+        // The copy's rendition holding a resolved version.
+        let local_rid_of = |local_vid: &str| -> Option<String> {
+            rendition_rows(&local_detail).into_iter().find_map(|row| {
+                let hit = row.versions.iter().any(|v| s(v, "id") == local_vid)
+                    || row
+                        .working
+                        .as_ref()
+                        .is_some_and(|w| s(w, "id") == local_vid)
+                    || row
+                        .latest
+                        .as_ref()
+                        .is_some_and(|w| s(w, "id") == local_vid);
+                if hit {
+                    Some(row.rendition_id)
+                } else {
+                    None
+                }
+            })
+        };
+        // The copy version's page entity ids (content-derived:
+        // the same ids the server version carries, if the
+        // copy truly holds the same pages).
+        let local_page_set = |local_vid: &str| -> Vec<String> {
+            find_version(&local_detail, local_vid)
+                .and_then(|v| v.get("pages"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(|p| s(p, "id")).collect())
+                .unwrap_or_default()
+        };
+        let remap_version = |vid: &str| -> Result<String, String> {
+            vmap.get(vid).cloned().ok_or_else(|| {
+                tr("这个版本在本机副本中没有对应版本，操作未执行").to_string()
+            })
+        };
+        let remap_rendition_of = |vid: &str| -> Result<String, String> {
+            let lvid = remap_version(vid)?;
+            local_rid_of(&lvid).ok_or_else(|| {
+                tr("这个版本线在本机副本中没有对应行，操作未执行").to_string()
+            })
+        };
+        let check_pages = |local_vid: &str,
+                           server_ids: &[String]|
+         -> Result<(), String> {
+            let held = local_page_set(local_vid);
+            if server_ids.iter().all(|p| held.contains(p)) {
+                Ok(())
+            } else {
+                Err(tr("本地副本的页面与原件不一致，操作未执行").to_string())
+            }
+        };
+        let act = match act {
+            DetailAct::PublishDraft {
+                version_id,
+                note,
+                added,
+                semver,
+                bump,
+            } => DetailAct::PublishDraft {
+                version_id: remap_version(&version_id)?,
+                note,
+                added,
+                semver,
+                bump,
+            },
+            DetailAct::DropVersion(version_id) => {
+                DetailAct::DropVersion(remap_version(&version_id)?)
+            }
+            DetailAct::RenumberVersion { version_id, from, to } => {
+                DetailAct::RenumberVersion {
+                    version_id: remap_version(&version_id)?,
+                    from,
+                    to,
+                }
+            }
+            DetailAct::LangMount {
+                version_id,
+                lang,
+                state,
+                toast,
+            } => DetailAct::LangMount {
+                version_id: remap_version(&version_id)?,
+                lang,
+                state,
+                toast,
+            },
+            DetailAct::MarkLangPages {
+                version_id,
+                rendition_id: _,
+                page_ids,
+                all_page_ids,
+                cur_lang,
+                lang,
+            } => {
+                let lvid = remap_version(&version_id)?;
+                check_pages(&lvid, &all_page_ids)?;
+                check_pages(&lvid, &page_ids)?;
+                DetailAct::MarkLangPages {
+                    version_id: lvid,
+                    rendition_id: remap_rendition_of(&version_id)?,
+                    page_ids,
+                    all_page_ids,
+                    cur_lang,
+                    lang,
+                }
+            }
+            DetailAct::ReorderPages {
+                version_id,
+                page_ids,
+                old_page_ids,
+            } => {
+                let lvid = remap_version(&version_id)?;
+                check_pages(&lvid, &old_page_ids)?;
+                check_pages(&lvid, &page_ids)?;
+                DetailAct::ReorderPages {
+                    version_id: lvid,
+                    page_ids,
+                    old_page_ids,
+                }
+            }
+            DetailAct::ReorderLine {
+                rendition_id,
+                version_ids,
+            } => {
+                let first = version_ids.first().cloned().unwrap_or_default();
+                let local_rid = remap_rendition_of(&first)?;
+                let mut mapped: Vec<String> = Vec::new();
+                for vid in &version_ids {
+                    mapped.push(remap_version(vid)?);
+                }
+                let _ = rendition_id;
+                DetailAct::ReorderLine {
+                    rendition_id: local_rid,
+                    version_ids: mapped,
+                }
+            }
+            DetailAct::UseSel {
+                rendition_id: _,
+                version_id: Some(vid),
+                semver,
+            } => DetailAct::UseSel {
+                rendition_id: remap_rendition_of(&vid)?,
+                version_id: Some(remap_version(&vid)?),
+                semver,
+            },
+            DetailAct::UseSel {
+                rendition_id,
+                version_id: None,
+                semver,
+            } => {
+                // Pair the line by form + lang: the server
+                // row (from the open detail) names them; the
+                // copy's row with the same pair is the target.
+                let detail = self
+                    .detail_frame_detail(unit_id)
+                    .ok_or_else(|| {
+                        tr("无法读取这个内容块的版本线，操作未执行").to_string()
+                    })?;
+                let server_row = rendition_rows(&detail)
+                    .into_iter()
+                    .find(|r| r.rendition_id == rendition_id)
+                    .ok_or_else(|| {
+                        tr("这个版本线在本机副本中没有对应行，操作未执行")
+                            .to_string()
+                    })?;
+                let local_rid = rendition_rows(&local_detail)
+                    .into_iter()
+                    .find(|r| {
+                        r.form == server_row.form && r.lang == server_row.lang
+                    })
+                    .map(|r| r.rendition_id)
+                    .ok_or_else(|| {
+                        tr("这个版本线在本机副本中没有对应行，操作未执行")
+                            .to_string()
+                    })?;
+                DetailAct::UseSel {
+                    rendition_id: local_rid,
+                    version_id: None,
+                    semver,
+                }
+            }
+            other => other,
+        };
+        Ok((local_unit, act))
+    }
+
     pub(crate) fn run_detail_act(&mut self, unit_id: &str, bindings: &[Value], act: DetailAct) {
+        // The locality gate (see localize_detail_act): a
+        // server-owned block's re-keyable acts run against
+        // its materialized local copy — the unit id and the
+        // act are re-keyed before any handler sees them, so
+        // every write, undo entry and reload below addresses
+        // the copy. A gate refusal lands in the same message
+        // seat the handlers use.
+        let (unit_id_owned, act) = match self.localize_detail_act(unit_id, act) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = e;
+                return;
+            }
+        };
+        let unit_id = unit_id_owned.as_str();
         match act {
             DetailAct::Bind(request) => {
                 self.request_page_binding(request, bindings);
@@ -3973,12 +4348,15 @@ impl App {
                         .or_else(|| rows.iter().find(|r| row_has_lang(r, &code)))
                 });
             st.selected_rendition = Some(resolved.unwrap_or(first).rendition_id.clone());
+            // A re-landing supersedes any earlier switch
+            // landing on this frame.
+            st.wall_lang_pin = None;
         }
         let selected_id = st.selected_rendition.clone().unwrap_or_default();
         let Some(row) = rows.iter().find(|r| r.rendition_id == selected_id) else {
             return;
         };
-        let shown_version = row_shown_version(row);
+        let shown_version = row_shown_version_pinned(row, wall_lang_pin_of(st));
         let Some(shown_version) = shown_version else {
             return;
         };
@@ -4095,20 +4473,29 @@ impl App {
             // language), not rendition containers — a
             // rendition can host versions of several
             // languages now. Only shown when the block has
-            // several groups. Picking a group lands
+            // several groups. Segment labels carry the
+            // language name only (user ruling 2026-12-03:
+            // no form prefix). Picking a group lands
             // selected_rendition on the row of the group's
             // representative version (the in-use version
             // where one is marked, else the latest
-            // published, else the group's first version);
-            // every internal state key (selected_rendition,
-            // draft slots, use marks) is unchanged. During
-            // the bind pick the frame's group is pinned to
-            // the target language, so the switch stands
-            // down.
-            let seg_groups: Vec<(String, String, String, String)> = {
+            // published, else the group's first version) AND
+            // pins the wall to that version
+            // (wall_lang_pin): the rendition write alone
+            // changed nothing the wall shows when both
+            // groups live in the same row, because the
+            // shown derivation never looked at the picked
+            // language (the switch read as dead, user
+            // report 2026-12-03). The other internal state
+            // keys (draft slots, use marks) are unchanged.
+            // During the bind pick the frame's group is
+            // pinned to the target language, so the switch
+            // stands down.
+            let seg_groups: Vec<(String, String, String, String, String)> = {
                 // (form, lang code) -> (label, rep rendition
-                // id, rep is the row's in-use version)
-                let mut acc: Vec<(String, String, String, String, bool)> = Vec::new();
+                // id, rep version id, rep is the row's
+                // in-use version)
+                let mut acc: Vec<(String, String, String, String, String, bool)> = Vec::new();
                 for r in rows {
                     let own_of = |v: &Value| -> String {
                         let own = s(v, "lang");
@@ -4156,37 +4543,39 @@ impl App {
                                     .filter(|w| in_group(w))
                                     .map(|w| (false, s(w, "id")))
                             });
-                        let Some((is_using, _)) = rep else {
+                        let Some((is_using, rep_vid)) = rep else {
                             continue;
                         };
-                        match acc.iter_mut().find(|(f, c, _, _, _)| {
+                        match acc.iter_mut().find(|(f, c, _, _, _, _)| {
                             f == &r.form && c == &code
                         }) {
                             Some(slot) => {
-                                if is_using && !slot.4 {
-                                    slot.2 = format!("{} · {}", r.form, lang);
+                                if is_using && !slot.5 {
+                                    slot.2 = lang.clone();
                                     slot.3 = r.rendition_id.clone();
-                                    slot.4 = true;
+                                    slot.4 = rep_vid;
+                                    slot.5 = true;
                                 }
                             }
                             None => acc.push((
                                 r.form.clone(),
                                 code,
-                                format!("{} · {}", r.form, lang),
+                                lang,
                                 r.rendition_id.clone(),
+                                rep_vid,
                                 is_using,
                             )),
                         }
                     }
                 }
                 acc.into_iter()
-                    .map(|(form, code, label, rid, _)| (label, rid, form, code))
+                    .map(|(form, code, label, rid, rep_vid, _)| (label, rid, form, code, rep_vid))
                     .collect()
             };
             if seg_groups.len() > 1 && bind_here.is_none() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let labels: Vec<String> =
-                        seg_groups.iter().map(|(l, _, _, _)| l.clone()).collect();
+                        seg_groups.iter().map(|(l, _, _, _, _)| l.clone()).collect();
                     let shown_row = rows
                         .iter()
                         .find(|r| r.rendition_id == shown.rendition_id);
@@ -4202,11 +4591,16 @@ impl App {
                     let shown_code = lang_code_of(&shown_lang);
                     let active = seg_groups
                         .iter()
-                        .position(|(_, _, f, c)| f == &shown_form && c == &shown_code)
+                        .position(|(_, _, f, c, _)| f == &shown_form && c == &shown_code)
                         .unwrap_or(0);
                     let label_refs: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
                     if let Some(next) = segmented(ui, &label_refs, active, SegStyle::Soft) {
                         st.selected_rendition = Some(seg_groups[next].1.clone());
+                        // Pin the wall to the group's
+                        // representative version, or the
+                        // switch changes nothing the wall
+                        // shows (see the construction note).
+                        st.wall_lang_pin = Some(seg_groups[next].4.clone());
                         st.selected_version = None;
                         st.selected_working_card = false;
                         st.selected_page = None;
@@ -4370,7 +4764,24 @@ impl App {
                                             st.vh_seam_press = None;
                                         }
                                     }
-                                    if response.double_clicked() && st.page_drag.is_none() {
+                                    // While the bind session is
+                                    // live the double-click must
+                                    // not open the light: its first
+                                    // click already landed the
+                                    // frame's own selection in the
+                                    // click arm above, and opening
+                                    // #105 here would eject the
+                                    // user from the page pick (the
+                                    // version cards' dive guard in
+                                    // content_history.rs, same
+                                    // PickState test).
+                                    if response.double_clicked()
+                                        && st.page_drag.is_none()
+                                        && !matches!(
+                                            self.pick,
+                                            Some(PickState::Bind { .. })
+                                        )
+                                    {
                                         self.open_light(st, &shown.version, slot);
                                     }
                                     // Right-click language marking
@@ -4546,13 +4957,18 @@ impl App {
                                             // the bind bar's Button-form
                                             // chips are floored by the
                                             // theme at interact_size.y
-                                            // (28 app-wide), 4px taller
+                                            // (28 app-wide), taller
                                             // than the version chip's
                                             // VH_TAG_H beside them — pin
                                             // this row's floor to
                                             // VH_TAG_H (height only:
                                             // text, colours, radius and
                                             // widths are untouched).
+                                            // VH_TAG_H is the #30 chip
+                                            // height (20) since the
+                                            // 2026-12-03 tag-style
+                                            // alignment, so the pin
+                                            // follows the row down.
                                             ui.spacing_mut().interact_size.y = VH_TAG_H;
                                             self.bigver_chip(
                                                 ui,
@@ -4574,24 +4990,23 @@ impl App {
                                             // label, and unbinding
                                             // takes the label away).
                                             // Plain display chips —
-                                            // chip_h takes no
+                                            // chip() takes no
                                             // clicks, so the labels
                                             // show the marking /
                                             // binding result and
-                                            // never act. Their
-                                            // height is the bigver
-                                            // chip's (VH_TAG_H):
-                                            // every tag on a #31
-                                            // card stands as tall
-                                            // as the version number
-                                            // (user ruling
-                                            // 2026-12-01).
-                                            chip_h(
+                                            // never act. They are
+                                            // the #30 wall cards'
+                                            // own chip() in its gray
+                                            // pair (tag-style
+                                            // alignment 2026-12-03),
+                                            // standing at the same
+                                            // 20px as the bigver chip
+                                            // beside them.
+                                            chip(
                                                 ui,
                                                 &lang_display_name(&shown.lang),
                                                 palette_color(CHIP_GRAY_FG),
                                                 CHIP_GRAY_BG,
-                                                VH_TAG_H,
                                             );
                                             let mut bound_here = bound_langs_of(
                                                 &st.bindings,
@@ -4605,12 +5020,11 @@ impl App {
                                                 &self.lang_priority_codes(),
                                             );
                                             for lang in bound_here {
-                                                chip_h(
+                                                chip(
                                                     ui,
                                                     &lang_display_name(&lang),
                                                     palette_color(CHIP_GRAY_FG),
                                                     CHIP_GRAY_BG,
-                                                    VH_TAG_H,
                                                 );
                                             }
                                             self.bind_bar_ui(
@@ -5188,18 +5602,23 @@ impl App {
             ) {
                 continue;
             }
+            // Chip form follows the #30 chip() spec
+            // (tag-style alignment 2026-12-03): no stroke
+            // on any state — the Bound state's accent fill
+            // and the Missing state's orange pair carry the
+            // states on their own.
             let (fill, stroke, fg) = match &state {
                 Some(PageBindState::Bound(_)) => {
-                    (ACCENT, egui::Stroke::new(1.0, ACCENT), egui::Color32::WHITE)
+                    (ACCENT, egui::Stroke::NONE, egui::Color32::WHITE)
                 }
                 Some(PageBindState::Missing(_)) => (
                     CHIP_ORANGE_BG,
-                    egui::Stroke::new(1.0, palette_color(CHIP_ORANGE_FG)),
+                    egui::Stroke::NONE,
                     palette_color(CHIP_ORANGE_FG),
                 ),
                 _ => (
-                    palette_color(HOVER_BG),
-                    egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
+                    palette_color(CHIP_GRAY_BG),
+                    egui::Stroke::NONE,
                     palette_color(TEXT_WEAK),
                 ),
             };
@@ -5223,13 +5642,18 @@ impl App {
                     ],
                 ),
             };
+            // 11px text, radius 4, 20px floor: the #30
+            // chip() geometry on a Button body (tag-style
+            // alignment 2026-12-03). The strong face and
+            // the 32px min width stay — they are the
+            // button's own affordance, not the chip spec.
             let chip = egui::Button::new(
-                egui::RichText::new(lang.to_uppercase()).size(10.0).strong().color(fg),
+                egui::RichText::new(lang.to_uppercase()).size(11.0).strong().color(fg),
             )
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(6)
-            .min_size(egui::vec2(32.0, 24.0));
+            .corner_radius(4)
+            .min_size(egui::vec2(32.0, 20.0));
             if ui.add(chip).on_hover_text(tip).clicked() && !picking {
                 match (target, state) {
                     (Some(_), Some(PageBindState::Bound(b))) => {
@@ -5586,6 +6010,22 @@ pub(super) struct UnitState {
     /// rendition chips; survives detail reloads (reload mutates
     /// the frame in place).
     pub(super) selected_version: Option<String>,
+    /// The version the language-group switch (the segctl on
+    /// the thumbnails title row) last landed the page wall
+    /// on: the picked group's representative version. The
+    /// wall's shown derivation honors it over the row's
+    /// working/using/latest chain — since language lives on
+    /// the version (user ruling 2026-12-03), several groups
+    /// can share one rendition row, where writing
+    /// selected_rendition alone changes nothing the wall
+    /// shows. A working draft OF THE PINNED LANGUAGE still
+    /// outranks the pin (it is that group's own edit head).
+    /// Cleared when the frame is re-landed (entry default,
+    /// bind-pick entry); a pin naming no version of the
+    /// shown row simply lapses in the derivation. NOT the
+    /// card selection: selected_version keeps its own
+    /// meaning and the switch still clears it.
+    pub(super) wall_lang_pin: Option<String>,
     /// True when the user selected the unnumbered working card
     /// directly (needed when `row.working` is absent and the
     /// card mirrors `row.latest` so clicking it does not also
@@ -5787,6 +6227,7 @@ impl UnitState {
             bindings: Vec::new(),
             selected_rendition: None,
             selected_version: None,
+            wall_lang_pin: None,
             selected_working_card: false,
             selected_page: None,
             visual_sel: None,

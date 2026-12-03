@@ -674,6 +674,7 @@ impl App {
                             min_height: card_h,
                             title: &it.label,
                             cover: &cover_vid,
+                            cover_page: 0,
                             selected,
                             scope: None,
                             variant: CardVariant::Normal,

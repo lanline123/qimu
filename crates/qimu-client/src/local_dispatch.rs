@@ -282,6 +282,38 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
     )
 }
 
+/// How a dispatch attempt ended (the fallthrough split,
+/// marking diagnosis 2026-12-03): the old `Option` return
+/// conflated two very different non-answers. `NoRoute` —
+/// no arm owns this (method, path) shape at all: for a
+/// working-data write that is a LOCAL feature gap (the
+/// batch55 regression: the language route was deleted
+/// locally while the client still called it), and the call
+/// seat must say so in local words instead of falling
+/// through to REST and surfacing as a network failure.
+/// `NotHeld` — an arm owns the shape but this library does
+/// not hold the target object: the standing fallthrough to
+/// REST for server-owned objects, unchanged. The
+/// Option-shaped `dispatch` / `dispatch_ui` keep projecting
+/// both to None for their existing callers; `call_work`
+/// reads the full outcome through `dispatch_ui_outcome`.
+pub(super) enum DispatchOutcome {
+    Answered(Result<Value, String>),
+    NoRoute,
+    NotHeld,
+}
+
+impl DispatchOutcome {
+    /// The pre-split projection: only an answered call is
+    /// Some; both fallthrough kinds become None (REST).
+    fn answered(self) -> Option<Result<Value, String>> {
+        match self {
+            DispatchOutcome::Answered(r) => Some(r),
+            DispatchOutcome::NoRoute | DispatchOutcome::NotHeld => None,
+        }
+    }
+}
+
 impl LocalStore {
     /// Working-data dispatcher (local-first P1/P4): serves the REST
     /// paths whose data is working data — import, units, indexes,
@@ -312,7 +344,7 @@ impl LocalStore {
         path: &str,
         body: Option<&Value>,
     ) -> Option<Result<Value, String>> {
-        self.dispatch_throttled(method, path, body, true)
+        self.dispatch_throttled(method, path, body, true).answered()
     }
 
     /// The UI thread's seat at the same throat (session.rs's
@@ -335,6 +367,22 @@ impl LocalStore {
         body: Option<&Value>,
     ) -> Option<Result<Value, String>> {
         self.dispatch_throttled(method, path, body, false)
+            .answered()
+    }
+
+    /// The UI seat's outcome-carrying form (session.rs's
+    /// call_work): same routing and same no-retry discipline
+    /// as `dispatch_ui`, but the caller sees WHY a call was
+    /// not answered locally — no route arm at all, or an arm
+    /// whose target object this library does not hold (see
+    /// DispatchOutcome).
+    pub fn dispatch_ui_outcome(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> DispatchOutcome {
+        self.dispatch_throttled(method, path, body, false)
     }
 
     fn dispatch_throttled(
@@ -343,7 +391,7 @@ impl LocalStore {
         path: &str,
         body: Option<&Value>,
         retry_busy: bool,
-    ) -> Option<Result<Value, String>> {
+    ) -> DispatchOutcome {
         // Multi-open §4.1 throat retry: this entry is the single
         // throat both working-data callers pass through
         // (call_work on the UI thread, work_call_thread on the
@@ -365,7 +413,7 @@ impl LocalStore {
         let mut attempt = 0usize;
         loop {
             let r = self.dispatch_once(method, path, body);
-            let busy = matches!(&r, Some(Err(e)) if is_busy_error(e));
+            let busy = matches!(&r, DispatchOutcome::Answered(Err(e)) if is_busy_error(e));
             if !busy || !retry_busy || attempt >= BACKOFF_MS.len() {
                 return r;
             }
@@ -379,7 +427,7 @@ impl LocalStore {
         method: &str,
         path: &str,
         body: Option<&Value>,
-    ) -> Option<Result<Value, String>> {
+    ) -> DispatchOutcome {
         // Phase-1 measurement M2 (design §4.1): end-to-end timing
         // of the nine heavy arms — the routes that hold the store
         // lock through CPU/IO work — logged over 20ms when
@@ -402,7 +450,7 @@ impl LocalStore {
         method: &str,
         path: &str,
         body: Option<&Value>,
-    ) -> Option<Result<Value, String>> {
+    ) -> DispatchOutcome {
         let (p, q) = match path.split_once('?') {
             Some((p, q)) => (p, q),
             None => (path, ""),
@@ -411,11 +459,17 @@ impl LocalStore {
         let body = body.cloned().unwrap_or(Value::Null);
         // The route match runs in a closure so its arms can use `?`
         // over the core calls; routes this face does not own — and
-        // the server-owned objects above — surface as the UNHANDLED
-        // sentinel and become None (REST fallthrough) below.
+        // the server-owned objects above — surface as sentinels
+        // and become fallthrough outcomes below.
         // The write arms' shapes are mirrored by claimed_write
         // (above) for the no-local throat guard — keep the two
-        // in sync when adding a route.
+        // in sync when adding a route. The two fallthrough kinds
+        // stay apart (DispatchOutcome): an ownership miss inside
+        // an arm is UNHANDLED (NotHeld — REST fallthrough), while
+        // a shape no arm owns at all hits the match's default arm
+        // and is NOROUTE — a missing local arm, which the call
+        // seat answers honestly for working-data writes instead
+        // of letting it masquerade as a network failure.
         let r = (|| -> Result<Value, String> {
             match (method, seg.as_slice()) {
                 // ---- import ----
@@ -963,7 +1017,13 @@ impl LocalStore {
                 ("GET", ["v1", "units", id, "page-bindings"]) => {
                     let store = self.store.lock().unwrap();
                     store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let bindings = store.list_page_bindings(id)?;
+                    // The related read: rows other units filed
+                    // against this unit's versions ride along,
+                    // so the target side of a cross-unit
+                    // binding shows its labels too. Display
+                    // only — the core keeps every write scoped
+                    // to the owning unit.
+                    let bindings = store.list_related_page_bindings(id)?;
                     Ok(json!({ "bindings": bindings }))
                 }
                 ("POST", ["v1", "units", id, "page-bindings"]) => {
@@ -2860,20 +2920,32 @@ impl LocalStore {
                     store.delete_product_folder(id)?;
                     Ok(json!({ "ok": true }))
                 }
-                _ => Err(UNHANDLED.to_string()),
+                _ => Err(NOROUTE.to_string()),
             }
         })();
         match r {
-            Err(e) if e == UNHANDLED => None,
-            other => Some(other),
+            Err(e) if e == NOROUTE => DispatchOutcome::NoRoute,
+            Err(e) if e == UNHANDLED => DispatchOutcome::NotHeld,
+            other => DispatchOutcome::Answered(other),
         }
     }
 }
 
 /// Sentinel for "the local face does not own this call" inside
 /// the dispatcher closure — a control-character prefix makes a
-/// collision with a real core error message impossible.
+/// collision with a real core error message impossible. Raised
+/// only from inside a matched arm whose target object this
+/// library does not hold (DispatchOutcome::NotHeld).
 const UNHANDLED: &str = "\u{0}qimu-local-unhandled";
+
+/// Sibling sentinel for "no arm owns this (method, path) shape
+/// at all" — raised only by the route match's default arm
+/// (DispatchOutcome::NoRoute). Kept apart from UNHANDLED so a
+/// missing local arm (a client/dispatcher sync bug, e.g. the
+/// batch55 language-route deletion) is never mistaken for a
+/// server-owned object and shipped off to REST, where its
+/// failure would surface as a network error.
+const NOROUTE: &str = "\u{0}qimu-local-noroute";
 
 /// Sniff an image format from magic bytes (None = unrecognized).
 /// Mirrors the server's helper of the same name (edit-pages).

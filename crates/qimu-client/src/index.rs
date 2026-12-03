@@ -3000,6 +3000,7 @@ impl App {
                                             min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
                                             title: &title,
                                             cover: &card.pick.version_id,
+                                            cover_page: 0,
                                             selected: true,
                                             scope: None,
                                             variant,
@@ -3610,6 +3611,7 @@ impl App {
                 min_height: card_h,
                 title: &title,
                 cover: &cover,
+                cover_page: 0,
                 selected,
                 // No scope tint on the frame (user ruling
                 // 2026-12-01, superseding the C05 scope-frame

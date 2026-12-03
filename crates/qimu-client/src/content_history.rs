@@ -1,5 +1,5 @@
 use super::*;
-use crate::content_detail::{page_id_at, row_using_version};
+use crate::content_detail::page_id_at;
 
 // ----------------------------------------------------------------
 // #101 内容块详情 — 历史版本墙簇. Split from content_detail.rs
@@ -90,6 +90,16 @@ struct HistCtx {
     /// These are the ONLY languages whose chips a card
     /// renders (see bound_langs_of).
     bound_langs: Vec<(String, Vec<String>)>,
+    /// Language codes bound to a version from OUTSIDE this
+    /// block (cross-unit rows), per numbered version —
+    /// attributed by page entity like the label sets (see
+    /// the construction in unit_history_line_ui).
+    /// hist_lang_state consults this only when no in-block
+    /// language group exists for the language: the partner
+    /// is real but lives in another block, so the chip
+    /// reads as bound ("linked"), never as a missing
+    /// translation.
+    cross_langs: Vec<(String, Vec<String>)>,
     mounts: Vec<Value>,
     is_super: bool,
     my_name: String,
@@ -116,6 +126,159 @@ fn hist_version_lang(version: &Value, row_lang: &str) -> String {
     } else {
         own
     }
+}
+
+/// One numbered card's sort keys on the mixed version
+/// wall, in the wall's display order: exactly the keys
+/// unit_history_ui's flat sort compares (SemVer newest
+/// first, then the version's own language in global
+/// priority order, then creation time newest first, then
+/// id). Built once per frame alongside the flat sequence
+/// and handed to the drag resolver, so a seam drop can
+/// compute where a renumbered card would land under the
+/// very order the wall renders.
+#[derive(Clone)]
+struct HistFlatNum {
+    id: String,
+    semver: qimu_core::semver::SemVer,
+    lang_idx: usize,
+    created_ms: i64,
+}
+
+/// The wall comparator over flat entries — the same key
+/// chain as unit_history_ui's sort_by, shared so the
+/// renumber simulation below can never drift from the
+/// rendered order.
+fn hist_flat_cmp(a: &HistFlatNum, b: &HistFlatNum) -> std::cmp::Ordering {
+    b.semver
+        .cmp(&a.semver)
+        .then_with(|| a.lang_idx.cmp(&b.lang_idx))
+        .then_with(|| b.created_ms.cmp(&a.created_ms))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Pick the new version number for a seam-drop
+/// reposition (user ruling 2026-12-03 11:00, superseding
+/// the 甲 ruling of 10:58): the dragged numbered card
+/// dropped on a same-line card's edge band — the wall's
+/// seam seat — takes a NEW number that lands it exactly
+/// at the drop slot in the flat wall order; its content
+/// and identity do not change. `flat` is the displayed
+/// numbered sequence (wall order, dragged card included),
+/// `slot` the insertion index into the sequence WITHOUT
+/// the dragged card, and `line_numbers` the numbers
+/// already taken inside the dragged card's own rendition
+/// (core's renumber validation frees a number per
+/// rendition only, so a candidate colliding there is
+/// skipped, never pushed). Candidate order: a number
+/// strictly between the two neighbours, stepped up from
+/// the lower neighbour (patch, then minor, then major —
+/// the next small number above it); the neighbours' own
+/// numbers, which can still land the slot exactly through
+/// the tie-break chain; then the nearest feasible number
+/// outside the slot (stepped above the upper neighbour,
+/// then below the lower one). Every candidate is proven
+/// by simulating the wall sort with the dragged card
+/// renumbered; the first exact landing wins, else the
+/// closest landing that actually moves the card. None =
+/// no legal number exists — the caller refuses with a
+/// toast and nothing is written.
+fn hist_renumber_pick(
+    flat: &[HistFlatNum],
+    drag_id: &str,
+    slot: usize,
+    line_numbers: &std::collections::HashSet<qimu_core::semver::SemVer>,
+) -> Option<qimu_core::semver::SemVer> {
+    use qimu_core::semver::{Increment, SemVer};
+    let drag = flat.iter().find(|e| e.id == drag_id)?;
+    let cur = flat.iter().position(|e| e.id == drag_id)?;
+    let rest: Vec<HistFlatNum> = flat
+        .iter()
+        .filter(|e| e.id != drag_id)
+        .cloned()
+        .collect();
+    if slot > rest.len() {
+        return None;
+    }
+    let upper = if slot > 0 { Some(rest[slot - 1].semver) } else { None };
+    let lower = rest.get(slot).map(|e| e.semver);
+    let mut candidates: Vec<SemVer> = Vec::new();
+    match (upper, lower) {
+        (Some(p), Some(sv)) => {
+            for inc in [Increment::Patch, Increment::Minor, Increment::Major] {
+                let cand = sv.bumped(inc);
+                if cand < p {
+                    candidates.push(cand);
+                }
+            }
+            candidates.push(sv);
+            candidates.push(p);
+            for inc in [Increment::Patch, Increment::Minor, Increment::Major] {
+                candidates.push(p.bumped(inc));
+            }
+            if sv.patch > 0 {
+                candidates.push(SemVer::new(sv.major, sv.minor, sv.patch - 1));
+            }
+            if sv.minor > 0 {
+                candidates.push(SemVer::new(sv.major, sv.minor - 1, 0));
+            }
+            if sv.major > 0 {
+                candidates.push(SemVer::new(sv.major - 1, 0, 0));
+            }
+        }
+        (None, Some(sv)) => {
+            // The front slot: any number above the wall's
+            // current maximum lands first; the smallest
+            // step is preferred.
+            for inc in [Increment::Patch, Increment::Minor, Increment::Major] {
+                candidates.push(sv.bumped(inc));
+            }
+        }
+        (Some(p), None) => {
+            // The end slot: a number below the wall's
+            // current minimum, stepped down from it.
+            if p.patch > 0 {
+                candidates.push(SemVer::new(p.major, p.minor, p.patch - 1));
+            }
+            if p.minor > 0 {
+                candidates.push(SemVer::new(p.major, p.minor - 1, 0));
+            }
+            if p.major > 0 {
+                candidates.push(SemVer::new(p.major - 1, 0, 0));
+            }
+        }
+        (None, None) => return None,
+    }
+    let mut tried: Vec<SemVer> = Vec::new();
+    let mut best: Option<(usize, SemVer)> = None;
+    for cand in candidates {
+        if cand == drag.semver
+            || line_numbers.contains(&cand)
+            || tried.contains(&cand)
+        {
+            continue;
+        }
+        tried.push(cand);
+        // Simulate the wall sort with the dragged card
+        // renumbered: its other keys (own language,
+        // creation time, id) do not change.
+        let mut sim: Vec<HistFlatNum> = rest.clone();
+        let mut moved = drag.clone();
+        moved.semver = cand;
+        sim.push(moved);
+        sim.sort_by(|a, b| hist_flat_cmp(a, b));
+        let landing = sim.iter().position(|e| e.id == drag_id)?;
+        if landing == slot {
+            return Some(cand);
+        }
+        if landing != cur {
+            let dist = landing.abs_diff(slot);
+            if best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, cand));
+            }
+        }
+    }
+    best.map(|(_, cand)| cand)
 }
 
 /// One history language's resolved state for one version:
@@ -170,7 +333,18 @@ fn hist_lang_state(ctx: &HistCtx, detail: &Value, version: &Value, lang: &str) -
         }
     }
     let Some(target_latest) = representative.or(fallback) else {
-        return "missing";
+        // No version of that language lives in this block.
+        // A cross-unit binding still makes the language
+        // bound — the partner sits in another block, outside
+        // this derivation's reach — so the chip reads as
+        // bound ("linked"), never as a missing translation.
+        let code = lang_code_of(lang);
+        let linked = ctx
+            .cross_langs
+            .iter()
+            .find(|(id, _)| id == &vid)
+            .is_some_and(|(_, codes)| codes.iter().any(|c| c == &code));
+        return if linked { "linked" } else { "missing" };
     };
     let is_current = ctx
         .head_normal
@@ -226,10 +400,12 @@ impl App {
     // (accent border + ring; the wall never follows — the
     // bottom bar opens the selection), a thumbnail click
     // selects the thumbnail, a thumbnail double-click opens
-    // #406 at that page, a card drag reorders its line, the
-    // working card's edge drop is the 定号插入， and a card
-    // dropped on another card's centre (or on any card of
-    // another line) runs the version-card drop. Head
+    // #406 at that page, a numbered card's same-line edge
+    // drop renumbers it into that seat (user ruling
+    // 2026-12-03 11:00), the working card's edge drop is
+    // the 定号插入， and a card dropped on another card's
+    // centre (or on any card of another line) runs the
+    // version-card drop. Head
     // segments hide under width pressure in the prototype's
     // order (languages first, then badges).
     // ------------------------------------------------------------
@@ -259,112 +435,227 @@ impl App {
             .or_else(|| rows.first())
             .cloned()
             .unwrap();
-        // Version-wall full display (user ruling
-        // 2026-12-03): the wall renders EVERY language
-        // group at all times, grouped by (form × version
-        // language) in global language priority order —
-        // the segctl's group choice no longer gates this
-        // face (it still drives the page wall above and
-        // the group a block opens on). The bind session
-        // renders this face unchanged too (user ruling
-        // 2026-12-03): its version cards are the
-        // session's second hop — a double-click dives into
-        // the card's thumbnails face — so no bind-specific
-        // single-line form remains here.
+        // Version-wall mixed display (user ruling
+        // 2026-12-03 10:49, superseding the same day's
+        // (form x version language) group presentation of
+        // batch53 / line C): the wall is ONE flat sequence
+        // of cards — the working drafts first (the standing
+        // convention), then every numbered version of every
+        // rendition mixed together, sorted by version
+        // number alone, newest first (the core SemVer
+        // ordering); a tie on a number breaks by the
+        // version's OWN language in global priority order,
+        // then by creation time, newest first. No language
+        // groups, no group headers. The segctl's choice no
+        // longer gates this face (it still drives the page
+        // wall above and the group a block opens on), and
+        // the bind session renders this face unchanged
+        // (user ruling 2026-12-03): its version cards are
+        // the session's second hop — a double-click dives
+        // into the card's thumbnails face.
         let priority_order = self.lang_priority_codes();
-        // Language-group display (language-per-version
-        // model, design B13): each rendition row is split
-        // into per-language sub-rows — the versions (and
-        // the working draft, whose lang follows its seed
-        // version) whose OWN language is the group's — and
-        // the sub-rows of one group render under one group
-        // header. The rendition survives only as the
-        // container the cards' machinery keys on.
-        let mut groups: Vec<(String, String, Vec<RendRow>)> = Vec::new();
-        for row in &rows {
-            let mut langs: Vec<String> = Vec::new();
-            if let Some(w) = &row.working {
-                let l = hist_version_lang(w, &row.lang);
-                if !langs.iter().any(|x| lang_code_of(x) == lang_code_of(&l)) {
-                    langs.push(l);
-                }
-            }
-            for v in &row.versions {
-                let l = hist_version_lang(v, &row.lang);
-                if !langs.iter().any(|x| lang_code_of(x) == lang_code_of(&l)) {
-                    langs.push(l);
-                }
-            }
-            for lang in langs {
-                let code = lang_code_of(&lang);
-                let mut sub = row.clone();
-                sub.lang = lang.clone();
-                sub.versions.retain(|v| {
-                    lang_code_of(&hist_version_lang(v, &row.lang)) == code
-                });
-                sub.working = row.working.clone().filter(|w| {
-                    lang_code_of(&hist_version_lang(w, &row.lang)) == code
-                });
-                sub.latest = sub
-                    .versions
-                    .iter()
-                    .find(|v| s(v, "status") == "normal")
-                    .cloned()
-                    .or_else(|| {
-                        row.latest.clone().filter(|l| {
-                            sub.versions.iter().any(|v| s(v, "id") == s(l, "id"))
-                        })
-                    });
-                sub.use_sel = row
-                    .use_sel
-                    .clone()
-                    .filter(|id| sub.versions.iter().any(|v| &s(v, "id") == id));
-                sub.line_order.retain(|id| {
-                    sub.versions.iter().any(|v| &s(v, "id") == id)
-                        || sub
-                            .working
-                            .as_ref()
-                            .is_some_and(|w| &s(w, "id") == id)
-                });
-                match groups
-                    .iter_mut()
-                    .find(|(f, l, _)| f == &row.form && lang_code_of(l) == code)
-                {
-                    Some((_, _, subs)) => subs.push(sub),
-                    None => groups.push((row.form.clone(), lang, vec![sub])),
+        let hidden = self.hist_collapsed_versions(st, &rows, &priority_order);
+        // The per-line machinery state, built once per
+        // rendition row: the line's context plus its
+        // DISPLAY order (display_versions). The render
+        // sequence below is the flat one; the resolvers
+        // keep speaking display order — seam seats index
+        // it, and the paste side re-derives the same
+        // order — because every resolver works off the
+        // card rects, never off the render sequence, so
+        // the two orders never have to agree. The one
+        // exception is the seam reposition's number pick,
+        // which is computed against the flat sequence's
+        // own sort keys (flat_nums below): a renumber
+        // lands in the RENDERED order, not the display
+        // order.
+        let lines: Vec<(HistCtx, Vec<Value>)> = rows
+            .iter()
+            .map(|row| {
+                let ctx = self.hist_line_ctx(st, row);
+                let versions = display_versions(&ctx.row);
+                (ctx, versions)
+            })
+            .collect();
+        // The selected line's working-card bookkeeping
+        // (the old per-line render's, on the selected
+        // rendition): a selected line with no working
+        // draft cannot keep a working selection lit.
+        if let Some((ctx, _)) = lines
+            .iter()
+            .find(|(ctx, _)| ctx.row.rendition_id == selected.rendition_id)
+        {
+            if ctx.row.working.is_none() {
+                st.selected_working_card = false;
+                // The visual source follows the functional
+                // flag: a working card that no longer exists
+                // cannot stay lit, nor light up again if one
+                // reappears.
+                if matches!(st.visual_sel, Some(UnitVisualSel::WorkingCard)) {
+                    st.visual_sel = None;
                 }
             }
         }
-        groups.sort_by_key(|(_, lang, _)| {
-            priority_order
-                .iter()
-                .position(|c| c == &lang_code_of(lang))
-                .unwrap_or(usize::MAX)
-        });
-        let selected_lang = row_using_version(&selected)
-            .map(|v| hist_version_lang(&v, &selected.lang))
-            .unwrap_or_else(|| selected.lang.clone());
-        let hidden = self.hist_collapsed_versions(st, &rows, &priority_order);
-        let multi = groups.len() > 1;
-        for (n, (_, lang, subs)) in groups.into_iter().enumerate() {
-            if multi {
-                if n > 0 {
-                    ui.add_space(18.0);
+        // Whole-card right-click layers, one per line over
+        // the PREVIOUS frame's rects (see hist_mark_layer).
+        for (ctx, versions) in &lines {
+            self.hist_mark_layer(ui, st, ctx, &rows, versions);
+        }
+        // The flat card sequence: (line index, card key,
+        // the version object of a numbered card). Working
+        // cards first in rendition order; the numbered
+        // cards then sort by the ruling's key chain.
+        // Binding-collapsed versions file no card (see
+        // hist_collapsed_versions).
+        let mut flat: Vec<(usize, String, Option<Value>)> = Vec::new();
+        for (idx, (ctx, _)) in lines.iter().enumerate() {
+            if let Some(w) = &ctx.row.working {
+                if !hidden.contains(&s(w, "id")) {
+                    flat.push((idx, "working".to_string(), None));
                 }
-                ui.label(
-                    egui::RichText::new(lang_display_name(&lang))
-                        .size(13.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
             }
-            for (m, sub) in subs.into_iter().enumerate() {
-                if m > 0 {
-                    ui.add_space(12.0);
+        }
+        let mut numbered: Vec<(usize, Value)> = Vec::new();
+        for (idx, (ctx, _)) in lines.iter().enumerate() {
+            for v in &ctx.row.versions {
+                if !hidden.contains(&s(v, "id")) {
+                    numbered.push((idx, v.clone()));
                 }
-                let line_selected = sub.rendition_id == selected.rendition_id
-                    && lang_code_of(&sub.lang) == lang_code_of(&selected_lang);
-                self.unit_history_line_ui(ui, st, acts, &rows, sub, &hidden, line_selected);
+            }
+        }
+        numbered.sort_by(|(ia, a), (ib, b)| {
+            let semver = |v: &Value| {
+                qimu_core::semver::SemVer::parse(&s(v, "semver"))
+                    .unwrap_or(qimu_core::semver::SemVer::new(0, 0, 0))
+            };
+            let lang_idx = |idx: usize, v: &Value| {
+                let code = lang_code_of(&hist_version_lang(v, &rows[idx].lang));
+                priority_order
+                    .iter()
+                    .position(|c| c == &code)
+                    .unwrap_or(usize::MAX)
+            };
+            semver(b)
+                .cmp(&semver(a))
+                .then_with(|| lang_idx(*ia, a).cmp(&lang_idx(*ib, b)))
+                .then_with(|| i(b, "created_ms").cmp(&i(a, "created_ms")))
+                .then_with(|| s(a, "id").cmp(&s(b, "id")))
+        });
+        // The flat sequence's sort keys, kept in display
+        // order for the drag resolver: a seam drop
+        // renumbers the dragged card, and the new number
+        // is proven against these very keys (see
+        // hist_renumber_pick). Built with the same key
+        // derivations as the sort above.
+        let flat_nums: Vec<HistFlatNum> = numbered
+            .iter()
+            .map(|(idx, v)| HistFlatNum {
+                id: s(v, "id"),
+                semver: qimu_core::semver::SemVer::parse(&s(v, "semver"))
+                    .unwrap_or(qimu_core::semver::SemVer::new(0, 0, 0)),
+                lang_idx: {
+                    let code =
+                        lang_code_of(&hist_version_lang(v, &rows[*idx].lang));
+                    priority_order
+                        .iter()
+                        .position(|c| c == &code)
+                        .unwrap_or(usize::MAX)
+                },
+                created_ms: i(v, "created_ms"),
+            })
+            .collect();
+        flat.extend(numbered.into_iter().map(|(idx, v)| {
+            let id = s(&v, "id");
+            (idx, id, Some(v))
+        }));
+        // Geometry (user ruling 2026-11-30): the version
+        // cards take the #6 width standard — showroom_columns
+        // at the 280 minimum — replacing the prototype
+        // grid's repeat(auto-fill, minmax(248px, 1fr)) with
+        // its 300px cap and the <=640px full-width rule; a
+        // single full-width column now falls out of the
+        // shared formula on its own at narrow widths.
+        let (cols, card_w) = showroom_columns(ui, 280.0);
+        // H2 (visual pass 2026-11-26): measured heights are
+        // only valid at the card width they were taken at.
+        if (card_w - st.hist_card_w).abs() > 0.5 {
+            st.hist_card_h.clear();
+            st.hist_card_w = card_w;
+        }
+        // Uniform card height (user ruling 2026-11-27): the
+        // prototype's .vh-list is align-items:stretch, but a
+        // per-row max re-lays-out every card whenever the row
+        // composition changes — publishing the draft removes its
+        // card and the remaining cards jump to a new height. Use
+        // ONE sticky max across the whole wall: every card is the
+        // same height, and the target never shrinks when the
+        // draft card leaves (its measured height stays as the
+        // floor). 0 = nothing measured yet, so cards render
+        // naturally and are measured on this pass.
+        let target_h = st
+            .hist_card_h
+            .values()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        let mut line_rects: Vec<Vec<(String, egui::Rect)>> =
+            (0..lines.len()).map(|_| Vec::new()).collect();
+        let mut line_hots: Vec<Vec<egui::Rect>> =
+            (0..lines.len()).map(|_| Vec::new()).collect();
+        let mut line_thumbs: Vec<Vec<egui::Rect>> =
+            (0..lines.len()).map(|_| Vec::new()).collect();
+        for chunk in flat.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for (idx, key, version) in chunk {
+                    let (ctx, _) = &lines[*idx];
+                    let (rect, hots, thumbs) = if key == "working" {
+                        self.hist_working_card_ui(
+                            ui, st, ctx, &rows, card_w, target_h, acts,
+                        )
+                    } else {
+                        let version = version.clone().unwrap_or(Value::Null);
+                        self.hist_version_card_ui(
+                            ui, st, ctx, &rows, &version, card_w, target_h, acts,
+                        )
+                    };
+                    line_rects[*idx].push((key.clone(), rect));
+                    line_hots[*idx].extend(hots);
+                    line_thumbs[*idx].extend(thumbs);
+                }
+            });
+            ui.add_space(12.0);
+        }
+        // The face's own gestures resolve per line,
+        // unconditionally — the bind session renders this
+        // face unchanged (user ruling 2026-12-03): its only
+        // addition here is the version cards' double-click
+        // dive into their thumbnails face (hist_thumbs_ui).
+        for (idx, (ctx, versions)) in lines.iter().enumerate() {
+            self.hist_drag_resolve(
+                ui,
+                st,
+                ctx,
+                &rows,
+                versions,
+                &line_rects[idx],
+                &line_hots[idx],
+                &line_thumbs[idx],
+                &flat_nums,
+                acts,
+            );
+            self.hist_seam_resolve(ui, st, ctx, versions, &line_rects[idx]);
+            // File this frame's card rects under this line
+            // for the next frame's whole-card right-click
+            // layer and the cross-line drag bookkeeping.
+            if let Some(entry) = st
+                .hist_card_rects
+                .iter_mut()
+                .find(|(rid, _)| rid == &ctx.row.rendition_id)
+            {
+                entry.1 = line_rects[idx].clone();
+            } else {
+                st.hist_card_rects
+                    .push((ctx.row.rendition_id.clone(), line_rects[idx].clone()));
             }
         }
     }
@@ -475,26 +766,13 @@ impl App {
         hidden
     }
 
-    /// ONE language line of the version wall: its working
-    /// card first, then the numbered cards in display
-    /// order, minus the binding-collapsed ones (see
-    /// hist_collapsed_versions). `line_selected` marks the
-    /// segctl's line — the working-card selection
-    /// bookkeeping and the paste seams belong to it; every
-    /// line renders its cards and takes part in drag
-    /// resolution, so a version card can be dragged onto
-    /// any visible card of any line.
-    #[allow(clippy::too_many_arguments)]
-    fn unit_history_line_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        st: &mut UnitState,
-        acts: &mut Vec<DetailAct>,
-        rows: &[RendRow],
-        row: RendRow,
-        hidden: &std::collections::HashSet<String>,
-        line_selected: bool,
-    ) {
+
+    /// One rendition line's rendering context (the old
+    /// per-line render's construction, verbatim): the line's
+    /// in-use version and published head, the per-version
+    /// bound languages in the card chips' own order, the
+    /// edit-lock badges' raw material.
+    fn hist_line_ctx(&self, st: &UnitState, row: &RendRow) -> HistCtx {
         let head_normal = row
             .versions
             .iter()
@@ -506,17 +784,34 @@ impl App {
             .or_else(|| head_normal.as_ref().map(|v| s(v, "id")));
         // Languages per version (user ruling 2026-12-02
         // 22:27, own-language half restored 2026-12-03):
-        // the version's OWN language first, then every
-        // language with a page of this version bound in it
-        // (bound_langs_of) in global priority order. The
-        // batch45 narrowing to bindings alone had dropped
-        // the own chip the page cards and the #30 cards
-        // kept — the set is own ∪ bound, NOT the block's
-        // other language lines (batch44's all-lines display
-        // stays retired: a language with no binding to this
+        // the version's OWN language plus every language
+        // with a page of this version bound in it
+        // (bound_langs_of), the WHOLE set sorted by the
+        // global language priority list — the own chip
+        // takes its priority seat like any other (label
+        // cap ruling 2026-12-03 10:53, see the render loop
+        // in hist_version_card_ui). The batch45 narrowing
+        // to bindings alone had dropped the own chip the
+        // page cards and the #30 cards kept — the set is
+        // own ∪ bound, NOT the block's other language
+        // lines (batch44's all-lines display stays
+        // retired: a language with no binding to this
         // version wears no chip on it).
         let priority_order = self.lang_priority_codes();
-        let bound_langs: Vec<(String, Vec<String>)> = row
+        // (version id, own language code, bound languages in
+        // binding-creation order) per numbered version, plus
+        // the cross-unit pairs per version — the raw sets,
+        // before the own-language head is laid on below.
+        // Both reads attribute rows by PAGE ENTITY
+        // (bound_langs_of's version face): a version wears
+        // every row whose bound page entity sits in its own
+        // page list, whichever version the row was filed
+        // under — the seed card, the draft the binding was
+        // made on and every successor holding the same
+        // pages wear the same labels (verlabel round 2;
+        // the round-1 draft-merge into one representative
+        // card is retired by this read).
+        let lang_sets: Vec<(String, String, Vec<String>)> = row
             .versions
             .iter()
             .map(|v| {
@@ -526,14 +821,35 @@ impl App {
                 // version model), not the rendition row's
                 // birth language.
                 let own_code = lang_code_of(&hist_version_lang(v, &row.lang));
-                let mut langs =
+                let langs =
                     bound_langs_of(&st.bindings, &st.detail, &self.units, &vid, None);
-                sort_langs_by_priority(&mut langs, &priority_order);
+                (vid, own_code, langs)
+            })
+            .collect();
+        let cross_langs: Vec<(String, Vec<String>)> = row
+            .versions
+            .iter()
+            .map(|v| {
+                let vid = s(v, "id");
+                let codes = cross_bound_lang_codes(
+                    &st.bindings,
+                    &st.detail,
+                    &self.units,
+                    &st.unit_id,
+                    &vid,
+                );
+                (vid, codes)
+            })
+            .collect();
+        let bound_langs: Vec<(String, Vec<String>)> = lang_sets
+            .into_iter()
+            .map(|(vid, own_code, mut langs)| {
                 if !own_code.is_empty()
                     && !langs.iter().any(|l| lang_code_of(l) == own_code)
                 {
-                    langs.insert(0, own_code.clone());
+                    langs.push(own_code);
                 }
+                sort_langs_by_priority(&mut langs, &priority_order);
                 (vid, langs)
             })
             .collect();
@@ -556,6 +872,7 @@ impl App {
             using_id,
             head_normal,
             bound_langs,
+            cross_langs,
             mounts: st
                 .detail
                 .get("lang_mounts")
@@ -572,19 +889,36 @@ impl App {
                 .to_string(),
             editing_versions,
             editing_work,
-            row,
+            row: row.clone(),
         };
-        if line_selected && ctx.row.working.is_none() {
-            st.selected_working_card = false;
-            // The visual source follows the functional
-            // flag: a working card that no longer exists
-            // cannot stay lit, nor light up again if one
-            // reappears.
-            if matches!(st.visual_sel, Some(UnitVisualSel::WorkingCard)) {
-                st.visual_sel = None;
-            }
-        }
-        let versions = display_versions(&ctx.row);
+        ctx
+    }
+
+    /// The whole-card right-click layer of one line (the
+    /// old per-line render's, verbatim): the cards are not
+    /// widgets — their selection and drags resolve from raw
+    /// pointer state in hist_drag_resolve — so the menu
+    /// rides an interact layer over each card's
+    /// PREVIOUS-frame rect (the hist_card_h measured-height
+    /// precedent). The layer therefore sits UNDER the card's
+    /// own widgets: buttons and thumbnails keep their
+    /// clicks, and the layer only hears the card's
+    /// background — head, caption and padding (the
+    /// thumbnails carry the same menu in the same
+    /// whole-version form, see hist_thumbs_ui). The pick is
+    /// the card's own version: language lives on the
+    /// version, so a card marks itself — the #31 full-set
+    /// relabel, one version at a time. The stored rects
+    /// carry their rendition id, one entry per line, and
+    /// each line's layer reads only its own entry.
+    fn hist_mark_layer(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut UnitState,
+        ctx: &HistCtx,
+        rows: &[RendRow],
+        versions: &[Value],
+    ) {
         // Whole-card right-click language marking (user
         // ruling 2026-12-01, the version-card extension of
         // the page marking): the cards are not widgets —
@@ -676,115 +1010,6 @@ impl App {
                     });
                 }
             }
-        }
-        // The line's VISIBLE cards (binding collapse, user
-        // ruling 2026-12-03): a collapsed version renders
-        // no card and files no rect — every resolver below
-        // works off the rects, so a hidden card is neither
-        // clickable nor a drop target, while its data and
-        // bindings stand untouched.
-        let working_id = ctx.row.working.as_ref().map(|w| s(w, "id"));
-        let mut keys: Vec<String> = if ctx.row.working.is_some()
-            && !working_id.as_ref().is_some_and(|id| hidden.contains(id))
-        {
-            vec!["working".to_string()]
-        } else {
-            Vec::new()
-        };
-        keys.extend(
-            versions
-                .iter()
-                .map(|v| s(v, "id"))
-                .filter(|id| !hidden.contains(id)),
-        );
-        // Geometry (user ruling 2026-11-30): the version
-        // cards take the #6 width standard — showroom_columns
-        // at the 280 minimum — replacing the prototype
-        // grid's repeat(auto-fill, minmax(248px, 1fr)) with
-        // its 300px cap and the <=640px full-width rule; a
-        // single full-width column now falls out of the
-        // shared formula on its own at narrow widths.
-        let (cols, card_w) = showroom_columns(ui, 280.0);
-        // H2 (visual pass 2026-11-26): measured heights are
-        // only valid at the card width they were taken at.
-        if (card_w - st.hist_card_w).abs() > 0.5 {
-            st.hist_card_h.clear();
-            st.hist_card_w = card_w;
-        }
-        // Uniform card height (user ruling 2026-11-27): the
-        // prototype's .vh-list is align-items:stretch, but a
-        // per-row max re-lays-out every card whenever the row
-        // composition changes — publishing the draft removes its
-        // card and the remaining cards jump to a new height. Use
-        // ONE sticky max across the whole line: every card is the
-        // same height, and the target never shrinks when the
-        // draft card leaves (its measured height stays as the
-        // floor). 0 = nothing measured yet, so cards render
-        // naturally and are measured on this pass.
-        let target_h = st
-            .hist_card_h
-            .values()
-            .cloned()
-            .fold(0.0f32, f32::max);
-        let mut card_rects: Vec<(String, egui::Rect)> = Vec::new();
-        let mut hot_rects: Vec<egui::Rect> = Vec::new();
-        // Every card's thumbnail rects, collected apart
-        // from the hot rects: a press on the thumbnail
-        // strip belongs to the CARD (user ruling
-        // 2026-12-02), so the drag resolve must tell
-        // thumbs apart from the cards' other interactive
-        // children.
-        let mut thumb_rects: Vec<egui::Rect> = Vec::new();
-        for row_start in (0..keys.len()).step_by(cols) {
-            let row_keys = &keys[row_start..(row_start + cols).min(keys.len())];
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                for key in row_keys {
-                    let (rect, hots, thumbs) = if key == "working" {
-                        self.hist_working_card_ui(ui, st, &ctx, &rows, card_w, target_h, acts)
-                    } else {
-                        let version = versions
-                            .iter()
-                            .find(|v| s(v, "id") == *key)
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        self.hist_version_card_ui(
-                            ui,
-                            st,
-                            &ctx,
-                            &rows,
-                            &version,
-                            card_w,
-                            target_h,
-                            acts,
-                        )
-                    };
-                    card_rects.push((key.clone(), rect));
-                    hot_rects.extend(hots);
-                    thumb_rects.extend(thumbs);
-                }
-            });
-            ui.add_space(12.0);
-        }
-        // The face's own gestures resolve unconditionally —
-        // the bind session renders this face unchanged (user
-        // ruling 2026-12-03): its only addition here is the
-        // version cards' double-click dive into their
-        // thumbnails face (hist_thumbs_ui).
-        self.hist_drag_resolve(ui, st, &ctx, rows, &versions, &card_rects, &hot_rects, &thumb_rects, acts);
-        self.hist_seam_resolve(ui, st, &ctx, &versions, &card_rects);
-        // File this frame's card rects under this line for
-        // the next frame's whole-card right-click layer
-        // and the cross-line drag bookkeeping (see above).
-        if let Some(entry) = st
-            .hist_card_rects
-            .iter_mut()
-            .find(|(rid, _)| rid == &ctx.row.rendition_id)
-        {
-            entry.1 = card_rects;
-        } else {
-            st.hist_card_rects
-                .push((ctx.row.rendition_id.clone(), card_rects));
         }
     }
 
@@ -978,11 +1203,14 @@ impl App {
                         // VH_TAG_H exactly, but an egui Button's
                         // height is floored by the theme at
                         // interact_size.y (28 app-wide), so the
-                        // head's buttons stood 4px taller than
+                        // head's buttons stood taller than
                         // the chips beside them and set the row
                         // height. Pin this row's floor to
                         // VH_TAG_H — height only: text, colours,
                         // radius and widths are untouched.
+                        // (VH_TAG_H itself is the #30 chip
+                        // height since 2026-12-03, so the pin
+                        // follows the chips down.)
                         ui.spacing_mut().interact_size.y = VH_TAG_H;
                         self.bigver_chip(ui, tr("未定号"), false);
                         vh_badge(ui, tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
@@ -1155,10 +1383,10 @@ impl App {
                 let bigver_w = {
                     let g = ui.painter().layout_no_wrap(
                         semver_label.clone(),
-                        egui::FontId::new(12.0, egui::FontFamily::Monospace),
+                        egui::FontId::new(11.0, egui::FontFamily::Monospace),
                         palette_color(TEXT_MAIN),
                     );
-                    g.size().x + 16.0
+                    g.size().x + 14.0
                 };
                 let right_w = {
                     let mut w = 0.0f32;
@@ -1285,10 +1513,25 @@ impl App {
                         .find(|(id, _)| id == &vid)
                         .map(|(_, langs)| langs.as_slice())
                         .unwrap_or(&[]);
+                    // Label cap (user ruling 2026-12-03
+                    // 10:53): the row shows at most four
+                    // chips. Five or more languages render
+                    // the first three (priority order) plus
+                    // a "…" chip whose tooltip lists the
+                    // folded languages' full names; exactly
+                    // four shows all four, no ellipsis.
+                    let (shown_langs, folded_langs): (&[String], &[String]) =
+                        if card_langs.len() > 4 {
+                            (&card_langs[..3], &card_langs[3..])
+                        } else {
+                            (card_langs, &[])
+                        };
+                    let chip_count =
+                        shown_langs.len() + usize::from(!folded_langs.is_empty());
                     let show_langs = !is_draft && !card_langs.is_empty();
                     let badges_w = badges.len() as f32 * 56.0;
                     let langs_w = if show_langs {
-                        card_langs.len() as f32 * 36.0
+                        chip_count as f32 * 36.0
                     } else {
                         0.0
                     };
@@ -1304,7 +1547,7 @@ impl App {
                     if show_langs && !hide_langs {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            for lang in card_langs {
+                            for lang in shown_langs {
                                 // The version's OWN language
                                 // (restored 2026-12-03): it is
                                 // not a mount — hist_lang_state
@@ -1325,14 +1568,35 @@ impl App {
                                         palette_color(TEXT_MAIN),
                                     )
                                 } else {
+                                    // Mount states in the #30
+                                    // chip pairs (tag-style
+                                    // alignment 2026-12-03): the
+                                    // hues are the states' own
+                                    // (blue / orange / neutral),
+                                    // worn as chip()'s
+                                    // fg-over-soft-bg pairs.
                                     match state {
-                                        "synced" => (ACCENT, egui::Color32::WHITE),
+                                        "synced" => (
+                                            palette_color(CHIP_BLUE_BG),
+                                            palette_color(ACCENT_DEEP),
+                                        ),
                                         "stale" => (
-                                            egui::Color32::TRANSPARENT,
+                                            palette_color(CHIP_ORANGE_BG),
                                             palette_color(CHIP_ORANGE_FG),
                                         ),
+                                        // Bound across blocks:
+                                        // a real binding, but
+                                        // the partner lives in
+                                        // another block — the
+                                        // neutral ink of the
+                                        // own chip, not the
+                                        // faint missing grey.
+                                        "linked" => (
+                                            palette_color(PRESSED_BG),
+                                            palette_color(TEXT_MAIN),
+                                        ),
                                         _ => (
-                                            palette_color(HOVER_BG),
+                                            palette_color(CHIP_GRAY_BG),
                                             palette_color(TEXT_FAINT),
                                         ),
                                     }
@@ -1363,6 +1627,10 @@ impl App {
                                             tr("{lang} · 译文落后于该版"),
                                             &[("lang", &lang_display_name(lang))],
                                         ),
+                                        "linked" => craft_i18n::fmt(
+                                            tr("{lang} · 已跨块绑定"),
+                                            &[("lang", &lang_display_name(lang))],
+                                        ),
                                         _ => craft_i18n::fmt(
                                             tr("{lang} · 该版未挂译文"),
                                             &[("lang", &lang_display_name(lang))],
@@ -1372,53 +1640,76 @@ impl App {
                                 // A hand-painted chip in the head
                                 // tag family (user ruling
                                 // 2026-11-30), not an egui Button:
-                                // exactly VH_TAG_H tall like the
-                                // bigver chip and the badge, 12px
-                                // text, 8px side padding, ink-
-                                // centred paint. The Button form
-                                // (10px text, own padding/min-size
-                                // arithmetic) sat visibly taller
-                                // than the version chip and read
-                                // as a different family.
+                                // the tooltip needs the allocation
+                                // Response, which chip()/chip_h
+                                // do not return, so the paint
+                                // replicates chip()'s construction
+                                // exactly (tag-style alignment
+                                // 2026-12-03): VH_TAG_H tall like
+                                // the bigver chip and the badge,
+                                // 11px text, 7px side padding,
+                                // radius 4, fill only — no stroke
+                                // on any state, so the stale
+                                // state's old dashed outline
+                                // retires with the frame change
+                                // and its orange pair alone
+                                // carries the state. The Button
+                                // form (10px text, own
+                                // padding/min-size arithmetic) sat
+                                // visibly taller than the version
+                                // chip and read as a different
+                                // family.
                                 let font =
-                                    egui::FontId::new(12.0, egui::FontFamily::Proportional);
+                                    egui::FontId::new(11.0, egui::FontFamily::Proportional);
                                 let galley = ui
                                     .painter()
                                     .layout_no_wrap(lang.to_uppercase(), font, fg);
-                                let chip_w = (galley.size().x + 16.0).max(32.0);
+                                let chip_w = galley.size().x + 14.0;
                                 let (rect, resp) = ui.allocate_exact_size(
                                     egui::vec2(chip_w, VH_TAG_H),
                                     egui::Sense::hover(),
                                 );
-                                match state {
-                                    "synced" => {
-                                        ui.painter().rect_filled(rect, 6.0, fill);
-                                    }
-                                    "stale" => {}
-                                    _ => {
-                                        ui.painter().rect_filled(rect, 6.0, fill);
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            6.0,
-                                            egui::Stroke::new(
-                                                1.0,
-                                                palette_color(FIELD_BORDER),
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                }
+                                ui.painter().rect_filled(rect, 4.0, fill);
                                 paint_tag_text(ui.painter(), rect, galley, fg);
-                                let resp = resp.on_hover_text(tip);
-                                if state == "stale" {
-                                    dashed_card_border(
-                                        ui.painter(),
-                                        resp.rect,
-                                        6.0,
-                                        palette_color(CHIP_ORANGE_FG),
-                                        1.0,
-                                    );
-                                }
+                                resp.on_hover_text(tip);
+                            }
+                            if !folded_langs.is_empty() {
+                                // The "…" chip (label cap
+                                // ruling 2026-12-03 10:53): a
+                                // hand-painted chip in the same
+                                // head tag family, wearing the
+                                // #30 neutral chip pair (gray
+                                // fill, weak ink — tag-style
+                                // alignment 2026-12-03); its
+                                // tooltip lists the folded
+                                // languages' full names — the
+                                // version's own language
+                                // included when it folded.
+                                let tip = folded_langs
+                                    .iter()
+                                    .map(|l| lang_display_name(l))
+                                    .collect::<Vec<_>>()
+                                    .join("、");
+                                let font = egui::FontId::new(
+                                    11.0,
+                                    egui::FontFamily::Proportional,
+                                );
+                                let fg = palette_color(CHIP_GRAY_FG);
+                                let galley = ui
+                                    .painter()
+                                    .layout_no_wrap("…".to_string(), font, fg);
+                                let chip_w = galley.size().x + 14.0;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(chip_w, VH_TAG_H),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    palette_color(CHIP_GRAY_BG),
+                                );
+                                paint_tag_text(ui.painter(), rect, galley, fg);
+                                resp.on_hover_text(tip);
                             }
                         });
                     }
@@ -1573,8 +1864,8 @@ impl App {
         (frame_resp.response.rect, hots, thumbs)
     }
 
-    /// The .vh-bigver chip: --panel3 fill, radius 6, 12px
-    /// medium; the in-use version's chip is accent-filled.
+    /// The .vh-bigver chip: --panel3 fill, radius 4, 11px;
+    /// the in-use version's chip is accent-filled.
     /// Its height (VH_TAG_H) is the card head's reference:
     /// the status badge and the language chips match it
     /// exactly (user ruling 2026-11-30), and the label is
@@ -1583,12 +1874,16 @@ impl App {
     /// Also the #101 thumb wall's per-card version tag
     /// (unit_thumbs_ui): the same chip under the same
     /// in-use accent rule, so a version number reads the
-    /// same on both surfaces of the page.
+    /// same on both surfaces of the page. Geometry follows
+    /// the #30 chip() spec since the 2026-12-03 tag-style
+    /// alignment (11px text, 7px side padding, radius 4);
+    /// the Monospace face stays — tabular figures are its
+    /// reason (see below), only the size follows.
     pub(super) fn bigver_chip(&self, ui: &mut egui::Ui, text: &str, accent_fill: bool) {
         // The prototype's bigver uses a monospace numeric stack
         // with tabular figures （差 35): the client's closest
         // face is egui's Monospace family.
-        let font = egui::FontId::new(12.0, egui::FontFamily::Monospace);
+        let font = egui::FontId::new(11.0, egui::FontFamily::Monospace);
         let fg = if accent_fill {
             egui::Color32::WHITE
         } else {
@@ -1596,12 +1891,12 @@ impl App {
         };
         let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
         let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(galley.size().x + 16.0, VH_TAG_H),
+            egui::vec2(galley.size().x + 14.0, VH_TAG_H),
             egui::Sense::hover(),
         );
         ui.painter().rect_filled(
             rect,
-            6.0,
+            4.0,
             if accent_fill {
                 ACCENT
             } else {
@@ -1804,11 +2099,27 @@ impl App {
                             // ride along: the face renders
                             // under ct_main_body's Unit branch,
                             // which draws the bar over it.
-                            st.selected_working_card = working_card;
-                            st.selected_version = select_version_id.clone();
-                            st.selected_rendition =
-                                Some(s(version, "rendition_id"));
-                            st.deck_view = UnitDeckView::Thumbnails;
+                            // The hop is multi-page only (user
+                            // ruling 2026-12-03): a one-page
+                            // version has nothing to drill
+                            // into — its page is picked on the
+                            // thumbnails face reached through
+                            // the bottom bar's view button —
+                            // and the session never opens the
+                            // #105 light from here (the card
+                            // press resolver's own manual
+                            // double-click carries the same
+                            // guard, so the two consumers of
+                            // one double-click cannot split:
+                            // the light no longer lands on
+                            // top of the face this hop opens).
+                            if page_count > 1 {
+                                st.selected_working_card = working_card;
+                                st.selected_version = select_version_id.clone();
+                                st.selected_rendition =
+                                    Some(s(version, "rendition_id"));
+                                st.deck_view = UnitDeckView::Thumbnails;
+                            }
                         } else {
                             let v = version.clone();
                             self.open_light(st, &v, p);
@@ -2246,6 +2557,7 @@ impl App {
         card_rects: &[(String, egui::Rect)],
         hot_rects: &[egui::Rect],
         thumb_rects: &[egui::Rect],
+        flat: &[HistFlatNum],
         acts: &mut Vec<DetailAct>,
     ) {
         let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -2311,8 +2623,9 @@ impl App {
         // lands. The version-card drop (user ruling
         // 2026-12-03) takes a card's CENTRE half, and any
         // card of another line whole; a same-line EDGE
-        // keeps the standing forms (reorder for a numbered
-        // card, 定号插入 for the working card — and a
+        // keeps the standing forms (renumber reposition
+        // for a numbered card, user ruling 2026-12-03
+        // 11:00; 定号插入 for the working card — and a
         // numbered card's edge over the working card has
         // never been a landing and stays none).
         let drop_is_card = |same_line: bool, trect: &egui::Rect| -> bool {
@@ -2322,7 +2635,7 @@ impl App {
             (pos.x - trect.center().x).abs() <= trect.width() * 0.25
         };
         // Drag visuals: a seam at the target card's edge for a
-        // line reorder; a highlight over the target card for a
+        // renumber reposition; a highlight over the target card for a
         // 定号插入 (the prototype's .dragover form); a dashed
         // accent frame for a version-card drop (the page
         // drag's version-face ink, one face over).
@@ -2463,22 +2776,22 @@ impl App {
                         badge,
                     )
                 };
-                let chip_font = egui::FontId::new(12.0, egui::FontFamily::Monospace);
+                let chip_font = egui::FontId::new(11.0, egui::FontFamily::Monospace);
                 let chip_galley = inner.layout_no_wrap(chip_text, chip_font, chip_fg);
                 let chip_rect = egui::Rect::from_min_size(
                     origin,
-                    egui::vec2(chip_galley.size().x + 16.0, VH_TAG_H),
+                    egui::vec2(chip_galley.size().x + 14.0, VH_TAG_H),
                 );
-                inner.rect_filled(chip_rect, 6.0, alpha(chip_fill));
+                inner.rect_filled(chip_rect, 4.0, alpha(chip_fill));
                 paint_tag_text(&inner, chip_rect, chip_galley, chip_fg);
                 if let Some((text, fg, bg)) = badge {
-                    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+                    let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
                     let galley = inner.layout_no_wrap(text.to_string(), font, fg);
                     let badge_rect = egui::Rect::from_min_size(
                         egui::pos2(chip_rect.right() + 6.0, origin.y),
-                        egui::vec2(galley.size().x + 16.0, VH_TAG_H),
+                        egui::vec2(galley.size().x + 14.0, VH_TAG_H),
                     );
-                    inner.rect_filled(badge_rect, 6.0, alpha(palette_color(bg)));
+                    inner.rect_filled(badge_rect, 4.0, alpha(palette_color(bg)));
                     paint_tag_text(&inner, badge_rect, galley, fg);
                 }
                 // Thumbnail strip at the card's own geometry:
@@ -2617,33 +2930,85 @@ impl App {
                             }
                         }
                     } else if tkey != "working" {
-                        // Line reorder over the display order
-                        // (numbered cards only).
-                        let mut order: Vec<String> =
-                            versions.iter().map(|v| s(v, "id")).collect();
-                        if let (Some(from), Some(tpos)) = (
-                            order.iter().position(|id| *id == drag_key),
-                            order.iter().position(|id| *id == tkey),
-                        ) {
-                            let moved = order.remove(from);
-                            let after = pos.x >= trect.center().x;
-                            let mut at = tpos;
-                            if from < tpos {
-                                at = tpos - 1 + if after { 1 } else { 0 };
-                            } else if after {
-                                at = tpos + 1;
-                            }
-                            at = at.min(order.len());
-                            order.insert(at, moved);
-                            let changed = order
-                                .iter()
-                                .enumerate()
-                                .any(|(n, id)| versions.get(n).is_none_or(|v| s(v, "id") != *id));
-                            if changed {
-                                acts.push(DetailAct::ReorderLine {
-                                    rendition_id: ctx.row.rendition_id.clone(),
-                                    version_ids: order,
-                                });
+                        // Seam reposition (user ruling
+                        // 2026-12-03 11:00, superseding the
+                        // same morning's 甲 ruling): a
+                        // numbered card dropped on a same-line
+                        // card's EDGE band — the seam seat —
+                        // is not reordered by fiat; it takes
+                        // a NEW version number that lands it
+                        // at this slot of the flat wall (see
+                        // hist_renumber_pick for the number
+                        // rules). The slot is the target's
+                        // place in the displayed flat
+                        // sequence: the edge's left half seats
+                        // before the target, the right half
+                        // after it. The renumber runs through
+                        // the standing governance channel
+                        // (DetailAct::RenumberVersion, the
+                        // manual renumber's own act), so its
+                        // ledger record and messages are the
+                        // manual one's. No legal number for
+                        // the slot = an honest refusal toast,
+                        // and the card stays where it was.
+                        let after = pos.x >= trect.center().x;
+                        let cur = flat.iter().position(|e| e.id == drag_key);
+                        let tpos = flat.iter().position(|e| e.id == tkey);
+                        if let (Some(cur), Some(tpos)) = (cur, tpos) {
+                            // The target's index in the
+                            // sequence without the dragged
+                            // card, then the seat beside it.
+                            let tpos_rest = tpos - usize::from(cur < tpos);
+                            let slot = tpos_rest + usize::from(after);
+                            if slot != cur {
+                                // The numbers taken inside the
+                                // dragged card's own rendition
+                                // (its full row set, hidden
+                                // cards included): core's
+                                // renumber frees a number per
+                                // rendition only.
+                                let line_numbers: std::collections::HashSet<
+                                    qimu_core::semver::SemVer,
+                                > = rows
+                                    .iter()
+                                    .find(|r| r.rendition_id == drag_rid)
+                                    .map(|r| {
+                                        r.versions
+                                            .iter()
+                                            .filter(|v| s(v, "id") != drag_key)
+                                            .filter_map(|v| {
+                                                qimu_core::semver::SemVer::parse(
+                                                    &s(v, "semver"),
+                                                )
+                                                .ok()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                match hist_renumber_pick(
+                                    flat,
+                                    &drag_key,
+                                    slot,
+                                    &line_numbers,
+                                ) {
+                                    Some(to) => {
+                                        let from = versions
+                                            .iter()
+                                            .find(|v| s(v, "id") == drag_key)
+                                            .map(|v| s(v, "semver"))
+                                            .unwrap_or_default();
+                                        acts.push(DetailAct::RenumberVersion {
+                                            version_id: drag_key.clone(),
+                                            from,
+                                            to: to.to_string(),
+                                        });
+                                    }
+                                    None => {
+                                        self.say(tr(
+                                            "这个位置没有可用的版本号，版本卡未移动",
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2720,8 +3085,12 @@ impl App {
                             } else {
                                 UnitVisualSel::VersionCard(key.clone())
                             });
-                            // Double-click opens #406 at page 0
-                            // with the card's own version.
+                            // Double-click: outside a bind
+                            // session it opens the #105 light
+                            // at page 0 with the card's own
+                            // version; inside one it is the
+                            // session's second hop (see the
+                            // guard in the arm below).
                             let now = ui.input(|i| i.time);
                             let dbl = st
                                 .vh_last_click
@@ -2744,7 +3113,49 @@ impl App {
                                         .cloned()
                                 };
                                 if let Some(v) = version {
-                                    self.open_light(st, &v, 0);
+                                    if matches!(
+                                        self.pick,
+                                        Some(PickState::Bind { .. })
+                                    ) {
+                                        // The bind session owns
+                                        // the card double-click
+                                        // (user ruling 2026-12-03):
+                                        // this resolver's manual
+                                        // double-click is the
+                                        // second consumer of the
+                                        // same gesture the
+                                        // thumbnails strip's arm
+                                        // reads, and unguarded it
+                                        // opened the #105 light
+                                        // over the thumbnails
+                                        // face the hop had just
+                                        // switched to — the light
+                                        // had to be closed before
+                                        // the face showed. Inside
+                                        // the session the gesture
+                                        // is the second hop
+                                        // itself, multi-page only
+                                        // (a one-page version's
+                                        // page is picked on the
+                                        // thumbnails face reached
+                                        // through the bottom
+                                        // bar's view button). The
+                                        // click resolution above
+                                        // already wrote this
+                                        // card's selection; only
+                                        // the rendition landing
+                                        // and the face switch
+                                        // remain to write.
+                                        if i(&v, "page_count") > 1 {
+                                            st.selected_rendition = Some(
+                                                ctx.row.rendition_id.clone(),
+                                            );
+                                            st.deck_view =
+                                                UnitDeckView::Thumbnails;
+                                        }
+                                    } else {
+                                        self.open_light(st, &v, 0);
+                                    }
                                 }
                                 st.vh_last_click = None;
                             } else {
@@ -2770,16 +3181,18 @@ impl App {
     }
 }
 
-/// The #101 card head's tag height (user ruling 2026-11-30):
-/// the .vh-bigver chip's 24px is the reference — the status
-/// badge and the language chips are exactly this tall, so
-/// the head's three tags read as one family (same height,
-/// same radius 6, same 12px text, same 8px side padding,
-/// same ink-centred paint). Widened to every card on the
-/// page (user ruling 2026-12-01): the thumb wall's language
-/// chip and the kid cards' chip in content_detail.rs take
-/// this height too, through chip_h.
-pub(super) const VH_TAG_H: f32 = 24.0;
+/// The #101 card head's tag height: the .vh-bigver chip's
+/// height is the reference — the status badge and the
+/// language chips are exactly this tall, so the head's tags
+/// read as one family (user ruling 2026-11-30, widened to
+/// every card on the page 2026-12-01). The family's
+/// geometry is the #30 wall card's chip() construction
+/// (user ruling 2026-12-03: #31 card tags take the #30
+/// cards' tag style) — 20px tall, 11px text, 7px side
+/// padding, radius 4, no stroke; this constant carries the
+/// height so the head rows' Button floors and the drag
+/// ghost follow the chips.
+pub(super) const VH_TAG_H: f32 = 20.0;
 
 /// Paint a laid-out tag label centred in `rect` by its INK
 /// bounds (the galley's mesh bounds), not by the galley box.
@@ -2811,23 +3224,15 @@ fn paint_tag_text(
 }
 
 /// The history card head's badge form (H4, visual pass
-/// 2026-11-26): the prototype's `.vh-card-head .badge` over
-/// the final `.badge` cascade — 24px tall, radius 6, 12px
-/// text. Side padding is 8px since the 2026-11-30 family
-/// unification (the prototype's 0/10 yields to the user's
-/// one-family ruling; the bigver chip's 0/8 is the shared
-/// value). The generic `chip` is the plain `.badge` form
-/// (20px, 11px) and stays untouched for its other surfaces;
-/// this head form is local to #101.
+/// 2026-11-26): the prototype's `.vh-card-head .badge`.
+/// It once wore a local 24px/radius-6/12px form beside the
+/// generic `chip`'s plain `.badge` form; since the
+/// 2026-12-03 tag-style alignment (#31 card tags take the
+/// #30 cards' tag style) the head badge IS the generic
+/// chip — same helper, same geometry, callers keep their
+/// (fg, bg) pairs.
 fn vh_badge(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
-    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(galley.size().x + 16.0, VH_TAG_H),
-        egui::Sense::hover(),
-    );
-    ui.painter().rect_filled(rect, 6.0, palette_color(bg));
-    paint_tag_text(ui.painter(), rect, galley, fg);
+    chip(ui, text, fg, bg);
 }
 
 /// One history-card caption line at the card's 11.5px faint

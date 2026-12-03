@@ -575,7 +575,6 @@ impl App {
                         ..
                     } => {
                         let version_id = s(version, "id");
-                        let pages = i(version, "page_count").max(0) as usize;
                         let source = {
                             let owner_row = self
                                 .units
@@ -592,83 +591,50 @@ impl App {
                             }
                         };
                         let mut cover_rect = egui::Rect::NOTHING;
-                        let card_resp = standard_card_v(
-                            ui,
-                            true,
-                            None,
-                            true,
-                            CardVariant::Normal,
-                            |ui| {
-                                ui.set_width(side_width - 2.0);
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                let cover_resp = self.thumb_response_art(
-                                    ui,
-                                    &version_id,
-                                    *slot,
-                                    side_width - 2.0,
-                                    false,
-                                    &format!(
-                                        "{} · {} / {}",
-                                        lang_display_name(lang),
-                                        slot + 1,
-                                        pages
-                                    ),
-                                    &page_title(version, *slot),
-                                );
-                                cover_rect = cover_resp.rect;
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin {
-                                        left: 12,
-                                        right: 12,
-                                        top: 10,
-                                        bottom: 10,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_width(side_width - 26.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(page_title(
-                                                        version, *slot,
-                                                    ))
-                                                    .strong()
-                                                    .size(13.0),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.add_space(6.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing =
-                                                    egui::vec2(5.0, 4.0);
-                                                chip(
-                                                    ui,
-                                                    &source,
-                                                    palette_color(ACCENT_DEEP),
-                                                    CHIP_BLUE_BG,
-                                                );
-                                            });
-                                        });
-                                    });
-                            },
-                        );
-                        let card_rect = card_resp.response.rect;
-                        let mut unbind_rect = egui::Rect::NOTHING;
-                        // The light's module selection, anchor-
-                        // checked exactly as on a module card:
-                        // a SEL_BG tint over the whole card when
-                        // this card — by the target it displays
-                        // — is the selected one. The × painted
-                        // below lands over the tint.
-                        if light.module_sel.as_ref().is_some_and(
+                        // The standard card itself (user ruling
+                        // 2026-12-03), as on a module card: its
+                        // cover slot paints the bound page itself
+                        // (cover_page = slot), the source chip
+                        // rides the shared tag row, and the
+                        // selection — anchor-checked exactly as
+                        // on a module card — rides the spec's
+                        // selected stroke, replacing the retired
+                        // always-lit stroke and SEL_BG wash.
+                        let card_title = page_title(version, *slot);
+                        let card_selected = light.module_sel.as_ref().is_some_and(
                             |(av, aslot, tv, tslot)| {
                                 av == &s(&light.version, "id")
                                     && *aslot == light.slot as i64
                                     && tv == &version_id
                                     && *tslot == *slot as i64
                             },
-                        ) {
-                            ui.painter().rect_filled(card_rect, 6.0, SEL_BG);
-                        }
+                        );
+                        let card_resp = self.std_card(
+                            ui,
+                            StdCard {
+                                width: side_width - 2.0,
+                                min_height: 0.0,
+                                title: &card_title,
+                                cover: &version_id,
+                                cover_page: *slot,
+                                selected: card_selected,
+                                scope: None,
+                                variant: CardVariant::Normal,
+                            },
+                            |_app, ui| {
+                                card_tag_row(ui, None, |ui| {
+                                    chip(
+                                        ui,
+                                        &source,
+                                        palette_color(ACCENT_DEEP),
+                                        CHIP_BLUE_BG,
+                                    );
+                                });
+                            },
+                        );
+                        cover_rect = card_resp.inner;
+                        let card_rect = card_resp.response.rect;
+                        let mut unbind_rect = egui::Rect::NOTHING;
                         let is_cut = light.bind_cut.as_ref().is_some_and(|cut| {
                             cut.binding_id == s(binding, "id")
                         });
@@ -1581,6 +1547,7 @@ impl App {
                 if let Some(rid) = target_rend {
                     st.selected_rendition = Some(rid);
                 }
+                st.wall_lang_pin = None;
                 st.selected_version = None;
                 st.selected_working_card = false;
                 st.selected_page = None;

@@ -151,6 +151,13 @@ impl App {
     /// nowhere lawful to land. The startup modal has already told
     /// the user the library is closed; this refusal is the wall
     /// behind that notice.
+    ///
+    /// The dispatch outcome is read in full (fallthrough split,
+    /// 2026-12-03): an object this library does not hold still
+    /// falls through to REST, but a working-data write shape
+    /// with NO local arm at all is refused on the spot in local
+    /// words — a missing arm is a local feature gap, and letting
+    /// it fall through would dress it up as a network failure.
     pub(super) fn call_work(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         if let Some(local) = &self.local {
             // call_work is App's seat, i.e. the UI thread: the
@@ -158,8 +165,30 @@ impl App {
             // at once instead of re-running the whole call
             // behind backoff sleeps on the frame thread (106
             // freeze fix, 2026-12-02).
-            if let Some(r) = local.dispatch_ui(method, path, body.as_ref()) {
-                return r;
+            match local.dispatch_ui_outcome(method, path, body.as_ref()) {
+                crate::local_dispatch::DispatchOutcome::Answered(r) => return r,
+                crate::local_dispatch::DispatchOutcome::NotHeld => {
+                    // An arm owns the shape but this library
+                    // does not hold the object — the standing
+                    // fallthrough to REST for server-owned
+                    // objects, unchanged.
+                }
+                crate::local_dispatch::DispatchOutcome::NoRoute => {
+                    // No local arm owns this shape at all. For
+                    // a working-data write that is a LOCAL
+                    // feature gap, not a network condition:
+                    // refuse here in honest local words rather
+                    // than fall through to REST, where the
+                    // failure would surface as 「服务器不可达」
+                    // (the batch55 language-marking regression:
+                    // the route had been deleted locally while
+                    // the client still called it). Unclaimed
+                    // shapes are organization surfaces by
+                    // design and keep the fallthrough.
+                    if crate::local_dispatch::claimed_write(method, path) {
+                        return Err(tr("本地功能不可用：该操作尚未接入本地库，本次操作已拦下，不会写入服务器").to_string());
+                    }
+                }
             }
         } else if crate::local_dispatch::claimed_write(method, path) {
             return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());

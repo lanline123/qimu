@@ -18,7 +18,13 @@
 //! The modification entrances share the one front door
 //! (`ensure_org_materialized`): the deck rename (cards.rs),
 //! the speaker-script saves (content_light.rs / present.rs /
-//! showroom.rs) and the reorder save-as (showroom.rs).
+//! showroom.rs) and the reorder save-as (showroom.rs). The
+//! #31 detail acts and the version-keyed saves reach the
+//! same door through the resolution helpers below
+//! (`org_resolve_version_map` / `org_ensure_version_copy`):
+//! a server-owned block opened in #31 is materialized
+//! through the deck that holds it, and the write is
+//! re-keyed onto the copy's ids before it runs.
 //! Organization actions — submit, apply-for-public, review,
 //! save-to-my-library — keep their server channel and never
 //! pass through here.
@@ -64,6 +70,197 @@ impl App {
             }
         }
         None
+    }
+
+    /// The showroom item whose pinned resolution holds this
+    /// unit (any of its entries) or any of these versions —
+    /// the deck a server-owned block in #31 must be
+    /// materialized through. The live lists carry the items
+    /// as this client knows them; their `resolved_entries`
+    /// name the entry's unit and the resolved version, the
+    /// same rows `org_materialize` plans the copy from.
+    pub(super) fn org_item_holding(
+        &self,
+        unit_id: &str,
+        version_ids: &[&str],
+    ) -> Option<String> {
+        for item in self
+            .showroom_live
+            .iter()
+            .chain(self.showroom_pending.iter())
+        {
+            let item_id = s(item, "id");
+            if item_id.is_empty() {
+                continue;
+            }
+            let Some(rows) = item
+                .get("resolved_entries")
+                .and_then(|r| r.as_array())
+            else {
+                continue;
+            };
+            for row in rows {
+                if !unit_id.is_empty()
+                    && s(&row["entry"], "unit_id") == unit_id
+                {
+                    return Some(item_id);
+                }
+                let vid = s(&row["resolved"], "id");
+                if !vid.is_empty() && version_ids.contains(&vid.as_str()) {
+                    return Some(item_id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve server version ids to the ids the pending
+    /// write must land on (the #31 funnels' id remap):
+    /// a version this library already holds maps to itself;
+    /// a server-owned version maps to its materialized
+    /// copy's version, building the copy first through the
+    /// front door when the owning deck can be found. Every
+    /// requested version must resolve — one that cannot (no
+    /// owning deck on this machine, or the deck's pinned
+    /// copy does not contain it) fails with the honest
+    /// reason, and the caller writes nothing anywhere: the
+    /// server original is never the fallback (user ruling
+    /// 2026-12-02). With no local library open the map is
+    /// the identity — the call_work throat guard owns that
+    /// refusal.
+    pub(super) fn org_resolve_version_map(
+        &mut self,
+        unit_id: &str,
+        version_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        let mut map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let Some(local) = self.local.clone() else {
+            for vid in version_ids {
+                map.insert(vid.clone(), vid.clone());
+            }
+            return Ok(map);
+        };
+        let mut missing: Vec<String> = Vec::new();
+        for vid in version_ids {
+            if local.has_local_version(vid) {
+                map.insert(vid.clone(), vid.clone());
+            } else if let Some(lvid) = self.org_local_version(vid) {
+                map.insert(vid.clone(), lvid);
+            } else {
+                missing.push(vid.clone());
+            }
+        }
+        if !missing.is_empty() {
+            let refs: Vec<&str> =
+                version_ids.iter().map(String::as_str).collect();
+            match self.org_item_holding(unit_id, &refs) {
+                Some(item_id) => {
+                    self.ensure_org_materialized(&item_id)?;
+                    for vid in &missing {
+                        match self.org_local_version(vid) {
+                            Some(lvid) => {
+                                map.insert(vid.clone(), lvid);
+                            }
+                            None => {
+                                return Err(tr("这份内容来自服务器，它的演示副本里没有这个版本，无法在本机修改").to_string());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    return Err(tr("这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本").to_string());
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Lenient sibling of `org_resolve_version_map` for
+    /// unit-keyed writes (the #31 header edit, use-sel's
+    /// clear form): resolve whichever candidates can be
+    /// resolved — one success establishes the copy (and,
+    /// through it, the local unit) — and fail only when
+    /// none can, with the last honest reason.
+    pub(super) fn org_resolve_version_map_lenient(
+        &mut self,
+        unit_id: &str,
+        version_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        let mut merged: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut last_err: Option<String> = None;
+        for cand in version_ids {
+            match self
+                .org_resolve_version_map(unit_id, std::slice::from_ref(cand))
+            {
+                Ok(m) => merged.extend(m),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if merged.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Resolve the unit a unit-keyed write must land on:
+    /// the unit itself when this library holds it (or no
+    /// library is open — the call_work throat guard owns
+    /// that case); otherwise its materialized copy's unit,
+    /// established through any of the candidate versions
+    /// the caller's open detail carries. Err is the honest
+    /// reason when no copy can be established.
+    pub(super) fn org_resolve_unit(
+        &mut self,
+        unit_id: &str,
+        candidate_version_ids: &[String],
+    ) -> Result<String, String> {
+        let Some(local) = self.local.clone() else {
+            return Ok(unit_id.to_string());
+        };
+        if local.has_local_unit(unit_id) {
+            return Ok(unit_id.to_string());
+        }
+        let map =
+            self.org_resolve_version_map_lenient(unit_id, candidate_version_ids)?;
+        map.values()
+            .next()
+            .and_then(|vid| local.local_unit_of_version(vid))
+            .ok_or_else(|| {
+                tr("这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本").to_string()
+            })
+    }
+
+    /// Ensure one server version has a materialized copy
+    /// (the version-keyed funnels that resolve through
+    /// `org_local_version` alone — the speaker-scripts save
+    /// above all): build the copy through the front door
+    /// when the owning deck can be found; a version that
+    /// cannot be copied is an honest error, never a reason
+    /// to write the server original.
+    pub(super) fn org_ensure_version_copy(
+        &mut self,
+        version_id: &str,
+    ) -> Result<(), String> {
+        if self.org_local_version(version_id).is_some() {
+            return Ok(());
+        }
+        match self.org_item_holding("", &[version_id]) {
+            Some(item_id) => {
+                self.ensure_org_materialized(&item_id)?;
+                if self.org_local_version(version_id).is_some() {
+                    Ok(())
+                } else {
+                    Err(tr("这份内容来自服务器，它的演示副本里没有这个版本，无法在本机修改").to_string())
+                }
+            }
+            None => Err(
+                tr("这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本").to_string(),
+            ),
+        }
     }
 
     /// Drop the locally shadowed server items from a freshly

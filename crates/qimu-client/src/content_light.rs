@@ -769,6 +769,25 @@ impl App {
         base: &[String],
         edited: &[String],
     ) -> Result<Vec<String>, String> {
+        // A server version with no local copy yet: build
+        // the copy first (the org-copy front door, through
+        // org_ensure_version_copy) so this save lands on it.
+        // A version that cannot be copied fails the save
+        // with the honest reason — the server original is
+        // never written (user ruling 2026-12-02). The deck
+        // lights' own materialize-first step makes this a
+        // no-op there (their mapping already exists); the
+        // #31 notes face, which never had the step, is the
+        // gap this closes.
+        if self.local.is_some()
+            && self.org_local_version(version_id).is_none()
+            && !self
+                .local
+                .as_ref()
+                .is_some_and(|l| l.has_local_version(version_id))
+        {
+            self.org_ensure_version_copy(version_id)?;
+        }
         // A server version whose deck was materialized into
         // a local copy (org-copy line, user ruling
         // 2026-12-02) writes its local counterpart instead:
@@ -3608,15 +3627,23 @@ impl App {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                                if ui
-                                                    .add_enabled(
+                                                // Icon form (user ruling
+                                                // 2026-12-03): the switch
+                                                // wears the Swap chrome
+                                                // glyph; its name and tip
+                                                // keep the text button's
+                                                // words, so the disabled
+                                                // state still names itself.
+                                                if ChromeIcons
+                                                    .tool_with_tip(
+                                                        ui,
+                                                        ChromeIcon::Swap,
+                                                        "切换",
+                                                        "切换到此语言显示",
                                                         module.target.is_some(),
-                                                        egui::Button::new(
-                                                            egui::RichText::new(tr("切换"))
-                                                                .size(12.5),
-                                                        ),
+                                                        false,
+                                                        true,
                                                     )
-                                                    .on_hover_text(tr("切换到此语言显示"))
                                                     .clicked()
                                                 {
                                                     set_main = Some(module.code.clone());
@@ -3759,133 +3786,92 @@ impl App {
                                                 }
                                                 let mut cover_rect = egui::Rect::NOTHING;
                                                 let mut unbind_rect = egui::Rect::NOTHING;
-                                                let card_resp = standard_card_v(
+                                                // The standard card itself
+                                                // (user ruling 2026-12-03):
+                                                // the rail's module cards
+                                                // assemble through
+                                                // App::std_card like every
+                                                // wall — its cover slot
+                                                // paints the bound page
+                                                // itself (cover_page =
+                                                // slot), the tag row is
+                                                // the shared card_tag_row,
+                                                // and the selection rides
+                                                // the spec's selected
+                                                // stroke, anchor-checked
+                                                // exactly as the retired
+                                                // SEL_BG wash was (the
+                                                // selection names the
+                                                // stage page it was made
+                                                // against; paging retires
+                                                // it silently). Bound-ness
+                                                // no longer reads from
+                                                // the stroke: it shows in
+                                                // the corner × button and
+                                                // the chips.
+                                                let card_title =
+                                                    page_title(&target.version, slot);
+                                                let card_selected = light
+                                                    .module_sel
+                                                    .as_ref()
+                                                    .is_some_and(
+                                                        |(av, aslot, tv, tslot)| {
+                                                            av == &s(&light.version, "id")
+                                                                && *aslot
+                                                                    == light.slot as i64
+                                                                && tv == &target_id
+                                                                && *tslot == slot as i64
+                                                        },
+                                                    );
+                                                let cand_desc =
+                                                    page_desc(&target.version, slot);
+                                                let card_resp = self.std_card(
                                                     ui,
-                                                    exact.is_some(),
-                                                    None,
-                                                    true,
-                                                    CardVariant::Normal,
-                                                    |ui| {
-                                                        ui.set_width(side_width - 2.0);
-                                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                                        let cover_resp = self.thumb_response_art(
-                                                            ui,
-                                                            &target_id,
-                                                            slot,
-                                                            side_width - 2.0,
-                                                            false,
-                                                            &format!(
-                                                                "{} · {} / {}",
-                                                                module.name,
-                                                                slot + 1,
-                                                                pages
-                                                            ),
-                                                            &page_title(&target.version, slot),
-                                                        );
-                                                        cover_rect = cover_resp.rect;
-                                                        egui::Frame::NONE
-                                                            .inner_margin(egui::Margin {
-                                                                left: 12,
-                                                                right: 12,
-                                                                top: 10,
-                                                                bottom: 10,
-                                                            })
-                                                            .show(ui, |ui| {
-                                                                ui.vertical(|ui| {
-                                                                    ui.set_width(
-                                                                        side_width - 26.0,
+                                                    StdCard {
+                                                        width: side_width - 2.0,
+                                                        min_height: 0.0,
+                                                        title: &card_title,
+                                                        cover: &target_id,
+                                                        cover_page: slot,
+                                                        selected: card_selected,
+                                                        scope: None,
+                                                        variant: CardVariant::Normal,
+                                                    },
+                                                    |_app, ui| {
+                                                        if !cand_desc.is_empty()
+                                                            || occupied.is_some()
+                                                        {
+                                                            card_tag_row(ui, None, |ui| {
+                                                                if !cand_desc.is_empty()
+                                                                {
+                                                                    chip(
+                                                                        ui,
+                                                                        &desc_line(
+                                                                            &cand_desc,
+                                                                            26,
+                                                                        ),
+                                                                        palette_color(
+                                                                            ACCENT_DEEP,
+                                                                        ),
+                                                                        CHIP_BLUE_BG,
                                                                     );
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(
-                                                                                page_title(
-                                                                                    &target
-                                                                                        .version,
-                                                                                    slot,
-                                                                                ),
-                                                                            )
-                                                                            .strong()
-                                                                            .size(13.0),
-                                                                        )
-                                                                        .truncate(),
+                                                                }
+                                                                if occupied.is_some() {
+                                                                    chip(
+                                                                        ui,
+                                                                        tr("已被其他页占用"),
+                                                                        palette_color(
+                                                                            CHIP_ORANGE_FG,
+                                                                        ),
+                                                                        CHIP_ORANGE_BG,
                                                                     );
-                                                                    let cand_desc =
-                                                                        page_desc(
-                                                                            &target.version,
-                                                                            slot,
-                                                                        );
-                                                                    if !cand_desc.is_empty()
-                                                                        || occupied.is_some()
-                                                                    {
-                                                                        ui.add_space(6.0);
-                                                                        ui.horizontal_wrapped(
-                                                                            |ui| {
-                                                                                ui.spacing_mut()
-                                                                                    .item_spacing =
-                                                                                    egui::vec2(
-                                                                                        5.0, 4.0,
-                                                                                    );
-                                                                                if !cand_desc
-                                                                                    .is_empty()
-                                                                                {
-                                                                                    chip(
-                                                                                        ui,
-                                                                                        &desc_line(
-                                                                                            &cand_desc,
-                                                                                            26,
-                                                                                        ),
-                                                                                        palette_color(
-                                                                                            ACCENT_DEEP,
-                                                                                        ),
-                                                                                        CHIP_BLUE_BG,
-                                                                                    );
-                                                                                }
-                                                                                if occupied
-                                                                                    .is_some()
-                                                                                {
-                                                                                    chip(
-                                                                                        ui,
-                                                                                        tr("已被其他页占用"),
-                                                                                        palette_color(
-                                                                                            CHIP_ORANGE_FG,
-                                                                                        ),
-                                                                                        CHIP_ORANGE_BG,
-                                                                                    );
-                                                                                }
-                                                                            },
-                                                                        );
-                                                                    }
-                                                                });
+                                                                }
                                                             });
+                                                        }
                                                     },
                                                 );
+                                                cover_rect = card_resp.inner;
                                                 let card_rect = card_resp.response.rect;
-                                                // The module's card selection,
-                                                // anchor-checked (the selection
-                                                // names the stage page it was
-                                                // made against; paging retires
-                                                // it silently): a SEL_BG tint
-                                                // over the whole card — the
-                                                // rail's own over-card paint,
-                                                // the same technique as the
-                                                // bound source's dim-out in the
-                                                // drag resolve below. The ×
-                                                // button painted next lands
-                                                // over the tint.
-                                                if light.module_sel.as_ref().is_some_and(
-                                                    |(av, aslot, tv, tslot)| {
-                                                        av == &s(&light.version, "id")
-                                                            && *aslot == light.slot as i64
-                                                            && tv == &target_id
-                                                            && *tslot == slot as i64
-                                                    },
-                                                ) {
-                                                    ui.painter().rect_filled(
-                                                        card_rect,
-                                                        6.0,
-                                                        SEL_BG,
-                                                    );
-                                                }
                                                 // Top-right corner × button on bound cards (.cache-corner > .cache-ic).
                                                 if exact.is_some() && cover_rect.is_positive() {
                                                     let btn_rect = egui::Rect::from_min_size(

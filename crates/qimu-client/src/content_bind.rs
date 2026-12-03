@@ -353,6 +353,72 @@ fn version_lang_of(detail: &Value, units: &[Value], version_id: &str) -> Option<
         .filter(|l| !l.is_empty())
 }
 
+/// The page entity ids a version holds, read off the frame
+/// detail — the same rendition-row walk version_lang_of
+/// makes (working / latest / numbered versions). None when
+/// the version is not in this frame's detail at all: the
+/// entity read cannot speak for such a version and its
+/// callers fall back to the version-id attribution
+/// wholesale.
+fn detail_version_page_ids(detail: &Value, version_id: &str) -> Option<Vec<String>> {
+    for row in rendition_rows(detail) {
+        let hit = row
+            .working
+            .iter()
+            .chain(row.latest.iter())
+            .chain(row.versions.iter())
+            .find(|v| s(v, "id") == version_id);
+        if let Some(version) = hit {
+            let ids = version
+                .get("pages")
+                .and_then(Value::as_array)
+                .map(|pages| {
+                    pages
+                        .iter()
+                        .map(|p| s(p, "id"))
+                        .filter(|id| !id.is_empty())
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            return Some(ids);
+        }
+    }
+    None
+}
+
+/// One end of a binding row against one version, for the
+/// version face's page-entity attribution (verlabel round
+/// 2): a row is filed under the anchor version of its
+/// filing moment and never migrates when a successor
+/// version is published, so version-id matching lost the
+/// labels on every seed and successor card. The row
+/// carries both ends' page entities; the end hits when
+/// its entity sits in the version's own page list — the
+/// label follows the page across publishes. The fallbacks
+/// keep the pre-entity read for exactly what the entity
+/// read cannot speak for: an end whose row carries no
+/// page id (the bound page could not be resolved when the
+/// row was written or backfilled), and a version the
+/// frame detail does not carry (page_ids is None) — both
+/// attribute by the filed version id, as before.
+fn page_side_hit(
+    b: &Value,
+    page_key: &str,
+    version_key: &str,
+    version_id: &str,
+    page_ids: &Option<Vec<String>>,
+) -> bool {
+    let Some(ids) = page_ids else {
+        return s(b, version_key) == version_id;
+    };
+    let page_id = s(b, page_key);
+    if page_id.is_empty() {
+        s(b, version_key) == version_id
+    } else {
+        ids.iter().any(|id| id == &page_id)
+    }
+}
+
 /// The languages bound to one page (`slot` = Some) or to a
 /// whole version's pages (`slot` = None) — the label set of
 /// the language-label-follows-bindings ruling (user ruling
@@ -375,7 +441,17 @@ fn version_lang_of(detail: &Value, units: &[Value], version_id: &str) -> Option<
 /// REVERSE direction (this page is the bound-to end) keeps
 /// reading the far anchor's own (version) language — the
 /// attribution is the anchor side's filing, not the far
-/// page's mark. Callers re-sort the set by the global
+/// page's mark. The VERSION face (slot = None) attributes
+/// a row to a version by PAGE ENTITY, not by the version
+/// id the row was filed under (verlabel round 2, see
+/// page_side_hit): rows never migrate on publish, so id
+/// matching showed the labels only on the filing version's
+/// card while the page face — reading the shown version —
+/// kept them. A version wears a row when either end's
+/// page entity sits in its page list; the core digest
+/// (Store::bound_langs_by_version) applies the same rule.
+/// The page face (Some(slot)) keeps the exact
+/// version-id + slot match. Callers re-sort the set by the global
 /// language priority list (sort_langs_by_priority); the
 /// core digest (Store::bound_langs_by_version) applies the
 /// same forward rule and keeps creation order.
@@ -387,18 +463,32 @@ pub(super) fn bound_langs_of(
     slot: Option<i64>,
 ) -> Vec<String> {
     let own = version_lang_of(detail, units, version_id).unwrap_or_default();
+    // The version face's yardstick (slot = None): this
+    // version's page entity list from the frame detail.
+    // The page face (Some slot) never reads it — its match
+    // below stays version id + slot, exactly as before.
+    let page_ids: Option<Vec<String>> = match slot {
+        None => detail_version_page_ids(detail, version_id),
+        Some(_) => None,
+    };
     let mut out: Vec<String> = Vec::new();
     for b in bindings {
         if s(b, "kind") == "missing" || i(b, "to_slot") < 0 {
             continue;
         }
-        let (far, filed) = if s(b, "from_version_id") == version_id
-            && slot.map_or(true, |sl| i(b, "from_slot") == sl)
-        {
+        let (from_hit, to_hit) = match slot {
+            Some(sl) => (
+                s(b, "from_version_id") == version_id && i(b, "from_slot") == sl,
+                s(b, "to_version_id") == version_id && i(b, "to_slot") == sl,
+            ),
+            None => (
+                page_side_hit(b, "from_page_id", "from_version_id", version_id, &page_ids),
+                page_side_hit(b, "to_page_id", "to_version_id", version_id, &page_ids),
+            ),
+        };
+        let (far, filed) = if from_hit {
             (s(b, "to_version_id"), s(b, "lang"))
-        } else if s(b, "to_version_id") == version_id
-            && slot.map_or(true, |sl| i(b, "to_slot") == sl)
-        {
+        } else if to_hit {
             (s(b, "from_version_id"), String::new())
         } else {
             continue;
@@ -420,6 +510,79 @@ pub(super) fn bound_langs_of(
             && !out.iter().any(|l| lang_code_of(l) == lang_code_of(&lang))
         {
             out.push(lang);
+        }
+    }
+    out
+}
+
+/// The language CODES one version is bound to through rows
+/// whose far end belongs to a DIFFERENT unit than `unit_id`
+/// (cross-unit bindings, whether the row is filed under this
+/// unit or under the far one — the bindings read is the
+/// related one). The walk mirrors bound_langs_of exactly —
+/// same row filter, same forward-attribution /
+/// reverse-resolution language read — and keeps only the
+/// pairs whose far version's owner (version_owner over the
+/// library list) is some other unit. A far version the list
+/// cannot place proves nothing and is left out: the caller
+/// (the version wall's mount-state derivation) reads
+/// membership as "bound, with the partner outside this
+/// block", and an unprovable partner must not lift a chip
+/// out of the missing state. The attribution is the same
+/// page-entity read as bound_langs_of's version face
+/// (verlabel round 2): the evidence must cover exactly
+/// the versions the label set covers, or a cured card
+/// would wear its cross-unit chip in the missing gray.
+pub(super) fn cross_bound_lang_codes(
+    bindings: &[Value],
+    detail: &Value,
+    units: &[Value],
+    unit_id: &str,
+    version_id: &str,
+) -> Vec<String> {
+    let own = version_lang_of(detail, units, version_id).unwrap_or_default();
+    let page_ids = detail_version_page_ids(detail, version_id);
+    let mut out: Vec<String> = Vec::new();
+    for b in bindings {
+        if s(b, "kind") == "missing" || i(b, "to_slot") < 0 {
+            continue;
+        }
+        let (far, filed) = if page_side_hit(
+            b,
+            "from_page_id",
+            "from_version_id",
+            version_id,
+            &page_ids,
+        ) {
+            (s(b, "to_version_id"), s(b, "lang"))
+        } else if page_side_hit(
+            b,
+            "to_page_id",
+            "to_version_id",
+            version_id,
+            &page_ids,
+        ) {
+            (s(b, "from_version_id"), String::new())
+        } else {
+            continue;
+        };
+        let lang = if !filed.is_empty() {
+            filed
+        } else {
+            let Some(lang) = version_lang_of(detail, units, &far) else {
+                continue;
+            };
+            lang
+        };
+        let code = lang_code_of(&lang);
+        if code.is_empty() || code == lang_code_of(&own) {
+            continue;
+        }
+        let Some((owner, _, _, _)) = version_owner(units, &far) else {
+            continue;
+        };
+        if owner != unit_id && !out.contains(&code) {
+            out.push(code);
         }
     }
     out

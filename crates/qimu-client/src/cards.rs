@@ -59,10 +59,10 @@ pub(super) fn chip(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::C
 
 /// The chip at a caller-chosen height: the generic chip's own
 /// construction (11px text, 2px/7px padding, 4px radius) with
-/// only the box height varying. The #31 cards' chips pass
-/// VH_TAG_H (24) so every tag on those cards stands as tall as
-/// the version-number chip (user ruling 2026-12-01); every
-/// other surface keeps the plain chip's 20.
+/// only the box height varying. The #31 cards' tag family
+/// stands at this same height — VH_TAG_H has been the plain
+/// chip's 20 since the 2026-12-03 tag-style alignment (it
+/// was 24 under the superseded 2026-12-01 ruling).
 pub(super) fn chip_h(
     ui: &mut egui::Ui,
     text: &str,
@@ -202,6 +202,12 @@ pub(super) struct StdCard<'a> {
     pub(super) min_height: f32,
     pub(super) title: &'a str,
     pub(super) cover: &'a str,
+    /// Which page of the cover version the cover slot
+    /// paints. Wall cards name a version and show its first
+    /// page (0); the #105 rail cards name one specific page
+    /// of a version — the bound page itself — so they pass
+    /// its slot.
+    pub(super) cover_page: usize,
     pub(super) selected: bool,
     pub(super) scope: Option<egui::Color32>,
     pub(super) variant: CardVariant,
@@ -337,13 +343,22 @@ impl App {
     /// slide_cover's remaining call sites are the inset 84px
     /// faces in the review rows, thumb_ui's are
     /// standalone previews — neither touches a card's corners.
-    pub(super) fn std_card_cover(&mut self, ui: &mut egui::Ui, cover: &str, width: f32) {
+    /// `page` is the cover version's page the slot shows
+    /// (StdCard::cover_page): the texture read and the
+    /// placeholder's page label both follow it.
+    pub(super) fn std_card_cover(
+        &mut self,
+        ui: &mut egui::Ui,
+        cover: &str,
+        page: usize,
+        width: f32,
+    ) {
         let h = width * 9.0 / 16.0;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
         let inner = cover_top_rect(rect);
         let painter = ui.painter();
         if !cover.is_empty() {
-            if let Some(tex) = self.thumb(cover, 0) {
+            if let Some(tex) = self.thumb(cover, page) {
                 paint_tex_rounded(painter, tex.id(), inner, COVER_TOP_RADIUS);
                 return;
             }
@@ -351,8 +366,9 @@ impl App {
         painter.rect_filled(inner, COVER_TOP_RADIUS, palette_color(HOVER_BG));
         if !cover.is_empty() {
             let font = egui::TextStyle::Body.resolve(ui.style());
+            let page_no = (page + 1).to_string();
             let g = painter.layout_no_wrap(
-                craft_i18n::fmt(tr("第 {n} 页"), &[("n", "1")]),
+                craft_i18n::fmt(tr("第 {n} 页"), &[("n", page_no.as_str())]),
                 font,
                 palette_color(TEXT_WEAK),
             );
@@ -381,7 +397,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             let cover_rect = ui
                 .allocate_ui(egui::vec2(card.width, card.width * 9.0 / 16.0), |ui| {
-                    self.std_card_cover(ui, card.cover, card.width);
+                    self.std_card_cover(ui, card.cover, card.cover_page, card.width);
                 })
                 .response
                 .rect;

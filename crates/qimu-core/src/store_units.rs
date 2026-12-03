@@ -3761,18 +3761,29 @@ impl Store {
 
     /// The language attribution a NEW binding to a page of
     /// `version_id` is filed under (merge-by-language
-    /// foundation, user ruling 2026-12-02): the language of
-    /// the version's rendition, code-normalized — the bound
-    /// page's own language at creation time. An unset
-    /// rendition language is Chinese by the standing default;
-    /// an unresolvable version yields the same default (the
-    /// callers validate the version right after anyway).
+    /// foundation, user ruling 2026-12-02): the bound page's
+    /// own language at creation time, code-normalized. Per
+    /// the language-per-version model (user ruling
+    /// 2026-12-03) that is the VERSION's own stamped
+    /// language; its rendition's birth language only stands
+    /// in while the stamp is empty — the same precedence the
+    /// bound-language digest resolves by. An unset language
+    /// is Chinese by the standing default; an unresolvable
+    /// version yields the same default (the callers validate
+    /// the version right after anyway).
     pub(crate) fn binding_lang_of(&self, version_id: &str) -> String {
         let code = self
             .get_version(version_id)
             .ok()
-            .and_then(|v| self.get_rendition(&v.rendition_id).ok())
-            .map(|r| crate::store::lang_code_of(&r.lang))
+            .and_then(|v| {
+                if v.lang.is_empty() {
+                    self.get_rendition(&v.rendition_id)
+                        .ok()
+                        .map(|r| crate::store::lang_code_of(&r.lang))
+                } else {
+                    Some(crate::store::lang_code_of(&v.lang))
+                }
+            })
             .unwrap_or_default();
         if code.is_empty() {
             "zh".to_string()
@@ -4026,25 +4037,135 @@ impl Store {
         Ok(rows)
     }
 
+    /// Every binding row that CONCERNS one unit: the rows it
+    /// owns (list_page_bindings) plus the rows owned by other
+    /// units that name one of this unit's versions at either
+    /// end. A cross-unit binding is filed under its SOURCE
+    /// unit, so the target unit's own list never shows it and
+    /// the target's faces read as if the link did not exist.
+    /// This is the read the label surfaces consume — the
+    /// target unit's page cards, version cards and the
+    /// bound-language digest all read both directions of a
+    /// link. READ EXPANSION ONLY: writes stay scoped to the
+    /// owning unit (delete_page_binding / set_page_binding_lang
+    /// match the owner in their WHERE, the add paths file new
+    /// rows under the acting unit), so a foreign row surfaced
+    /// here can be displayed but never mutated through this
+    /// unit. Internal write-side consumers keep reading
+    /// list_page_bindings (owned rows) exactly as before.
+    pub fn list_related_page_bindings(
+        &self,
+        unit_id: &str,
+    ) -> SResult<Vec<PageBindingRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort FROM page_bindings WHERE unit_id=?1 OR from_version_id IN (SELECT v.id FROM versions v JOIN renditions r ON r.id=v.rendition_id WHERE r.unit_id=?1) OR to_version_id IN (SELECT v.id FROM versions v JOIN renditions r ON r.id=v.rendition_id WHERE r.unit_id=?1) ORDER BY created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![unit_id], |r| {
+                Ok(PageBindingRec {
+                    id: r.get(0)?,
+                    unit_id: r.get(1)?,
+                    from_version_id: r.get(2)?,
+                    from_slot: r.get(3)?,
+                    to_version_id: r.get(4)?,
+                    to_slot: r.get(5)?,
+                    kind: r.get(6)?,
+                    author: r.get(7)?,
+                    created_ms: r.get(8)?,
+                    from_page_id: r.get(9)?,
+                    to_page_id: r.get(10)?,
+                    lang: r.get(11)?,
+                    sort: r.get(12)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
     /// The bound-language digest of one unit (user ruling
     /// 2026-12-02: language labels follow bindings — a label
     /// shows for a language only when a page is bound in it):
-    /// for every version named by the unit's real binding
-    /// rows, the OTHER languages its pages are bound to. Both
+    /// for every version of the unit, the OTHER languages
+    /// its pages are bound to. Attribution runs by PAGE
+    /// ENTITY (verlabel round 2): a row is filed under the
+    /// anchor version of its filing moment and never
+    /// migrates when a successor version is published, so
+    /// keying the digest by the rows' version ids lost the
+    /// labels on every seed and successor card; a version
+    /// wears a row when either end's page entity sits in
+    /// its page list, and an end whose row carries no page
+    /// id keeps the version-id attribution, restricted to
+    /// this unit's versions (a foreign end earns its entry
+    /// in its own unit's digest by the same rule). Both
     /// directions of each row count (a binding links the pair
     /// whichever end the row was written from); missing-
     /// translation marks (kind = "missing", to_slot = -1) are
     /// not bindings and never contribute. Each language
     /// appears once per version, in binding-creation order
-    /// (list_page_bindings' created_ms order). Rides both
-    /// unit_json payloads as `bound_langs`, so surfaces that
-    /// never fetch per-unit bindings (the #30 wall card) read
-    /// the same sets the #31 faces compute from the rows.
+    /// (list_related_page_bindings' created_ms order). The
+    /// row set is the RELATED one: a cross-unit binding is
+    /// filed under its source unit, and the target unit's
+    /// digest must still name the target's versions — with
+    /// owned rows only, the target side of every cross-unit
+    /// link was missing here just as it was on the faces.
+    /// Rides both unit_json payloads as `bound_langs`, so
+    /// surfaces that never fetch per-unit bindings (the #30
+    /// wall card) read the same sets the #31 faces compute
+    /// from the rows.
     pub fn bound_langs_by_version(
         &self,
         unit_id: &str,
     ) -> SResult<Vec<(String, Vec<String>)>> {
-        let rows = self.list_page_bindings(unit_id)?;
+        let rows = self.list_related_page_bindings(unit_id)?;
+        // This unit's versions keyed by the page entities
+        // they hold — the yardstick of the page-entity
+        // attribution described above.
+        let mut page_owners: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut unit_versions: Vec<String> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT v.id FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id=?1")
+                .map_err(db_err)?;
+            let ids = stmt
+                .query_map(params![unit_id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            drop(stmt);
+            for vid in ids {
+                if let Ok(v) = self.get_version(&vid) {
+                    for p in &v.pages {
+                        if !p.id.is_empty() {
+                            page_owners
+                                .entry(p.id.clone())
+                                .or_default()
+                                .push(vid.clone());
+                        }
+                    }
+                }
+                unit_versions.push(vid);
+            }
+        }
+        // The versions one end of a row attributes to: the
+        // holders of its page entity, or — for an end whose
+        // row carries no page id — the version it was filed
+        // under, when that version is this unit's own.
+        let page_hits = |page_id: &str, filed_version: &str| -> Vec<String> {
+            if page_id.is_empty() {
+                if unit_versions.iter().any(|v| v == filed_version) {
+                    vec![filed_version.to_string()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                page_owners.get(page_id).cloned().unwrap_or_default()
+            }
+        };
         let mut lang_cache: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
@@ -4052,10 +4173,26 @@ impl Store {
             if row.kind == "missing" || row.to_slot < 0 {
                 continue;
             }
-            for (near, far, forward) in [
-                (row.from_version_id.as_str(), row.to_version_id.as_str(), true),
-                (row.to_version_id.as_str(), row.from_version_id.as_str(), false),
-            ] {
+            // Forward contributions first (this unit's
+            // versions holding the row's from page); the
+            // reverse contributions skip any version the
+            // forward end already claimed for this row —
+            // the same forward precedence the client's
+            // bound_langs_of reads when both ends of a row
+            // sit in one version.
+            let fwd_nears = page_hits(&row.from_page_id, &row.from_version_id);
+            let rev_nears = page_hits(&row.to_page_id, &row.to_version_id);
+            let mut contributions: Vec<(&str, &str, bool)> = Vec::new();
+            for near in &fwd_nears {
+                contributions.push((near.as_str(), row.to_version_id.as_str(), true));
+            }
+            for near in &rev_nears {
+                if !fwd_nears.contains(near) {
+                    contributions
+                        .push((near.as_str(), row.from_version_id.as_str(), false));
+                }
+            }
+            for (near, far, forward) in contributions {
                 let resolve = |cache: &mut std::collections::HashMap<String, Option<String>>,
                                id: &str|
                  -> Option<String> {

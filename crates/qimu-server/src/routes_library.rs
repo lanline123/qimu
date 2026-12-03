@@ -1662,7 +1662,11 @@ pub(crate) async fn list_page_bindings(
     if !store.unit_access(&user, &unit).map_err(bad)? {
         return Err(not_found());
     }
-    let bindings = store.list_page_bindings(&id).map_err(bad)?;
+    // The related read: rows other units filed against this
+    // unit's versions ride along, so the target side of a
+    // cross-unit binding shows its labels too. Display only —
+    // the core keeps every write scoped to the owning unit.
+    let bindings = store.list_related_page_bindings(&id).map_err(bad)?;
     Ok(Json(json!({ "bindings": bindings })))
 }
 

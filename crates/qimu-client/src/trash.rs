@@ -3192,6 +3192,7 @@ impl App {
                                 min_height: card_w * 9.0 / 16.0 + CARD_BODY_H + 18.0,
                                 title: &title,
                                 cover: &cover_vid,
+                                cover_page: 0,
                                 selected: checked,
                                 scope: None,
                                 variant: CardVariant::Normal,

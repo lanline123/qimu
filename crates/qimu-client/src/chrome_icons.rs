@@ -31,6 +31,7 @@ pub(super) enum ChromeIcon {
     Download,
     Back,
     Refresh,
+    Swap,
     Folder,
     FolderOpen,
     FolderPlus,
@@ -121,6 +122,7 @@ static SVG_ICONS: &[(&str, &[u8])] = &[
     ("download", include_bytes!("../assets/icons/download.svg")),
     ("back", include_bytes!("../assets/icons/back.svg")),
     ("refresh", include_bytes!("../assets/icons/refresh.svg")),
+    ("swap", include_bytes!("../assets/icons/swap.svg")),
     (
         "folder-close",
         include_bytes!("../assets/icons/folder-close.svg"),
@@ -236,6 +238,7 @@ impl ChromeIcon {
             Self::Download => "download",
             Self::Back => "back",
             Self::Refresh => "refresh",
+            Self::Swap => "swap",
             Self::Folder => "folder-close",
             Self::FolderOpen => "folder-open",
             Self::FolderPlus => "folder-plus",

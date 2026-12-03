@@ -525,6 +525,7 @@
 	{lang} · 译文落后于该版	{lang} · translation behind this version
 	{lang} · 该版未挂译文	{lang} · no translation attached to this version
 	{lang} · 本版语言	{lang} · this version's own language
+	{lang} · 已跨块绑定	{lang} · bound from another block
 	{n} 个材料	{n} materials
 	{n} 个条目	{n} entries
 	{n} 页	{n} pages
@@ -883,3 +884,15 @@
 	有多个版本，双击进入选择	Multiple versions — double-click to enter and choose
 	该内容块暂无版本，无法整块选择	This block has no version yet and cannot be taken whole
 	为第 {page} 页绑定——双击下方版本卡进入缩略图选页	Binding for page {page} — double-click a version card below to pick pages in the thumbnails view
+	本地功能不可用：该操作尚未接入本地库，本次操作已拦下，不会写入服务器	Local feature unavailable: this operation is not wired into the local library yet; it was stopped and nothing was written to the server
+	这份内容来自服务器，它的演示副本里没有这个版本，无法在本机修改	This content comes from the server, and its presentation copy does not contain this version, so it cannot be changed on this machine
+	这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本	This content comes from the server; this machine has no copy of it yet and cannot find the presentation it belongs to, so no local copy can be built
+	本地副本建立后无法定位内容块	The content block could not be located after its local copy was built
+	无法读取这个内容块的版本线，操作未执行	This block's version lines could not be read; the operation was not performed
+	这个版本线在本机副本中没有对应版本，操作未执行	This version line has no corresponding version in the local copy; the operation was not performed
+	本地副本建立后无法定位内容块，操作未执行	The content block could not be located after its local copy was built; the operation was not performed
+	本地副本建立后读取失败，操作未执行	Reading the local copy failed after it was built; the operation was not performed
+	这个版本在本机副本中没有对应版本，操作未执行	This version has no corresponding version in the local copy; the operation was not performed
+	这个版本线在本机副本中没有对应行，操作未执行	This version line has no corresponding line in the local copy; the operation was not performed
+	本地副本的页面与原件不一致，操作未执行	The local copy's pages do not match the original; the operation was not performed
+	这个位置没有可用的版本号，版本卡未移动	No version number is available for this position; the card was not moved

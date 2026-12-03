@@ -2387,6 +2387,7 @@ impl App {
                 min_height: width * 9.0 / 16.0 + CARD_BODY_H,
                 title,
                 cover,
+                cover_page: 0,
                 selected,
                 scope: None,
                 variant,
