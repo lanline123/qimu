@@ -1,4 +1,5 @@
 use super::*;
+use crate::content_bind::cross_bound_lang_codes;
 use crate::content_detail::page_id_at;
 
 // ----------------------------------------------------------------
@@ -499,7 +500,7 @@ impl App {
         // Whole-card right-click layers, one per line over
         // the PREVIOUS frame's rects (see hist_mark_layer).
         for (ctx, versions) in &lines {
-            self.hist_mark_layer(ui, st, ctx, &rows, versions);
+            self.hist_mark_layer(ui, st, ctx, &rows, versions, acts);
         }
         // The flat card sequence: (line index, card key,
         // the version object of a numbered card). Working
@@ -918,6 +919,7 @@ impl App {
         ctx: &HistCtx,
         rows: &[RendRow],
         versions: &[Value],
+        acts: &mut Vec<DetailAct>,
     ) {
         // Whole-card right-click language marking (user
         // ruling 2026-12-01, the version-card extension of
