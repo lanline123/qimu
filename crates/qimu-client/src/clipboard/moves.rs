@@ -571,8 +571,19 @@ impl App {
     /// create_blank_unit without the navigation: the wall
     /// move's receiving blocks are born quietly at the
     /// seat (the gesture stays on the wall). Same payload
-    /// and folder normalization as create_blank_unit.
-    fn create_blank_unit_quiet(&mut self, folder: &Option<String>, name: &str) -> Option<String> {
+    /// and folder normalization as create_blank_unit. The
+    /// page-move landings pass the source version's
+    /// effective language as the new block's lead language:
+    /// the block is born in the moved pages' own language
+    /// line (its lead rendition and receiving draft take
+    /// that language), never as a Chinese-stamped block
+    /// silently holding foreign-language pages.
+    fn create_blank_unit_quiet(
+        &mut self,
+        folder: &Option<String>,
+        name: &str,
+        lead_lang: Option<&str>,
+    ) -> Option<String> {
         let r = self.call_work(
             "POST",
             "/v1/units",
@@ -580,6 +591,7 @@ impl App {
                 "name": name,
                 "group_id": self.content.import_group,
                 "folder_id": folder.clone().filter(|f| !f.is_empty()),
+                "lead_lang": lead_lang,
             })),
         );
         match r {
@@ -658,9 +670,18 @@ impl App {
         }
         let folder_name = self.folder_name(&folder_id);
         let src_name = self.unit_name(&drag.unit_id);
-        let Some(new_unit) =
-            self.create_blank_unit_quiet(&Some(folder_id.clone()), &src_name)
-        else {
+        // The receiving block is born in the moved page's own
+        // language line: the source version's effective
+        // language becomes the new block's lead language.
+        let src_lang = self
+            .local
+            .as_ref()
+            .and_then(|l| l.version_lang(&eff_src));
+        let Some(new_unit) = self.create_blank_unit_quiet(
+            &Some(folder_id.clone()),
+            &src_name,
+            src_lang.as_deref(),
+        ) else {
             fail(self, tr("新建模块失败").to_string());
             return;
         };
@@ -820,6 +841,14 @@ impl App {
         }
         let (folder, before) = self.wall_paste_seat();
         let src_name = self.unit_name(&cut.unit_id);
+        // Every receiving block is born in the cut pages' own
+        // language line (the source version's effective
+        // language as the blocks' lead language) — see
+        // page_folder_drop_move.
+        let src_lang = self
+            .local
+            .as_ref()
+            .and_then(|l| l.version_lang(&eff_src));
         let leg_pages: Vec<Vec<String>> = if split_into_blocks {
             cut.page_ids.iter().map(|id| vec![id.clone()]).collect()
         } else {
@@ -835,7 +864,9 @@ impl App {
         let mut prepared: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut fail_note: Option<String> = None;
         for leg in &leg_pages {
-            let Some(unit_id) = self.create_blank_unit_quiet(&folder, &src_name) else {
+            let Some(unit_id) =
+                self.create_blank_unit_quiet(&folder, &src_name, src_lang.as_deref())
+            else {
                 fail_note = Some("新建模块失败".into());
                 break;
             };

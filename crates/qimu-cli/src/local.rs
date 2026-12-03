@@ -3296,6 +3296,7 @@ pub fn build_submission_package(
                 fragment_hash: version.fragment_hash.clone(),
                 page_count: version.page_count,
                 scripts: version.scripts.clone(),
+                lang: version.lang.clone(),
             });
         }
         entries.push(qimu_core::store::SubmissionEntry {

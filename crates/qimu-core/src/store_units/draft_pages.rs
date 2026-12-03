@@ -314,13 +314,26 @@ impl Store {
         if dst.status != "draft" && dst.status != "working" {
             return Err("只有草稿版本可以移入页面（已发布版本不可改写）".into());
         }
-        let src_rend = self.get_rendition(&src.rendition_id)?;
-        let dst_rend = self.get_rendition(&dst.rendition_id)?;
-        if src_rend.lang != dst_rend.lang {
+        // The language gate speaks the per-version model's
+        // caliber — each version's OWN effective language
+        // (binding_lang_of: the version's stamp, its
+        // rendition's birth language only as the empty-stamp
+        // fallback) — not the renditions' langs. A version's
+        // stamp may legitimately differ from its rendition's
+        // (a merge-born draft restamped with its source
+        // line's language lives in the target's lead
+        // rendition): gating on renditions refused
+        // same-language moves between such versions and,
+        // inversely, waved cross-language pages through the
+        // plain-move channel whenever both drafts happened
+        // to share one rendition.
+        let src_lang = self.binding_lang_of(src_version_id);
+        let dst_lang = self.binding_lang_of(dst_version_id);
+        if src_lang != dst_lang {
             return Err(format!(
                 "源版本与目标版本语言不一致（{} → {}），不能迁移页面",
-                crate::store::badge_lang_name(&src_rend.lang),
-                crate::store::badge_lang_name(&dst_rend.lang)
+                crate::store::badge_lang_name(&src_lang),
+                crate::store::badge_lang_name(&dst_lang)
             ));
         }
         if page_ids.is_empty() {
@@ -665,7 +678,11 @@ impl Store {
         if src.pages.iter().any(|p| p.id.is_empty()) {
             return Err("版本页面尚未实体化，无法迁移页面".into());
         }
-        let src_rend = self.get_rendition(&src.rendition_id)?;
+        // The language gate speaks the per-version model's
+        // caliber (each version's OWN effective language,
+        // binding_lang_of) — see move_version_pages for why
+        // the renditions' langs are the wrong yardstick.
+        let src_lang = self.binding_lang_of(src_version_id);
         // Every destination must exist, be an editable
         // surface of the source's language line, be EMPTY
         // (a fresh receiving draft), and be distinct from
@@ -685,12 +702,12 @@ impl Store {
             if !dst.pages.is_empty() {
                 return Err("目标版本不是空版本，不能批量移入".into());
             }
-            let dst_rend = self.get_rendition(&dst.rendition_id)?;
-            if src_rend.lang != dst_rend.lang {
+            let dst_lang = self.binding_lang_of(dst_id);
+            if src_lang != dst_lang {
                 return Err(format!(
                     "源版本与目标版本语言不一致（{} → {}），不能迁移页面",
-                    crate::store::badge_lang_name(&src_rend.lang),
-                    crate::store::badge_lang_name(&dst_rend.lang)
+                    crate::store::badge_lang_name(&src_lang),
+                    crate::store::badge_lang_name(&dst_lang)
                 ));
             }
             dsts.push(dst);

@@ -2121,6 +2121,16 @@ pub struct SubmissionVersion {
     pub page_count: i64,
     /// Per-page speaker scripts, aligned with the fragment's pages.
     pub scripts: Vec<String>,
+    /// The version's OWN language stamp (per-version language
+    /// model), carried so a landing can restore it: a version
+    /// whose stamp differs from its rendition's birth language
+    /// (a relabeled version) must not silently revert to the
+    /// rendition's language on the far side. Empty when the
+    /// staging side had no stamp of its own (or the manifest
+    /// predates this field) — the landed version then keeps
+    /// its birth stamp, exactly as before.
+    #[serde(default)]
+    pub lang: String,
 }
 
 /// The content group submission landings rebuild into. Created on

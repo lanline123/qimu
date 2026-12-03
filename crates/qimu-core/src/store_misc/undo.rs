@@ -2370,7 +2370,7 @@ impl Store {
             return Err("源版本已重新存在，无法撤回并入".into());
         }
         tx.execute(
-            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 src.id,
                 src.rendition_id,
@@ -2392,7 +2392,14 @@ impl Store {
                     src.created_ms
                 } else {
                     0
-                }
+                },
+                // The row's own language stamp, restored
+                // with the row (per-version language model):
+                // without it the revived version silently
+                // falls back to its rendition's birth
+                // language, which need not be the language
+                // the dissolved version carried.
+                src.lang.clone()
             ],
         )
         .map_err(db_err)?;

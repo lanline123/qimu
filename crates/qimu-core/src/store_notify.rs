@@ -770,6 +770,25 @@ impl Store {
                         )
                         .map_err(db_err)?;
                 }
+                // The version's own language stamp rides the
+                // manifest (per-version language model): the
+                // birth above stamped it with the landed
+                // rendition's birth language, so a submitted
+                // version whose own stamp differed (a
+                // relabeled version) would silently revert to
+                // the rendition's language here — restore the
+                // stamp alongside created_ms. An empty
+                // manifest stamp restores nothing: the birth
+                // stamp stands, exactly as before the field
+                // existed.
+                if !v.lang.is_empty() && nv.lang != v.lang {
+                    self.conn
+                        .execute(
+                            "UPDATE versions SET lang=?2 WHERE id=?1",
+                            params![nv.id, v.lang],
+                        )
+                        .map_err(db_err)?;
+                }
                 version_map.insert(v.id.clone(), nv.id);
             }
             let mut entries: Vec<IndexEntry> = Vec::new();

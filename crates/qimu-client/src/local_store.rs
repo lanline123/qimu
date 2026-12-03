@@ -745,6 +745,30 @@ impl LocalStore {
             .ok()
     }
 
+    /// A version's effective language in code form — the
+    /// core's binding_lang_of caliber mirrored on public
+    /// reads: the version's own stamp first, its rendition's
+    /// birth language while the stamp is empty, Chinese when
+    /// nothing resolves. The page-move landings use it to
+    /// birth the receiving block in the moved pages' own
+    /// language line instead of the standing Chinese default.
+    /// None only when the version itself cannot be read.
+    pub fn version_lang(&self, version_id: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        let version = store.get_version(version_id).ok()?;
+        let raw = if version.lang.is_empty() {
+            store.get_rendition(&version.rendition_id).ok()?.lang
+        } else {
+            version.lang.clone()
+        };
+        let code = crate::content_detail::lang_code_of(&raw);
+        Some(if code.is_empty() {
+            "zh".to_string()
+        } else {
+            code
+        })
+    }
+
     pub fn undo_snapshot_version(&self, version_id: &str) -> Option<VersionRowSnap> {
         let store = self.store.lock().unwrap();
         store.snapshot_version_row(version_id).ok()
@@ -1745,6 +1769,7 @@ impl LocalStore {
                         fragment_hash: version.fragment_hash.clone(),
                         page_count: version.page_count,
                         scripts: version.scripts.clone(),
+                        lang: version.lang.clone(),
                     });
                 }
                 entries.push(qimu_core::store::SubmissionEntry {
