@@ -247,6 +247,19 @@ pub(super) fn thumb_agent() -> ureq::Agent {
         .clone()
 }
 
+/// P4 SYNC WHITELIST (async close-out, 2026-12-03): the raw
+/// entries in this file are the bottom of every synchronous
+/// seat the whitelist keeps — `App::call`/`call_k` (session.rs)
+/// delegate here, and the direct `raw_call` callers are only
+/// the connection lifecycle (login / activation / validation
+/// probes / logout / server shutdown, all in session.rs), the
+/// ruled stats-hello exception (stats_hello.rs, worker thread),
+/// and worker threads (migration, attachment download, the
+/// org / trash probes). `work_call_thread` below is
+/// worker-thread-only by construction. New UI-thread remote
+/// work goes through the TaskManager (remote.rs), never
+/// through here.
+///
 /// One HTTP call against an explicit server/token (App::call delegates
 /// here with the active connection). `short_timeout` is for session
 /// validation probes, where a dead server must not stall startup.

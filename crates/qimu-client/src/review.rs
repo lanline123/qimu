@@ -1052,6 +1052,10 @@ impl App {
                 .find_showroom_item(&item_id)
                 .map(|it| s(&it, "source_index_id"))
                 .unwrap_or_default();
+            // P4 sync-registered: detail-frame supplementary
+            // read (once per frame, failure tolerated via
+            // `.ok()`); the frame renders from the item payload
+            // either way.
             let deck = if src.is_empty() {
                 None
             } else {

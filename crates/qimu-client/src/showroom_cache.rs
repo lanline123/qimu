@@ -581,82 +581,6 @@ impl App {
         };
     }
 
-    /// The index half of a showroom cache bundle: the source
-    /// index's detail JSON (its resolved rows replaced by the
-    /// item's pinned resolution) plus each distinct pinned block
-    /// version's fragment bytes (version id, unit id, bytes, page
-    /// count). None when any fetch fails — the caller then caches
-    /// the assembled deck only, rather than failing the cache.
-    pub(super) fn fetch_cache_bundle(
-        &mut self,
-        source_index_id: &str,
-        item: &Value,
-    ) -> Option<(Vec<u8>, Vec<(String, String, Vec<u8>, i64)>)> {
-        let mut detail = self
-            .call("GET", &format!("/v1/indexes/{source_index_id}"), None)
-            .ok()?;
-        // The bundle's blocks are the item's pinned resolution
-        // (the showroom list payload carries it as the item's
-        // resolved_entries), not the source index head's: the
-        // cached drill-down holds the formal version. The stored
-        // detail is stamped with the same rows, so offline page
-        // resolution reads the pinned set too.
-        //
-        // Single source (N4): the rows ALWAYS come from the
-        // item's own pinned resolution. When the caller's payload
-        // carries no resolved rows, they are fetched from the
-        // item's own face — the showroom list stamps every item
-        // with its pinned rows — never from the source index
-        // detail, whose rows follow the index head and can name
-        // different versions than the pinned deck being cached
-        // (the old fallback mixed the two into one bundle). If
-        // the item's rows cannot be had either, the bundle is
-        // not built (the caller caches the deck alone).
-        let pinned_rows = item
-            .get("resolved_entries")
-            .and_then(|r| r.as_array())
-            .filter(|rows| !rows.is_empty())
-            .cloned()
-            .or_else(|| {
-                let list = self.call("GET", "/v1/showroom", None).ok()?;
-                let items = list.get("items")?.as_array()?;
-                let mine = items.iter().find(|it| s(it, "id") == s(item, "id"))?;
-                mine.get("resolved_entries")
-                    .and_then(|r| r.as_array())
-                    .filter(|rows| !rows.is_empty())
-                    .cloned()
-            });
-        let rows = pinned_rows.clone()?;
-        if let Some(rows) = &pinned_rows {
-            detail["resolved_entries"] = Value::Array(rows.clone());
-        }
-        let mut seen: Vec<String> = Vec::new();
-        let mut blocks = Vec::new();
-        for entry in rows.iter() {
-            let version = &entry["resolved"];
-            let vid = s(version, "id");
-            if vid.is_empty() || seen.contains(&vid) {
-                continue;
-            }
-            seen.push(vid.clone());
-            let frag = self
-                .call("GET", &format!("/v1/versions/{vid}/fragment"), None)
-                .ok()?;
-            let bytes = b64d(&s(&frag, "data_base64")).ok()?;
-            blocks.push((
-                vid,
-                s(&entry["entry"], "unit_id"),
-                bytes,
-                i(version, "page_count"),
-            ));
-        }
-        if blocks.is_empty() {
-            return None;
-        }
-        let detail_bytes = serde_json::to_vec(&detail).ok()?;
-        Some((detail_bytes, blocks))
-    }
-
     pub(super) fn cache_showroom_deck(&mut self, item: &Value) {
         if !self.require_org_online("缓存到本地") {
             return;
@@ -795,7 +719,7 @@ impl App {
 }
 
 /// The cache pull's worker body (async P3): the sync
-/// `cache_showroom_deck` + `fetch_cache_bundle` legs executed
+/// `cache_showroom_deck` + bundle legs executed
 /// off the UI thread. The export POST is a bare Rest call
 /// (never gated — the sync seat calls it through `call`, whose
 /// gate the entrance's own org-online check precedes); the
@@ -833,7 +757,7 @@ pub(super) async fn exec_cache_pull(
             );
         }
     };
-    // The bundle (fetch_cache_bundle's legs, verbatim order):
+    // The bundle legs, in the sync fetch's verbatim order:
     // skipped wholesale while gated.
     let mut bundle: Option<Value> = None;
     if !gated {

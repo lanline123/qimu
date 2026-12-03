@@ -1756,6 +1756,10 @@ impl App {
         // knows it lost the lock refuses without a call;
         // otherwise the re-claim IS the check (a self-claim
         // restamps, a takeover surfaces as another holder).
+        // P4 sync whitelist C1: this re-claim stays
+        // synchronous by design (DESIGN §5.3) — the verdict
+        // must precede the write with no window between;
+        // never TM-route it.
         if pe.lock_lost {
             self.msg = tr("编辑占用已失效，覆盖保存已拒绝；请另存为新版本").into();
             return None;

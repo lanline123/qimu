@@ -45,6 +45,10 @@ impl App {
         if uncovered(&scripts) || titles.len() < pages.len() {
             let src = s(item, "source_index_id");
             if !src.is_empty() {
+                // P4 sync-registered: constructor supplementary
+                // read — local data first, this GET only fills
+                // uncovered scripts/titles and its failure is
+                // tolerated; the state is built inline below.
                 if let Ok(v) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
                     for (k, arr) in version_scripts_map(&v) {
                         scripts.entry(k).or_insert(arr);

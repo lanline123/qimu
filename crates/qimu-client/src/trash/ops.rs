@@ -195,6 +195,10 @@ impl App {
     /// showroom entries re-run refresh_org's live arm verbatim
     /// (fetch → cache staleness reconciliation → cover
     /// resolution, cache backfill when the fetch fails).
+    /// P4 sync-registered: the REST re-reads below are only
+    /// the no-local-library fallback arms (with a library
+    /// open, the local lists answer); the GETs ride the
+    /// backoff gate.
     pub(crate) fn refresh_after_trash_delete(&mut self, kinds: &[&str]) {
         if kinds.iter().any(|k| *k == "unit" || *k == "version") {
             if let Some(local) = self.local.clone() {

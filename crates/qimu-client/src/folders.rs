@@ -1460,6 +1460,9 @@ impl App {
             self.msg = "尚未添加服务器，无法同步服务器目录".into();
             return;
         }
+        // P4 sync-registered: the sync dialog reads its list
+        // inline before opening (a failed read must not open
+        // an empty dialog); the GET rides the backoff gate.
         match self.call("GET", "/v1/folders", None) {
             Ok(v) => {
                 self.folder_sync_list = v
@@ -1495,6 +1498,8 @@ impl App {
         self.folder_sync_decks_checked.clear();
         self.folder_sync_decks_err = None;
         let mut server: Vec<Value> = Vec::new();
+        // P4 sync-registered: the same dialog chain as
+        // open_folder_sync above (partial reads list nothing).
         for state in ["live", "pending"] {
             match self.call("GET", &format!("/v1/showroom?state={state}"), None) {
                 Ok(v) => {

@@ -1795,6 +1795,8 @@ impl App {
                 {
                     let src = s(&item, "source_index_id");
                     let title = s(&item, "title");
+                    // P4 sync-registered: automation test hook
+                    // (env-gated), not a user path.
                     if let Ok(v) = app.call(
                         "POST",
                         &format!("/v1/indexes/{src}/export"),
@@ -2018,6 +2020,10 @@ impl App {
         }
     }
 
+    // P4 sync-registered: the password-change verdict is
+    // consumed inline by this form (success clears the
+    // forced-change gate and the fields); a single POST per
+    // account event, registered in the P4 report.
     fn submit_change_pw(&mut self) {
         if self.pw_change_new.is_empty() {
             self.pw_change_error = "新密码不能为空".into();
@@ -3357,6 +3363,12 @@ impl App {
                             // never folded into the connection
                             // bucket (trash-delete diagnosis
                             // 2026-12-03).
+                            // P4 sync-registered: the org-row
+                            // purges stay in this synchronous
+                            // composition — the local and REST
+                            // verdicts merge into the one
+                            // summary below; registered in the
+                            // P4 report.
                             for id in &org_ids {
                                 if !self.org_online() {
                                     failed.push((

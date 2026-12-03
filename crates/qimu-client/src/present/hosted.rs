@@ -41,6 +41,12 @@ impl App {
         let (bytes, page_count) = match local_bytes {
             Some(v) => v,
             None => {
+                // P4 sync whitelist: the hosted-present deck
+                // acquisition (local assembly above first, this
+                // server export as fallback) — the present
+                // family consumes the bytes inline to launch;
+                // audited with the share family in the P4
+                // report.
                 let v = self.call(
                     "POST",
                     &format!("/v1/showroom/{item_id}/export"),
@@ -704,6 +710,12 @@ impl App {
         self.present_unit_version_impl(title, version, mode, page, Some(page))
     }
 
+    /// P4 sync whitelist: the version-deck acquisition of
+    /// the present/share family (local assembly first, the
+    /// Work fragment leg as fallback, the payload's scripts
+    /// written back). Its worker twin is produce.rs's
+    /// `version_deck`, audited leg-for-leg equivalent at P4
+    /// (2026-12-03) — keep the two in sync.
     pub(crate) fn load_unit_version_deck(&mut self, version: &Value) -> Result<(Vec<u8>, i64), String> {
         let version_id = s(version, "id");
         let local_outcome = self

@@ -379,6 +379,10 @@ impl App {
                 library_failures.push((t.clone(), "条目已不在我的库中".to_string()));
                 continue;
             }
+            // P4 sync-registered: this library-delete batch
+            // composes its verdict with the local trash flow
+            // below in one synchronous pass; registered in
+            // the P4 report.
             match self.call(
                 "POST",
                 &format!("/v1/library/{lid}/delete"),

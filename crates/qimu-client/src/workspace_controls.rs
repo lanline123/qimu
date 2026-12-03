@@ -711,6 +711,9 @@ impl App {
         // With no local library the call above already read the
         // server and this pass deduplicates to a no-op.
         if self.org_online() {
+            // P4 sync-registered: best-effort enrichment of
+            // the local search (an `if let Ok` GET, gated on
+            // org_online); the local hits stand on failure.
             if let Ok(response) = self.call(
                 "GET",
                 &format!("/v1/search?q={}", query_component(query)),

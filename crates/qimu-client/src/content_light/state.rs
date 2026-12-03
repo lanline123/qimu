@@ -693,6 +693,11 @@ impl App {
             self.msg = "先输入要添加的语言名称".into();
             return false;
         }
+        // P4 sync-registered: read-modify-write of the
+        // language list — the PUT body is computed from the
+        // GET verdict (the collision rule above), so the
+        // chain cannot ride a plain TM chain; user-initiated
+        // and rare, and the GET legs ride the backoff gate.
         let server = self.token.is_some();
         let cur = if server {
             self.call("GET", "/v1/settings/languages", None)

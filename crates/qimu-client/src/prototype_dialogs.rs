@@ -590,6 +590,10 @@ impl App {
             lan_error: String::new(),
         };
         if server_ready && server_subject {
+            // P4 sync-registered: share-dialog constructor
+            // contacts read — best-effort (the dialog opens
+            // regardless); an already-open dialog's re-read
+            // rides the TM ContactsReread flight instead.
             if let Ok(response) = self.call("GET", "/v1/org/contacts", None) {
                 state.contacts = response["users"].as_array().cloned().unwrap_or_default();
                 state.target = state
@@ -1813,52 +1817,6 @@ Err(error) => {
 
 
 
-    /// The bytes + display title behind the bottom bar's
-    /// external-open group （用 PowerPoint / WPS / DeckCraft
-    /// 打开, user ruling 2026-11-30): exactly the link form's
-    /// acquisition, one arm per subject kind — the artifact
-    /// is the same locally assembled PPTX (notes included);
-    /// only the receiving application differs. The
-    /// acquisition itself persists nothing; the caller
-    /// writes the one cache copy all three doors share.
-    pub(super) fn ext_open_subject_bytes(
-        &mut self,
-        subject: &ShareSubject,
-    ) -> Result<(String, Vec<u8>), String> {
-        match subject {
-            ShareSubject::Item(item) => {
-                let title = {
-                    let t = s(item, "title");
-                    if t.is_empty() {
-                        "演示稿".to_string()
-                    } else {
-                        t
-                    }
-                };
-                let bytes = self.share_link_bytes(&s(item, "id"))?;
-                Ok((title, bytes))
-            }
-            ShareSubject::Pages { title, pages, .. } => {
-                Ok((title.clone(), self.share_pages_bytes(pages)?))
-            }
-            ShareSubject::Index {
-                title,
-                index_id,
-                branch,
-                ..
-            } => Ok((title.clone(), self.share_index_bytes(index_id, branch)?)),
-            ShareSubject::Version {
-                title,
-                version,
-                only_page,
-                ..
-            } => Ok((title.clone(), self.share_version_bytes(version, *only_page)?)),
-            ShareSubject::Product {
-                title, product_id, ..
-            } => Ok((title.clone(), self.share_product_bytes(product_id)?)),
-        }
-    }
-
     /// The PPTX bytes behind the 链接 share form: local
     /// assembly first (a deck in the local library), the
     /// server's export as the fallback — the acquisition
@@ -1868,6 +1826,20 @@ Err(error) => {
     /// external-open doors hand out (user ruling
     /// 2026-11-30; the false this used to pass silently
     /// dropped the notes on the local path only).
+    ///
+    /// P4 twin note: this synchronous acquisition family
+    /// (share_link_bytes / share_pages_bytes /
+    /// share_index_bytes / share_version_bytes /
+    /// share_product_bytes, over present/hosted.rs's
+    /// load_unit_version_deck) has a worker twin in
+    /// produce.rs (acquire_subject and its *_w helpers),
+    /// audited leg-for-leg equivalent at P4 (2026-12-03) —
+    /// the only differences are the transport seat and the
+    /// twin's added title return. The sync seat remains for
+    /// the callers that consume bytes inline (the LAN share
+    /// form, the present family, the view slots). Any
+    /// change to acquisition semantics must land in BOTH
+    /// seats in the same change.
     fn share_link_bytes(&mut self, item_id: &str) -> Result<Vec<u8>, String> {
         if let Some(local) = &self.local {
             match local.assemble_showroom_deck(item_id, true) {

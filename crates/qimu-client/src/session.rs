@@ -86,6 +86,19 @@ pub(super) fn env_autologin_requested() -> bool {
     false
 }
 impl App {
+    /// P4 SYNC WHITELIST (async close-out, 2026-12-03):
+    /// `call` / `call_k` / `call_work` are closed to new remote
+    /// call sites — every frame-freezing remote read/write now
+    /// rides the TaskManager (remote.rs). The synchronous
+    /// entries remain for the audited seats only (full
+    /// inventory in the P4 report): the connection sequence
+    /// itself (do_login below; activation and validation in
+    /// this file, all on raw_call), the editor save
+    /// double-gate's first gate, call_work's local-dispatch
+    /// seat (below), worker threads, and the individually
+    /// `P4 sync-registered` sites. A new call site outside
+    /// that inventory re-opens the freeze surface the async
+    /// program removed.
     pub(super) fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         self.call_k(method, path, body).map_err(CallFail::into_string)
     }
@@ -181,6 +194,16 @@ impl App {
     /// with NO local arm at all is refused on the spot in local
     /// words — a missing arm is a local feature gap, and letting
     /// it fall through would dress it up as a network failure.
+    ///
+    /// P4 whitelist seat: with the library open, the shapes
+    /// the local dispatcher claims are answered in-process —
+    /// this entry is the synchronous local seat (DESIGN C5),
+    /// not a network path. Its REST fallthrough is exercised
+    /// only by registered seats: org_copy's retained sync
+    /// fetch, the share/present acquisition family
+    /// (share_*_bytes / load_unit_version_deck), the editor
+    /// save chain, and best-effort constructor reads.
+    /// Remote-first work belongs to the TaskManager.
     pub(super) fn call_work(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         if let Some(local) = &self.local {
             // call_work is App's seat, i.e. the UI thread: the
@@ -373,6 +396,9 @@ impl App {
 
     /// Validate conn i's saved token against /v1/me; returns the user
     /// object when the session is still alive.
+    /// P4 sync whitelist: startup/activation validation probes
+    /// (DESIGN C4) — short-timeout raw_call, part of the
+    /// connection sequence itself.
     pub(super) fn validate_conn(&mut self, i: usize) -> Option<Value> {
         let (url, token) = {
             let c = self.conns.get(i)?;
@@ -442,6 +468,9 @@ impl App {
     }
 
     /// Make conn i the active server: validate, mirror fields, reload.
+    /// P4 sync whitelist: the /v1/me re-read below is inside the
+    /// connection-activation sequence (its value is consumed
+    /// inline before sync_from_active runs).
     pub(super) fn activate(&mut self, i: usize) {
         if i >= self.conns.len() {
             return;
@@ -606,6 +635,9 @@ impl App {
 
     /// Settings → 添加服务器： log in against the typed address and, on
     /// success, save + activate the new connection.
+    /// P4 sync whitelist: a user-initiated login action (the
+    /// zero-access rule's own exemption) — the login POST is
+    /// the connection sequence, not a data call.
     pub(super) fn add_server_login(&mut self) {
         let url = normalize_url(&self.add_url);
         if url.is_empty() || self.add_user.trim().is_empty() {
@@ -786,6 +818,9 @@ impl App {
             return;
         };
         if let Some(token) = conn.token.as_deref() {
+            // P4 sync whitelist: fire-and-forget logout POST
+            // on the connection being dropped (short timeout,
+            // verdict discarded) — connection lifecycle.
             let _ = raw_call(
                 &conn.url,
                 Some(token),
@@ -853,6 +888,9 @@ impl App {
     /// active connection's), then let the local state fall to
     /// disconnected quietly — no logout call (the server is
     /// going away), no reconnect attempt, one message only.
+    /// P4 sync-registered: a rare admin action whose verdict
+    /// is consumed inline (the connection record is rewritten
+    /// on success); registered in the P4 report.
     pub(super) fn do_shutdown_server(&mut self, i: usize) {
         let Some(c) = self.conns.get(i).cloned() else {
             return;
@@ -906,6 +944,9 @@ impl App {
     /// Log out of the active connection (the old top bar's 退出 action,
     /// now on the tool row's exit slot and the 文件 menu).
     pub(super) fn logout(&mut self) {
+        // P4 sync whitelist: fire-and-forget logout POST —
+        // the verdict is discarded by design; part of the
+        // connection sequence.
         let _ = self.call("POST", "/v1/auth/logout", None);
         self.token = None;
         self.user = None;

@@ -257,6 +257,13 @@ impl App {
                             );
                             if response.double_clicked() {
                                 let name = s(&a, "name");
+                                // P4 sync-registered: the
+                                // assembly card's double-click
+                                // caches the deck inline (a
+                                // single POST; the verdict lands
+                                // in app.msg on the same
+                                // gesture); registered in the
+                                // P4 report.
                                 match app.call(
                                     "POST",
                                     &format!("/v1/assemblies/{aid}/export"),

@@ -1175,6 +1175,15 @@ async fn share_index_bytes_w(
 /// subject (the sync acquirers' bodies, leg for leg).
 /// Returns the bytes and the subject's display title (the
 /// external-open doors' return).
+///
+/// P4 twin note: the sync seat (prototype_dialogs.rs's
+/// share_*_bytes family over present/hosted.rs's
+/// load_unit_version_deck) is still live for the inline
+/// consumers; the two seats were audited leg-for-leg
+/// equivalent at P4 (2026-12-03) — transport seat and this
+/// title return are the only differences. Any change to
+/// acquisition semantics must land in BOTH seats in the
+/// same change.
 async fn acquire_subject(
     client: &RemoteClient,
     snap: &RouteSnap,

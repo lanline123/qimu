@@ -554,7 +554,7 @@ impl App {
     /// The online fallback for a deck with no local bundle:
     /// the item's own export bytes plus its source index
     /// detail, with the detail's rows restamped from the
-    /// item's pinned resolution (the fetch_cache_bundle
+    /// item's pinned resolution (the cache-bundle
     /// discipline — the rows are the item's, never the
     /// index head's drift). Only reachable while the server
     /// answers; offline it fails with the human reason. A
@@ -566,6 +566,11 @@ impl App {
     /// the authority on whether the server answered. Only a
     /// business error (the server DID answer, with a verdict)
     /// keeps its own wording.
+    /// P4 sync whitelist: this is the retained synchronous
+    /// materialization seat (async P3) — the plan-None path
+    /// and the semantic reference for the TM pipeline
+    /// (exec_mat_pipeline mirrors these legs). Do not add
+    /// callers; new materialization rides the TM drive.
     fn org_fetch_materials(
         &mut self,
         item_id: &str,

@@ -431,6 +431,10 @@ impl App {
     /// Copy a showroom deck (演示厅成品) into the clipboard via its
     /// personal export — the deck-bar 复制到PPT剪贴板 wiring point.
     pub(crate) fn clip_copy_deck(&mut self, item: &Value) {
+        // P4 sync-registered: the copy consumes the export
+        // bytes inline (the pasteboard write below is the
+        // landing); a single user-gesture POST, registered in
+        // the P4 report — not TM-routed.
         let resp = self.call(
             "POST",
             &format!("/v1/showroom/{}/export", s(item, "id")),
