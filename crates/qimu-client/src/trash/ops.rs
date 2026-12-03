@@ -332,7 +332,12 @@ impl App {
     /// and the humanized transport sentence. A permission
     /// refusal must never be bucketed as a connection
     /// problem — that misreport is half of what made kept
-    /// rows look undeletable.
+    /// rows look undeletable. Two more verdicts earn their
+    /// own buckets (purge-orphan diagnosis 2026-12-03): an
+    /// object that is already gone has a known cause and a
+    /// known remedy, and a busy database is a transient
+    /// lock wait the user can simply retry — neither
+    /// belongs in the unexplained "other" pile.
     pub(crate) fn purge_fail_kind(error: &str) -> &'static str {
         if error.contains("钉为正式版") {
             "pinned"
@@ -340,6 +345,10 @@ impl App {
             "permission"
         } else if error.contains("服务器不可达") {
             "connection"
+        } else if error.contains("不存在") {
+            "gone"
+        } else if error.contains("数据库忙") {
+            "busy"
         } else {
             "other"
         }
@@ -349,13 +358,15 @@ impl App {
     /// rendered for the status line:
     /// "2 项被演示钉版、1 项无权限" style.
     pub(crate) fn purge_fail_summary(fails: &[(String, String)]) -> String {
-        let (mut pinned, mut permission, mut connection, mut other) =
-            (0usize, 0usize, 0usize, 0usize);
+        let (mut pinned, mut permission, mut connection, mut gone, mut busy, mut other) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         for (_, e) in fails {
             match Self::purge_fail_kind(e) {
                 "pinned" => pinned += 1,
                 "permission" => permission += 1,
                 "connection" => connection += 1,
+                "gone" => gone += 1,
+                "busy" => busy += 1,
                 _ => other += 1,
             }
         }
@@ -368,6 +379,12 @@ impl App {
         }
         if connection > 0 {
             parts.push(format!("{connection} 项连接失败"));
+        }
+        if gone > 0 {
+            parts.push(format!("{gone} 项对象已不存在"));
+        }
+        if busy > 0 {
+            parts.push(format!("{busy} 项数据库忙"));
         }
         if other > 0 {
             parts.push(format!("{other} 项其他原因"));

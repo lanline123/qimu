@@ -3127,6 +3127,23 @@ impl Store {
     /// so only the rows go — a purged unit must not leave
     /// attachment rows pointing at nothing.
     pub(crate) fn delete_unit_rows(conn: &Connection, unit_id: &str) -> SResult<()> {
+        // The unit's versions die in this cascade; any of
+        // them sitting in the trash as a version row of its
+        // own dies here too. Left behind, such a row points
+        // at a version that no longer exists, and its own
+        // purge could only refuse ("版本不存在") and roll
+        // back — the row stayed in the bin forever
+        // (trash-delete diagnosis 2026-12-03). Every caller
+        // of this cascade destroys the unit outright
+        // (purge, permanent delete, merge dissolve and its
+        // undo/redo), so no caller wants the overlay rows
+        // kept. Runs first, while the versions still exist
+        // for the subquery.
+        conn.execute(
+            "DELETE FROM trash_items WHERE kind = 'version' AND object_id IN (SELECT v.id FROM versions v JOIN renditions r ON v.rendition_id = r.id WHERE r.unit_id = ?1)",
+            params![unit_id],
+        )
+        .map_err(db_err)?;
         conn.execute(
             "DELETE FROM version_tags WHERE version_id IN (SELECT v.id FROM versions v JOIN renditions r ON v.rendition_id = r.id WHERE r.unit_id = ?1)",
             params![unit_id],
@@ -3407,12 +3424,22 @@ impl Store {
                     params![oid],
                 )
                 .map_err(db_err)?;
-                let n = tx
-                    .execute("DELETE FROM versions WHERE id=?1", params![oid])
+                // The delete itself: an orphan row — one
+                // whose version is already gone because its
+                // unit was purged or dissolved while this
+                // row sat in the bin (bins written before
+                // delete_unit_rows learned to clear such
+                // rows still carry them) — deletes 0 rows,
+                // and that is the state a purge wants
+                // anyway. Refusing here ("版本不存在")
+                // rolled the whole transaction back and
+                // stranded the row in the bin forever
+                // (trash-delete diagnosis 2026-12-03);
+                // instead the cascade above has run its
+                // no-op course and the row itself drops
+                // below with the others.
+                tx.execute("DELETE FROM versions WHERE id=?1", params![oid])
                     .map_err(db_err)?;
-                if n == 0 {
-                    return Err("版本不存在".into());
-                }
             }
             other => return Err(format!("unknown trash kind: {other}")),
         }

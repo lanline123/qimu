@@ -328,6 +328,20 @@ impl Store {
         if n == 0 {
             return Err("版本不存在".into());
         }
+        // A bin row naming this version dies with it: left
+        // behind, it would point at a version that no longer
+        // exists, and its own purge could only refuse and
+        // roll back — the orphan pathology delete_unit_rows
+        // guards against at unit scale (trash-delete
+        // diagnosis 2026-12-03; this arm was not covered by
+        // the batch62 fix and is closed here on the same
+        // principle).
+        self.conn
+            .execute(
+                "DELETE FROM trash_items WHERE kind = 'version' AND object_id = ?1",
+                params![id],
+            )
+            .map_err(db_err)?;
         // Provisional unmark (user ruling 2026-12-03): if the
         // deleted row was a draft entries were waiting for,
         // their marks come off — they keep following the
