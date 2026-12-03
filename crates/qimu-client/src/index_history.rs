@@ -51,6 +51,18 @@ impl App {
                 IndexDetailView::Lineage => self.index_detail_lineage(ui, st, action),
                 IndexDetailView::Wall => {}
             });
+        // The lineage face renders under `&self`, so its
+        // feedback lines queue in temp data (lin_toast);
+        // drain the slot into the toast channel now that
+        // the face has rendered.
+        if st.view == IndexDetailView::Lineage {
+            let queued: Option<String> = ui.data_mut(|data| {
+                data.remove_temp(egui::Id::new(("lin-toast", st.index_id.as_str())))
+            });
+            if let Some(text) = queued {
+                self.say(text);
+            }
+        }
     }
 
     /// The all-branch commit list behind the commit-graph

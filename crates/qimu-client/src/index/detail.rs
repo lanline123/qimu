@@ -168,7 +168,6 @@ impl App {
             d.commits = None;
             d.exports = None;
             d.lineage = None;
-            d.lineage_all = None;
             d.commit_graph = None;
             d.tag_snapshots.clear();
         }

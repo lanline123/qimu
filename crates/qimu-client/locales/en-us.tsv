@@ -904,3 +904,10 @@
 	本地副本的页面与原件不一致，操作未执行	The local copy's pages do not match the original; the operation was not performed
 	这个位置没有可用的版本号，版本卡未移动	No version number is available for this position; the card was not moved
 	已并入《{target}》	Merged into “{target}”
+	无	None
+	已定位到 main @ {ver}（其后版本已淡出）· 该时点分支：{names}	Positioned at main @ {ver} (later versions faded out) · Branches at that point: {names}
+	已回到主线最新位置。	Back at the main line's latest position.
+	当前已在 main 主线。	Already on the main line.
+	已切回 main 主线。	Switched back to the main line.
+	已切换到分支「{name}」查看：高亮与坐标栏已随之移动（只定位，不改数据）。	Switched to branch "{name}": highlights and the coordinate bar moved with it (positioning only, no data changed).
+	只有一个发布版本，无法对比	Only one published version — nothing to compare.

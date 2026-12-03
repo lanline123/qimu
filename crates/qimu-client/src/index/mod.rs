@@ -387,11 +387,6 @@ pub(super) struct IndexDetailState {
     pub(super) commits: Option<Value>,
     pub(super) exports: Option<Value>,
     pub(super) lineage: Option<Result<IndexGraph, String>>,
-    /// Every index's graph, loaded lazily by the lineage
-    /// face (20.1.5) for its ancestor chain and its
-    /// derived-index （派生出） section; the face's own
-    /// graph stays in `lineage` above.
-    pub(super) lineage_all: Option<Result<IndexGraphs, String>>,
     /// The historical snapshot face (snapshot design §2.1):
     /// while open it replaces the tabbed faces wholesale.
     pub(super) snapshot: Option<SnapshotView>,
@@ -539,7 +534,6 @@ impl IndexDetailState {
             commits: None,
             exports: None,
             lineage: None,
-            lineage_all: None,
             snapshot: None,
             compare: None,
             compare_pick: None,
