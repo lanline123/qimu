@@ -311,7 +311,8 @@ impl App {
     /// 32), products 40. Drill-down pages hang off their
     /// logical parent with dotted numbers: 索引详情
     /// 20.1 (its five faces registered
-    /// 20.1.1–20.1.5), 新建索引 20.2 已废止
+    /// 20.1.1–20.1.5; the snapshot wall drilled from
+    /// 历史版本 registers 20.1.6), 新建索引 20.2 已废止
     /// (2026-12-02: the create flow is the #30 wall pick
     /// plus a one-step dialog — there is no create page),
     /// 模块视图 31.1 已废止
@@ -680,12 +681,27 @@ impl App {
                     // overview): its five faces register
                     // dotted under it, 20.1.1–20.1.5 in the
                     // tab array's order.
-                    let (no, view) = match st.view {
-                        IndexDetailView::Wall => ("20.1.1", "条目图墙"),
-                        IndexDetailView::Commits => ("20.1.2", "提交图"),
-                        IndexDetailView::Versions => ("20.1.3", "历史版本"),
-                        IndexDetailView::Exports => ("20.1.4", "导出记录"),
-                        IndexDetailView::Lineage => ("20.1.5", "派生关系"),
+                    // The snapshot wall drilled from
+                    // 历史版本 is its own page kind, 20.1.6
+                    // (user ruling 2026-12-04): while it
+                    // stands open it replaces the tabbed
+                    // faces wholesale, so the badge and the
+                    // path name it — drilled from 20.1.3 —
+                    // not the tab underneath. The compare
+                    // face has no number of its own: opened
+                    // from 历史版本 it rides 20.1.3, opened
+                    // from the snapshot wall (st.snapshot
+                    // still standing) it rides 20.1.6.
+                    let (no, view) = if st.snapshot.is_some() {
+                        ("20.1.6", "历史快照")
+                    } else {
+                        match st.view {
+                            IndexDetailView::Wall => ("20.1.1", "条目图墙"),
+                            IndexDetailView::Commits => ("20.1.2", "提交图"),
+                            IndexDetailView::Versions => ("20.1.3", "历史版本"),
+                            IndexDetailView::Exports => ("20.1.4", "导出记录"),
+                            IndexDetailView::Lineage => ("20.1.5", "派生关系"),
+                        }
                     };
                     let mut iname = s(&st.detail["index"], "name");
                     if iname.is_empty() {
@@ -696,10 +712,20 @@ impl App {
                             .map(|x| s(x, "name"))
                             .unwrap_or_else(|| st.index_id.clone());
                     }
+                    let path = if st.snapshot.is_some() {
+                        vec![
+                            "索引总览".into(),
+                            iname.clone(),
+                            "历史版本".into(),
+                            view.into(),
+                        ]
+                    } else {
+                        vec!["索引总览".into(), iname.clone(), view.into()]
+                    };
                     PageIdentity::new(
                         Some(no),
                         format!("索引页 · {iname} · {view}"),
-                        vec!["索引总览".into(), iname, view.into()],
+                        path,
                     )
                 }
                 IndexFrame::Overview(_) => {

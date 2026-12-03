@@ -1226,6 +1226,534 @@ impl App {
         }
     }
 
+    /// Open the #406 light over one version of an entry's
+    /// module at one page (the entry card's tile
+    /// double-clicks, in the cover column and in the
+    /// version quick strip): any standing light retires,
+    /// and the opened version's bind data rides along
+    /// (language module phase 1, PLAN §2.6).
+    fn open_entry_light(&mut self, entry: &Value, version: &Value, slot: usize) {
+        let (bindings, targets, cur_lang) =
+            self.light_bind_data(&s(entry, "unit_id"), &s(version, "id"));
+        self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+        self.overlays.push(Overlay::Light(LightState {
+            unit_id: s(entry, "unit_id"),
+            version: version.clone(),
+            slot,
+            pages: light_pages_of(version),
+            index: slot,
+            ctx: LightCtx::Plain,
+            bindings,
+            targets,
+            target_index: 0,
+            note_edit: None,
+            note_edit_focus: false,
+            note_mine: false,
+            my_note: None,
+            my_note_key: None,
+            variants: None,
+            variants_for: None,
+            cur_lang,
+            main_lang: None,
+            rail_press: None,
+            module_sel: None,
+            plus_pending: None,
+            bind_cut: None,
+            lang_menu_open: false,
+            lang_input: String::new(),
+        }));
+    }
+
+    /// One entry card, rendered for both faces that show
+    /// index entries (user ruling 2026-12-04 01:42: ONE
+    /// implementation, two callers — the snapshot wall's
+    /// hand-kept copy of this card is deleted): the
+    /// #20.1.1 entry wall feeds its live rows plus its
+    /// wiring (`live`), the #20.1.6 snapshot wall feeds
+    /// its as-of rows and no wiring. What a row shows is
+    /// decided by the feed (EntryCardRow); this body only
+    /// paints it: the frame, the cover tiles, the title
+    /// row, the status row — and, live only, the title
+    /// row's action buttons, the remove confirmation and
+    /// the version quick strip. The wall-level layers
+    /// (insert seams, selection / drag arbitration, the
+    /// missing-counterpart frame) stay with the wall.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn entry_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: EntryCardRow,
+        card_inner_width: f32,
+        cover_width: f32,
+        column_gap: f32,
+        thumb_gap: f32,
+        live: Option<EntryCardLive<'_>>,
+        st: &mut IndexDetailState,
+        action: &mut Option<IndexDetailAction>,
+    ) -> EntryCardOutcome {
+        let EntryCardRow {
+            pos,
+            entry,
+            ver,
+            unit_name,
+            tile_pages,
+            eff_pages,
+            locked,
+            lock_semver,
+            follow_label: follow_chip_label,
+            missing_chip,
+            substituted,
+            marks,
+            no_version_label,
+        } = row;
+        let live = live.as_ref();
+
+        let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+        let frame_resp = card_frame_square()
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 9,
+                bottom: 9,
+            })
+            .show(ui, |ui| {
+            // 用户 2026-11-30：内容占满卡内宽，左缩略图贴左内缘。
+            ui.set_min_width(card_inner_width);
+            ui.set_min_height(220.0);
+            // 用户裁定 2026-12-01：条目标题改左对齐。
+            // vertical_centered 的横轴是 Center，会把卡身
+            // 横轴往中间带；换成普通 vertical（横轴 Min =
+            // 左），纵轴 main_align 两者同为 Center，卡内
+            // 竖向居中不变，封面列排版不受影响。
+            ui.vertical(|ui| {
+            ui.set_width(card_inner_width);
+            ui.horizontal(|ui| {
+                // LEFT — the current version's page
+                // tiles wrap inside the cover column, as in
+                // the prototype, instead of being squeezed
+                // into one unreadable row.
+                ui.vertical(|ui| {
+                    ui.set_width(cover_width);
+                    if ver.is_object() {
+                        let vid = s(&ver, "id");
+                        let n = tile_pages.len();
+                        let columns = if n <= 1 {
+                            1
+                        } else {
+                            ((cover_width + thumb_gap) / 190.0)
+                                .floor()
+                                .max(1.0) as usize
+                        };
+                        let tile_w = if columns == 1 {
+                            cover_width
+                        } else {
+                            (cover_width - thumb_gap * (columns - 1) as f32)
+                                / columns as f32
+                        };
+                        for (row_start, chunk) in
+                            tile_pages.chunks(columns.max(1)).enumerate()
+                        {
+                            if row_start > 0 {
+                                ui.add_space(thumb_gap);
+                            }
+                            ui.horizontal(|ui| {
+                                for &page in chunk {
+                                    // User ruling 2026-11-30: on
+                                    // the live wall a left tile
+                                    // double-click opens #406 at
+                                    // that page of the resolved
+                                    // version, and the tile rect
+                                    // joins blocked_rects so the
+                                    // card-level click does not
+                                    // also fire; a single click
+                                    // gains no behavior. The
+                                    // snapshot wall renders the
+                                    // same tiles inert.
+                                    let tile_resp = self.thumb_response(
+                                        ui, &vid, page, tile_w, false,
+                                    );
+                                    if live.is_some() {
+                                        blocked_rects.push(tile_resp.rect);
+                                        if tile_resp.double_clicked() {
+                                            self.open_entry_light(&entry, &ver, page);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        ui.label(no_version_label);
+                    }
+                });
+                ui.add_space(column_gap);
+                ui.vertical(|ui| {
+                    // 用户 2026-11-30：右列吃满剩余宽度，右缘贴卡
+                    // 右内缘，与左侧同为 12px，左右对称。
+                    ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
+                    // 用户裁定 2026-11-30：保持最新按钮只写
+                    // 「保持最新」四字，不再拼接最新版本号
+                    // （版本号只出现在左侧版本锁定标签上）。
+                    let follow_label = "保持最新".to_string();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(
+                            ui,
+                            &format!("{}", pos + 1),
+                            palette_color(ACCENT_DEEP),
+                            CHIP_BLUE_BG,
+                        );
+                        // Missing-translation marks ride
+                        // directly behind the page number
+                        // (user ruling 2026-12-03): a row
+                        // standing in for a missing
+                        // counterpart must catch the eye
+                        // at a glance — solid bright red,
+                        // white text — instead of
+                        // blending into the status row
+                        // below. The wall feeds the mark
+                        // from its switch disposition, the
+                        // snapshot from its fallback
+                        // presentation (user correction
+                        // 2026-12-04 01:09); only the
+                        // 缺译 family rides here, the
+                        // scattered counterpart keeps its
+                        // chip in the row below.
+                        match missing_chip {
+                            Some(true) => {
+                                chip(ui, tr("已标缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                            }
+                            Some(false) => {
+                                chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                            }
+                            None => {}
+                        }
+                        let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                        // 标题显式左对齐（用户裁定 2026-12-01）：
+                        // 不随外层布局的对齐口径漂移。容器不能用
+                        // add_sized：它内部写死 centered_and_justified
+                        // 布局，文字比盒窄时被整体居中，Label 的 halign
+                        // 管不到这一层（bf2b7108 的外层 vertical 与
+                        // halign 两处旧改因此全部落空）；这里用左对齐
+                        // 布局的定宽容器承 Label，盒宽预算不变。
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(title_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            unit_name.as_str(),
+                                        )
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette_color(TEXT_MAIN)),
+                                    )
+                                    .truncate()
+                                    .halign(egui::Align::LEFT),
+                                );
+                            },
+                        );
+                        if locked {
+                            // The lock chip's version is
+                            // resolved by the caller (the
+                            // wall: the entry's stored
+                            // locked_semver, the resolved
+                            // version as fallback — the
+                            // entry_policy_view rule, user
+                            // ruling 2026-11-30; the
+                            // snapshot: the presented
+                            // version's number). Empty on
+                            // both sides -> the bare
+                            // 版本锁定, no empty tail.
+                            let lock_label = if lock_semver.is_empty() {
+                                "版本锁定".to_string()
+                            } else {
+                                format!("版本锁定 v{lock_semver}")
+                            };
+                            chip(
+                                ui,
+                                &lock_label,
+                                palette_color(CHIP_ORANGE_FG),
+                                CHIP_ORANGE_BG,
+                            );
+                        } else {
+                            chip(
+                                ui,
+                                follow_chip_label,
+                                palette_color(CHIP_GREEN_FG),
+                                CHIP_GREEN_BG,
+                            );
+                        }
+                        if eff_pages > 0 {
+                            chip(
+                                ui,
+                                &format!("{eff_pages} 页"),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            );
+                        }
+                        if let Some(live) = live {
+                            let read_only = live.read_only;
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let delete_resp = ui
+                                        .add_enabled(
+                                            !read_only,
+                                            egui::Button::new(
+                                                egui::RichText::new("删除")
+                                                    .size(11.5)
+                                                    .color(palette_color(ROSE)),
+                                            ),
+                                        )
+                                        .on_hover_text("从这个索引移除这个条目（模块保留）");
+                                    blocked_rects.push(delete_resp.rect);
+                                    if delete_resp.clicked() {
+                                        st.confirm_remove_entry = Some(pos);
+                                    }
+                                    let uid = s(&entry, "unit_id");
+                                    let maint_resp = ui
+                                        .add_enabled(
+                                            !uid.is_empty(),
+                                            egui::Button::new(
+                                                egui::RichText::new("页面维护").size(11.5),
+                                            ),
+                                        )
+                                        .on_hover_text("跳到内容页编辑这个模块");
+                                    blocked_rects.push(maint_resp.rect);
+                                    if maint_resp.clicked() {
+                                        *action = Some(IndexDetailAction::OpenUnit(uid, pos));
+                                        return;
+                                    }
+                                    if locked {
+                                        let follow_resp = ui.add_enabled(
+                                            !read_only,
+                                            egui::Button::new(
+                                                egui::RichText::new(&follow_label).size(11.5),
+                                            ),
+                                        );
+                                        blocked_rects.push(follow_resp.rect);
+                                        if follow_resp.clicked() {
+                                            let mut es = live.entries.to_vec();
+                                            es[pos]["policy"] = json!("follow_latest");
+                                            es[pos]["locked_semver"] = Value::Null;
+                                            *action =
+                                                Some(IndexDetailAction::Commit(es, "保持最新"));
+                                            return;
+                                        }
+                                    } else {
+                                        let follow_resp = ui.add(
+                                            egui::Button::new(
+                                                egui::RichText::new(&follow_label)
+                                                    .size(11.5)
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(ACCENT)
+                                            .corner_radius(5),
+                                        );
+                                        blocked_rects.push(follow_resp.rect);
+                                    }
+                                    let version_resp = ui
+                                        .add_enabled(
+                                            !read_only,
+                                            egui::Button::new(
+                                                egui::RichText::new(tr("更换版本"))
+                                                    .size(11.5)
+                                                    .color(palette_color(ACCENT_DEEP)),
+                                            ),
+                                        )
+                                        .on_hover_text(tr("打开版本管理，切换这个条目引用的版本"));
+                                    blocked_rects.push(version_resp.rect);
+                                    if version_resp.clicked() {
+                                        self.overlays.push(Overlay::AllVersions {
+                                            entry_pos: pos,
+                                            index_id: st.index_id.clone(),
+                                        });
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        // 用户裁定 2026-12-01：「摘录 N 页」标签
+                        // 完全移除，不再渲染。excerpt_slots 数据
+                        // 照常写入、照常决定条目播放哪些页，
+                        // 只是界面上不再打这个标签。
+                        if substituted {
+                            chip(ui, tr("原版已删 · 已替代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                        }
+                        // The caller's remaining marks,
+                        // in the caller's order (see
+                        // EntryCardMark): the wall feeds
+                        // its provisional wait and its
+                        // language-switch dispositions —
+                        // a scattered counterpart （对偶
+                        // 散居）, a backtracked one （旧版
+                        // 对偶）, an entry whose source
+                        // version is not in the local
+                        // library （不在本地库）; the
+                        // snapshot feeds its recalled
+                        // as-of version. The 缺译 family
+                        // never renders here: it rides
+                        // behind the page number in solid
+                        // bright red (user ruling
+                        // 2026-12-03, see the title row).
+                        for mark in &marks {
+                            match mark {
+                                EntryCardMark::Provisional => {
+                                    chip(ui, tr("暂代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                }
+                                EntryCardMark::Scattered => {
+                                    chip(ui, tr("对偶散居"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                                }
+                                EntryCardMark::Backtracked => {
+                                    chip(ui, tr("旧版对偶"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                                }
+                                EntryCardMark::Unavailable => {
+                                    chip(ui, tr("不在本地库"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                                }
+                                EntryCardMark::Recalled => {
+                                    chip(ui, "已撤回", palette_color(ROSE), ROSE_SOFT_BG);
+                                }
+                            }
+                        }
+                    });
+                    if let Some(live) = live {
+                        if st.confirm_remove_entry == Some(pos) {
+                            ui.add_space(4.0);
+                            let entry_name = unit_name.as_str();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "删除条目「{entry_name}」？"
+                                ))
+                                .strong()
+                                .size(12.5),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "只从这个索引里移除这一个条目，内容库里的模块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。",
+                                )
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            ui.horizontal(|ui| {
+                                let cancel_resp = btn_weak(ui, "取消");
+                                blocked_rects.push(cancel_resp.rect);
+                                if cancel_resp.clicked() {
+                                    st.confirm_remove_entry = None;
+                                }
+                                let confirm_resp = btn_danger(ui, "确认删除");
+                                blocked_rects.push(confirm_resp.rect);
+                                if confirm_resp.clicked() {
+                                    let mut es = live.entries.to_vec();
+                                    es.remove(pos);
+                                    *action = Some(IndexDetailAction::Commit(
+                                        es,
+                                        "删除条目",
+                                    ));
+                                    st.confirm_remove_entry = None;
+                                    return;
+                                }
+                            });
+                        }
+                    }
+                    // Version quick strip (prototype
+                    // .entry-quick): one small card per
+                    // version of the entry's line, new
+                    // to old — thumbnail + version
+                    // number; the current one carries
+                    // the accent frame; overflow goes
+                    // to the 更多 version manager.
+                    if let Some(live) = live {
+                        let versions = live.versions;
+                        let read_only = live.read_only;
+                        if !versions.is_empty() {
+                            let cur_id = if ver.is_object() {
+                                s(&ver, "id")
+                            } else {
+                                String::new()
+                            };
+                            let latest_id = s(&versions[0], "id");
+                            // 用户 2026-11-30：速览缩略图再放大到
+                            // 160（此前 118），每格占位 168（160+8 间距）。
+                            let max_quick = ((ui.available_width() + 8.0) / 168.0)
+                                .floor()
+                                .clamp(1.0, 6.0) as usize;
+                            let shown = max_quick.min(versions.len());
+                            ui.horizontal_wrapped(|ui| {
+                                for v in versions.iter().take(shown) {
+                                    let vid = s(v, "id");
+                                    let is_cur = vid == cur_id;
+                                    ui.vertical(|ui| {
+                                        let thumb_resp =
+                                            // 用户 2026-11-30：速览缩略图 118 -> 160。
+                                            self.thumb_response(ui, &vid, 0, 160.0, is_cur);
+                                        blocked_rects.push(thumb_resp.rect);
+                                        // User ruling 2026-11-30: a
+                                        // double-click previews this
+                                        // version in #406 and does NOT
+                                        // switch (egui reports
+                                        // double_clicked and clicked in
+                                        // the same frame — the branch
+                                        // order is the arbitration); a
+                                        // single click keeps switching.
+                                        if thumb_resp.double_clicked() {
+                                            // Bind data rides along
+                                            // (language module phase 1,
+                                            // PLAN §2.6): read directly
+                                            // for the entry's unit.
+                                            self.open_entry_light(&entry, v, 0);
+                                        } else if thumb_resp.clicked() && !read_only {
+                                            let is_latest = vid == latest_id;
+                                            *action = Some(IndexDetailAction::SwitchVersion(
+                                                pos, vid, s(v, "semver"), is_latest,
+                                            ));
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "v{}",
+                                                s(v, "semver")
+                                            ))
+                                            .size(10.5)
+                                            .color(palette_color(if is_cur {
+                                                ACCENT_DEEP
+                                            } else {
+                                                TEXT_WEAK
+                                            })),
+                                        );
+                                    });
+                                }
+                                if shown < versions.len() {
+                                    let more_resp = ui.button(craft_i18n::fmt(
+                                        tr("更多 · +{n}"),
+                                        &[(
+                                            "n",
+                                            (versions.len() - shown).to_string().as_str(),
+                                        )],
+                                    ));
+                                    blocked_rects.push(more_resp.rect);
+                                    if more_resp.clicked() && !read_only {
+                                        self.overlays.push(Overlay::AllVersions {
+                                            entry_pos: pos,
+                                            index_id: st.index_id.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+            });
+        });
+        EntryCardOutcome {
+            rect: frame_resp.response.rect,
+            blocked: blocked_rects,
+        }
+    }
+
+
     pub(super) fn index_detail(
         &mut self,
         ui: &mut egui::Ui,
@@ -1617,540 +2145,90 @@ impl App {
                         .unwrap_or(""),
                     &s(&entry, "lang"),
                 );
-                let mut blocked_rects: Vec<egui::Rect> = Vec::new();
-                let frame_resp = card_frame_square()
-                    .inner_margin(egui::Margin {
-                        left: 12,
-                        right: 12,
-                        top: 9,
-                        bottom: 9,
-                    })
-                    .show(ui, |ui| {
-                    // 用户 2026-11-30：内容占满卡内宽，左缩略图贴左内缘。
-                    ui.set_min_width(card_inner_width);
-                    ui.set_min_height(220.0);
-                    // 用户裁定 2026-12-01：条目标题改左对齐。
-                    // vertical_centered 的横轴是 Center，会把卡身
-                    // 横轴往中间带；换成普通 vertical（横轴 Min =
-                    // 左），纵轴 main_align 两者同为 Center，卡内
-                    // 竖向居中不变，封面列排版不受影响。
-                    ui.vertical(|ui| {
-                    ui.set_width(card_inner_width);
-                    ui.horizontal(|ui| {
-                        // LEFT — the current version's page
-                        // tiles wrap inside the cover column, as in
-                        // the prototype, instead of being squeezed
-                        // into one unreadable row.
-                        ui.vertical(|ui| {
-                            ui.set_width(cover_width);
-                            if ver.is_object() {
-                                let vid = s(&ver, "id");
-                                let total = i(&ver, "page_count").max(0) as usize;
-                                let n = total.clamp(1, 8);
-                                let columns = if n == 1 {
-                                    1
-                                } else {
-                                    ((cover_width + thumb_gap) / 190.0)
-                                        .floor()
-                                        .max(1.0) as usize
-                                };
-                                let tile_w = if columns == 1 {
-                                    cover_width
-                                } else {
-                                    (cover_width - thumb_gap * (columns - 1) as f32)
-                                        / columns as f32
-                                };
-                                for row in (0..n).step_by(columns) {
-                                    if row > 0 {
-                                        ui.add_space(thumb_gap);
-                                    }
-                                    ui.horizontal(|ui| {
-                                        for page in row..(row + columns).min(n) {
-                                            // User ruling 2026-11-30: a
-                                            // left tile double-click opens
-                                            // #406 at that page of the
-                                            // resolved version. The tile
-                                            // rect joins blocked_rects so
-                                            // the card-level click does
-                                            // not also fire; a single
-                                            // click gains no behavior.
-                                            let tile_resp = self.thumb_response(
-                                                ui, &vid, page, tile_w, false,
-                                            );
-                                            blocked_rects.push(tile_resp.rect);
-                                            if tile_resp.double_clicked() {
-                                                // Bind data rides along
-                                                // (language module phase 1,
-                                                // PLAN §2.6): read directly
-                                                // for the entry's unit.
-                                                let (bindings, targets, cur_lang) = self
-                                                    .light_bind_data(
-                                                        &s(&entry, "unit_id"),
-                                                        &s(&ver, "id"),
-                                                    );
-                                                self.overlays.retain(|o| {
-                                                    !matches!(o, Overlay::Light(_))
-                                                });
-                                                self.overlays.push(Overlay::Light(
-                                                    LightState {
-                                                        unit_id: s(&entry, "unit_id"),
-                                                        version: ver.clone(),
-                                                        slot: page,
-                                                        pages: light_pages_of(&ver),
-                                                        index: page,
-                                                        ctx: LightCtx::Plain,
-                                                        bindings,
-                                                        targets,
-                                                        target_index: 0,
-                                                        note_edit: None,
-                                                        note_edit_focus: false,
-                                                        note_mine: false,
-                                                        my_note: None,
-                                                        my_note_key: None,
-                                                        variants: None,
-                                                        variants_for: None,
-                                                        cur_lang,
-                                                        main_lang: None,
-                                                        rail_press: None,
-                                                        module_sel: None,
-                                                        plus_pending: None,
-                                                        bind_cut: None,
-                                                        lang_menu_open: false,
-                                                        lang_input: String::new(),
-                                                    },
-                                                ));
-                                            }
-                                        }
-                                    });
-                                }
-                            } else {
-                                ui.label("无版本");
-                            }
-                        });
-                        ui.add_space(column_gap);
-                        ui.vertical(|ui| {
-                            // 用户 2026-11-30：右列吃满剩余宽度，右缘贴卡
-                            // 右内缘，与左侧同为 12px，左右对称。
-                            ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
-                            // 用户裁定 2026-11-30：保持最新按钮只写
-                            // 「保持最新」四字，不再拼接最新版本号
-                            // （版本号只出现在左侧版本锁定标签上）。
-                            let follow_label = "保持最新".to_string();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                chip(
-                                    ui,
-                                    &format!("{}", pos + 1),
-                                    palette_color(ACCENT_DEEP),
-                                    CHIP_BLUE_BG,
-                                );
-                                // Missing-translation marks ride
-                                // directly behind the page number
-                                // (user ruling 2026-12-03): a row
-                                // that stayed untranslated after a
-                                // language switch must catch the
-                                // eye at a glance — solid bright
-                                // red, white text — instead of
-                                // blending into the status row
-                                // below. Only the 缺译 family
-                                // moves up here; scattered
-                                // counterparts （对偶散居） keep
-                                // their chip in the row below,
-                                // exactly as before.
-                                match switch_mark {
-                                    Some(LangSwitchMark::Missing {
-                                        scattered: false,
-                                        marked: true,
-                                    }) => {
-                                        chip(ui, tr("已标缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                                    }
-                                    Some(LangSwitchMark::Missing {
-                                        scattered: false,
-                                        marked: false,
-                                    }) => {
-                                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                                    }
-                                    _ => {}
-                                }
-                                let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
-                                // 标题显式左对齐（用户裁定 2026-12-01）：
-                                // 不随外层布局的对齐口径漂移。容器不能用
-                                // add_sized：它内部写死 centered_and_justified
-                                // 布局，文字比盒窄时被整体居中，Label 的 halign
-                                // 管不到这一层（bf2b7108 的外层 vertical 与
-                                // halign 两处旧改因此全部落空）；这里用左对齐
-                                // 布局的定宽容器承 Label，盒宽预算不变。
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(title_w, 20.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(
-                                                    re.get("unit_name")
-                                                        .and_then(|x| x.as_str())
-                                                        .unwrap_or(""),
-                                                )
-                                                .strong()
-                                                .size(13.5)
-                                                .color(palette_color(TEXT_MAIN)),
-                                            )
-                                            .truncate()
-                                            .halign(egui::Align::LEFT),
-                                        );
-                                    },
-                                );
-                                if locked {
-                                    // 用户裁定 2026-11-30：版本锁定标签
-                                    // 带上锁定的版本号。版本号口径同
-                                    // entry_policy_view：条目存的
-                                    // locked_semver 优先，解析到的版本
-                                    // （锁定条目即锁定版）兜底；两者皆空
-                                    // 时只写「版本锁定」，不留空尾巴。
-                                    let lock_semver = entry
-                                        .get("locked_semver")
-                                        .and_then(|x| x.as_str())
-                                        .filter(|v| !v.is_empty())
-                                        .map(|v| v.to_string())
-                                        .unwrap_or_else(|| s(&ver, "semver"));
-                                    let lock_label = if lock_semver.is_empty() {
-                                        "版本锁定".to_string()
-                                    } else {
-                                        format!("版本锁定 v{lock_semver}")
-                                    };
-                                    chip(
-                                        ui,
-                                        &lock_label,
-                                        palette_color(CHIP_ORANGE_FG),
-                                        CHIP_ORANGE_BG,
-                                    );
-                                } else {
-                                    chip(
-                                        ui,
-                                        "跟随最新",
-                                        palette_color(CHIP_GREEN_FG),
-                                        CHIP_GREEN_BG,
-                                    );
-                                }
-                                if eff_pages > 0 {
-                                    chip(
-                                        ui,
-                                        &format!("{eff_pages} 页"),
-                                        palette_color(CHIP_GRAY_FG),
-                                        CHIP_GRAY_BG,
-                                    );
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let delete_resp = ui
-                                            .add_enabled(
-                                                !read_only,
-                                                egui::Button::new(
-                                                    egui::RichText::new("删除")
-                                                        .size(11.5)
-                                                        .color(palette_color(ROSE)),
-                                                ),
-                                            )
-                                            .on_hover_text("从这个索引移除这个条目（模块保留）");
-                                        blocked_rects.push(delete_resp.rect);
-                                        if delete_resp.clicked() {
-                                            st.confirm_remove_entry = Some(pos);
-                                        }
-                                        let uid = s(&entry, "unit_id");
-                                        let maint_resp = ui
-                                            .add_enabled(
-                                                !uid.is_empty(),
-                                                egui::Button::new(
-                                                    egui::RichText::new("页面维护").size(11.5),
-                                                ),
-                                            )
-                                            .on_hover_text("跳到内容页编辑这个模块");
-                                        blocked_rects.push(maint_resp.rect);
-                                        if maint_resp.clicked() {
-                                            *action = Some(IndexDetailAction::OpenUnit(uid, pos));
-                                            return;
-                                        }
-                                        if locked {
-                                            let follow_resp = ui.add_enabled(
-                                                !read_only,
-                                                egui::Button::new(
-                                                    egui::RichText::new(&follow_label).size(11.5),
-                                                ),
-                                            );
-                                            blocked_rects.push(follow_resp.rect);
-                                            if follow_resp.clicked() {
-                                                let mut es = entries.clone();
-                                                es[pos]["policy"] = json!("follow_latest");
-                                                es[pos]["locked_semver"] = Value::Null;
-                                                *action =
-                                                    Some(IndexDetailAction::Commit(es, "保持最新"));
-                                                return;
-                                            }
-                                        } else {
-                                            let follow_resp = ui.add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(&follow_label)
-                                                        .size(11.5)
-                                                        .color(egui::Color32::WHITE),
-                                                )
-                                                .fill(ACCENT)
-                                                .corner_radius(5),
-                                            );
-                                            blocked_rects.push(follow_resp.rect);
-                                        }
-                                        let version_resp = ui
-                                            .add_enabled(
-                                                !read_only,
-                                                egui::Button::new(
-                                                    egui::RichText::new(tr("更换版本"))
-                                                        .size(11.5)
-                                                        .color(palette_color(ACCENT_DEEP)),
-                                                ),
-                                            )
-                                            .on_hover_text(tr("打开版本管理，切换这个条目引用的版本"));
-                                        blocked_rects.push(version_resp.rect);
-                                        if version_resp.clicked() {
-                                            self.overlays.push(Overlay::AllVersions {
-                                                entry_pos: pos,
-                                                index_id: st.index_id.clone(),
-                                            });
-                                        }
-                                    },
-                                );
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                // 用户裁定 2026-12-01：「摘录 N 页」标签
-                                // 完全移除，不再渲染。excerpt_slots 数据
-                                // 照常写入、照常决定条目播放哪些页，
-                                // 只是界面上不再打这个标签。
-                                if re.get("substituted").and_then(|x| x.as_bool()) == Some(true) {
-                                    chip(ui, tr("原版已删 · 已替代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
-                                }
-                                // Provisional wait (user ruling
-                                // 2026-12-03): the entry's module
-                                // was merged into a draft of the
-                                // module it now follows, so for
-                                // now it follows that module's
-                                // newest published version — NOT
-                                // the content it was pinned to —
-                                // and the mark says so, in the
-                                // open. The chip disappears when
-                                // the waited draft formalizes
-                                // (the entry is re-pinned to it)
-                                // or is deleted (the entry keeps
-                                // following, nothing left to
-                                // wait for).
-                                if entry
-                                    .get("provisional")
-                                    .map(|p| !p.is_null())
-                                    .unwrap_or(false)
-                                {
-                                    chip(ui, tr("暂代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
-                                }
-                                // Language-switch marks
-                                // (langswitch line B): an
-                                // unswitched row says why it
-                                // stayed — counterparts
-                                // scattered across versions
-                                // （对偶散居）; a switched row
-                                // whose counterpart was
-                                // borrowed from an earlier
-                                // bound state says so (旧版
-                                // 对偶）, so an older
-                                // counterpart never passes
-                                // for the current one. An
-                                // entry whose source version
-                                // is not in the local library
-                                // says that instead (gray
-                                // 「不在本地库」): no counterpart
-                                // was ever looked for, so it
-                                // must not pass for a kept
-                                // row either. The 缺译 family
-                                // itself （缺译 / 已标缺译）
-                                // no longer renders here: it
-                                // rides behind the page number
-                                // in solid bright red (user
-                                // ruling 2026-12-03, see the
-                                // title row above).
-                                match switch_mark {
-                                    Some(LangSwitchMark::Missing {
-                                        scattered: true,
-                                        ..
-                                    }) => {
-                                        chip(ui, tr("对偶散居"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-                                    }
-                                    Some(LangSwitchMark::Bound { backtracked: true }) => {
-                                        chip(ui, tr("旧版对偶"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-                                    }
-                                    Some(LangSwitchMark::Unavailable) => {
-                                        chip(ui, tr("不在本地库"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-                                    }
-                                    _ => {}
-                                }
-                            });
-                            if st.confirm_remove_entry == Some(pos) {
-                                ui.add_space(4.0);
-                                let entry_name = re
-                                    .get("unit_name")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("");
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "删除条目「{entry_name}」？"
-                                    ))
-                                    .strong()
-                                    .size(12.5),
-                                );
-                                ui.label(
-                                    egui::RichText::new(
-                                        "只从这个索引里移除这一个条目，内容库里的模块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。",
-                                    )
-                                    .size(12.0)
-                                    .color(palette_color(TEXT_WEAK)),
-                                );
-                                ui.horizontal(|ui| {
-                                    let cancel_resp = btn_weak(ui, "取消");
-                                    blocked_rects.push(cancel_resp.rect);
-                                    if cancel_resp.clicked() {
-                                        st.confirm_remove_entry = None;
-                                    }
-                                    let confirm_resp = btn_danger(ui, "确认删除");
-                                    blocked_rects.push(confirm_resp.rect);
-                                    if confirm_resp.clicked() {
-                                        let mut es = entries.clone();
-                                        es.remove(pos);
-                                        *action = Some(IndexDetailAction::Commit(
-                                            es,
-                                            "删除条目",
-                                        ));
-                                        st.confirm_remove_entry = None;
-                                        return;
-                                    }
-                                });
-                            }
-                            // Version quick strip (prototype
-                            // .entry-quick): one small card per
-                            // version of the entry's line, new
-                            // to old — thumbnail + version
-                            // number; the current one carries
-                            // the accent frame; overflow goes
-                            // to the 更多 version manager.
-                            if !versions.is_empty() {
-                                let cur_id = if ver.is_object() {
-                                    s(&ver, "id")
-                                } else {
-                                    String::new()
-                                };
-                                let latest_id = s(&versions[0], "id");
-                                // 用户 2026-11-30：速览缩略图再放大到
-                                // 160（此前 118），每格占位 168（160+8 间距）。
-                                let max_quick = ((ui.available_width() + 8.0) / 168.0)
-                                    .floor()
-                                    .clamp(1.0, 6.0) as usize;
-                                let shown = max_quick.min(versions.len());
-                                ui.horizontal_wrapped(|ui| {
-                                    for v in versions.iter().take(shown) {
-                                        let vid = s(v, "id");
-                                        let is_cur = vid == cur_id;
-                                        ui.vertical(|ui| {
-                                            let thumb_resp =
-                                                // 用户 2026-11-30：速览缩略图 118 -> 160。
-                                                self.thumb_response(ui, &vid, 0, 160.0, is_cur);
-                                            blocked_rects.push(thumb_resp.rect);
-                                            // User ruling 2026-11-30: a
-                                            // double-click previews this
-                                            // version in #406 and does NOT
-                                            // switch (egui reports
-                                            // double_clicked and clicked in
-                                            // the same frame — the branch
-                                            // order is the arbitration); a
-                                            // single click keeps switching.
-                                            if thumb_resp.double_clicked() {
-                                                // Bind data rides along
-                                                // (language module phase 1,
-                                                // PLAN §2.6): read directly
-                                                // for the entry's unit.
-                                                let (bindings, targets, cur_lang) = self
-                                                    .light_bind_data(
-                                                        &s(&entry, "unit_id"),
-                                                        &s(v, "id"),
-                                                    );
-                                                self.overlays.retain(|o| {
-                                                    !matches!(o, Overlay::Light(_))
-                                                });
-                                                self.overlays.push(Overlay::Light(
-                                                    LightState {
-                                                        unit_id: s(&entry, "unit_id"),
-                                                        version: v.clone(),
-                                                        slot: 0,
-                                                        pages: light_pages_of(&v),
-                                                        index: 0,
-                                                        ctx: LightCtx::Plain,
-                                                        bindings,
-                                                        targets,
-                                                        target_index: 0,
-                                                        note_edit: None,
-                                                        note_edit_focus: false,
-                                                        note_mine: false,
-                                                        my_note: None,
-                                                        my_note_key: None,
-                                                        variants: None,
-                                                        variants_for: None,
-                                                        cur_lang,
-                                                        main_lang: None,
-                                                        rail_press: None,
-                                                        module_sel: None,
-                                                        plus_pending: None,
-                                                        bind_cut: None,
-                                                        lang_menu_open: false,
-                                                        lang_input: String::new(),
-                                                    },
-                                                ));
-                                            } else if thumb_resp.clicked() && !read_only {
-                                                let is_latest = vid == latest_id;
-                                                *action = Some(IndexDetailAction::SwitchVersion(
-                                                    pos, vid, s(v, "semver"), is_latest,
-                                                ));
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "v{}",
-                                                    s(v, "semver")
-                                                ))
-                                                .size(10.5)
-                                                .color(palette_color(if is_cur {
-                                                    ACCENT_DEEP
-                                                } else {
-                                                    TEXT_WEAK
-                                                })),
-                                            );
-                                        });
-                                    }
-                                    if shown < versions.len() {
-                                        let more_resp = ui.button(craft_i18n::fmt(
-                                            tr("更多 · +{n}"),
-                                            &[(
-                                                "n",
-                                                (versions.len() - shown).to_string().as_str(),
-                                            )],
-                                        ));
-                                        blocked_rects.push(more_resp.rect);
-                                        if more_resp.clicked() && !read_only {
-                                            self.overlays.push(Overlay::AllVersions {
-                                                entry_pos: pos,
-                                                index_id: st.index_id.clone(),
-                                            });
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    });
-                    });
-                });
-                let card_rect = frame_resp.response.rect;
+                // The card itself is the shared rendering
+                // (entry_card): this wall feeds its live
+                // row — the resolved version's first pages
+                // as the tile span, the stored lock label,
+                // the switch marks — and keeps the
+                // wall-level layers (the insert seams, the
+                // selection / drag arbitration below) here.
+                let tile_pages: Vec<usize> = if ver.is_object() {
+                    let total = i(&ver, "page_count").max(0) as usize;
+                    (0..total.clamp(1, 8)).collect()
+                } else {
+                    Vec::new()
+                };
+                let lock_semver = entry
+                    .get("locked_semver")
+                    .and_then(|x| x.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| s(&ver, "semver"));
+                let mut marks: Vec<EntryCardMark> = Vec::new();
+                if entry
+                    .get("provisional")
+                    .map(|p| !p.is_null())
+                    .unwrap_or(false)
+                {
+                    marks.push(EntryCardMark::Provisional);
+                }
+                match switch_mark {
+                    Some(LangSwitchMark::Missing {
+                        scattered: true,
+                        ..
+                    }) => marks.push(EntryCardMark::Scattered),
+                    Some(LangSwitchMark::Bound { backtracked: true }) => {
+                        marks.push(EntryCardMark::Backtracked)
+                    }
+                    Some(LangSwitchMark::Unavailable) => {
+                        marks.push(EntryCardMark::Unavailable)
+                    }
+                    _ => {}
+                }
+                let outcome = self.entry_card(
+                    ui,
+                    EntryCardRow {
+                        pos,
+                        entry,
+                        ver,
+                        unit_name: re
+                            .get("unit_name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        tile_pages,
+                        eff_pages: eff_pages.max(0) as usize,
+                        locked,
+                        lock_semver,
+                        follow_label: "跟随最新",
+                        missing_chip: match switch_mark {
+                            Some(LangSwitchMark::Missing {
+                                scattered: false,
+                                marked,
+                            }) => Some(marked),
+                            _ => None,
+                        },
+                        substituted: re
+                            .get("substituted")
+                            .and_then(|x| x.as_bool())
+                            == Some(true),
+                        marks,
+                        no_version_label: "无版本",
+                    },
+                    card_inner_width,
+                    cover_width,
+                    column_gap,
+                    thumb_gap,
+                    Some(EntryCardLive {
+                        read_only,
+                        versions: &versions,
+                        entries: &entries,
+                    }),
+                    st,
+                    action,
+                );
+                let card_rect = outcome.rect;
+                let blocked_rects = outcome.blocked;
                 card_rects.push((pos, card_rect));
                 content_rects.push(card_rect);
                 if st

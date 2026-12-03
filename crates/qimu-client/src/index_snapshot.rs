@@ -607,14 +607,109 @@ impl App {
                 let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);
                 let thumb_gap = ui.spacing().item_spacing.x;
                 for (pos, re) in rows.iter().enumerate() {
-                    self.snapshot_entry_card(
+                    // The shared entry card (entry_card,
+                    // user ruling 2026-12-04 01:42): this
+                    // wall feeds its as-of rows — the
+                    // entry's excerpt positions against
+                    // the as-of (or language-presented)
+                    // version as the tile span, the
+                    // presented version's number on the
+                    // lock chip, the fallback missing
+                    // mark — and no live wiring: a
+                    // historical record renders no edit
+                    // seats (user ruling 2026-12-04
+                    // 01:24). The face's own banner above
+                    // (历史版本 · 只读 · counts) is the
+                    // face-level header and is untouched.
+                    let entry = re.get("entry").cloned().unwrap_or(json!({}));
+                    let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
+                    let positions = if ver.is_object() {
+                        snap_page_positions(&entry, &ver)
+                    } else {
+                        Vec::new()
+                    };
+                    let tile_pages: Vec<usize> =
+                        positions.iter().take(8).cloned().collect();
+                    let eff_pages = positions.len();
+                    let locked = entry
+                        .get("policy")
+                        .map(|p| p.get("locked").is_some())
+                        .unwrap_or(false);
+                    // A language-presented row (user
+                    // ruling 2026-12-04 01:01): the
+                    // version on screen is the anchor's
+                    // block counterpart in the view
+                    // language, so the lock chip names
+                    // the PRESENTED version, not the
+                    // anchor's number.
+                    let lang_presented = re
+                        .get("lang_presented")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let lock_semver = if lang_presented && ver.is_object() {
+                        s(&ver, "semver")
+                    } else {
+                        entry
+                            .get("locked_semver")
+                            .and_then(|x| x.as_str())
+                            .filter(|v| !v.is_empty())
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| s(&ver, "semver"))
+                    };
+                    let unit_name = re
+                        .get("unit_name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default();
+                    let unit_name = if unit_name.is_empty() {
+                        "（已删除的模块）".to_string()
+                    } else {
+                        unit_name.to_string()
+                    };
+                    let marks = if ver.is_object() && s(&ver, "status") == "recalled" {
+                        vec![EntryCardMark::Recalled]
+                    } else {
+                        Vec::new()
+                    };
+                    self.entry_card(
                         ui,
-                        pos,
-                        re,
+                        EntryCardRow {
+                            pos,
+                            entry,
+                            ver,
+                            unit_name,
+                            tile_pages,
+                            eff_pages,
+                            locked,
+                            lock_semver,
+                            follow_label: "跟随最新（当时）",
+                            // A fallback-presented row
+                            // carries the standing
+                            // missing-translation chip
+                            // (user correction 2026-12-04
+                            // 01:09).
+                            missing_chip: if re
+                                .get("lang_missing")
+                                .and_then(|x| x.as_bool())
+                                == Some(true)
+                            {
+                                Some(false)
+                            } else {
+                                None
+                            },
+                            substituted: re
+                                .get("substituted")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            marks,
+                            no_version_label: "原模块已删除",
+                        },
                         card_inner_width,
                         cover_width,
                         column_gap,
                         thumb_gap,
+                        None,
+                        st,
+                        action,
                     );
                     ui.add_space(12.0);
                 }
@@ -624,317 +719,6 @@ impl App {
                             .color(palette_color(TEXT_WEAK)),
                     );
                 }
-            });
-    }
-
-    /// One read-only snapshot entry card: the SAME card
-    /// as the #20.1.1 entry wall's (user supplement
-    /// 2026-12-04 01:23 — no separate presentation):
-    /// `card_frame_square` with the wall's margins, the
-    /// wall's min height, the left cover column in the
-    /// wall's tile geometry, and the right column's
-    /// title row in the wall's exact composition —
-    /// number chip, the missing-translation chip
-    /// directly behind it (e00fc842 form), the
-    /// truncated title box, the lock / follow chip and
-    /// the page-count chip in the wall's seats. What the
-    /// snapshot card does NOT carry is the wall's
-    /// editing affordances (the right-side action
-    /// buttons, the version quick strip): a historical
-    /// record is never edited in place (user ruling
-    /// 2026-12-04 01:24), so those seats stay empty
-    /// rather than rendering disabled. Snapshot-only
-    /// disclosures (the as-of meta line, the
-    /// substitution explanation) ride below the shared
-    /// rows, unchanged.
-    #[allow(clippy::too_many_arguments)]
-    fn snapshot_entry_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        pos: usize,
-        re: &Value,
-        card_inner_width: f32,
-        cover_width: f32,
-        column_gap: f32,
-        thumb_gap: f32,
-    ) {
-        let entry = re.get("entry").cloned().unwrap_or(json!({}));
-        let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
-        let locked = entry
-            .get("policy")
-            .map(|p| p.get("locked").is_some())
-            .unwrap_or(false);
-        let substituted = re
-            .get("substituted")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        // A language-presented row (user ruling
-        // 2026-12-04 01:01): the version on screen is the
-        // anchor's block counterpart in the view
-        // language, so the card's version labels name the
-        // PRESENTED version, not the anchor's number —
-        // the anchor's own labels return with the
-        // unswitched rows.
-        let lang_presented = re
-            .get("lang_presented")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        // A fallback-presented row: the block holds no
-        // version in the view language, so the
-        // first-priority language's content stands in —
-        // and the card marks it with the standing
-        // missing-translation chip, the entry wall's own
-        // mark in the entry wall's own seat (directly
-        // behind the number chip, user correction
-        // 2026-12-04 01:09).
-        let lang_missing = re
-            .get("lang_missing")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let unit_name = re
-            .get("unit_name")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        card_frame_square()
-            .inner_margin(egui::Margin {
-                left: 12,
-                right: 12,
-                top: 9,
-                bottom: 9,
-            })
-            .show(ui, |ui| {
-                ui.set_min_width(card_inner_width);
-                ui.set_min_height(220.0);
-                ui.vertical(|ui| {
-                    ui.set_width(card_inner_width);
-                    ui.horizontal(|ui| {
-                        // LEFT — the as-of version's page
-                        // tiles (excerpt entries show their
-                        // excerpted pages), the wall's tile
-                        // geometry, read-only.
-                        ui.vertical(|ui| {
-                            ui.set_width(cover_width);
-                            if ver.is_object() {
-                                let vid = s(&ver, "id");
-                                let positions = snap_page_positions(&entry, &ver);
-                                let n = positions.len().clamp(1, 8);
-                                let shown = &positions[..positions.len().min(8)];
-                                let columns = if n == 1 {
-                                    1
-                                } else {
-                                    ((cover_width + thumb_gap) / 190.0)
-                                        .floor()
-                                        .max(1.0) as usize
-                                };
-                                let tile_w = if columns == 1 {
-                                    cover_width
-                                } else {
-                                    (cover_width - thumb_gap * (columns - 1) as f32)
-                                        / columns as f32
-                                };
-                                for (row_start, chunk) in
-                                    shown.chunks(columns.max(1)).enumerate()
-                                {
-                                    if row_start > 0 {
-                                        ui.add_space(thumb_gap);
-                                    }
-                                    ui.horizontal(|ui| {
-                                        for page in chunk {
-                                            let _ = self.thumb_response(
-                                                ui, &vid, *page, tile_w, false,
-                                            );
-                                        }
-                                    });
-                                }
-                            } else {
-                                ui.label(
-                                    egui::RichText::new("原模块已删除")
-                                        .color(palette_color(TEXT_WEAK)),
-                                );
-                            }
-                        });
-                        ui.add_space(column_gap);
-                        ui.vertical(|ui| {
-                            ui.set_width(
-                                (card_inner_width - cover_width - column_gap).max(0.0),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                chip(
-                                    ui,
-                                    &format!("{}", pos + 1),
-                                    palette_color(ACCENT_DEEP),
-                                    CHIP_BLUE_BG,
-                                );
-                                if lang_missing {
-                                    chip(
-                                        ui,
-                                        tr("缺译"),
-                                        egui::Color32::WHITE,
-                                        CHIP_RED_BG,
-                                    );
-                                }
-                                // The wall's title seat: a
-                                // fixed-width left-aligned
-                                // box, truncated — not a bare
-                                // label (01:23 alignment).
-                                let title_w =
-                                    (ui.available_width() - 150.0).clamp(72.0, 220.0);
-                                let title_text: &str = if unit_name.is_empty() {
-                                    "（已删除的模块）"
-                                } else {
-                                    &unit_name
-                                };
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(title_w, 20.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(title_text)
-                                                    .strong()
-                                                    .size(13.5)
-                                                    .color(palette_color(TEXT_MAIN)),
-                                            )
-                                            .truncate()
-                                            .halign(egui::Align::LEFT),
-                                        );
-                                    },
-                                );
-                                if locked {
-                                    let lock_semver = if lang_presented && ver.is_object() {
-                                        s(&ver, "semver")
-                                    } else {
-                                        entry
-                                            .get("locked_semver")
-                                            .and_then(|x| x.as_str())
-                                            .filter(|v| !v.is_empty())
-                                            .map(|v| v.to_string())
-                                            .unwrap_or_else(|| s(&ver, "semver"))
-                                    };
-                                    let lock_label = if lock_semver.is_empty() {
-                                        "版本锁定".to_string()
-                                    } else {
-                                        format!("版本锁定 v{lock_semver}")
-                                    };
-                                    chip(
-                                        ui,
-                                        &lock_label,
-                                        palette_color(CHIP_ORANGE_FG),
-                                        CHIP_ORANGE_BG,
-                                    );
-                                } else {
-                                    chip(
-                                        ui,
-                                        "跟随最新（当时）",
-                                        palette_color(CHIP_GREEN_FG),
-                                        CHIP_GREEN_BG,
-                                    );
-                                }
-                                // The page-count chip rides
-                                // the TITLE row, directly
-                                // behind the lock / follow
-                                // chip — the wall's seat
-                                // (01:23 alignment).
-                                let eff = if ver.is_object() {
-                                    snap_page_positions(&entry, &ver).len()
-                                } else {
-                                    0
-                                };
-                                if eff > 0 {
-                                    chip(
-                                        ui,
-                                        &format!("{eff} 页"),
-                                        palette_color(CHIP_GRAY_FG),
-                                        CHIP_GRAY_BG,
-                                    );
-                                }
-                            });
-                            // The status chips get their
-                            // own wrapped row below the
-                            // title row — the wall's
-                            // structure (its second row
-                            // carries the substitution
-                            // chip the same way).
-                            ui.horizontal_wrapped(|ui| {
-                                if substituted {
-                                    chip(
-                                        ui,
-                                        tr("原版已删 · 已替代"),
-                                        palette_color(CHIP_ORANGE_FG),
-                                        CHIP_ORANGE_BG,
-                                    );
-                                }
-                                if ver.is_object() && s(&ver, "status") == "recalled" {
-                                    chip(
-                                        ui,
-                                        "已撤回",
-                                        palette_color(ROSE),
-                                        ROSE_SOFT_BG,
-                                    );
-                                }
-                            });
-                            let form = re
-                                .get("form")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or_default();
-                            let lang = re
-                                .get("lang")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or_default();
-                            let mut meta: Vec<String> = Vec::new();
-                            if !form.is_empty() {
-                                meta.push(form.to_string());
-                            }
-                            if !lang.is_empty() {
-                                meta.push(lang.to_string());
-                            }
-                            if !locked && ver.is_object() {
-                                if lang_presented {
-                                    meta.push(format!("呈现版本 v{}", s(&ver, "semver")));
-                                } else {
-                                    meta.push(format!("当时最新 v{}", s(&ver, "semver")));
-                                }
-                            }
-                            if !meta.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(meta.join(" · "))
-                                        .size(12.0)
-                                        .color(palette_color(TEXT_WEAK)),
-                                );
-                            }
-                            if substituted {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "原引用版本 {} 已删除 · 以同一模块同一形态的存续版本 v{} 替代展示，不留空位。",
-                                        entry
-                                            .get("locked_semver")
-                                            .and_then(|x| x.as_str())
-                                            .filter(|v| !v.is_empty())
-                                            .map(|v| format!("v{v}"))
-                                            .unwrap_or_else(|| "（锁定版）".to_string()),
-                                        s(&ver, "semver"),
-                                    ))
-                                    .size(12.0)
-                                    .color(palette_color(TEXT_WEAK)),
-                                );
-                            }
-                            if !ver.is_object() {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "原模块已删除，或当时的版本已不存续，此条目以占位呈现。",
-                                    )
-                                    .size(12.0)
-                                    .color(palette_color(TEXT_WEAK)),
-                                );
-                            }
-                        });
-                    });
-                });
             });
     }
 

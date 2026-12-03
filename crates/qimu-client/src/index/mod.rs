@@ -310,6 +310,99 @@ impl LangSwitchMark {
     }
 }
 
+/// One status-row mark an entry card renders behind
+/// the substituted chip, fed by the caller that owns
+/// the row's data: the entry wall derives them from
+/// the row's provisional wait and language-switch
+/// disposition; the snapshot wall from the as-of
+/// version's recalled state. The card renderer
+/// (index::detail's `entry_card`) knows the marks'
+/// shapes only, never their sources — one card
+/// implementation, two feeds (user ruling
+/// 2026-12-04 01:42).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EntryCardMark {
+    /// 暂代 — the draft-merge provisional wait (wall).
+    Provisional,
+    /// 对偶散居 — counterparts scattered over versions (wall).
+    Scattered,
+    /// 旧版对偶 — counterpart borrowed from an earlier
+    /// bound state (wall).
+    Backtracked,
+    /// 不在本地库 — the source version is not in the
+    /// local library (wall).
+    Unavailable,
+    /// 已撤回 — the as-of version stands recalled (snapshot).
+    Recalled,
+}
+
+/// Everything one entry card shows, resolved by the
+/// caller from its own row: the #20.1.1 entry wall
+/// feeds its live rows (the resolved version's first
+/// pages as the tile span, the stored lock label, the
+/// switch marks); the #20.1.6 snapshot wall feeds its
+/// as-of rows (the excerpt positions as the tile
+/// span, the presented version's lock label, the
+/// fallback missing mark). `entry_card` renders
+/// exactly this and nothing else, so the two walls'
+/// cards cannot drift apart again.
+pub(super) struct EntryCardRow {
+    pub(super) pos: usize,
+    pub(super) entry: Value,
+    pub(super) ver: Value,
+    pub(super) unit_name: String,
+    /// The version pages the cover column tiles, in
+    /// order (at most 8).
+    pub(super) tile_pages: Vec<usize>,
+    /// The page-count chip's number (0 = no chip).
+    pub(super) eff_pages: usize,
+    pub(super) locked: bool,
+    /// The lock chip's version ("" = the bare 版本锁定).
+    pub(super) lock_semver: String,
+    /// The follow chip's text （跟随最新 on the wall,
+    /// 跟随最新（当时） on the snapshot).
+    pub(super) follow_label: &'static str,
+    /// The missing-translation chip behind the number
+    /// chip: Some(true) = 已标缺译, Some(false) = 缺译,
+    /// None = no chip.
+    pub(super) missing_chip: Option<bool>,
+    pub(super) substituted: bool,
+    pub(super) marks: Vec<EntryCardMark>,
+    /// The cover column's word when the row has no
+    /// version to tile （无版本 on the wall, 原模块已删除
+    /// on the snapshot).
+    pub(super) no_version_label: &'static str,
+}
+
+/// The wall-only wiring an entry card carries when it
+/// renders live: the title row's action buttons, the
+/// remove confirmation and the version quick strip.
+/// Absent on the snapshot wall — a historical record
+/// renders no edit seats at all (user ruling
+/// 2026-12-04 01:24).
+pub(super) struct EntryCardLive<'a> {
+    /// The wall's own switched-view read-only state:
+    /// write affordances render disabled, switches
+    /// stay gated.
+    pub(super) read_only: bool,
+    /// The entry line's versions for the quick strip
+    /// (narrowed to the entry's own language line).
+    pub(super) versions: &'a [Value],
+    /// The detail's entry objects, for the commit
+    /// actions the buttons build.
+    pub(super) entries: &'a [Value],
+}
+
+/// What `entry_card` hands back: the painted card's
+/// rect and the child rects a caller arbitrating
+/// card clicks must not treat as card clicks (the
+/// wall's selection / drag layer consumes both; the
+/// snapshot wall ignores them).
+pub(super) struct EntryCardOutcome {
+    pub(super) rect: egui::Rect,
+    pub(super) blocked: Vec<egui::Rect>,
+}
+
 /// One probed language's coverage counts for the switch
 /// menu (langswitch line B; split per the nochip report,
 /// user ruling 2026-12-03): how that language's probe
