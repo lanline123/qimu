@@ -8,18 +8,18 @@ use super::*;
 /// cache dir, so it survives restarts exactly like the offline
 /// cache; PowerPoint / WPS interop is layered on top of it through the
 /// bridge (see `App::clip_store`).
-pub(super) fn clip_fragment_path() -> std::path::PathBuf {
+pub(crate) fn clip_fragment_path() -> std::path::PathBuf {
     cache_dir().join("ppt-clipboard.pptx")
 }
 
-pub(super) fn clip_meta_path() -> std::path::PathBuf {
+pub(crate) fn clip_meta_path() -> std::path::PathBuf {
     cache_dir().join("ppt-clipboard.json")
 }
 
 /// Name for a block born from one clipboard page: the page's first
 /// non-empty text run, trimmed — 未命名内容块 when the page carries
 /// no text at all.
-pub(super) fn clip_page_name(single: &qimu_core::pptx::Package, idx: usize) -> String {
+pub(crate) fn clip_page_name(single: &qimu_core::pptx::Package, idx: usize) -> String {
     if let Ok(runs) = qimu_core::pptx::slide_text_runs(single, 0) {
         for run in runs {
             let t = run.trim();
@@ -32,7 +32,7 @@ pub(super) fn clip_page_name(single: &qimu_core::pptx::Package, idx: usize) -> S
     "未命名内容块".to_string()
 }
 
-pub(super) fn load_clip_meta() -> Option<Value> {
+pub(crate) fn load_clip_meta() -> Option<Value> {
     if !clip_fragment_path().exists() {
         return None;
     }
@@ -49,7 +49,7 @@ pub(super) fn load_clip_meta() -> Option<Value> {
 /// At-rest encryption for the offline cache (§3.17: 静态加密必需）:
 /// AES-256-GCM with a per-machine key kept inside the cache directory
 /// (cache.key), so the key travels with the cache when the user moves it.
-pub(super) fn read_key_file(path: &std::path::Path) -> Option<[u8; 32]> {
+pub(crate) fn read_key_file(path: &std::path::Path) -> Option<[u8; 32]> {
     let hex = std::fs::read_to_string(path).ok()?;
     let hex = hex.trim();
     if hex.len() != 64 {
@@ -62,11 +62,11 @@ pub(super) fn read_key_file(path: &std::path::Path) -> Option<[u8; 32]> {
     Some(key)
 }
 
-pub(super) fn key_hex(key: &[u8; 32]) -> String {
+pub(crate) fn key_hex(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub(super) fn cache_key() -> Option<[u8; 32]> {
+pub(crate) fn cache_key() -> Option<[u8; 32]> {
     use aes_gcm::aead::rand_core::RngCore;
     use aes_gcm::aead::OsRng;
     let dir = cache_dir();
@@ -111,7 +111,7 @@ pub(super) fn cache_key() -> Option<[u8; 32]> {
     }
 }
 
-pub(super) fn encrypt_bytes(key: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn encrypt_bytes(key: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
     use aes_gcm::aead::rand_core::RngCore;
     use aes_gcm::aead::{Aead, OsRng};
     use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
@@ -124,7 +124,7 @@ pub(super) fn encrypt_bytes(key: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub(super) fn decrypt_bytes(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decrypt_bytes(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
     use aes_gcm::aead::Aead;
     use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
     if data.len() < 12 {
@@ -144,7 +144,7 @@ pub(super) fn decrypt_bytes(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
 /// error's own text, never page content. Rotation matches
 /// the bridge's: past ~1 MB the file becomes
 /// `paste-debug.log.1`, success and failure alike.
-pub(super) fn paste_log(step: &str, msg: &str) {
+pub(crate) fn paste_log(step: &str, msg: &str) {
     static BRIDGE_PATH_SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let path = qimu_home().join("paste-debug.log");
     let _ = BRIDGE_PATH_SET.get_or_init(|| {

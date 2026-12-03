@@ -5,7 +5,7 @@ use super::*;
 impl App {
     /// The open index detail's effective entry selection, for
     /// the deck bar (count / delete / cut / copy light on it).
-    pub(super) fn idx_entry_targets(&self) -> Vec<usize> {
+    pub(crate) fn idx_entry_targets(&self) -> Vec<usize> {
         match self.index.stack.top() {
             IndexFrame::Detail(d) => d.entry_targets(),
             _ => Vec::new(),
@@ -18,7 +18,7 @@ impl App {
     /// entry removal is not a trash operation (the prototype's
     /// delete-entry semantics, and the five-kind ruling's
     /// index-entry face).
-    pub(super) fn idx_remove_selected_entries(&mut self) {
+    pub(crate) fn idx_remove_selected_entries(&mut self) {
         let positions = self.idx_entry_targets();
         if positions.is_empty() {
             return;
@@ -49,7 +49,7 @@ impl App {
     /// the entries from the source index once the clipboard
     /// holds their pages; the content blocks stay in the
     /// library. Returns full success, like clip_copy_units.
-    pub(super) fn clip_copy_entries(&mut self, positions: &[usize], cut: bool) -> bool {
+    pub(crate) fn clip_copy_entries(&mut self, positions: &[usize], cut: bool) -> bool {
         let what = if cut { "剪切条目" } else { "复制条目" };
         if !self.need_identity_local(what) {
             return false;
@@ -208,7 +208,7 @@ impl App {
     /// A pinned insertion seam (B line, user ruling
     /// 2026-12-02) outranks the selection rule: while a pin
     /// stands, the paste lands at the seam.
-    pub(super) fn clip_paste_into_index(&mut self, split_into_blocks: bool) {
+    pub(crate) fn clip_paste_into_index(&mut self, split_into_blocks: bool) {
         // Internal channel (dual-channel separation
         // 2026-12-02): the take inside serves the in-app
         // fragment only and never starts a bridge capture,
@@ -296,7 +296,7 @@ impl App {
     /// non-.pptx path is named and skipped, never a batch
     /// rollback); each good file inserts through its own
     /// commit, in the order given.
-    pub(super) fn clip_insert_pptx_files_into_index(&mut self, files: Vec<std::path::PathBuf>) {
+    pub(crate) fn clip_insert_pptx_files_into_index(&mut self, files: Vec<std::path::PathBuf>) {
         let mut bad: Vec<String> = Vec::new();
         for f in files {
             let ok = f
@@ -502,7 +502,7 @@ impl App {
     /// recorded fragment (clip_cut_fragment_bytes,
     /// internalclip fix 2026-12-02) — the landing consumes
     /// the record's OWN pages, never a fresh take.
-    pub(super) fn copy_cut_into_index_detail(&mut self, cut: &PendingCut, split_into_blocks: bool) {
+    pub(crate) fn copy_cut_into_index_detail(&mut self, cut: &PendingCut, split_into_blocks: bool) {
         paste_log(
             "clip_paste",
             &format!(
@@ -525,7 +525,7 @@ impl App {
     /// same degrade as the detail seam: the pages land as
     /// a copy through the ordinary creation, the source
     /// pages stay, the record stands.
-    pub(super) fn copy_cut_into_index_overview(
+    pub(crate) fn copy_cut_into_index_overview(
         &mut self,
         cut: &PendingCut,
         split_into_blocks: bool,
@@ -586,7 +586,7 @@ impl App {
     /// capture reads 「PowerPoint 剪贴板」). On success the
     /// paste lands on the new index's detail — the landing
     /// the create-index confirm takes.
-    pub(super) fn paste_into_index_overview(
+    pub(crate) fn paste_into_index_overview(
         &mut self,
         bytes: &[u8],
         split_into_blocks: bool,

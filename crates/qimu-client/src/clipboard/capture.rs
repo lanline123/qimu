@@ -14,7 +14,7 @@ use super::*;
 /// up empty, the final message names that reason instead of
 /// a blanket "剪贴板是空的" — a line that was false whenever
 /// the host was simply closed or the copy never landed.
-pub(super) enum ClipTake {
+pub(crate) enum ClipTake {
     Bytes(Vec<u8>),
     Empty(ClipMiss),
     Failed,
@@ -38,7 +38,7 @@ pub(super) enum ClipTake {
 /// only their gestures exist here — the internal entries
 /// (Ctrl+V, the deck-bar buttons, the index pastes) never
 /// capture and never arm a resume.
-pub(super) enum ClipResume {
+pub(crate) enum ClipResume {
     /// The 文件 menu's 从 PowerPoint / WPS 粘贴
     /// (clipboard.rs::paste_dispatch_external).
     DispatchExternal,
@@ -51,7 +51,7 @@ pub(super) enum ClipResume {
 /// to interpret now, or word that a capture is in flight and
 /// the gesture must stop (the poll resumes the recorded
 /// gesture when it lands).
-pub(super) enum CaptureGate {
+pub(crate) enum CaptureGate {
     Outcome(Result<qimu_bridge::CaptureOutcome, String>),
     Pending,
 }
@@ -60,12 +60,12 @@ pub(super) enum CaptureGate {
 /// host is wedged (a modal dialog, a busy STA) and the paste
 /// is cancelled with the timeout line. The worker thread is
 /// left to its fate — a later paste starts a fresh one.
-pub(super) const CLIP_CAPTURE_TIMEOUT: std::time::Duration =
+pub(crate) const CLIP_CAPTURE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(8);
 
 /// Why the bridge capture missed, mirrored from the two miss
 /// arms of `qimu_bridge::CaptureOutcome`.
-pub(super) enum ClipMiss {
+pub(crate) enum ClipMiss {
     /// No host (PowerPoint or WPS) is running.
     NoHost,
     /// A host is running, but it yielded no slides. Carries
@@ -110,7 +110,7 @@ pub(super) enum ClipMiss {
 ///   are recognised by owner + payload shape — a
 ///   hypothesis, graded as such in the line's REPORT,
 ///   with the same safe side as every other miss.
-pub(super) fn probe_has_host_slides(probe: &qimu_bridge::ClipboardProbe) -> bool {
+pub(crate) fn probe_has_host_slides(probe: &qimu_bridge::ClipboardProbe) -> bool {
     if probe
         .format_names
         .iter()

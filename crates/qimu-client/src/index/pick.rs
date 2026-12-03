@@ -10,7 +10,7 @@ impl App {
     /// THIS entry's hold on the block, so entering through a
     /// different entry of the same block re-reads that entry's
     /// policy — the states never bleed into each other.
-    pub(super) fn start_pick_pages(&mut self, pos: usize, re: &Value, sel: Vec<bool>) {
+    pub(crate) fn start_pick_pages(&mut self, pos: usize, re: &Value, sel: Vec<bool>) {
         let entry = re.get("entry").cloned().unwrap_or(json!({}));
         let resolved = re.get("resolved").cloned().unwrap_or(Value::Null);
         let policy = entry_policy_view(&entry, &resolved);
@@ -51,7 +51,7 @@ impl App {
 
     /// The context bar shown on the content page while a pick mode
     /// (pages / insert) is active.
-    pub(super) fn pick_bar(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn pick_bar(&mut self, ui: &mut egui::Ui) {
         let Some(pick) = self.pick.clone() else {
             return;
         };
@@ -491,7 +491,7 @@ impl App {
     /// The active pick's version choice for one block (the
     /// Insert and CreateIndex picks share the version-dive;
     /// the other variants never carry choices).
-    pub(super) fn pick_version(&self, unit_id: &str) -> Option<PickVersion> {
+    pub(crate) fn pick_version(&self, unit_id: &str) -> Option<PickVersion> {
         let versions = match &self.pick {
             Some(PickState::Insert { versions, .. }) => versions,
             Some(PickState::CreateIndex { versions, .. }) => versions,
@@ -543,7 +543,7 @@ impl App {
     /// without consulting the bar — reads inactive, which
     /// IS the dive's cancel semantics: nothing is recorded
     /// on any exit but 确定.
-    pub(super) fn pick_version_target(&self) -> Option<String> {
+    pub(crate) fn pick_version_target(&self) -> Option<String> {
         let uid = self.pick_version_for.as_ref()?;
         if !matches!(
             self.pick,
@@ -570,7 +570,7 @@ impl App {
     /// line the entry will take (the recorded choice when
     /// one exists, its version preselected; else the
     /// default resolution's line).
-    pub(super) fn pick_version_dive(&mut self, item: &Value, now: f64) {
+    pub(crate) fn pick_version_dive(&mut self, item: &Value, now: f64) {
         let uid = s(&item.get("unit").cloned().unwrap_or(json!({})), "id");
         if self.insert_pick_for_item(item).is_none() {
             self.msg = "该内容块暂无可用版本".into();
@@ -718,7 +718,7 @@ impl App {
         self.close_unit_detail();
     }
 
-    pub(super) fn insert_pick_selected(&self, unit_id: &str) -> bool {
+    pub(crate) fn insert_pick_selected(&self, unit_id: &str) -> bool {
         matches!(
             &self.pick,
             Some(PickState::Insert { selected, .. })
@@ -726,7 +726,7 @@ impl App {
         )
     }
 
-    pub(super) fn toggle_insert_pick_item(&mut self, item: &Value) {
+    pub(crate) fn toggle_insert_pick_item(&mut self, item: &Value) {
         if !matches!(self.pick, Some(PickState::Insert { .. })) {
             return;
         }
@@ -750,7 +750,7 @@ impl App {
     /// unit: the multi set when it holds anything, else the
     /// anchor alone (the wall model's rule, the Bind pick's
     /// counting).
-    pub(super) fn create_index_pick_selected(&self, unit_id: &str) -> bool {
+    pub(crate) fn create_index_pick_selected(&self, unit_id: &str) -> bool {
         match &self.pick {
             Some(PickState::CreateIndex { anchor, selected, .. }) => {
                 if selected.is_empty() {
@@ -773,7 +773,7 @@ impl App {
     /// card's own dispatch). The Shift order is the wall's
     /// display order with un-pickable blocks removed, so a
     /// range can never sweep one into the selection.
-    pub(super) fn feed_create_index_pick(&mut self, item: &Value, mods: egui::Modifiers) {
+    pub(crate) fn feed_create_index_pick(&mut self, item: &Value, mods: egui::Modifiers) {
         if self.insert_pick_for_item(item).is_none() {
             self.msg = "该内容块暂无可用版本".into();
             return;
@@ -896,7 +896,7 @@ impl App {
     /// a failed create keeps the dialog open, as the form
     /// kept its page. Cancelling the dialog returns to the
     /// pick with the selection intact.
-    pub(super) fn create_index_dialog_ui(&mut self, ctx: &egui::Context) {
+    pub(crate) fn create_index_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.create_index_dialog.take() else {
             return;
         };

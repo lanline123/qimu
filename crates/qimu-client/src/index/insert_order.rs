@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn insert_order_ui(
+    pub(crate) fn insert_order_ui(
         &mut self,
         ui: &mut egui::Ui,
         screen: egui::Rect,

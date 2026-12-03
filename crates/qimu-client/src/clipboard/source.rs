@@ -12,7 +12,7 @@ use super::*;
 /// key its move semantics off the recorded source
 /// without re-deriving it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum CutSource {
+pub(crate) enum CutSource {
     Wall30,
     Unit31,
 }
@@ -29,7 +29,7 @@ pub(super) enum CutSource {
 /// standing record always describes the current
 /// clipboard's provenance.
 #[derive(Clone)]
-pub(super) struct PendingCut {
+pub(crate) struct PendingCut {
     pub source: CutSource,
     pub unit_id: String,
     /// The source version the pages were cut from, as
@@ -82,7 +82,7 @@ pub(super) struct PendingCut {
 /// and a paste consults it only when the fragment's page
 /// sequence still equals the record's.
 #[derive(Clone)]
-pub(super) struct ClipCopySource {
+pub(crate) struct ClipCopySource {
     pub pages: Vec<(String, String, String)>,
 }
 

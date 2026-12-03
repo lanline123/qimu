@@ -7,7 +7,7 @@ use super::*;
 /// (Ctrl+V) and the external one (从 PowerPoint / WPS
 /// 粘贴), so both channels land in exactly the same seats.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum PasteLanding {
+pub(crate) enum PasteLanding {
     Wall,
     Unit,
     IndexDetail,
@@ -21,7 +21,7 @@ pub(super) enum PasteLanding {
 /// deck-bar paste buttons share this one dispatch, and
 /// the channels it routes between are the dual-channel
 /// pair as built — only the entry decision is new.
-pub(super) enum PasteRoute {
+pub(crate) enum PasteRoute {
     /// The internal channel serves the gesture: the
     /// standing fragment (a standing PendingCut rides it
     /// through the entries' own handling), or — with
@@ -48,7 +48,7 @@ pub(super) enum PasteRoute {
 /// same read from the fragment or from a stored version.
 /// None when the fragment cannot be read at all — callers
 /// treat that as "no opinion", never as a match.
-pub(super) fn fragment_page_fps(bytes: &[u8]) -> Option<Vec<String>> {
+pub(crate) fn fragment_page_fps(bytes: &[u8]) -> Option<Vec<String>> {
     let pkg = qimu_core::pptx::Package::load(bytes).ok()?;
     let singles = qimu_core::pptx::split(&pkg).ok()?;
     let mut fps = Vec::with_capacity(singles.len());
@@ -63,7 +63,7 @@ pub(super) fn fragment_page_fps(bytes: &[u8]) -> Option<Vec<String>> {
 /// The fragment's page-entity id sequence (the store's
 /// page_id_for_fp derivation) — the currency the sequence
 /// duplicate guard compares in.
-pub(super) fn fragment_page_ids(bytes: &[u8]) -> Option<Vec<String>> {
+pub(crate) fn fragment_page_ids(bytes: &[u8]) -> Option<Vec<String>> {
     fragment_page_fps(bytes).map(|fps| {
         fps.iter()
             .map(|fp| qimu_core::store::page_id_for_fp(fp))
@@ -80,7 +80,7 @@ pub(super) fn fragment_page_ids(bytes: &[u8]) -> Option<Vec<String>> {
 /// an unpublished working draft; otherwise the version is
 /// a published but unselected one and `semver` names it.
 #[derive(Clone)]
-pub(super) struct DupHit {
+pub(crate) struct DupHit {
     pub page_id: String,
     pub title: String,
     pub unit_name: String,
@@ -92,7 +92,7 @@ pub(super) struct DupHit {
 /// The fingerprint of a single-page package (the inner
 /// step of fragment_page_fps, shared with the per-page
 /// paste loops that already hold the split singles).
-pub(super) fn single_page_fp(pkg: &qimu_core::pptx::Package) -> Option<String> {
+pub(crate) fn single_page_fp(pkg: &qimu_core::pptx::Package) -> Option<String> {
     let slides = qimu_core::pptx::slides(pkg).ok()?;
     let first = slides.first()?;
     Some(qimu_core::pptx::page_fingerprint(pkg, &first.part))
@@ -104,7 +104,7 @@ pub(super) fn single_page_fp(pkg: &qimu_core::pptx::Package) -> Option<String> {
 /// `made` counts created blocks (one per page in this
 /// form), `hits` the skipped duplicate pages, `failed`
 /// the pages that failed to publish.
-pub(super) fn paste_page_dup_say(
+pub(crate) fn paste_page_dup_say(
     made: usize,
     hits: usize,
     failed: usize,
@@ -135,7 +135,7 @@ pub(super) fn paste_page_dup_say(
 /// same end state without an intermediate version). A
 /// group whose every page is a duplicate reads as not
 /// pasted at all.
-pub(super) fn paste_group_dup_say(total: usize, dup: usize) -> String {
+pub(crate) fn paste_group_dup_say(total: usize, dup: usize) -> String {
     if dup >= total {
         format!("整组未粘入：共 {total} 页均已存在，未重复新建")
     } else {
@@ -145,7 +145,7 @@ pub(super) fn paste_group_dup_say(total: usize, dup: usize) -> String {
 
 /// What a whole-form paste should publish under the
 /// duplicate guard (DESIGN §6, ruling 2026-12-02 10:39).
-pub(super) enum GroupPastePlan {
+pub(crate) enum GroupPastePlan {
     /// No page is a known duplicate — or the fragment gave
     /// no opinion: publish the fragment exactly as before.
     AsIs,
@@ -173,7 +173,7 @@ pub(super) enum GroupPastePlan {
 /// single page is a reference, and one page legitimately
 /// occurs at several places of a sequence; that is the
 /// entity model's normal shape, not a duplicate segment.
-pub(super) fn seq_has_run(target: &[String], frag: &[String]) -> bool {
+pub(crate) fn seq_has_run(target: &[String], frag: &[String]) -> bool {
     if frag.len() < 2 || target.len() < frag.len() {
         return false;
     }
@@ -184,7 +184,7 @@ pub(super) fn seq_has_run(target: &[String], frag: &[String]) -> bool {
 /// where a page predates entity-ization and carries
 /// none — such a page can never be part of a verified
 /// duplicate run).
-pub(super) fn version_page_ids(version: &Value) -> Vec<String> {
+pub(crate) fn version_page_ids(version: &Value) -> Vec<String> {
     version
         .get("pages")
         .and_then(|p| p.as_array())

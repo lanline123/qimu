@@ -8,7 +8,7 @@ impl App {
     /// there (user ruling 2026-12-02 — the #20.2 create page
     /// is abolished; the pick confirms into the one-step name
     /// dialog and creates the index directly).
-    pub(super) fn act_new_index(&mut self) {
+    pub(crate) fn act_new_index(&mut self) {
         if !self.need_identity_local("新建索引") {
             return;
         }
@@ -40,7 +40,7 @@ impl App {
     }
 
     /// Index content for the overview, detail, or create frame.
-    pub(super) fn ix_main_body(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn ix_main_body(&mut self, ui: &mut egui::Ui) {
         // Frame-state take-out, same pattern as the content page:
         // a placeholder overview frame sits in the taken frame's
         // place meanwhile and is never rendered.
@@ -699,7 +699,7 @@ impl App {
     /// order. The deck bar's wall export reads it to run a
     /// multi-selection in the order the user sees (user
     /// ruling 2026-12-02).
-    pub(super) fn index_overview_display_order(&self) -> Vec<String> {
+    pub(crate) fn index_overview_display_order(&self) -> Vec<String> {
         let filter = self.index.overview_folder.clone();
         // One selection semantics for both faces of the
         // index pages (subtree, see
@@ -787,7 +787,7 @@ impl App {
     /// #20.1 move dialog registers the same way (user ruling
     /// 2026-12-02: index filing lines up with the deck /
     /// inbox / unit filings, which all register).
-    pub(super) fn index_folder_drop(&mut self, ids: Vec<String>, folder_id: String) {
+    pub(crate) fn index_folder_drop(&mut self, ids: Vec<String>, folder_id: String) {
         let Some(folder) = self
             .folders
             .iter()

@@ -3,7 +3,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn open_index_detail(&mut self, index_id: &str) {
+    pub(crate) fn open_index_detail(&mut self, index_id: &str) {
         // The branch carries over from the previously open index,
         // as it did when branch was a page-level field.
         let branch = match self.index.stack.top() {
@@ -16,7 +16,7 @@ impl App {
     /// Open from the overview wall goes through here with branch
     /// "main": the old overview double-click reset the branch
     /// selector before opening.
-    pub(super) fn open_index_detail_as(&mut self, index_id: &str, branch: String) {
+    pub(crate) fn open_index_detail_as(&mut self, index_id: &str, branch: String) {
         // Load first; only drill in on success (the old behavior on
         // a failed load was to stay on the overview).
         let mut st = IndexDetailState::new(index_id, branch);
@@ -44,7 +44,7 @@ impl App {
         self.note_recent("index", index_id, &s(&idx, "name"), "");
     }
 
-    pub(super) fn remember_index_tags(&mut self, id: &str, detail: &Value) {
+    pub(crate) fn remember_index_tags(&mut self, id: &str, detail: &Value) {
         let tags = detail["tags"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         self.index_search_tags
             .insert(id.into(), tags.iter().map(|tag| s(tag, "name")).collect());
@@ -122,7 +122,7 @@ impl App {
     /// Attachments, per-rendition version prefetch, commits and
     /// exports for the open index (split out of load_index_detail
     /// so open_index_detail can load the detail before drilling in).
-    pub(super) fn load_index_related(&mut self, id: &str) {
+    pub(crate) fn load_index_related(&mut self, id: &str) {
         let branch = match self.index.stack.top() {
             IndexFrame::Detail(d) if d.branch.is_empty() => "main".to_string(),
             IndexFrame::Detail(d) => d.branch.clone(),
@@ -237,7 +237,7 @@ impl App {
         }
     }
 
-    pub(super) fn current_entries(&self) -> Vec<Value> {
+    pub(crate) fn current_entries(&self) -> Vec<Value> {
         let detail = match self.index.stack.top() {
             IndexFrame::Detail(d) => &d.detail,
             _ => return Vec::new(),
@@ -253,7 +253,7 @@ impl App {
             .unwrap_or_default()
     }
 
-    pub(super) fn current_index_name(&self) -> String {
+    pub(crate) fn current_index_name(&self) -> String {
         let id = match self.index.stack.top() {
             IndexFrame::Detail(d) => d.index_id.clone(),
             _ => String::new(),
@@ -267,7 +267,7 @@ impl App {
 
     /// Switch one index entry to a specific version: picking the latest
     /// restores follow-latest; a historical pick locks the entry.
-    pub(super) fn switch_entry_version(
+    pub(crate) fn switch_entry_version(
         &mut self,
         pos: usize,
         version_id: &str,
@@ -290,7 +290,7 @@ impl App {
 
     /// Export the open index to a user-chosen file. kind: personal|company
     /// (§3.14 — the server resolves or blocks on personal placeholders).
-    pub(super) fn export_index_file(&mut self, index: &Value, kind: &str) {
+    pub(crate) fn export_index_file(&mut self, index: &Value, kind: &str) {
         let (id, branch, include_notes) = match self.index.stack.top() {
             IndexFrame::Detail(d) => (d.index_id.clone(), d.branch.clone(), d.include_notes),
             _ => return,

@@ -12,7 +12,7 @@ use super::*;
 /// the stage still renders by (id, slot) and the note falls
 /// back to `note`, read-only (the #212 uncovered rule).
 #[derive(Clone)]
-pub(super) struct LightPage {
+pub(crate) struct LightPage {
     pub version: Value,
     pub slot: usize,
     /// The note text captured when the sequence was built:
@@ -30,7 +30,7 @@ pub(super) struct LightPage {
 /// beneath, paging writes its selected page back live, and
 /// the stage's present door speaks for the whole deck.
 #[derive(Clone)]
-pub(super) enum LightCtx {
+pub(crate) enum LightCtx {
     Unit,
     Plain,
     Deck { item: Value },
@@ -39,7 +39,7 @@ pub(super) enum LightCtx {
 /// The page sequence of a single version, in slot order —
 /// the Unit / Plain construction: every page of the version,
 /// each carrying the version payload and its own note.
-pub(super) fn light_pages_of(version: &Value) -> Vec<LightPage> {
+pub(crate) fn light_pages_of(version: &Value) -> Vec<LightPage> {
     let total = i(version, "page_count").max(0) as usize;
     (0..total)
         .map(|slot| LightPage {
@@ -51,7 +51,7 @@ pub(super) fn light_pages_of(version: &Value) -> Vec<LightPage> {
 }
 
 #[derive(Clone)]
-pub(super) struct LightState {
+pub(crate) struct LightState {
     pub unit_id: String,
     pub version: Value,
     pub slot: usize,
@@ -187,7 +187,7 @@ pub(super) struct LightState {
 /// target language the list does not name), its display name,
 /// and the block's latest version in that language when one
 /// exists — None is the module's 尚无此语言版本 state.
-pub(super) struct LangModule {
+pub(crate) struct LangModule {
     pub code: String,
     pub name: String,
     pub target: Option<UnitVersion>,
@@ -201,7 +201,7 @@ pub(super) struct LangModule {
 /// page context it was clicked in — the epilogue refuses
 /// to fire it for any other page.
 #[derive(Clone)]
-pub(super) struct PlusPending {
+pub(crate) struct PlusPending {
     pub code: String,
     pub name: String,
     pub deadline: f64,
@@ -215,7 +215,7 @@ pub(super) struct PlusPending {
 /// for that page), and the group it was cut from (a paste
 /// back onto it is a return, not a re-bind).
 #[derive(Clone)]
-pub(super) struct BindCut {
+pub(crate) struct BindCut {
     pub binding_id: String,
     pub from_version_id: String,
     pub from_slot: i64,
@@ -228,7 +228,7 @@ pub(super) struct BindCut {
 /// cards register here too (user ruling 2026-12-02: that
 /// section takes the module cards' gestures whole), so the
 /// type is visible to the drawer's section code.
-pub(super) struct BindCardHit {
+pub(crate) struct BindCardHit {
     pub(crate) to_version_id: String,
     pub(crate) to_slot: i64,
     pub(crate) card_rect: egui::Rect,
