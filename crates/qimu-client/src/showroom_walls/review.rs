@@ -62,6 +62,7 @@ impl App {
                                         sub_id: s(&sub, "id"),
                                         manifest: None,
                                         loaded: false,
+                                        manifest_pending: false,
                                         load_error: String::new(),
                                         reject_open: false,
                                         reject_text: String::new(),

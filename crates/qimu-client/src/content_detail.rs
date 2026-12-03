@@ -6805,7 +6805,7 @@ pub(super) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, 
 /// `on_unit_reload_landed`).
 pub(super) struct UnitReloadAcc {
     pub(super) detail: Option<Value>,
-    pub(super) bindings: Option<Value>,
+    pub(super) bindings: Option<Vec<Value>>,
 }
 
 pub(super) struct UnitState {

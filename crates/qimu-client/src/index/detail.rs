@@ -402,7 +402,7 @@ impl App {
     /// feeding) before applying — a read whose page has
     /// closed or moved on is dropped, never applied to a
     /// different page.
-    pub(super) fn on_index_read_landed(&mut self, ev: RemoteEvent) {
+    pub(crate) fn on_index_read_landed(&mut self, ev: RemoteEvent) {
         match ev.kind {
             RemoteKind::IndexOpenDetail => {
                 let id = ev.res_key.clone();
