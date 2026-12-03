@@ -66,6 +66,150 @@ struct AppState {
 type St = Arc<AppState>;
 type Api<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
 
+// ---------------- protocol compatibility (2026-12-03) ----------------
+//
+// The wire contract between qimu-client and qimu-server is
+// versioned independently of the package version (0.1.0):
+//   * `API_VERSION` — this server's protocol integer, declared
+//     in /health and in the LAN discovery hello.
+//   * `MIN_CLIENT_API` — the lowest client protocol integer
+//     whose WRITE requests this server still accepts, declared
+//     in /health as `minClientApi` and enforced by
+//     `protocol_layer` below. It is a compatibility floor, NOT
+//     an authorization check: authorization never gates
+//     function in this system, and the floor is kept
+//     conservative — it refuses only a client whose protocol
+//     is too old to shape requests this server can still
+//     parse. Clients predating the mechanism send no header
+//     and are never refused by it; reads are never gated.
+//   * `caps` in /health — the capability families this build
+//     implements (`server_caps`), the generalization of the
+//     enterprise/status pattern: the server computes the
+//     values, clients cache them fail-closed on the
+//     connection record, capability-dependent entries stay
+//     visible with an explanation, and the server re-checks
+//     per request. Per-organization subscription state stays
+//     in the authenticated /v1/enterprise/status — /health is
+//     unauthenticated and carries build facts only.
+//
+// Field discipline (both directions, binding on new code):
+//   * Requests: a NEW field on a request struct must be an
+//     Option<_> or carry #[serde(default)] with a default
+//     that is semantically honest — an absent value must
+//     mean something real, never a silent stand-in for the
+//     operation's payload. Required fields stay required:
+//     defaulting an identity or payload field turns a loud
+//     rejection into a silent wrong value.
+//   * Responses: fields are only ever ADDED, never removed
+//     or renamed — clients parse leniently (serde_json
+//     Value), so a removed field degrades silently instead
+//     of failing loudly.
+pub(crate) const API_VERSION: u32 = 1;
+pub(crate) const MIN_CLIENT_API: u32 = 1;
+pub(crate) const API_HEADER: &str = "x-qimu-api";
+
+/// The capability families this server build implements,
+/// declared in /health as `caps`. A server whose /health
+/// carries no `caps` predates the protocol mechanism —
+/// clients read that absence as "server too old for
+/// capability features", never as "not subscribed".
+pub(crate) fn server_caps() -> Value {
+    json!({
+        "enterprise": true,
+        "migration": true,
+        "products": true,
+    })
+}
+
+/// Word a raw extractor rejection for the {error} envelope:
+/// serde's missing-field text names the field in backticks,
+/// and that name survives translation so the failure stays
+/// locatable; anything else becomes a generic parse-failure
+/// line (the original text is logged server-side by the
+/// caller).
+fn humanize_rejection(text: &str) -> String {
+    let t = text.trim();
+    if let Some(rest) = t.strip_prefix("missing field `") {
+        if let Some(field) = rest.strip_suffix('`') {
+            return format!("请求缺少必填字段「{field}」，请更新客户端后重试");
+        }
+    }
+    "请求内容不完整或格式不对，请更新客户端后重试".to_string()
+}
+
+/// The protocol layer (see the section note above): the
+/// minimum-client floor for writes, and the {error}-envelope
+/// rewrite for raw extractor rejections. Handler verdicts
+/// already travel in the envelope and pass through
+/// byte-identical.
+pub(crate) async fn protocol_layer(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let is_write = !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    if is_write && req.uri().path().starts_with("/v1/") {
+        let client_api = req
+            .headers()
+            .get(API_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        if let Some(v) = client_api {
+            if v < MIN_CLIENT_API {
+                return (
+                    StatusCode::UPGRADE_REQUIRED,
+                    Json(json!({ "error": format!(
+                        "客户端版本过低，请更新客户端后再试（本服务器要求客户端协议版本不低于 {MIN_CLIENT_API}）"
+                    ) })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+    ) {
+        return resp;
+    }
+    // Only error paths pay the body read, and only a body
+    // that is not already the {error} envelope is rewritten.
+    let (parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return axum::response::Response::from_parts(
+                parts,
+                axum::body::Body::empty(),
+            )
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let already_envelope = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .map(|s| s.to_string())
+        })
+        .is_some();
+    if already_envelope {
+        return axum::response::Response::from_parts(
+            parts,
+            axum::body::Body::from(bytes),
+        );
+    }
+    eprintln!("[qimu-server] request rejected ({status}): {text}");
+    (status, Json(json!({ "error": humanize_rejection(&text) }))).into_response()
+}
+
 fn err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.into() })))
 }
@@ -691,6 +835,9 @@ async fn main() {
                     "service": "qimu-server",
                     "name": machine_name(),
                     "version": env!("CARGO_PKG_VERSION"),
+                    "apiVersion": API_VERSION,
+                    "caps": server_caps(),
+                    "minClientApi": MIN_CLIENT_API,
                 }))
             }),
         )
@@ -991,6 +1138,7 @@ async fn main() {
         .route("/v1/assemblies/:id/export", post(export_assembly))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(axum::middleware::from_fn(peer_ip_layer))
+        .layer(axum::middleware::from_fn(protocol_layer))
         .with_state(state.clone());
     let port: u16 = std::env::var("QIMU_PORT")
         .ok()

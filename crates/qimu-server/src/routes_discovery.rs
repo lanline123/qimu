@@ -33,6 +33,8 @@ pub(crate) fn discovery_reply(payload: &[u8], http_port: u16) -> Option<String> 
             "name": machine_name(),
             "port": http_port,
             "version": env!("CARGO_PKG_VERSION"),
+            "apiVersion": API_VERSION,
+            "caps": server_caps(),
         })
         .to_string(),
     )

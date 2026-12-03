@@ -16,6 +16,19 @@ pub(super) enum ConnStatus {
     Anonymous,
 }
 
+/// This client's protocol integer (protocol compatibility,
+/// 2026-12-03): sent as the `x-qimu-api` header on every REST
+/// call so the server can refuse writes from a client whose
+/// protocol it can no longer parse — with a Chinese {error}
+/// envelope the old client renders as-is. Deliberately
+/// decoupled from the package version: it moves only when
+/// the wire contract changes incompatibly. The server's
+/// /health declares its own `apiVersion`, its `caps`, and
+/// the `minClientApi` floor; see the server crate's protocol
+/// note (qimu-server main.rs).
+pub(super) const CLIENT_API_VERSION: u32 = 1;
+pub(super) const API_HEADER: &str = "x-qimu-api";
+
 /// One saved server connection, persisted in ~/.qimu/servers.json as
 /// {name, url, username, token, anon}. The client holds several at
 /// once; one is "active" and feeds every API call (pages show the
@@ -33,6 +46,18 @@ pub(super) struct Conn {
     pub(super) token: Option<String>,
     pub(super) status: ConnStatus,
     pub(super) anon: bool,
+    /// Protocol facts from the server's /health (apiVersion /
+    /// caps / minClientApi), captured by the connect actions
+    /// that already fetch /health or validate the connection
+    /// (login / add-server / anonymous connect / activation) —
+    /// never by a probe of their own: an unlogged client makes
+    /// no proactive server requests. All three are None when
+    /// the server predates the protocol mechanism (its /health
+    /// carries no apiVersion), which capability faces read as
+    /// "server too old", never as "not subscribed".
+    pub(super) api_version: Option<u32>,
+    pub(super) caps: Option<Value>,
+    pub(super) min_client_api: Option<u32>,
 }
 
 pub(super) fn normalize_url(u: &str) -> String {
@@ -53,18 +78,49 @@ pub(super) fn conn_display_name(url: &str) -> String {
     }
 }
 
-pub(super) fn fetch_server_name(url: &str) -> Result<String, String> {
+/// Fetch a server's /health body (the connect actions'
+/// shared first step). Callers take the display name and/or
+/// the protocol record from the one response — never fetch
+/// twice for the two.
+pub(super) fn fetch_server_health(url: &str) -> Result<Value, String> {
     let response = raw_call(url, None, "GET", "/health", None, true)?;
     if response.get("status").and_then(Value::as_str) != Some("ok") {
         return Err("服务器健康检查未通过".into());
     }
-    response
+    Ok(response)
+}
+
+/// The display name inside a /health body.
+pub(super) fn health_server_name(health: &Value) -> Result<String, String> {
+    health
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .ok_or_else(|| "服务器未返回名称，请尝试旧版本或手动填写".into())
+}
+
+pub(super) fn fetch_server_name(url: &str) -> Result<String, String> {
+    health_server_name(&fetch_server_health(url)?)
+}
+
+/// Stash a /health response's protocol facts into a
+/// connection record. A response without apiVersion (a
+/// pre-protocol server) CLEARS the fields: the record then
+/// honestly says this server predates the mechanism, which
+/// is what the capability faces' version-too-low attribution
+/// reads.
+pub(super) fn note_conn_protocol(conn: &mut Conn, health: &Value) {
+    conn.api_version = health
+        .get("apiVersion")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    conn.caps = health.get("caps").filter(|c| c.is_object()).cloned();
+    conn.min_client_api = health
+        .get("minClientApi")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
 }
 
 pub(super) fn load_conns() -> Vec<Conn> {
@@ -107,6 +163,15 @@ pub(super) fn load_conns() -> Vec<Conn> {
                 },
                 token,
                 anon,
+                api_version: v
+                    .get("apiVersion")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as u32),
+                caps: v.get("caps").filter(|c| c.is_object()).cloned(),
+                min_client_api: v
+                    .get("minClientApi")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as u32),
             })
         })
         .collect()
@@ -122,6 +187,9 @@ pub(super) fn save_conns(conns: &[Conn]) {
                 "username": c.username,
                 "token": c.token,
                 "anon": c.anon,
+                "apiVersion": c.api_version,
+                "caps": c.caps,
+                "minClientApi": c.min_client_api,
             })
         })
         .collect();
@@ -319,6 +387,10 @@ pub(super) fn raw_call_k_impl(
     if let Some(t) = token {
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
+    // The protocol header rides every call (reads included —
+    // the server gates only writes, and a uniform header
+    // keeps the two REST engines identical here too).
+    req = req.set(API_HEADER, &CLIENT_API_VERSION.to_string());
     let resp = match body {
         Some(b) => req.send_json(b),
         None => req.call(),

@@ -1,5 +1,15 @@
 use super::*;
 
+// Request-struct field discipline for this file (the full
+// note lives at the protocol section in main.rs): every
+// non-Option field below is an identity, a payload, or a
+// closed vocabulary (e.g. DeleteFolderReq.mode) and stays
+// required on purpose — a missing one is a malformed
+// request and must fail loudly through the protocol
+// layer's {error} envelope, never default into a silent
+// wrong value. New fields must be Option<_> or carry an
+// honest #[serde(default)].
+
 // ---------------- folders ----------------
 
 pub(crate) async fn folders(

@@ -174,6 +174,10 @@ pub(crate) async fn change_password(
 
 #[derive(Deserialize)]
 pub(crate) struct ProfileReq {
+    // Profile writes upsert per key, so an absent map
+    // honestly means "update nothing" (protocol field
+    // discipline, main.rs).
+    #[serde(default)]
     fields: HashMap<String, String>,
 }
 

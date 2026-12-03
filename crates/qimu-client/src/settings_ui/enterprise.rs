@@ -760,6 +760,29 @@ impl App {
                     .size(12.5)
                     .color(palette_color(TEXT_MAIN)),
                 );
+            } else if !self
+                .active
+                .and_then(|i| self.conns.get(i))
+                .is_some_and(|c| c.caps.is_some())
+            {
+                // Protocol attribution (2026-12-03): the
+                // active server's /health carries no caps —
+                // it predates the protocol mechanism, so its
+                // enterprise surface does not exist and the
+                // status read above 404'd into the same
+                // not-subscribed shape. Blame the server's
+                // age, not its subscription; a server WITH
+                // caps falls through to the genuine
+                // not-subscribed wording below.
+                badge(ui, tr("服务器版本过低"), BadgeTone::Warn);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr(
+                        "此功能需要较新的服务器版本支持。本服务器版本过低，请联系管理员更新服务器后再试。",
+                    ))
+                    .size(12.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
             } else if !enterprise_subscribed(&self.enterprise_status) {
                 badge(ui, tr("需要企业订阅"), BadgeTone::Warn);
                 ui.add_space(8.0);

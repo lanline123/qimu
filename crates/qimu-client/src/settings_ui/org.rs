@@ -909,6 +909,26 @@ impl App {
                         );
                         ui.label(egui::RichText::new(status).size(11.5).color(color));
                     });
+                    // Protocol soft hint (2026-12-03): the
+                    // server declares the minimum client
+                    // protocol it accepts; when this client is
+                    // below it, say so on the connection's
+                    // card. A hint only — login is never
+                    // blocked client-side; the server enforces
+                    // the floor on writes, in wording an old
+                    // client can read.
+                    if let Some(min) = c.min_client_api {
+                        if min > CLIENT_API_VERSION {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "此服务器要求客户端协议版本不低于 {min}（本机为 {CLIENT_API_VERSION}），部分操作可能被服务器拒绝，请更新客户端。"
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                    }
                 });
             ui.add_space(8.0);
         }

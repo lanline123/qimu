@@ -48,6 +48,12 @@ pub(crate) struct IndexReq {
     folder_id: Option<String>,
     group_id: String,
     scope: Option<String>,
+    // Protocol field discipline (see the note in main.rs):
+    // an index is born valid empty and filled by later
+    // commits, so an absent entry list honestly means
+    // "no entries yet" and may default. Identity fields
+    // (name / group_id) stay required.
+    #[serde(default)]
     entries: Vec<EntryReq>,
 }
 
@@ -390,6 +396,13 @@ pub(crate) async fn index_snapshot(
 #[derive(Deserialize)]
 pub(crate) struct CommitReq {
     branch: Option<String>,
+    // A commit message is auxiliary metadata — an absent
+    // one honestly means an empty message (protocol field
+    // discipline, main.rs). `entries` is the commit's
+    // payload and stays required: defaulting it would turn
+    // a malformed request into silently committing an
+    // empty index state.
+    #[serde(default)]
     message: String,
     entries: Vec<IndexEntry>,
 }

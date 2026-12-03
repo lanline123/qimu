@@ -298,9 +298,17 @@ impl App {
                 self.msg = "登录成功".into();
                 self.login_open = false;
                 // Persist this server as a saved connection so the next
-                // start goes straight in.
+                // start goes straight in. One /health fetch serves
+                // both the display name and the connection's
+                // protocol record (apiVersion / caps /
+                // minClientApi) — it rides this login action,
+                // never a probe of its own.
                 let url = self.server.clone();
-                let name = fetch_server_name(&url).unwrap_or_else(|_| conn_display_name(&url));
+                let health = fetch_server_health(&url).ok();
+                let name = health
+                    .as_ref()
+                    .and_then(|h| health_server_name(h).ok())
+                    .unwrap_or_else(|| conn_display_name(&url));
                 let idx = match self
                     .conns
                     .iter()
@@ -310,17 +318,27 @@ impl App {
                         self.conns[i].name = name;
                         self.conns[i].token = self.token.clone();
                         self.conns[i].status = ConnStatus::Connected;
+                        if let Some(h) = &health {
+                            note_conn_protocol(&mut self.conns[i], h);
+                        }
                         i
                     }
                     None => {
-                        self.conns.push(Conn {
+                        let mut conn = Conn {
                             name,
                             url,
                             username: self.username.clone(),
                             token: self.token.clone(),
                             status: ConnStatus::Connected,
                             anon: false,
-                        });
+                            api_version: None,
+                            caps: None,
+                            min_client_api: None,
+                        };
+                        if let Some(h) = &health {
+                            note_conn_protocol(&mut conn, h);
+                        }
+                        self.conns.push(conn);
                         self.conns.len() - 1
                     }
                 };
@@ -431,9 +449,12 @@ impl App {
             } else {
                 ConnStatus::Failed
             };
+            if ok {
+                self.capture_conn_protocol(i);
+            }
             return None;
         }
-        match token {
+        let out = match token {
             None => {
                 self.conns[i].status = ConnStatus::LoggedOut;
                 None
@@ -448,6 +469,27 @@ impl App {
                     None
                 }
             },
+        };
+        if self.conns[i].status == ConnStatus::Connected {
+            self.capture_conn_protocol(i);
+        }
+        out
+    }
+
+    /// Protocol capture (2026-12-03): after a connection
+    /// validates, refresh its stored protocol facts from
+    /// /health. This rides the validation sequence that
+    /// already ran (startup restore / activation) — it is
+    /// never a probe of its own, and a failed health fetch
+    /// keeps the previous record untouched.
+    pub(super) fn capture_conn_protocol(&mut self, i: usize) {
+        let Some(url) = self.conns.get(i).map(|c| c.url.clone()) else {
+            return;
+        };
+        if let Ok(health) = fetch_server_health(&url) {
+            if let Some(c) = self.conns.get_mut(i) {
+                note_conn_protocol(c, &health);
+            }
         }
     }
 
@@ -622,17 +664,6 @@ impl App {
         }
     }
 
-    pub(super) fn server_name_for_add(&mut self, url: &str) -> String {
-        let custom = self.add_name.trim();
-        if !custom.is_empty() {
-            return custom.to_string();
-        }
-        match fetch_server_name(url) {
-            Ok(name) => name,
-            Err(_) => conn_display_name(url),
-        }
-    }
-
     /// Settings → 添加服务器： log in against the typed address and, on
     /// success, save + activate the new connection.
     /// P4 sync whitelist: a user-initiated login action (the
@@ -660,7 +691,19 @@ impl App {
                     .get("token")
                     .and_then(|t| t.as_str())
                     .map(|s| s.to_string());
-                let name = self.server_name_for_add(&url);
+                // This add action's one /health fetch: the
+                // display name (unless the user typed one)
+                // and the connection's protocol record.
+                let health = fetch_server_health(&url).ok();
+                let custom = self.add_name.trim();
+                let name = if !custom.is_empty() {
+                    custom.to_string()
+                } else {
+                    health
+                        .as_ref()
+                        .and_then(|h| health_server_name(h).ok())
+                        .unwrap_or_else(|| conn_display_name(&url))
+                };
                 let idx = match self
                     .conns
                     .iter()
@@ -670,17 +713,27 @@ impl App {
                         self.conns[i].name = name;
                         self.conns[i].token = token;
                         self.conns[i].status = ConnStatus::Connected;
+                        if let Some(h) = &health {
+                            note_conn_protocol(&mut self.conns[i], h);
+                        }
                         i
                     }
                     None => {
-                        self.conns.push(Conn {
+                        let mut conn = Conn {
                             name,
                             url,
                             username,
                             token,
                             status: ConnStatus::Connected,
                             anon: false,
-                        });
+                            api_version: None,
+                            caps: None,
+                            min_client_api: None,
+                        };
+                        if let Some(h) = &health {
+                            note_conn_protocol(&mut conn, h);
+                        }
+                        self.conns.push(conn);
                         self.conns.len() - 1
                     }
                 };
@@ -711,8 +764,16 @@ impl App {
             self.msg = "请先填写服务器地址".into();
             return false;
         }
-        let name = name
-            .unwrap_or_else(|| fetch_server_name(&url).unwrap_or_else(|_| conn_display_name(&url)));
+        // One /health fetch on this connect action: the
+        // display name when the caller supplied none, and
+        // the connection's protocol record either way.
+        let health = fetch_server_health(&url).ok();
+        let name = name.unwrap_or_else(|| {
+            health
+                .as_ref()
+                .and_then(|h| health_server_name(h).ok())
+                .unwrap_or_else(|| conn_display_name(&url))
+        });
         // Org-model G1: entering anonymously takes a real guest
         // session from the server (POST /v1/auth/guest) — the
         // token is what the reads ride on, and what makes the
@@ -733,17 +794,27 @@ impl App {
                 if issued.is_some() {
                     self.conns[i].token = issued.clone();
                 }
+                if let Some(h) = &health {
+                    note_conn_protocol(&mut self.conns[i], h);
+                }
                 i
             }
             None => {
-                self.conns.push(Conn {
+                let mut conn = Conn {
                     name,
                     url: url.clone(),
                     username: String::new(),
                     token: issued.clone(),
                     status: ConnStatus::Anonymous,
                     anon: true,
-                });
+                    api_version: None,
+                    caps: None,
+                    min_client_api: None,
+                };
+                if let Some(h) = &health {
+                    note_conn_protocol(&mut conn, h);
+                }
+                self.conns.push(conn);
                 self.conns.len() - 1
             }
         };
@@ -797,8 +868,17 @@ impl App {
             self.msg = "请填写服务器地址".into();
             return;
         }
-        let name = self.server_name_for_add(&url);
-        self.activate_anonymous_named(&url, Some(name));
+        // Only a user-typed name is passed in; an absent one
+        // lets the connect action name the server from the
+        // same /health fetch that captures its protocol
+        // record.
+        let custom = self.add_name.trim();
+        let name = if custom.is_empty() {
+            None
+        } else {
+            Some(custom.to_string())
+        };
+        self.activate_anonymous_named(&url, name);
     }
 
     pub(super) fn start_discovery(&mut self) {

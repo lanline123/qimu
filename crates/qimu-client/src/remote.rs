@@ -653,6 +653,9 @@ impl RemoteClient {
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
+        // The protocol header (http.rs) rides the reqwest
+        // engine exactly as it rides the ureq one.
+        req = req.header(API_HEADER, CLIENT_API_VERSION.to_string());
         let sent = match body {
             Some(b) => req.json(&b).send().await,
             None => req.send().await,
