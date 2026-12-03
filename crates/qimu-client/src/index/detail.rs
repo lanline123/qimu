@@ -532,6 +532,101 @@ impl App {
         }
     }
 
+    /// The switched view's display pages as an explicit
+    /// entry set (langswitch follow-up, user ruling
+    /// 2026-12-03): what an export of the open detail must
+    /// assemble while a switched view stands — per switched
+    /// row, the pages the wall shows from the row's
+    /// resolved version (a bound row's outcome entry names
+    /// the counterpart pages of its home version as its
+    /// excerpt; kept / missing rows ride their original
+    /// entries), in wall order. None when no switched view
+    /// stands. Selection caliber: a standing multi-selection
+    /// (entry_sel — the deliberate pick set; the switch
+    /// retired the set it found, so anything standing was
+    /// picked in this view, addressing these rows) narrows
+    /// the set to those rows in ascending order; the
+    /// single-click anchor is a navigation cursor, not a
+    /// selection, and never narrows an export.
+    pub(crate) fn idx_switched_export_pages(
+        &self,
+    ) -> Option<Vec<crate::local_dispatch::EntrySetPage>> {
+        let d = match self.index.stack.top() {
+            IndexFrame::Detail(d) if d.view_lang.is_some() => d,
+            _ => return None,
+        };
+        let rows = d.switched_rows.as_ref()?;
+        let positions: Vec<usize> = if d.entry_sel.is_empty() {
+            (0..rows.len()).collect()
+        } else {
+            let mut sel = d.entry_sel.clone();
+            sel.sort_unstable();
+            sel.dedup();
+            sel.retain(|p| *p < rows.len());
+            sel
+        };
+        let mut pages = Vec::new();
+        for pos in positions {
+            let Some(row) = rows.get(pos) else { continue };
+            let ver = row.get("resolved").cloned().unwrap_or(Value::Null);
+            let version_id = s(&ver, "id");
+            if version_id.is_empty() {
+                continue;
+            }
+            let unit_id = row
+                .get("entry")
+                .map(|e| s(e, "unit_id"))
+                .unwrap_or_default();
+            let total = i(&ver, "page_count").max(0) as usize;
+            // The row's displayed positions in its version:
+            // the excerpt's tokens resolved against the
+            // version's page ids (page entity ids in order,
+            // legacy numeric tokens positionally, repeats
+            // collapsed — showroom's excerpt_positions_json
+            // compat read, mirrored here), else every page.
+            let slots: Vec<usize> = match row
+                .get("entry")
+                .and_then(|e| e.get("excerpt_slots"))
+                .and_then(|x| x.as_array())
+                .filter(|a| !a.is_empty())
+            {
+                Some(tokens) => {
+                    let ver_pages = ver.get("pages").and_then(|p| p.as_array());
+                    let mut out: Vec<usize> = Vec::new();
+                    for tok in tokens {
+                        let Some(tok) = tok.as_str() else { continue };
+                        if tok.starts_with("pg_") {
+                            if let Some(vp) = ver_pages {
+                                for (at, p) in vp.iter().enumerate() {
+                                    if p.get("id").and_then(|x| x.as_str()) == Some(tok)
+                                        && at < total
+                                        && !out.contains(&at)
+                                    {
+                                        out.push(at);
+                                    }
+                                }
+                            }
+                        } else if let Ok(n) = tok.parse::<usize>() {
+                            if n < total && !out.contains(&n) {
+                                out.push(n);
+                            }
+                        }
+                    }
+                    out
+                }
+                None => (0..total).collect(),
+            };
+            pages.extend(slots.into_iter().map(|page_idx| {
+                crate::local_dispatch::EntrySetPage {
+                    unit_id: unit_id.clone(),
+                    version_id: version_id.clone(),
+                    page_idx,
+                }
+            }));
+        }
+        Some(pages)
+    }
+
     pub(super) fn commit_entries(&mut self, entries: Vec<Value>, message: &str) {
         // The switched language view is read-only
         // (langswitch line B): every entry commit — from
@@ -1548,6 +1643,28 @@ impl App {
                         card_rect,
                         6.0,
                         palette_color(APP_BG).gamma_multiply(0.55),
+                    );
+                }
+                // Missing-counterpart rows in the switched
+                // view (user ruling 2026-12-03): orange
+                // frame in the same orange as the 已标缺译
+                // chip (CHIP_ORANGE_FG), 1.5px, color only —
+                // no outer ring, no geometry change (border
+                // ruling 2026-11-27). The predicate is the
+                // chip row's own classification
+                // (LangSwitchMark::lacks_counterpart):
+                // missing and marked-missing rows warn;
+                // bound, backtracked, scattered and kept
+                // rows do not. Painted BEFORE the selection
+                // stroke below, so a selected card shows the
+                // accent frame, which covers this one
+                // exactly (same rect, width and kind).
+                if switch_mark.is_some_and(|m| m.lacks_counterpart()) {
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        6.0,
+                        egui::Stroke::new(1.5, palette_color(CHIP_ORANGE_FG)),
+                        egui::StrokeKind::Inside,
                     );
                 }
                 // Selected state: accent frame, 1.5px, color

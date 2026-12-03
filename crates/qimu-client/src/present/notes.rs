@@ -73,6 +73,7 @@ impl App {
             note_tracks: std::collections::HashMap::new(),
             page_press: None,
             page_drag: None,
+            order_locked: false,
             script_on: true,
             saved_once: false,
             home: Page::Showroom,
@@ -89,35 +90,46 @@ impl App {
     /// over it and closing the slot restores it exactly
     /// (drill standard: 浮层关闭回发起帧、状态恢复）.
     pub(crate) fn open_deck_notes(&mut self) {
-        let (item, pages, lang_scripts, lang_titles) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => (
-                d.item.clone(),
-                d.pages.clone(),
-                if d.view_lang.is_some() {
-                    d.lang_scripts.clone()
-                } else {
-                    std::collections::HashMap::new()
-                },
-                d.lang_titles.clone(),
-            ),
+        let (item, pages) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
             _ => return,
         };
         if let Some(mut st) = self.build_deck_notes(&item, &pages) {
-            // 整份语言切换 (lang-switch line C): a switched
-            // deck's counterpart versions are covered by
-            // neither the item payload nor its fallbacks —
-            // the scripts fetched at switch time ride the
-            // deck frame for this merge, and the captions
-            // follow the switched pages, not the originals.
-            for (k, arr) in lang_scripts {
-                st.scripts.entry(k).or_insert(arr);
-            }
-            if !lang_titles.is_empty() {
-                st.titles = lang_titles;
-                st.titles.resize(st.pages.len(), String::new());
-            }
+            self.adopt_deck_switch_notes(&mut st);
             self.install_notes_slot(st);
         }
+    }
+
+    /// Adopt the open deck frame's language-switch state
+    /// into a freshly built deck notes payload (lang-switch
+    /// line C's merge, shared since the langviews line by
+    /// the chain entry above and the bottom bar's slot
+    /// entry): a switched deck's counterpart versions are
+    /// covered by neither the item payload nor its
+    /// fallbacks — the scripts fetched at switch time ride
+    /// the deck frame for this merge, and the captions
+    /// follow the switched pages, not the originals. The
+    /// payload's page order locks with the switch
+    /// (langviews line): the switched view is read-only,
+    /// so no reorder collected in the view may fold into
+    /// the deck frame's working order on close. A frame
+    /// that is not this deck, or not switched, leaves the
+    /// payload untouched.
+    pub(crate) fn adopt_deck_switch_notes(&self, st: &mut SrPresentState) {
+        let SrFrame::Deck(d) = self.showroom.stack.top() else {
+            return;
+        };
+        if d.view_lang.is_none() || s(&d.item, "id") != s(&st.item, "id") {
+            return;
+        }
+        for (k, arr) in d.lang_scripts.clone() {
+            st.scripts.entry(k).or_insert(arr);
+        }
+        if !d.lang_titles.is_empty() {
+            st.titles = d.lang_titles.clone();
+            st.titles.resize(st.pages.len(), String::new());
+        }
+        st.order_locked = true;
     }
 
     /// Build the 备注视图 payload for an index target (the
@@ -144,7 +156,12 @@ impl App {
         } else {
             branch.to_string()
         };
-        let detail = match self.index.stack.top() {
+        // A switched frame's views follow the switch
+        // (langviews line): the open frame hands over its
+        // view payload — its synthetic switched rows in
+        // place of the original resolution — and the view
+        // locks its page order with the switch.
+        let (detail, view_switched) = match self.index.stack.top() {
             IndexFrame::Detail(d)
                 if d.index_id == index_id
                     && (if d.branch.is_empty() {
@@ -153,7 +170,7 @@ impl App {
                         d.branch.clone()
                     }) == branch =>
             {
-                d.detail.clone()
+                d.view_payload()
             }
             _ => match self.call_work(
                 "GET",
@@ -163,7 +180,7 @@ impl App {
                 ),
                 None,
             ) {
-                Ok(v) => v,
+                Ok(v) => (v, false),
                 Err(e) => {
                     self.msg = format!("打开索引失败：{e}");
                     return None;
@@ -198,6 +215,7 @@ impl App {
             note_tracks: std::collections::HashMap::new(),
             page_press: None,
             page_drag: None,
+            order_locked: view_switched,
             script_on: true,
             saved_once: false,
             home: Page::Index,
@@ -266,6 +284,7 @@ impl App {
             note_tracks: std::collections::HashMap::new(),
             page_press: None,
             page_drag: None,
+            order_locked: false,
             script_on: true,
             saved_once: false,
             home: self.page,
@@ -347,6 +366,7 @@ impl App {
             note_tracks: std::collections::HashMap::new(),
             page_press: None,
             page_drag: None,
+            order_locked: false,
             script_on: true,
             saved_once: false,
             home: self.page,

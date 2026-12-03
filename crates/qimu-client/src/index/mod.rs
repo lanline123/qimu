@@ -275,6 +275,29 @@ pub(super) enum LangSwitchMark {
     Kept,
 }
 
+impl LangSwitchMark {
+    /// True when the row stayed because the target
+    /// language has no counterpart page for it — never
+    /// bound, or explicitly marked missing. This is the
+    /// same classification the detail chip row renders as
+    /// 缺译 / 已标缺译 (its match checks `scattered`
+    /// first): a scattered row HAS counterparts, just
+    /// spread over versions, and bound/kept rows have
+    /// one by definition, so neither counts here. The
+    /// entry card's orange missing-counterpart frame
+    /// (user ruling 2026-12-03) keys off this predicate
+    /// and nothing else.
+    pub(super) fn lacks_counterpart(&self) -> bool {
+        matches!(
+            self,
+            LangSwitchMark::Missing {
+                scattered: false,
+                ..
+            }
+        )
+    }
+}
+
 /// 索引详情帧状态：一个打开的索引的全部工作状态，随帧销毁。
 pub(super) struct IndexDetailState {
     pub(super) index_id: String,
@@ -477,6 +500,31 @@ impl IndexDetailState {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The detail payload the five views flatten for this
+    /// frame (langviews line, user ruling 2026-12-03):
+    /// while the frame stands in a switched language view,
+    /// the views follow the switch — the payload is the
+    /// frame's own detail with the synthetic switched rows
+    /// standing in for `resolved_entries`, so the pages,
+    /// scripts and titles a view derives are exactly the
+    /// rows the entry wall is showing, counterpart for
+    /// counterpart (a bound row's excerpt tokens are the
+    /// counterpart page ids, which the flattening resolves
+    /// against the home version it carries). The bool
+    /// reports the switch, so a builder can lock the
+    /// view's page order with it. Any other frame hands
+    /// its payload back untouched, flagged unswitched.
+    pub(super) fn view_payload(&self) -> (Value, bool) {
+        if self.view_lang.is_some() {
+            if let Some(rows) = &self.switched_rows {
+                let mut detail = self.detail.clone();
+                detail["resolved_entries"] = Value::Array(rows.clone());
+                return (detail, true);
+            }
+        }
+        (self.detail.clone(), false)
     }
 
     /// Whether the card at `pos` renders in the selected state:

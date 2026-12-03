@@ -2,7 +2,7 @@
 
 use crate::*;
 use super::*;
-use crate::local_dispatch::UnitPagesSpec;
+use crate::local_dispatch::{EntrySetPage, UnitPagesSpec};
 
 impl App {
     /// Display-ordered deck items for the showroom walls'
@@ -578,6 +578,57 @@ impl App {
         ))
     }
 
+    /// The PPTX bytes of an explicit entry set (the
+    /// switched language view's display pages, langswitch
+    /// follow-up — user ruling 2026-12-03), with the
+    /// exported page count: the local library assembles
+    /// in-process first (assemble_entry_set_deck — the index
+    /// export's own funnel), the export-entries route is
+    /// the same assembly reached through the dispatch face.
+    fn entry_set_pptx_bytes(
+        &mut self,
+        pages: &[EntrySetPage],
+        include_notes: bool,
+    ) -> Result<(Vec<u8>, i64), String> {
+        if let Some(local) = &self.local {
+            match local.assemble_entry_set_deck(pages, include_notes) {
+                Some(Ok(pair)) => return Ok(pair),
+                Some(Err(e)) => {
+                    eprintln!("[qimu] 本地组装切换页集失败，回退导出通道：{e}");
+                }
+                None => {}
+            }
+        }
+        let entries: Vec<Value> = pages
+            .iter()
+            .map(|p| {
+                json!({
+                    "unit_id": p.unit_id,
+                    "version_id": p.version_id,
+                    "page_idx": p.page_idx,
+                })
+            })
+            .collect();
+        let v = self.call_work(
+            "POST",
+            "/v1/units/export-entries",
+            Some(json!({
+                "entries": entries,
+                "kind": "personal",
+                "include_notes": include_notes,
+            })),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| tr("服务端未返回导出数据").to_string())?;
+        let bytes = b64d(data)?;
+        Ok((
+            bytes,
+            v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
+        ))
+    }
+
     /// 导出 PPTX for a resolved page selection (#30 / #31 /
     /// #105): export_showroom_pptx's write-point discipline
     /// (bytes first, the exportable gate on the exact bytes,
@@ -616,6 +667,99 @@ impl App {
     /// ConfirmAction unchanged).
     pub(crate) fn export_unit_pages_pdf(&mut self, specs: &[UnitPagesSpec], stem: &str) {
         let (deck, _) = match self.unit_pages_pptx_bytes(specs) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = format!("导出 PDF 失败：{e}");
+                return;
+            }
+        };
+        match local_render::export_pdf(&deck, "slides", None, true) {
+            Ok(bytes) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{stem}.pdf"))
+                    .save_file()
+                {
+                    self.msg = match std::fs::write(path, bytes) {
+                        Ok(()) => tr("已保存").to_string(),
+                        Err(e) => format!("保存 PDF 失败：{e}"),
+                    };
+                }
+            }
+            Err(local_render::PdfFail::TextLoss { count, sample }) => {
+                self.overlays.push(Overlay::Confirm(ConfirmState {
+                    title: tr("导出 PDF").into(),
+                    body: craft_i18n::fmt(
+                        tr("这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。"),
+                        &[("count", &count.to_string()), ("sample", &sample)],
+                    ),
+                    confirm_label: tr("纯图片导出").into(),
+                    danger: false,
+                    action: ConfirmAction::PdfRasterFallback {
+                        deck,
+                        form: "slides".to_string(),
+                        page: None,
+                        stem: stem.to_string(),
+                    },
+                }));
+            }
+            Err(local_render::PdfFail::Other(e)) => {
+                self.msg = format!("导出 PDF 失败：{e}");
+            }
+        }
+    }
+
+    /// 导出 PPTX for an explicit entry set (a switched
+    /// index / deck detail's display pages, langswitch
+    /// follow-up — user ruling 2026-12-03):
+    /// export_unit_pages_pptx's write-point discipline and
+    /// messages, addressed at the entry set instead of a
+    /// page selection. The file stem is the detail's own
+    /// name, exactly as the by-id export names it — no
+    /// language suffix rides the name (the standing naming
+    /// rule has none).
+    pub(crate) fn export_entry_set_pptx(
+        &mut self,
+        pages: &[EntrySetPage],
+        stem: &str,
+        include_notes: bool,
+    ) {
+        let (bytes, pages_n) = match self.entry_set_pptx_bytes(pages, include_notes) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.msg = format!("导出失败：{e}");
+                return;
+            }
+        };
+        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
+            self.msg = format!("导出失败：{e}");
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}.pptx"))
+            .save_file()
+        {
+            self.msg = match std::fs::write(path, bytes) {
+                Ok(()) => craft_i18n::fmt(
+                    tr("已导出 {pages} 页（个人版）"),
+                    &[("pages", &pages_n.to_string())],
+                ),
+                Err(e) => format!("导出失败：{e}"),
+            };
+        }
+    }
+
+    /// 导出 PDF for an explicit entry set: its assembled
+    /// deck fed to the in-process renderer, the unit-pages
+    /// PDF flow's shape — a TextLoss raises the same
+    /// raster-fallback prompt (the deck bytes ride the
+    /// ConfirmAction unchanged).
+    pub(crate) fn export_entry_set_pdf(
+        &mut self,
+        pages: &[EntrySetPage],
+        stem: &str,
+        include_notes: bool,
+    ) {
+        let (deck, _) = match self.entry_set_pptx_bytes(pages, include_notes) {
             Ok(pair) => pair,
             Err(e) => {
                 self.msg = format!("导出 PDF 失败：{e}");

@@ -50,6 +50,7 @@ fn heavy_arm(method: &str, path: &str) -> bool {
         || (method == "POST" && p.starts_with("/v1/folders/") && p.ends_with("/delete"))
         || (method == "POST" && p.starts_with("/v1/indexes/") && p.ends_with("/export"))
         || (method == "POST" && p == "/v1/units/export-pages")
+        || (method == "POST" && p == "/v1/units/export-entries")
 }
 
 /// Whether an error string is a SQLite contention failure
@@ -200,6 +201,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "units"])
             | ("POST", ["v1", "units", "move"])
             | ("POST", ["v1", "units", "export-pages"])
+            | ("POST", ["v1", "units", "export-entries"])
             | ("PATCH", ["v1", "units", _])
             | ("POST", ["v1", "units", _, "merge-page"])
             | ("POST", ["v1", "units", _, "merge-new-draft"])
@@ -2717,6 +2719,61 @@ impl LocalStore {
                         "data_base64": crate::b64e(&deck),
                     }))
                 }
+                ("POST", ["v1", "units", "export-entries"]) => {
+                    // Switched-view export (langswitch follow-up,
+                    // user ruling 2026-12-03): an index or deck
+                    // detail standing in a switched language view
+                    // exports the pages it DISPLAYS — the
+                    // resolved entry set (kept entries on their
+                    // own pages, bound / backtracked entries on
+                    // the counterpart's home pages, missing
+                    // entries on the original pages they still
+                    // show) — not the by-id assembly, which
+                    // would silently hand back the original
+                    // language. The faces send the display set
+                    // as explicit (unit, version, page) triples
+                    // in display order; entry_set_entries turns
+                    // them into locked entries and the standing
+                    // build_deck_local_asof assembles them —
+                    // same derivatives / pruning /
+                    // personalization gates, same exportable
+                    // verdict as the index export. No export
+                    // record: the registry keys on an index and
+                    // a commit, and a switched view is neither
+                    // (the export-pages arm's reasoning). Local
+                    // only, like every export arm here: a first
+                    // page whose version is not in this library
+                    // falls through.
+                    let store = self.lock_timed("POST /v1/units/export-entries");
+                    let pages = entry_set_pages_of(&body);
+                    if pages.is_empty() {
+                        return Err(tr("没有可导出的页面").into());
+                    }
+                    if store.get_version(&pages[0].version_id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let kind =
+                        str_field(&body, "kind").unwrap_or_else(|| "personal".to_string());
+                    let include_notes = body
+                        .get("include_notes")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let entries = entry_set_entries(&store, &pages)?;
+                    let (deck, _manifest, page_count) = build_deck_local_asof(
+                        &store,
+                        &self.owner,
+                        &entries,
+                        None,
+                        &kind,
+                        include_notes,
+                        None,
+                    )?;
+                    qimu_core::pptx::check_exportable(&deck)?;
+                    Ok(json!({
+                        "page_count": page_count,
+                        "data_base64": crate::b64e(&deck),
+                    }))
+                }
                 // ---- index graphs (P4) ----
                 ("GET", ["v1", "index-graphs"]) => {
                     let store = self.store.lock().unwrap();
@@ -3566,6 +3623,145 @@ pub(crate) fn unit_pages_specs_of(body: &Value) -> Vec<UnitPagesSpec> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One displayed page of an explicit entry-set export
+/// (langswitch follow-up, user ruling 2026-12-03): a page
+/// of a switched index / deck detail's display sequence,
+/// addressed by the version it is displayed FROM and its
+/// position in that version. `unit_id` is the sending
+/// face's best knowledge of the owning unit (an index
+/// row's entry unit; a deck segment's source-entry unit);
+/// the store derives the true owner from the version
+/// record in entry_set_entries — a bound page's home unit
+/// is whatever unit its version lives in, regardless of
+/// what the face could name.
+#[derive(Clone)]
+pub(crate) struct EntrySetPage {
+    pub unit_id: String,
+    pub version_id: String,
+    pub page_idx: usize,
+}
+
+/// The export-entries route body's display set as
+/// entry-set pages (the faces' serialization of
+/// EntrySetPage, in display order).
+pub(crate) fn entry_set_pages_of(body: &Value) -> Vec<EntrySetPage> {
+    body.get("entries")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|t| EntrySetPage {
+                    unit_id: str_field(t, "unit_id").unwrap_or_default(),
+                    version_id: str_field(t, "version_id").unwrap_or_default(),
+                    page_idx: t
+                        .get("page_idx")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The export entries behind an explicit entry set: the
+/// display pages grouped into locked entries on their
+/// exact versions — one entry per run of consecutive
+/// same-version pages, carrying the run's pages as
+/// excerpt tokens in display order (the excerpt
+/// resolution preserves token order, so the deck's page
+/// order is the display order). A page the display shows
+/// TWICE from one version (a deck segment whose source
+/// pages paired onto the same counterpart page) closes
+/// the current entry and opens a fresh one at the repeat:
+/// excerpt_positions dedupes within a single entry only,
+/// so the split keeps the duplicate exactly as displayed
+/// while ordinary runs stay one entry. The owning unit
+/// and rendition are read off the version record itself
+/// (the page's standing home — for a bound page, the
+/// counterpart's unit), and the language stamp follows
+/// unit_pages_entries' precedence (the version's own
+/// stamp, else its rendition's birth language); these
+/// entries are transient and locked, so the stamp is
+/// filled for shape fidelity only. A position outside
+/// the version's pages is skipped, the excerpt
+/// resolution's own compat read.
+pub(crate) fn entry_set_entries(
+    store: &Store,
+    pages: &[EntrySetPage],
+) -> Result<Vec<qimu_core::model::IndexEntry>, String> {
+    // Per-version facts, read once: (unit_id, lang) — the
+    // rendition's unit is the version's owning unit.
+    let mut facts: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut entries: Vec<qimu_core::model::IndexEntry> = Vec::new();
+    // The open entry: its version, its excerpt tokens and
+    // the positions they already cover.
+    let mut open: Option<(String, Vec<String>, std::collections::HashSet<usize>)> = None;
+    let close = |open: &mut Option<(String, Vec<String>, std::collections::HashSet<usize>)>,
+                 entries: &mut Vec<qimu_core::model::IndexEntry>,
+                 facts: &std::collections::HashMap<String, (String, String)>|
+     -> Result<(), String> {
+        if let Some((version_id, tokens, _)) = open.take() {
+            let version = store.get_version(&version_id)?;
+            let (unit_id, lang) = facts
+                .get(&version_id)
+                .cloned()
+                .unwrap_or_default();
+            entries.push(qimu_core::model::IndexEntry {
+                unit_id: qimu_core::model::Id(unit_id),
+                rendition_id: qimu_core::model::Id(version.rendition_id.clone()),
+                lang,
+                policy: qimu_core::model::EntryPolicy::Locked {
+                    version_id: qimu_core::model::Id(version_id),
+                },
+                locked_semver: None,
+                excerpt_slots: Some(tokens),
+            });
+        }
+        Ok(())
+    };
+    for page in pages {
+        let version = store.get_version(&page.version_id)?;
+        if page.page_idx >= version.pages.len() {
+            continue;
+        }
+        if !facts.contains_key(&page.version_id) {
+            let rendition = store.get_rendition(&version.rendition_id);
+            let unit_id = match &rendition {
+                Ok(r) if !r.unit_id.is_empty() => r.unit_id.clone(),
+                _ => page.unit_id.clone(),
+            };
+            let lang = if !version.lang.is_empty() {
+                version.lang.clone()
+            } else {
+                rendition.map(|r| r.lang).unwrap_or_default()
+            };
+            facts.insert(page.version_id.clone(), (unit_id, lang));
+        }
+        let repeat = match &open {
+            Some((vid, _, seen)) => {
+                vid == &page.version_id && seen.contains(&page.page_idx)
+            }
+            None => false,
+        };
+        let same_version =
+            matches!(&open, Some((vid, _, _)) if vid == &page.version_id);
+        if repeat || !same_version {
+            close(&mut open, &mut entries, &facts)?;
+            open = Some((page.version_id.clone(), Vec::new(), Default::default()));
+        }
+        let token = match version.pages.get(page.page_idx) {
+            Some(p) if !p.id.is_empty() => p.id.clone(),
+            _ => page.page_idx.to_string(),
+        };
+        let (_, tokens, seen) = open.as_mut().unwrap();
+        tokens.push(token);
+        seen.insert(page.page_idx);
+    }
+    close(&mut open, &mut entries, &facts)?;
+    Ok(entries)
 }
 
 pub(crate) fn build_deck_local(

@@ -40,9 +40,9 @@ pub use crate::library_discovery::{
     PendingRelocate, RescueOffer,
 };
 use crate::local_dispatch::{
-    build_deck_local, entries_deck_spec, resolved_entries,
+    build_deck_local, entries_deck_spec, entry_set_entries, resolved_entries,
     resolved_entries_pinned, spec_pages_for, unit_json, unit_pages_entries,
-    UnitPagesSpec,
+    EntrySetPage, UnitPagesSpec,
 };
 use crate::tr;
 
@@ -1402,6 +1402,50 @@ impl LocalStore {
         crate::perf_log(&format!(
             "show.byte assemble_unit_pages specs={} ms={}",
             specs.len(),
+            t0.elapsed().as_millis()
+        ));
+        Some(out)
+    }
+
+    /// Assemble a deck from an explicit resolved page set
+    /// (switched-view export, langswitch follow-up — user
+    /// ruling 2026-12-03): the display pages of an index or
+    /// deck detail standing in a switched language view, in
+    /// display order, assembled by the very same
+    /// `build_deck_local` the index export dispatch arm runs
+    /// (entry_set_entries' locked entries, kind "personal",
+    /// the caller's notes choice) — media derivatives,
+    /// layout pruning and the personalization verdicts all
+    /// ride along. `None` when the set is empty or its first
+    /// page's version is not in this library; the caller
+    /// then takes the export-entries route.
+    pub fn assemble_entry_set_deck(
+        &self,
+        pages: &[EntrySetPage],
+        include_notes: bool,
+    ) -> Option<Result<(Vec<u8>, i64), String>> {
+        let store = self.store.lock().unwrap();
+        let first = pages.first()?;
+        if store.get_version(&first.version_id).is_err() {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let run = || -> Result<(Vec<u8>, i64), String> {
+            let entries = entry_set_entries(&store, pages)?;
+            let (deck, _manifest, page_count) = build_deck_local(
+                &store,
+                &self.owner,
+                &entries,
+                None,
+                "personal",
+                include_notes,
+            )?;
+            Ok((deck, page_count))
+        };
+        let out = run();
+        crate::perf_log(&format!(
+            "show.byte assemble_entry_set pages={} ms={}",
+            pages.len(),
             t0.elapsed().as_millis()
         ));
         Some(out)

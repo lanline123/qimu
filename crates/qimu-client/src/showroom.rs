@@ -252,6 +252,18 @@ pub(super) struct SrPresentState {
     /// drag fields, same discipline.
     pub(super) page_press: Option<PagePress>,
     pub(super) page_drag: Option<usize>,
+    /// Page-order lock (langviews line, user ruling
+    /// 2026-12-03): a notes view built from a
+    /// language-switched host (a switched deck frame or
+    /// index detail) shows the switched sequence — the
+    /// 前移/后移 buttons and the row drag stand down, so
+    /// no order collected here can fold into the host
+    /// frame's working order when the view closes (the
+    /// switched view is read-only, the detail's own gate).
+    /// Note editing is unaffected: a script belongs to
+    /// the version on screen, switched or not (the line-C
+    /// caliber the deck builders already follow).
+    pub(super) order_locked: bool,
     /// 讲稿栏开关 (prototype 讲稿：开/关）: off hides the note
     /// column and the slides take the full row width.
     pub(super) script_on: bool,
@@ -472,6 +484,17 @@ pub(super) struct SrNormalState {
     /// prompt at close — no silent drop, no new save
     /// channel).
     pub(super) order_changed: bool,
+    /// Page-order lock (langviews line, user ruling
+    /// 2026-12-03): a normal view built from a
+    /// language-switched host (a switched deck frame or
+    /// index detail) shows the switched sequence — the
+    /// rail drag stands down, so the order can never move
+    /// and nothing folds into the host's working order
+    /// on close (the switched view is read-only, the
+    /// detail's own gate). Note editing is unaffected: a
+    /// note belongs to the version on screen, switched
+    /// or not (the line-C caliber).
+    pub(super) order_locked: bool,
 }
 
 /// The deck's view pages (user ruling 2026-11-30: a page
@@ -1312,6 +1335,65 @@ impl App {
         self.say(format!("已切换为{}视图（只读）", self.lang_list_name(&target)));
     }
 
+    /// The switched view's display pages as an explicit
+    /// entry set (langswitch follow-up, user ruling
+    /// 2026-12-03): what an export of the open deck must
+    /// assemble while a switched view stands — the frame's
+    /// `pages` IS the switched sequence (bound segments
+    /// rebuilt onto the counterparts' home versions, kept
+    /// / missing segments in place), so the set is the
+    /// pages themselves, in wall order, duplicates and
+    /// all. None when the top frame is not a switched
+    /// deck. The unit id rides each segment's SOURCE entry
+    /// (lang_spans' alignment over the item's resolved
+    /// entries, deck_lang_src's skip of version-less rows
+    /// mirrored) as the client's best knowledge — the
+    /// export channel derives the owning unit from each
+    /// version record, so a bound segment's home unit is
+    /// authoritative where it is assembled, not here.
+    pub(super) fn deck_switched_export_pages(
+        &self,
+    ) -> Option<Vec<crate::local_dispatch::EntrySetPage>> {
+        let st = match self.showroom.stack.top() {
+            SrFrame::Deck(d) if d.view_lang.is_some() => d,
+            _ => return None,
+        };
+        let mut seg_units: Vec<String> = Vec::new();
+        if let Some(entries) = st.item.get("resolved_entries").and_then(|r| r.as_array()) {
+            for row in entries {
+                let ver = row.get("resolved").cloned().unwrap_or(Value::Null);
+                if s(&ver, "id").is_empty() {
+                    continue;
+                }
+                seg_units.push(
+                    row.get("entry")
+                        .map(|e| s(e, "unit_id"))
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        let pages = st
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(at, page)| {
+                let seg = st
+                    .lang_spans
+                    .iter()
+                    .position(|(start, len)| at >= *start && at < start + len);
+                crate::local_dispatch::EntrySetPage {
+                    unit_id: seg
+                        .and_then(|k| seg_units.get(k))
+                        .cloned()
+                        .unwrap_or_default(),
+                    version_id: page.version_id.clone(),
+                    page_idx: page.slot,
+                }
+            })
+            .collect();
+        Some(pages)
+    }
+
     /// Open the 普通视图 page (#216) for the deck frame on
     /// top of the showroom stack: the prototype's normal
     /// view (left thumbnail rail + one large page + its
@@ -1338,7 +1420,7 @@ impl App {
     /// fully before the old one closes — a failed build
     /// leaves the open view exactly as it was).
     pub(super) fn build_deck_normal(&mut self) -> Option<SrNormalState> {
-        let (item, pages, selected, rail_w, notes_h, lang_scripts) =
+        let (item, pages, selected, rail_w, notes_h, lang_scripts, order_locked) =
             match self.showroom.stack.top() {
                 SrFrame::Deck(d) => (
                     d.item.clone(),
@@ -1351,6 +1433,7 @@ impl App {
                     } else {
                         std::collections::HashMap::new()
                     },
+                    d.view_lang.is_some(),
                 ),
                 _ => return None,
             };
@@ -1411,6 +1494,7 @@ impl App {
             closed: false,
             switch_to: None,
             order_changed: false,
+            order_locked,
         })
     }
 
@@ -1435,7 +1519,12 @@ impl App {
         } else {
             branch.to_string()
         };
-        let detail = match self.index.stack.top() {
+        // A switched frame's views follow the switch
+        // (langviews line): the open frame hands over its
+        // view payload — its synthetic switched rows in
+        // place of the original resolution — and the view
+        // locks its page order with the switch.
+        let (detail, view_switched) = match self.index.stack.top() {
             IndexFrame::Detail(d)
                 if d.index_id == index_id
                     && (if d.branch.is_empty() {
@@ -1444,7 +1533,7 @@ impl App {
                         d.branch.clone()
                     }) == branch =>
             {
-                d.detail.clone()
+                d.view_payload()
             }
             _ => match self.call_work(
                 "GET",
@@ -1454,7 +1543,7 @@ impl App {
                 ),
                 None,
             ) {
-                Ok(v) => v,
+                Ok(v) => (v, false),
                 Err(e) => {
                     self.msg = format!("打开索引失败：{e}");
                     return None;
@@ -1498,6 +1587,7 @@ impl App {
             closed: false,
             switch_to: None,
             order_changed: false,
+            order_locked: view_switched,
         })
     }
 
@@ -1542,6 +1632,7 @@ impl App {
             closed: false,
             switch_to: None,
             order_changed: false,
+            order_locked: false,
         })
     }
 
@@ -2453,11 +2544,25 @@ impl App {
                         for (column, page) in row.iter().enumerate() {
                             let index = row_index * columns + column;
                             ui.vertical(|ui| {
+                                // 整份语言切换 (line C): one
+                                // kept-entry derivation drives
+                                // both the tile's orange alert
+                                // frame (user order 2026-12-03:
+                                // Some(false) — no usable
+                                // counterpart — frames the card
+                                // itself, the deck twin of the
+                                // #20.1.1 entry rule) and the
+                                // 缺译 / 对偶散居 chip under it;
+                                // scattered pages have
+                                // counterparts and keep the
+                                // plain frame.
+                                let missing = deck_page_missing(st, index);
                                 let response = self.showroom_page_thumbnail(
                                     ui,
                                     page,
                                     width,
                                     st.selected_page == Some(index),
+                                    missing == Some(false),
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
@@ -2477,7 +2582,7 @@ impl App {
                                 // counterpart exists, 对偶散居
                                 // where counterparts exist but
                                 // share no single version.
-                                if let Some(scattered) = deck_page_missing(st, index) {
+                                if let Some(scattered) = missing {
                                     chip(
                                         ui,
                                         if scattered { "对偶散居" } else { "缺译" },
@@ -2748,6 +2853,7 @@ impl App {
                                     page,
                                     tile_w,
                                     index == sel,
+                                    false,
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
@@ -2769,7 +2875,11 @@ impl App {
                             // sidebar folder drag's pattern):
                             // while a drag is armed, tile clicks
                             // are suppressed — the release
-                            // belongs to the drop.
+                            // belongs to the drop. A
+                            // language-switched view's order is
+                            // locked (langviews line): the whole
+                            // resolution stands down, the press
+                            // never arms.
                             let pointer = ui.input(|i| i.pointer.interact_pos());
                             let primary_down = ui.input(|i| i.pointer.primary_down());
                             let primary_released =
@@ -2779,7 +2889,7 @@ impl App {
                                 st.page_press = None;
                                 st.page_drag = None;
                             }
-                            if let Some(pos) = pointer {
+                            if let Some(pos) = pointer.filter(|_| !st.order_locked) {
                                 if primary_down && st.page_drag.is_none() {
                                     if st.page_press.is_none()
                                         && ui.input(|i| i.pointer.primary_pressed())
@@ -3144,8 +3254,9 @@ impl App {
         page: &ShowroomPage,
         width: f32,
         selected: bool,
+        alert: bool,
     ) -> egui::Response {
-        self.thumb_response(ui, &page.version_id, page.slot, width, selected)
+        self.thumb_response_alert(ui, &page.version_id, page.slot, width, selected, alert)
             .on_hover_text("单击选定，双击预览")
     }
 

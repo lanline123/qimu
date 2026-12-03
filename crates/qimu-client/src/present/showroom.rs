@@ -352,9 +352,14 @@ impl App {
                                                     .on_hover_text(&title);
                                                 }
                                                 ui.add_space(8.0);
+                                                // A language-switched
+                                                // view's order is locked
+                                                // (langviews line): both
+                                                // move buttons grey out
+                                                // with the switch.
                                                 if row_move_button(
                                                     ui,
-                                                    idx > 0,
+                                                    idx > 0 && !st.order_locked,
                                                     "前移",
                                                     std::f32::consts::FRAC_PI_2,
                                                 ) && st.page_drag.is_none()
@@ -363,7 +368,7 @@ impl App {
                                                 }
                                                 if row_move_button(
                                                     ui,
-                                                    idx + 1 < total,
+                                                    idx + 1 < total && !st.order_locked,
                                                     "后移",
                                                     -std::f32::consts::FRAC_PI_2,
                                                 ) && st.page_drag.is_none()
@@ -642,7 +647,10 @@ impl App {
                     st.page_press = None;
                     st.page_drag = None;
                 }
-                if let Some(pos) = pointer {
+                // A language-switched view's order is locked
+                // (langviews line): the whole drag resolution
+                // stands down, the press never arms.
+                if let Some(pos) = pointer.filter(|_| !st.order_locked) {
                     if primary_down && st.page_drag.is_none() {
                         if st.page_press.is_none()
                             && ui.input(|i| i.pointer.primary_pressed())

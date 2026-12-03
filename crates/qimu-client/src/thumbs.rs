@@ -504,7 +504,32 @@ impl App {
         width: f32,
         current: bool,
     ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true)
+        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, false)
+    }
+
+    /// thumb_response with a missing-counterpart alert frame
+    /// (user order 2026-12-03, the deck-wall twin of the
+    /// #20.1.1 entry-card rule): under a whole-deck language
+    /// switch, a page that stayed in its original language
+    /// because no usable counterpart exists wears the 缺译
+    /// orange (CHIP_ORANGE_FG) as its tile frame, so the
+    /// missing page reads at card level and not only in the
+    /// caption row's chip. The alert stroke is the current
+    /// stroke's twin — same 1.5 width, same seat — and
+    /// selection still outranks it: a selected tile keeps
+    /// the ACCENT frame, and the orange returns when the
+    /// selection moves on. Sole caller: the deck detail
+    /// page wall via showroom_page_thumbnail.
+    pub(super) fn thumb_response_alert(
+        &mut self,
+        ui: &mut egui::Ui,
+        version_id: &str,
+        page: usize,
+        width: f32,
+        current: bool,
+        alert: bool,
+    ) -> egui::Response {
+        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, alert)
     }
 
     /// thumb_response with the slide-art placeholder (visual
@@ -540,6 +565,7 @@ impl App {
             true,
             Some((eyebrow, title)),
             true,
+            false,
         )
     }
 
@@ -570,6 +596,7 @@ impl App {
             false,
             true,
             Some((eyebrow, title)),
+            false,
             false,
         )
     }
@@ -603,6 +630,7 @@ impl App {
             false,
             Some((eyebrow, title)),
             false,
+            false,
         )
     }
 
@@ -617,6 +645,7 @@ impl App {
         flush_top: bool,
         art: Option<(&str, &str)>,
         outline: bool,
+        alert: bool,
     ) -> egui::Response {
         let h = width * 9.0 / 16.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
@@ -763,6 +792,25 @@ impl App {
                     outline_rect,
                     outline_radius,
                     egui::Stroke::new(1.5, ACCENT),
+                    stroke_kind,
+                );
+            } else if alert {
+                // The missing-counterpart alert (thumb_response_
+                // alert): the current stroke's seat and width
+                // in the 缺译 orange — colour only, so the
+                // tile never shifts; it yields to the ACCENT
+                // stroke while the tile is selected (the
+                // current branch above) and takes precedence
+                // over the hover line below while it stands.
+                let stroke_kind = if flush_top {
+                    egui::StrokeKind::Middle
+                } else {
+                    egui::StrokeKind::Inside
+                };
+                ui.painter().rect_stroke(
+                    outline_rect,
+                    outline_radius,
+                    egui::Stroke::new(1.5, CHIP_ORANGE_FG),
                     stroke_kind,
                 );
             } else if resp.hovered() {

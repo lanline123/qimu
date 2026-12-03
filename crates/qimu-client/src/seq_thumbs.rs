@@ -201,7 +201,12 @@ impl App {
                         d.branch.clone()
                     }) == branch =>
             {
-                d.detail.clone()
+                // A switched frame's views follow the
+                // switch (langviews line): the payload is
+                // the frame's view payload — its synthetic
+                // switched rows in place of the original
+                // resolution.
+                d.view_payload().0
             }
             _ => match self.call_work(
                 "GET",

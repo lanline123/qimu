@@ -103,6 +103,29 @@ impl App {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, CallFail> {
+        // Transport backoff gate for reads (dead-server third
+        // mouth, 2026-12-03): while the patrol backoff is
+        // running, a GET does not knock at all — it returns the
+        // transport verdict the last real failure produced, so
+        // a user-initiated read (the server-owned unit detail
+        // above all) answers at once with 「服务器不可达」
+        // instead of freezing the frame for the OS's ~2 s
+        // loopback refusal on every click. The gate is a pure
+        // read of the cooldown the call layer itself arms: it
+        // feeds nothing (no knock happened, so the ladder does
+        // not advance), clears nothing, and spawns no probe —
+        // recovery stays with the patrol's expiry probe and
+        // with any answered call. Writes are NOT gated: a
+        // user-initiated action still knocks immediately, and
+        // its outcome re-feeds the ladder exactly as before.
+        // Login and the other connection actions never pass
+        // through here (they use raw_call, or POST), so
+        // establishing a session can never be gated.
+        if method == "GET" && self.org_cooldown_active() {
+            return Err(CallFail::Transport(format!(
+                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
+            )));
+        }
         // Reachability latch (audit issue 4): every call against
         // the active server feeds `org_unreachable` — a transport
         // failure marks the server unreachable, so `org_online`
@@ -192,6 +215,30 @@ impl App {
             }
         } else if crate::local_dispatch::claimed_write(method, path) {
             return Err(tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string());
+        }
+        // The edit-lock claim is the one write shape whose
+        // REST fallthrough passes the backoff gate too
+        // (diagnosis Q3②): its heartbeat caller is a 30 s
+        // timer, not a user action, and against a dead server
+        // every beat would otherwise pay the same ~2 s frame
+        // freeze as an ungated read. The gate sits here, at
+        // the fallthrough, so a locally-held lock — Answered
+        // by the dispatch above — keeps beating untouched;
+        // only a claim that would really knock is answered
+        // from the cooldown. The save-time re-check shares
+        // this call shape and lands in the same gate: its
+        // outcome is unchanged (the claim fails as
+        // unreachable, exactly as a real knock against the
+        // dead server would fail), minus the freeze.
+        if method == "POST"
+            && path.starts_with("/v1/versions/")
+            && path.ends_with("/edit-lock")
+            && self.org_cooldown_active()
+        {
+            return Err(CallFail::Transport(format!(
+                "backoff gate: POST {path} not attempted while the org transport cooldown is running"
+            ))
+            .into_string());
         }
         self.call(method, path, body)
     }
@@ -662,8 +709,15 @@ impl App {
         // reachability latch itself (audit issues 3+4): the
         // probes above just proved this server answers, and the
         // new guest context must not inherit the previous
-        // connection's unreachable mark.
+        // connection's unreachable mark. The transport backoff
+        // is the same class of inherited mark and is cleared
+        // with it (sync_from_active clears both): since the
+        // read gate in `call_k` consults the cooldown, a stale
+        // one would otherwise gate this fresh context's reads
+        // for a server that was just proven alive.
         self.org_unreachable.set(false);
+        self.org_cooldown_until.set(None);
+        self.org_cooldown_strikes.set(0);
         self.persist_conns();
         // A different identity context than whatever was on screen:
         // drop the previous context's server data, then load the
@@ -1272,6 +1326,20 @@ impl App {
             .set(Some(std::time::Instant::now() + std::time::Duration::from_secs(secs)));
     }
 
+    /// Whether the transport backoff armed by
+    /// `note_org_transport_failure` is still running — the
+    /// pure state read behind both gates: the patrol's
+    /// (`org_patrol_blocked`, which adds the login gate and
+    /// the expiry probe on top) and the read gate in
+    /// `call_k` (which adds nothing else: no login
+    /// condition, no probe, no ladder feed).
+    pub(super) fn org_cooldown_active(&self) -> bool {
+        matches!(
+            self.org_cooldown_until.get(),
+            Some(until) if std::time::Instant::now() < until
+        )
+    }
+
     /// Whether the org patrol (refresh_org's sweep,
     /// refresh_guest's live fetch, apply_dirty's org group)
     /// must hold its REST fire this cycle: a backoff is
@@ -1282,9 +1350,13 @@ impl App {
     /// lands (see poll_org_probe). With no active connection
     /// there is no patrol target at all: hold, and never fire
     /// a probe at whatever address `server` happens to hold.
-    /// User-initiated calls never pass through here: they
-    /// knock immediately, and their outcome re-feeds the
-    /// backoff through the call layer.
+    /// User-initiated calls never pass through here — the
+    /// login gate and the probe belong to the patrol alone.
+    /// Their writes knock immediately, and every real knock's
+    /// outcome re-feeds the backoff through the call layer;
+    /// since the third-mouth fix (2026-12-03) their reads
+    /// consult the same cooldown in `call_k` instead of
+    /// knocking a known-dead server on every click.
     ///
     /// The patrol's master gate is the login state (user
     /// ruling 2026-12-02: while not logged in, the client

@@ -957,7 +957,18 @@ impl App {
                 }
             } else if let Some((_, id, branch, include_notes, name)) = &detail_index {
                 let (id, branch, name) = (id.clone(), branch.clone(), name.clone());
-                self.export_index_bar_pdf(&id, &branch, *include_notes, &name);
+                if self.idx_view_switched() {
+                    // Switched language view (langswitch
+                    // follow-up, user ruling 2026-12-03):
+                    // the displayed pages go out through the
+                    // explicit entry-set channel — the by-id
+                    // chain would assemble the original
+                    // language the user no longer sees.
+                    let pages = self.idx_switched_export_pages().unwrap_or_default();
+                    self.export_entry_set_pdf(&pages, &name, *include_notes);
+                } else {
+                    self.export_index_bar_pdf(&id, &branch, *include_notes, &name);
+                }
             } else if index_wall {
                 let items: Vec<WallExportItem> = self
                     .wall_export_indexes()
@@ -974,7 +985,19 @@ impl App {
                 self.wall_export(wall_items.clone(), "pdf");
             } else {
                 let item = item.clone().unwrap();
-                self.export_showroom_pdf(&item, "slides", None);
+                if let Some(pages) = self.deck_switched_export_pages() {
+                    // Switched language view (langswitch
+                    // follow-up, user ruling 2026-12-03):
+                    // the deck's displayed (switched) pages,
+                    // through the explicit entry-set channel;
+                    // notes stay out, the standing slides-form
+                    // caliber (try_pdf_local assembles the
+                    // by-id deck the same way).
+                    let stem = s(&item, "title");
+                    self.export_entry_set_pdf(&pages, &stem, false);
+                } else {
+                    self.export_showroom_pdf(&item, "slides", None);
+                }
             }
         }
         if ChromeIcons
@@ -985,9 +1008,20 @@ impl App {
                 if let Some((specs, stem)) = self.resolve_unit_export() {
                     self.export_unit_pages_pptx(&specs, &stem);
                 }
-            } else if let Some((index, _, _, _, _)) = &detail_index {
-                let index = index.clone();
-                self.export_index_file(&index, "personal");
+            } else if let Some((index, _, _, include_notes, name)) = &detail_index {
+                if self.idx_view_switched() {
+                    // Switched language view (langswitch
+                    // follow-up, user ruling 2026-12-03):
+                    // the displayed pages go out through the
+                    // explicit entry-set channel — the by-id
+                    // chain would assemble the original
+                    // language the user no longer sees.
+                    let pages = self.idx_switched_export_pages().unwrap_or_default();
+                    self.export_entry_set_pptx(&pages, name, *include_notes);
+                } else {
+                    let index = index.clone();
+                    self.export_index_file(&index, "personal");
+                }
             } else if index_wall {
                 let items: Vec<WallExportItem> = self
                     .wall_export_indexes()
@@ -1004,7 +1038,19 @@ impl App {
                 self.wall_export(wall_items, "pptx");
             } else {
                 let item = item.clone().unwrap();
-                self.export_showroom_pptx(&item);
+                if let Some(pages) = self.deck_switched_export_pages() {
+                    // Switched language view (langswitch
+                    // follow-up, user ruling 2026-12-03):
+                    // the deck's displayed (switched) pages,
+                    // through the explicit entry-set channel;
+                    // notes ride along, the standing deck
+                    // PPTX caliber (export_showroom_pptx
+                    // assembles the by-id deck with notes).
+                    let stem = s(&item, "title");
+                    self.export_entry_set_pptx(&pages, &stem, true);
+                } else {
+                    self.export_showroom_pptx(&item);
+                }
             }
         }
         tool_vsep(ui);
