@@ -399,12 +399,20 @@ pub(super) struct DeckState {
     /// Per-entry kept-original flags under the current
     /// switch (parallel to lang_src): true where the entry
     /// stayed in its original language because no usable
-    /// counterpart exists (missing / unavailable) — the wall
-    /// marks those pages 缺译. `lang_scattered` is the
+    /// counterpart exists (missing) — the wall marks those
+    /// pages 缺译. `lang_scattered` is the
     /// subset whose pages DO have counterparts, just not
     /// co-located in one version （对偶散居）.
     pub(super) lang_kept: Vec<bool>,
     pub(super) lang_scattered: Vec<bool>,
+    /// The unavailable subset of the kept-original entries
+    /// (parallel to lang_src): the entry's own resolved
+    /// version does not stand in this library, so the
+    /// resolve never looked for a counterpart — the wall
+    /// marks those pages with the grey 不在本地库 chip and
+    /// NO orange frame (split out of the 缺译 mark,
+    /// unified with the index side 2026-12-03).
+    pub(super) lang_unavail: Vec<bool>,
     /// Counterpart versions' full scripts arrays, fetched at
     /// switch time: the note base the deck's views merge
     /// over the item payload's own map (which only covers
@@ -688,9 +696,10 @@ pub(super) fn deck_lang_src(
 
 /// Whether the page at `index` stayed in the deck's
 /// original language under the current switch (line C):
-/// Some(scattered) for a kept entry's page — the wall
+/// Some(scattered) for a missing entry's page — the wall
 /// marks it 缺译， or 对偶散居 when `scattered` — and None
-/// for switched pages and for the unswitched deck.
+/// for switched pages, for unavailable pages (see
+/// `deck_page_unavailable`) and for the unswitched deck.
 pub(super) fn deck_page_missing(st: &DeckState, index: usize) -> Option<bool> {
     if st.view_lang.is_none() {
         return None;
@@ -704,6 +713,29 @@ pub(super) fn deck_page_missing(st: &DeckState, index: usize) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Whether the page at `index` belongs to an entry whose
+/// own resolved version does not stand in this library
+/// under the current switch: the resolve returned
+/// `unavailable` for it, so it stayed in its original
+/// language without a counterpart ever being looked up —
+/// the wall marks it 不在本地库 (grey, no orange frame),
+/// the deck twin of the index side's Unavailable mark.
+/// Same spans derivation as `deck_page_missing`, split
+/// from the same per-entry flags `deck_lang_switch` fills.
+pub(super) fn deck_page_unavailable(st: &DeckState, index: usize) -> bool {
+    if st.view_lang.is_none() {
+        return false;
+    }
+    let Some(entry) = st
+        .lang_spans
+        .iter()
+        .position(|(start, len)| index >= *start && index < start + len)
+    else {
+        return false;
+    };
+    st.lang_unavail.get(entry).copied().unwrap_or(false)
 }
 
 /// The flattened page sequence of SELECTED resolved
@@ -964,6 +996,7 @@ impl App {
                 lang_avail: None,
                 lang_kept: Vec::new(),
                 lang_scattered: Vec::new(),
+                lang_unavail: Vec::new(),
                 lang_scripts: std::collections::HashMap::new(),
                 lang_titles: Vec::new(),
             }));
@@ -1028,6 +1061,7 @@ impl App {
             lang_avail: None,
             lang_kept: Vec::new(),
             lang_scattered: Vec::new(),
+            lang_unavail: Vec::new(),
             lang_scripts: std::collections::HashMap::new(),
             lang_titles: Vec::new(),
         }));
@@ -1153,6 +1187,7 @@ impl App {
                 d.view_lang = None;
                 d.lang_kept = Vec::new();
                 d.lang_scattered = Vec::new();
+                d.lang_unavail = Vec::new();
                 d.lang_scripts = std::collections::HashMap::new();
                 d.lang_titles = Vec::new();
                 d.reorder = None;
@@ -1260,6 +1295,7 @@ impl App {
         let mut new_titles: Vec<String> = Vec::with_capacity(base.len());
         let mut kept: Vec<bool> = Vec::new();
         let mut scattered: Vec<bool> = Vec::new();
+        let mut unavail: Vec<bool> = Vec::new();
         for (idx, (start, len)) in spans.iter().enumerate() {
             let seg = &base[*start..start + len];
             let res = &results[idx];
@@ -1302,17 +1338,23 @@ impl App {
                 }
                 kept.push(false);
                 scattered.push(false);
+                unavail.push(false);
             } else {
                 new_pages.extend(seg.iter().cloned());
                 for j in 0..*len {
                     new_titles.push(orig_titles.get(start + j).cloned().unwrap_or_default());
                 }
                 // kept = the entry already wears the target
-                // language (no chip); missing / unavailable
-                // stay in a foreign-to-target language and
-                // take the 缺译 mark.
-                kept.push(state != "kept");
+                // language (no chip); missing stays in a
+                // foreign-to-target language and takes the
+                // 缺译 mark. unavailable never got as far as
+                // looking for a counterpart — its own version
+                // is not in this library — and splits out to
+                // the grey 不在本地库 mark instead (unified
+                // with the index side 2026-12-03).
+                kept.push(state != "kept" && state != "unavailable");
                 scattered.push(res["scattered"].as_bool().unwrap_or(false));
+                unavail.push(state == "unavailable");
             }
         }
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
@@ -1323,6 +1365,7 @@ impl App {
             d.view_lang = Some(target.clone());
             d.lang_kept = kept;
             d.lang_scattered = scattered;
+            d.lang_unavail = unavail;
             d.lang_scripts = scripts;
             d.lang_titles = new_titles;
             d.reorder = None;
@@ -2555,7 +2598,12 @@ impl App {
                                 // 缺译 / 对偶散居 chip under it;
                                 // scattered pages have
                                 // counterparts and keep the
-                                // plain frame.
+                                // plain frame. Unavailable pages
+                                // split out of this derivation
+                                // (2026-12-03): their own version
+                                // is not in this library, so they
+                                // take the grey 不在本地库 chip
+                                // below and keep the plain frame.
                                 let missing = deck_page_missing(st, index);
                                 let response = self.showroom_page_thumbnail(
                                     ui,
@@ -2589,6 +2637,9 @@ impl App {
                                         CHIP_ORANGE_FG,
                                         CHIP_ORANGE_BG,
                                     );
+                                }
+                                if deck_page_unavailable(st, index) {
+                                    chip(ui, "不在本地库", CHIP_GRAY_FG, CHIP_GRAY_BG);
                                 }
                             });
                         }
