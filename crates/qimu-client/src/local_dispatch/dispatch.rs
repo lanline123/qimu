@@ -697,16 +697,22 @@ impl LocalStore {
                     // form (user ruling 2026-12-03): each
                     // source language line is judged
                     // against this unit's languages — a
-                    // colliding (or unpublished) line is
-                    // born as an unnumbered draft exactly
-                    // as in merge-new-draft, a published
-                    // line in a language this unit does not
-                    // speak is absorbed whole as a formal
-                    // version keeping its number, standing
-                    // as this block's counterpart version
-                    // of that language (block-level
-                    // counterpart; no page binding rows are
-                    // written). The source dissolves. The
+                    // colliding line is born as an
+                    // unnumbered draft exactly as in
+                    // merge-new-draft (an unpublished line
+                    // in a language this unit DOES speak
+                    // likewise), while a line in a language
+                    // this unit does not speak is born
+                    // whole as a formal version — a
+                    // published one keeping its number, an
+                    // unpublished one formalized by the
+                    // drag and numbered through the binding
+                    // same-number channel (user ruling
+                    // 2026-12-03 18:51) — standing as this
+                    // block's counterpart version of that
+                    // language (block-level counterpart;
+                    // no page binding rows are written).
+                    // The source dissolves. The
                     // response carries the created versions
                     // plus the renditions the absorb route
                     // created, for the undo capture.

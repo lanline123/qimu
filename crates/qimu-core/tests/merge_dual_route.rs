@@ -503,7 +503,13 @@ fn same_language_drag_is_the_draft_route_verbatim() {
 }
 
 #[test]
-fn working_draft_of_foreign_line_stays_a_draft() {
+fn working_draft_of_foreign_line_formalizes_beside_its_absorbed_head() {
+    // User ruling 2026-12-03 18:51 (option B) revised
+    // the 16:26 sub-rule this test used to guard: a
+    // FOREIGN line's working draft no longer stays a
+    // draft when dragged — it is formalized by the drag
+    // (the same-language working draft still drafts;
+    // see the fence in dual_route_formalize.rs).
     let (_root, store) = temp_store("workguard");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, ver_id) =
@@ -514,8 +520,9 @@ fn working_draft_of_foreign_line_stays_a_draft() {
     // the English head.
     let working = store.seed_working_draft(&src_rend_id, "tester").unwrap();
     assert_eq!(working.status, "working");
-    let (tgt_id, _tr, _tv) =
+    let (tgt_id, _tr, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
+    let tgt_ver = store.get_version(&tgt_ver_id).unwrap();
 
     let snap = store.snapshot_unit(&src_id).unwrap();
     let (created, created_rends, rebinds) = store
@@ -524,22 +531,46 @@ fn working_draft_of_foreign_line_stays_a_draft() {
     assert_eq!(
         created.len(),
         2,
-        "the head absorbs, the working draft drafts"
+        "the head absorbs, the working draft formalizes"
+    );
+    assert!(
+        created.iter().all(|v| v.status == "normal"),
+        "no draft is born for a foreign line anymore: {created:?}"
     );
     // The published head took the absorb route.
-    let absorbed = created.iter().find(|v| v.status == "normal").unwrap();
+    let absorbed = created
+        .iter()
+        .find(|v| page_ids(v) == page_ids(&ver))
+        .unwrap();
     assert_eq!(absorbed.semver, ver.semver);
     assert_eq!(absorbed.lang, "en");
-    assert_eq!(page_ids(absorbed), page_ids(&ver));
-    // The working draft's pages were NOT formalized by
-    // the drag: they are an unnumbered draft.
-    let draft = created.iter().find(|v| v.status == "draft").unwrap();
-    assert!(draft.semver.is_empty());
-    assert_eq!(draft.lang, "en");
-    assert_eq!(page_ids(draft), page_ids(&working));
+    // The working draft was formalized by the drag: a
+    // NORMAL version holding the working draft's pages,
+    // numbered through the binding same-number channel —
+    // the target counterpart's number (the Chinese
+    // head's) borrowed first; the absorbed head already
+    // holds that number in this rendition, so the
+    // borrowed number steps one minor along the bump
+    // chain (the absorb route's standing deviation).
+    let formalized = created
+        .iter()
+        .find(|v| page_ids(v) == page_ids(&working) && v.id != absorbed.id)
+        .unwrap();
+    assert_eq!(formalized.lang, "en");
+    assert_eq!(formalized.rendition_id, absorbed.rendition_id);
+    let borrowed = SemVer::parse(&tgt_ver.semver).unwrap();
+    let expected = if borrowed.to_string() == ver.semver {
+        borrowed.bumped(qimu_core::semver::Increment::Minor)
+    } else {
+        borrowed
+    };
+    assert_eq!(formalized.semver, expected.to_string());
     assert_eq!(created_rends.len(), 1);
 
-    // Undo restores the source WITH its working draft.
+    // Undo restores the source WITH its working draft
+    // (as a working draft — the source comes back whole
+    // from its snapshot; the formalized birth in the
+    // target goes like any absorbed birth).
     let created_snaps: Vec<_> = created
         .iter()
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
@@ -547,6 +578,8 @@ fn working_draft_of_foreign_line_stays_a_draft() {
     store
         .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
+    assert!(store.get_version(&absorbed.id).is_err());
+    assert!(store.get_version(&formalized.id).is_err());
     let back = store.working_version(&src_rend_id).unwrap();
     assert_eq!(back.map(|w| w.id), Some(working.id.clone()));
 }

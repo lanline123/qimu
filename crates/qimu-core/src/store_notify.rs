@@ -1478,17 +1478,32 @@ impl Store {
     /// the way `merge_unit_into_new_draft` lands it — a
     /// fresh UNNUMBERED draft in the target's lead
     /// rendition, stamped with the source line's own
-    /// language — and so does every line that is not
-    /// published yet: unpublished work (a working draft,
-    /// a parked draft heading its line) is never
-    /// formalized by being dragged. A PUBLISHED line
-    /// whose language the target does NOT speak takes
-    /// the absorb route instead: the line's version is
-    /// born whole in the target as a NORMAL version of
-    /// the target's (form, language) rendition, KEEPING
-    /// the source version's number, so the source block's
-    /// language version and the target's stand as
-    /// counterparts at the CONTENT-BLOCK level. The
+    /// language — and so does every unpublished line in
+    /// such a language: unpublished work (a working
+    /// draft, a parked draft heading its line) in a
+    /// language the target already speaks is never
+    /// formalized by being dragged (the 16:26 ruling,
+    /// standing for the colliding side). A line whose
+    /// language the target does NOT speak takes the
+    /// absorb route instead: the line's version is born
+    /// whole in the target as a NORMAL version of the
+    /// target's (form, language) rendition, so the source
+    /// block's language version and the target's stand as
+    /// counterparts at the CONTENT-BLOCK level. A
+    /// PUBLISHED such line keeps the source version's
+    /// number; an UNPUBLISHED such line — a working
+    /// draft, a parked draft heading its line — is
+    /// formalized by the drag (user ruling 2026-12-03
+    /// 18:51, option B, aligning this route with the
+    /// #31 in-page paths, whose involved drafts
+    /// formalize in place): it takes its number through
+    /// the binding same-number channel, the target
+    /// counterpart's published number borrowed first and
+    /// the standing publish numbering rule behind it, so
+    /// the counterpart consumers — which only ever read
+    /// published versions — see the line at once instead
+    /// of reporting it unbound while it lies in the
+    /// target as a draft. The
     /// counterpart fact is the version's own language
     /// stamp plus its home block — this route writes NO
     /// page_bindings rows and never calls the page
@@ -1518,7 +1533,11 @@ impl Store {
     /// pinned to an absorbed version — index entries,
     /// saved-assembly entries, non-live showroom pins —
     /// are re-pointed at the born row in the surviving
-    /// module BEFORE the source dissolves (user model
+    /// module BEFORE the source dissolves (a formalized
+    /// line's references ride the same migration: its
+    /// landing is published at birth, so there is
+    /// nothing to wait for and no provisional mark is
+    /// ever written for it) (user model
     /// ruling 2026-12-03: a reference releases the
     /// dissolved module and re-binds to the survivor
     /// explicitly; it never dangles and never merely
@@ -1678,6 +1697,45 @@ impl Store {
                 }
             }
         }
+        // The binding same-number anchor for a formalized
+        // foreign draft line (user ruling 2026-12-03
+        // 18:51): the number the target's counterpart
+        // published version carries — the lead rendition's
+        // newest published version first (the lead is this
+        // route's own anchor rendition: the draft route
+        // lands there), else the highest published number
+        // anywhere in the target. None when the target
+        // holds no published version at all: the
+        // formalized birth then numbers by the standing
+        // publish rule in its own rendition (at the birth
+        // below).
+        let counterpart_num: Option<SemVer> = {
+            let lead_num = self
+                .list_versions(&tgt_rend.id)?
+                .iter()
+                .filter(|v| v.status == "normal")
+                .filter_map(|v| SemVer::parse(&v.semver).ok())
+                .next();
+            match lead_num {
+                Some(n) => Some(n),
+                None => {
+                    let mut best: Option<SemVer> = None;
+                    for rend in &tgt_rends {
+                        for ver in self.list_versions(&rend.id)? {
+                            if ver.status == "normal" {
+                                if let Ok(sv) = SemVer::parse(&ver.semver) {
+                                    best = Some(match best {
+                                        Some(b) if b >= sv => b,
+                                        _ => sv,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    best
+                }
+            }
+        };
         // The renditions the target already owns: the
         // absorb route reports only the ones IT creates.
         let mut known_rends: HashSet<String> = tgt_rends.iter().map(|r| r.id.clone()).collect();
@@ -1689,7 +1747,9 @@ impl Store {
         let mut created_rends: Vec<RenditionRec> = Vec::new();
         // The absorb route's landings, for the reference
         // migration below: (source rendition, source
-        // version, born version) per absorbed line.
+        // version, born version) per absorbed line — and
+        // per formalized line, whose published landing
+        // takes the same migration.
         let mut absorbed: Vec<(String, String, VersionRec)> = Vec::new();
         // The draft route's landings, for its reference
         // re-anchor below: (source rendition, language,
@@ -1701,19 +1761,34 @@ impl Store {
         // is resolved after every birth, below.
         let mut draft_landings: Vec<(String, String, String)> = Vec::new();
         for line in &lines {
-            // The routing judgment: absorb is for a
-            // PUBLISHED line (status normal, carrying its
-            // number) whose language the target does not
-            // speak. Everything else — a colliding
-            // language, a working draft, a parked draft
-            // heading its line — takes the draft route.
-            let absorb_num =
-                if !line.working && line.status == "normal" && !tgt_langs.contains(&line.lang) {
-                    line.semver
-                } else {
-                    None
-                };
-            let Some(num0) = absorb_num else {
+            // The routing judgment: a line whose language
+            // the target does not speak is born whole as a
+            // NORMAL version of the target's (form,
+            // language) rendition — the absorb route,
+            // whether the line arrives published or not. A
+            // PUBLISHED such line keeps its own number; an
+            // UNPUBLISHED such line (a working draft, a
+            // parked draft heading its line) is formalized
+            // by the drag (user ruling 2026-12-03 18:51,
+            // option B — this route aligned with the #31
+            // in-page paths, whose involved drafts
+            // formalize in place) and numbers through the
+            // binding same-number channel at the birth
+            // below. Everything else — a colliding
+            // language, in any state — takes the draft
+            // route: unpublished work in a language the
+            // target already speaks is never formalized by
+            // being dragged (the 16:26 ruling, standing for
+            // the colliding side).
+            let foreign = !tgt_langs.contains(&line.lang);
+            let formalize =
+                foreign && matches!(line.status.as_str(), "draft" | "working");
+            let absorb_num = if foreign && !line.working && line.status == "normal" {
+                line.semver
+            } else {
+                None
+            };
+            if absorb_num.is_none() && !formalize {
                 // --- draft route: the merge's birth,
                 // verbatim (lead rendition, unnumbered,
                 // the source line's language restamped).
@@ -1744,12 +1819,14 @@ impl Store {
                 }
                 created.push(draft);
                 continue;
-            };
-            // --- absorb route: the line's version is born
+            }
+            // --- absorb route (a published foreign line)
+            // and formalize route (an unpublished foreign
+            // line, formalized by the drag — user ruling
+            // 2026-12-03 18:51): the line's pages are born
             // whole as a NORMAL version of the target's
-            // (form, language) rendition, keeping the
-            // source number. The birth stamps the
-            // rendition's birth language; the merge's
+            // (form, language) rendition. The birth stamps
+            // the rendition's birth language; the merge's
             // restamp then puts the source line's own
             // language on the row, exactly as the draft
             // route's rows are restamped.
@@ -1761,16 +1838,49 @@ impl Store {
                 Some(head) => head.basis_revision,
                 None => tgt_unit.current_revision,
             };
-            // The source number, verbatim — with ONE
-            // deviation: a number a row outside the
-            // surviving set already holds in this
-            // rendition (a recalled line's leftover, say)
-            // is skipped along the bump chain until a
-            // free number is found. The version is still
-            // born published with a number of its own,
-            // never demoted to a draft over a numbering
-            // collision.
-            let mut num = num0;
+            // The birth's starting number: an absorbed
+            // line's own number, verbatim; a formalized
+            // line's number through the binding
+            // same-number channel — the target
+            // counterpart's published number
+            // (`counterpart_num`, computed before the
+            // births) borrowed first, and behind it the
+            // standing publish numbering rule in the
+            // birth rendition itself (publish_number's
+            // bump mode: the rendition's head normal
+            // number, else its highest numbered
+            // non-working row, else 0.0.0, bumped one
+            // minor). From either start, ONE deviation
+            // (the absorb route's own): a number a row
+            // outside the surviving set already holds in
+            // this rendition (a recalled line's leftover,
+            // say — or the rendition's own absorbed head
+            // when a formalized working draft follows it
+            // into the same rendition) is skipped along
+            // the bump chain until a free number is
+            // found. The version is still born published
+            // with a number of its own, never demoted to
+            // a draft over a numbering collision.
+            let mut num = match (absorb_num, counterpart_num) {
+                (Some(n), _) => n,
+                (None, Some(n)) => n,
+                (None, None) => {
+                    let versions = self.list_versions(&rend.id)?;
+                    let base = versions
+                        .iter()
+                        .find(|v| v.status == "normal")
+                        .map(|v| v.semver.clone())
+                        .or_else(|| {
+                            versions
+                                .iter()
+                                .find(|v| v.status != "working" && !v.semver.is_empty())
+                                .map(|v| v.semver.clone())
+                        })
+                        .and_then(|s| SemVer::parse(&s).ok())
+                        .unwrap_or(SemVer::new(0, 0, 0));
+                    base.bumped(crate::semver::Increment::Minor)
+                }
+            };
             let mut guard = 0;
             while self.check_semver_free(&rend.id, num, None).is_err() {
                 num = num.bumped(crate::semver::Increment::Minor);
@@ -1882,7 +1992,12 @@ impl Store {
                 let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
                 for (pos, entry) in entries.iter().enumerate() {
                     if let Some(new_entry) =
-                        Self::rebind_entry_for_absorb(entry, absorbed, target_id)
+                        Self::rebind_entry_for_absorb(
+                            entry,
+                            absorbed,
+                            target_id,
+                            &self.entry_anchor_lang(entry),
+                        )
                     {
                         hits.push((pos, entry.clone(), new_entry));
                     }
@@ -1937,9 +2052,12 @@ impl Store {
                 serde_json::from_str(entries_json).unwrap_or_default();
             let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
             for (pos, entry) in entries.iter().enumerate() {
-                if let Some(new_entry) =
-                    Self::rebind_entry_for_absorb(entry, absorbed, target_id)
-                {
+                if let Some(new_entry) = Self::rebind_entry_for_absorb(
+                    entry,
+                    absorbed,
+                    target_id,
+                    &self.entry_anchor_lang(entry),
+                ) {
                     hits.push((pos, entry.clone(), new_entry));
                 }
             }
@@ -2029,24 +2147,46 @@ impl Store {
     /// home is the target now. Anything else (another
     /// line's entry, a Locked entry pinned to a
     /// non-candidate version of the line) does not move.
+    ///
+    /// One source rendition can land TWO lines in one
+    /// gesture (its published head absorbed beside its
+    /// formalized working draft, possibly of different
+    /// languages), so the rendition may name several
+    /// landings here: a Locked entry follows the landing
+    /// born for ITS pinned version exactly, and a
+    /// follow-latest entry prefers the landing of its
+    /// own anchor language, falling back to the
+    /// rendition's first landing.
     fn rebind_entry_for_absorb(
         entry: &IndexEntry,
         absorbed: &[(String, String, VersionRec)],
         target_id: &str,
+        anchor_lang: &str,
     ) -> Option<IndexEntry> {
-        let (src_ver_id, born) = absorbed
+        let landings: Vec<&(String, String, VersionRec)> = absorbed
             .iter()
-            .find(|(rend_id, _, _)| rend_id == &entry.rendition_id.0)
-            .map(|(_, ver_id, born)| (ver_id, born))?;
+            .filter(|(rend_id, _, _)| rend_id == &entry.rendition_id.0)
+            .collect();
+        if landings.is_empty() {
+            return None;
+        }
+        let born = match &entry.policy {
+            crate::model::EntryPolicy::FollowLatest => landings
+                .iter()
+                .find(|(_, _, b)| !anchor_lang.is_empty() && b.lang == anchor_lang)
+                .map(|t| t.2.clone())
+                .unwrap_or_else(|| landings[0].2.clone()),
+            crate::model::EntryPolicy::Locked { version_id } => landings
+                .iter()
+                .find(|(_, ver_id, _)| ver_id == &version_id.0)
+                .map(|t| t.2.clone())?,
+        };
         let mut next = entry.clone();
         next.unit_id = crate::model::Id(target_id.to_string());
         next.rendition_id = crate::model::Id(born.rendition_id.clone());
         match &entry.policy {
             crate::model::EntryPolicy::FollowLatest => Some(next),
-            crate::model::EntryPolicy::Locked { version_id } => {
-                if version_id.0 != *src_ver_id {
-                    return None;
-                }
+            crate::model::EntryPolicy::Locked { .. } => {
                 next.policy = crate::model::EntryPolicy::Locked {
                     version_id: crate::model::Id(born.id.clone()),
                 };

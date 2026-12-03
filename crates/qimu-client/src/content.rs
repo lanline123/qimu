@@ -3150,13 +3150,18 @@ impl App {
     /// (user ruling 2026-12-03; see
     /// Store::merge_unit_dual_route): each source language
     /// line is judged against the target's languages — a
-    /// colliding (or not-yet-published) line is born as a
-    /// NEW unnumbered draft of the target, stamped with
-    /// its own line's language, while a published line in
-    /// a language the target does not speak is absorbed
-    /// whole as a formal version of the target keeping
-    /// its number, standing as the block's counterpart
-    /// version of that language. The source dissolves
+    /// colliding line is born as a NEW unnumbered draft
+    /// of the target, stamped with its own line's
+    /// language (an unpublished line in a language the
+    /// target DOES speak likewise), while a line in a
+    /// language the target does not speak is born whole
+    /// as a formal version of the target — a published
+    /// one keeping its number, an unpublished one
+    /// formalized by the drag and numbered through the
+    /// binding same-number channel (user ruling
+    /// 2026-12-03 18:51) — standing as the block's
+    /// counterpart version of that language. The source
+    /// dissolves
     /// (the source does NOT go to the trash; what moved
     /// was the reference layer, and its page entities stay
     /// in the page store). Nothing the target already

@@ -4240,13 +4240,23 @@ impl App {
         // move — it binds to that version's pages, paired by
         // sequence order (its own ordinal, clamped to the
         // target's last page), and stays in its own version.
-        // Only a positively-known difference splits; anything
-        // unresolved falls through to the move below.
-        if let Some(detail) = self.unit_detail_snapshot(unit_id) {
-            let src_lang = detail_version_lang(&detail, src_version_id);
-            let dst_lang = detail_version_lang(&detail, target_version_id);
-            if let (Some(src_lang), Some(dst_lang)) = (src_lang, dst_lang) {
-                if src_lang != dst_lang {
+        // An unresolved language on either side refuses the
+        // whole gesture (user ruling 2026-12-03 18:51,
+        // aligning this path with the version-card drop):
+        // a page whose language cannot be confirmed never
+        // silently degrades into the plain move below.
+        let Some(detail) = self.unit_detail_snapshot(unit_id) else {
+            self.say("移动失败：无法读取模块（源页未动）");
+            return;
+        };
+        let (Some(src_lang), Some(dst_lang)) = (
+            detail_version_lang(&detail, src_version_id),
+            detail_version_lang(&detail, target_version_id),
+        ) else {
+            self.say("移动失败：无法确认版本语言（源页未动）");
+            return;
+        };
+        if src_lang != dst_lang {
                     let anchor_ids =
                         detail_version_page_ids(&detail, target_version_id)
                             .unwrap_or_default();
@@ -4309,8 +4319,6 @@ impl App {
                         ],
                     ));
                     return;
-                }
-            }
         }
         let page_ids = [page_id.to_string()];
         let eff_src = match self.move_editable_endpoint(src_version_id) {
@@ -4427,24 +4435,35 @@ impl App {
         // dropped on a seam of ANOTHER language's line does
         // not birth a version there — it binds to the seam
         // base version's pages instead, paired by sequence
-        // order, and stays in its own version. Only a
-        // positively-known difference splits; anything
-        // unresolved falls through to the birth + move below.
-        if let Some(detail) = self.unit_detail_snapshot(unit_id) {
-            let src_lang = detail_version_lang(&detail, src_version_id);
-            let line_lang = rendition_rows(&detail)
-                .iter()
-                .find(|r| r.rendition_id == rendition_id)
-                .map(|r| {
-                    let code = lang_code_of(&r.lang);
-                    if code.is_empty() {
-                        "zh".to_string()
-                    } else {
-                        code
-                    }
-                });
-            if let (Some(src_lang), Some(line_lang)) = (src_lang, line_lang) {
-                if src_lang != line_lang {
+        // order, and stays in its own version. An
+        // unresolved language on either side refuses the
+        // whole gesture (user ruling 2026-12-03 18:51,
+        // aligning this path with the version-card drop):
+        // a page whose language cannot be confirmed never
+        // silently degrades into the birth + move below.
+        let Some(detail) = self.unit_detail_snapshot(unit_id) else {
+            self.say("移动失败：无法读取模块（源页未动）");
+            return;
+        };
+        let line_lang = rendition_rows(&detail)
+            .iter()
+            .find(|r| r.rendition_id == rendition_id)
+            .map(|r| {
+                let code = lang_code_of(&r.lang);
+                if code.is_empty() {
+                    "zh".to_string()
+                } else {
+                    code
+                }
+            });
+        let (Some(src_lang), Some(line_lang)) = (
+            detail_version_lang(&detail, src_version_id),
+            line_lang,
+        ) else {
+            self.say("移动失败：无法确认版本语言（源页未动）");
+            return;
+        };
+        if src_lang != line_lang {
                     let anchor = seam_anchor_version(&detail, rendition_id, seat);
                     let Some((anchor_vid, anchor_ids)) = anchor else {
                         self.say(tr("绑定失败：目标版本线没有页面可配对（源页未动）"));
@@ -4506,8 +4525,6 @@ impl App {
                         ],
                     ));
                     return;
-                }
-            }
         }
         let page_ids = [page_id.to_string()];
         let eff_src = match self.move_editable_endpoint(src_version_id) {
