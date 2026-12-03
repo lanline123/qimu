@@ -31,8 +31,15 @@
 //!   docProps counts that agree with the deck, a section list
 //!   that partitions the deck, no empty `*IdLst` bookkeeping
 //!   shells anywhere, relationship ids unique within each
-//!   .rels, every .rels anchored to a part that exists, and
-//!   every part reachable from the package root (media,
+//!   .rels, every .rels anchored to a part that exists, each
+//!   slide master's layout list wired in both directions to
+//!   layouts of its own assembly family whose master edge
+//!   points back at the master that lists them, every
+//!   relationship node in every .rels carrying the
+//!   attributes the format requires (the relationship parser
+//!   downstream is deliberately tolerant and silently skips
+//!   malformed nodes; the gate is where that silence ends),
+//!   and every part reachable from the package root (media,
 //!   themes and the convention parts — docProps, the qimu
 //!   manifest — excepted: shared resources and parts
 //!   carried by convention, not by relationship).
@@ -60,7 +67,8 @@ pub struct IntegrityIssue {
     /// Check family: `content-types`, `relationships`,
     /// `references`, `xml`, `content-types-strict`, `chain`,
     /// `theme-family`, `external`, `docprops`, `sections`,
-    /// `empty-list`, `reachability`.
+    /// `empty-list`, `reachability`, `master-layout`,
+    /// `rels-nodes`.
     pub check: &'static str,
     /// The part the issue is located in (a `.rels` part for
     /// relationship problems, the part itself otherwise).
@@ -97,6 +105,8 @@ pub fn integrity_issues(pkg: &Package, scope: IntegrityScope) -> Vec<IntegrityIs
         check_empty_id_lists(pkg, &mut issues);
         check_relationship_id_uniqueness(pkg, &mut issues);
         check_reachability(pkg, &mut issues);
+        check_master_layout(pkg, &mut issues);
+        check_rels_nodes(pkg, &mut issues);
     }
     issues
 }
@@ -674,38 +684,10 @@ fn check_reference_chains(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
             check_unique_edge(
                 issues, pkg, name, &rels, "/theme", "theme", "ppt/theme/", true,
             );
-            // The master's layout id list must ride slideLayout
-            // relationships (that the ids are *defined* is the
-            // references family's verdict; this is the type).
-            if let Ok(text) = pkg.get_text(name) {
-                if let Ok(root) = parse_xml(&text, name) {
-                    if let Some(lst) = root.find(Local("sldLayoutIdLst")) {
-                        // First occurrence wins, as at the
-                        // presentation (see there).
-                        let mut by_id: BTreeMap<&str, &Rel> = BTreeMap::new();
-                        for r in &rels {
-                            by_id.entry(r.id.as_str()).or_insert(r);
-                        }
-                        for el in lst.children(Local("sldLayoutId")) {
-                            let Some(rid) = el.attr_local("r:id") else {
-                                continue;
-                            };
-                            if let Some(rel) = by_id.get(rid) {
-                                if !rel.ty.ends_with("/slideLayout") {
-                                    issues.push(IntegrityIssue::new(
-                                        "chain",
-                                        name,
-                                        format!(
-                                            "{name} 的 sldLayoutId 引用的关系 {rid} 类型不是 slideLayout（实际 {}）",
-                                            rel.ty
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // The master's layout id list wiring (type,
+            // directory, family, the back-reference to this
+            // master, both directions) is the master-layout
+            // family's beat — see check_master_layout.
         } else if name.starts_with("ppt/notesSlides/") && name.ends_with(".xml") {
             // A notes slide must be able to find its slide.
             check_unique_edge(
@@ -1108,6 +1090,246 @@ fn check_reachability(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
             format!("part {name} 没有任何关系指向它（孤立部件）"),
         ));
     }
+}
+
+/// The slide master's layout list, wired in both directions.
+/// The spine families prove a *layout* can find its master;
+/// nothing proved the master's own bookkeeping — the
+/// `sldLayoutIdLst` a reader's layout picker actually walks —
+/// names layouts that are this master's to offer. The chain
+/// family used to check only that the list's relationships
+/// were typed `slideLayout`. This family checks the whole
+/// edge, per master:
+///
+/// * each listed id is defined (the references family's
+///   verdict when it is not) and rides a `slideLayout`
+///   relationship;
+/// * no id is listed twice;
+/// * the target lives under `ppt/slideLayouts/` and belongs
+///   to the master's own assembly family (the `q{i}_` prefix
+///   discipline of the theme-family checks);
+/// * the layout's own slideMaster edge points back at *this*
+///   master — with two masters in one family, master A
+///   listing master B's layout passes every existence,
+///   directory and family check while a reader switching
+///   layouts under A is handed B's skin;
+/// * every `slideLayout` relationship the master carries is
+///   named by the list (the reverse direction, mirroring the
+///   presentation's slide wiring).
+///
+/// Target existence is the relationships family's verdict;
+/// a missing target is not reported twice. The notes and
+/// handout masters carry no layout list and are not judged
+/// here.
+fn check_master_layout(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
+    for name in pkg.parts.keys() {
+        if !(name.starts_with("ppt/slideMasters/") && name.ends_with(".xml")) {
+            continue;
+        }
+        let rels = rels_of(pkg, name);
+        // First occurrence wins — craft-opc's reading of a
+        // duplicated id, as at the presentation.
+        let mut by_id: BTreeMap<&str, &Rel> = BTreeMap::new();
+        for r in &rels {
+            by_id.entry(r.id.as_str()).or_insert(r);
+        }
+        let mut listed: Vec<String> = Vec::new();
+        if let Ok(text) = pkg.get_text(name) {
+            if let Ok(root) = parse_xml(&text, name) {
+                if let Some(lst) = root.find(Local("sldLayoutIdLst")) {
+                    for el in lst.children(Local("sldLayoutId")) {
+                        if let Some(rid) = el.attr_local("r:id") {
+                            listed.push(rid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for rid in &listed {
+            *counts.entry(rid.as_str()).or_insert(0) += 1;
+        }
+        for (rid, n) in &counts {
+            if *n > 1 {
+                issues.push(IntegrityIssue::new(
+                    "master-layout",
+                    name,
+                    format!("{name} 的 sldLayoutIdLst 中关系 id {rid} 重复出现 {n} 次"),
+                ));
+            }
+        }
+        let listed_set: BTreeSet<&str> = listed.iter().map(|s| s.as_str()).collect();
+        for rid in &listed_set {
+            let Some(rel) = by_id.get(rid) else {
+                continue; // undefined id: the references family's verdict
+            };
+            if !rel.ty.ends_with("/slideLayout") {
+                issues.push(IntegrityIssue::new(
+                    "master-layout",
+                    name,
+                    format!(
+                        "{name} 的 sldLayoutId 引用的关系 {rid} 类型不是 slideLayout（实际 {}）",
+                        rel.ty
+                    ),
+                ));
+                continue;
+            }
+            let target = resolve_target(name, &rel.target);
+            if !pkg.parts.contains_key(&target) {
+                continue; // missing target: the relationships family's verdict
+            }
+            if !target.starts_with("ppt/slideLayouts/") {
+                issues.push(IntegrityIssue::new(
+                    "master-layout",
+                    name,
+                    format!(
+                        "{name} 的 sldLayoutId 引用的 slideLayout 关系 {rid} 指向 {target}，不在 ppt/slideLayouts/ 下"
+                    ),
+                ));
+                continue;
+            }
+            if family_of(name) != family_of(&target) {
+                issues.push(IntegrityIssue::new(
+                    "master-layout",
+                    name,
+                    format!(
+                        "{name} 的 slideLayout 关系指向 {target}，两者不属于同一拼装片段家族（母版/版式串线）"
+                    ),
+                ));
+                continue;
+            }
+            // The layout's own master edge must name this
+            // master. A layout with no master edge at all is
+            // the chain family's count verdict, not a second
+            // report here.
+            let layout_rels = rels_of(pkg, &target);
+            let masters: Vec<String> = rels_of_type(&layout_rels, "/slideMaster")
+                .iter()
+                .map(|r| resolve_target(&target, &r.target))
+                .collect();
+            if !masters.is_empty() && !masters.iter().any(|m| m == name) {
+                issues.push(IntegrityIssue::new(
+                    "master-layout",
+                    name,
+                    format!(
+                        "{name} 的 sldLayoutIdLst 列出的版式 {target} 的 slideMaster 关系指向 {}，不是列出它的母版 {name}",
+                        masters.join("、")
+                    ),
+                ));
+            }
+        }
+        for rel in rels_of_type(&rels, "/slideLayout") {
+            if !listed_set.contains(rel.id.as_str()) {
+                issues.push(IntegrityIssue::new(
+                    "master-layout",
+                    name,
+                    format!("{name} 的 slideLayout 关系 {} 未被 sldLayoutIdLst 引用", rel.id),
+                ));
+            }
+        }
+    }
+}
+
+/// Every relationship node, accounted for in the raw XML.
+/// The relationship parser is deliberately tolerant — it is
+/// the shared read path of import and rendering, and other
+/// tools' decks lean on that tolerance: a node missing its
+/// `Id` or `Target` is silently skipped, a missing `Type`
+/// reads as an empty string, an unrecognised `TargetMode`
+/// quietly means "internal". That silence is correct at the
+/// reader; at the export boundary it means a malformed node
+/// is judged by every downstream family as if it did not
+/// exist. This family reads the .rels originals directly
+/// (the parser is not touched) and names each defect on its
+/// node: `Id` / `Type` / `Target` missing or empty, a
+/// `TargetMode` that is neither `External` nor `Internal`,
+/// an `Id` that is not a valid XML identifier (the format
+/// defines the id as one; readers key maps on it).
+fn check_rels_nodes(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
+    for (name, bytes) in &pkg.parts {
+        if !name.ends_with(".rels") {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes.clone()) else {
+            continue; // unreadable bytes: the xml family's verdict
+        };
+        let Ok(root) = parse_xml(&text, name) else {
+            continue; // unparseable: the xml family's verdict
+        };
+        let nodes = root
+            .elements()
+            .filter(|el| el.is(Local("Relationship")))
+            .enumerate();
+        for (idx, el) in nodes {
+            let at = format!("{name} 的第 {} 个 Relationship 节点", idx + 1);
+            match el.attr("Id") {
+                None => issues.push(IntegrityIssue::new(
+                    "rels-nodes",
+                    name,
+                    format!("{at} 缺少 Id 属性（宽容解析会静默跳过该节点）"),
+                )),
+                Some("") => issues.push(IntegrityIssue::new(
+                    "rels-nodes",
+                    name,
+                    format!("{at} 的 Id 属性为空"),
+                )),
+                Some(id) if !valid_rel_id(id) => issues.push(IntegrityIssue::new(
+                    "rels-nodes",
+                    name,
+                    format!("{at} 的 Id「{id}」不是合法的 XML 标识符"),
+                )),
+                _ => {}
+            }
+            match el.attr("Type") {
+                None => issues.push(IntegrityIssue::new(
+                    "rels-nodes",
+                    name,
+                    format!("{at} 缺少 Type 属性"),
+                )),
+                Some("") => issues.push(IntegrityIssue::new(
+                    "rels-nodes",
+                    name,
+                    format!("{at} 的 Type 属性为空"),
+                )),
+                _ => {}
+            }
+            match el.attr("Target") {
+                None => issues.push(IntegrityIssue::new(
+                    "rels-nodes",
+                    name,
+                    format!("{at} 缺少 Target 属性（宽容解析会静默跳过该节点）"),
+                )),
+                Some("") => issues.push(IntegrityIssue::new(
+                    "rels-nodes",
+                    name,
+                    format!("{at} 的 Target 属性为空"),
+                )),
+                _ => {}
+            }
+            if let Some(mode) = el.attr("TargetMode") {
+                if mode != "External" && mode != "Internal" {
+                    issues.push(IntegrityIssue::new(
+                        "rels-nodes",
+                        name,
+                        format!("{at} 的 TargetMode「{mode}」不是合法值（External / Internal）"),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// A relationship id is an XML ID: a letter or underscore,
+/// then letters, digits, `_`, `-` or `.` (the NCName shape).
+/// Anything else — a leading digit, a space, a colon — is a
+/// value readers are not required to honour as an identifier.
+fn valid_rel_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// Qualified names of `*IdLst` elements in the tree that hold

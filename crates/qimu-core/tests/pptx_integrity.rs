@@ -37,7 +37,12 @@
 //! `handoutMasterIdLst` shell (repair round 3 — invisible to
 //! every reference check), section lists leaving imported
 //! slides unsectioned, and the cross-fragment theme wiring
-//! this set's family check now guards.
+//! this set's family check now guards. The second-round
+//! families: `master-layout` (a master's layout list wired to
+//! another master's or another fragment's layouts — visible
+//! only when a reader switches layouts under that master) and
+//! `rels-nodes` (relationship nodes the tolerant parser
+//! silently skips or flattens, named at the export boundary).
 
 use qimu_core::assemble::assemble;
 use qimu_core::pptx::{
@@ -999,6 +1004,219 @@ fn gate_catches_duplicate_slide_id() {
     assert!(
         issues.iter().any(|e| e.contains("256")),
         "the chain family must name the duplicated slide id: {issues:?}"
+    );
+}
+
+/// master-layout: the base master's layout list repointed at
+/// the imported fragment's layout. Every target exists, every
+/// id is defined, every directory is right — only the family
+/// (and the ownership) is wrong.
+#[test]
+fn gate_catches_master_listing_foreign_layout() {
+    let mut merged = assemble(&[deck_a(), deck_b()]).unwrap();
+    let rels_name = "ppt/slideMasters/_rels/slideMaster1.xml.rels";
+    let rels = merged.get_text(rels_name).unwrap();
+    assert!(
+        rels.contains("../slideLayouts/slideLayout1.xml"),
+        "fixture drift: base master rels: {rels}"
+    );
+    let crossed = rels.replace(
+        "../slideLayouts/slideLayout1.xml",
+        "../slideLayouts/q1_slideLayout1.xml",
+    );
+    merged.parts.insert(rels_name.to_string(), crossed.into_bytes());
+    assert!(
+        structural_errors(&merged).is_empty(),
+        "a foreign layout listing stays below the structural floor: {:?}",
+        structural_errors(&merged)
+    );
+    let ml: Vec<_> = integrity_issues(&merged, IntegrityScope::Export)
+        .into_iter()
+        .filter(|i| i.check == "master-layout")
+        .collect();
+    assert!(
+        ml.iter().any(|i| i.part == "ppt/slideMasters/slideMaster1.xml"
+            && i.detail.contains("q1_slideLayout1.xml")),
+        "master-layout missed the foreign listing: {ml:?}"
+    );
+    assert!(
+        ml.iter().all(|i| i.part != "ppt/slideMasters/q1_slideMaster1.xml"),
+        "the imported master itself is wired correctly and must stay clean: {ml:?}"
+    );
+}
+
+/// master-layout, the deep case: two masters of the SAME
+/// family, the second listing the first's layout. Directory
+/// and family both agree — only the layout's own master edge
+/// (pointing at the first master, not the one listing it)
+/// gives it away.
+#[test]
+fn gate_catches_master_listing_sibling_masters_layout() {
+    let mut a = deck_a();
+    let master1 = a.get_text("ppt/slideMasters/slideMaster1.xml").unwrap();
+    a.parts.insert(
+        "ppt/slideMasters/slideMaster2.xml".to_string(),
+        master1.clone().into_bytes(),
+    );
+    a.parts.insert(
+        "ppt/slideMasters/_rels/slideMaster2.xml.rels".to_string(),
+        rels_xml(&[
+            ("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"),
+            ("rId2", "theme", "../theme/theme1.xml"),
+        ])
+        .into_bytes(),
+    );
+    let pres_name = "ppt/presentation.xml";
+    let pres = a.get_text(pres_name).unwrap();
+    let doctored = pres.replacen(
+        "</p:sldMasterIdLst>",
+        "<p:sldMasterId id=\"2147483649\" r:id=\"rId50\"/></p:sldMasterIdLst>",
+        1,
+    );
+    assert_ne!(doctored, pres, "the injection must land");
+    a.parts.insert(pres_name.to_string(), doctored.into_bytes());
+    let pres_rels_name = "ppt/_rels/presentation.xml.rels";
+    let pres_rels = a.get_text(pres_rels_name).unwrap();
+    let doctored = pres_rels.replacen(
+        "</Relationships>",
+        "<Relationship Id=\"rId50\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster2.xml\"/></Relationships>",
+        1,
+    );
+    a.parts
+        .insert(pres_rels_name.to_string(), doctored.into_bytes());
+    let ct_name = "[Content_Types].xml";
+    let ct = a.get_text(ct_name).unwrap();
+    let doctored = ct.replacen(
+        "</Types>",
+        "<Override PartName=\"/ppt/slideMasters/slideMaster2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/></Types>",
+        1,
+    );
+    a.parts.insert(ct_name.to_string(), doctored.into_bytes());
+    assert!(
+        structural_errors(&a).is_empty(),
+        "a sibling listing stays below the structural floor: {:?}",
+        structural_errors(&a)
+    );
+    let issues = family_issues(&a, "master-layout");
+    assert!(
+        issues
+            .iter()
+            .any(|e| e.contains("slideMaster2.xml") && e.contains("slideMaster1.xml")),
+        "master-layout missed the sibling master's borrowed layout: {issues:?}"
+    );
+}
+
+/// master-layout: the same relationship id listed twice in
+/// one master's layout list.
+#[test]
+fn gate_catches_master_layout_list_duplicate_id() {
+    let mut a = deck_a();
+    let master_name = "ppt/slideMasters/slideMaster1.xml";
+    let master = a.get_text(master_name).unwrap();
+    let entry = "<p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/>";
+    assert!(master.contains(entry), "fixture drift: {master}");
+    let doctored = master.replacen(entry, &format!("{entry}{entry}"), 1);
+    a.parts.insert(master_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&a, "master-layout");
+    assert!(
+        issues.iter().any(|e| e.contains("rId1") && e.contains("重复")),
+        "master-layout missed the duplicated list id: {issues:?}"
+    );
+}
+
+/// master-layout, reverse direction: a slideLayout
+/// relationship the master's list no longer names — the
+/// master carries wiring its bookkeeping disowns.
+#[test]
+fn gate_catches_unlisted_master_layout_relationship() {
+    let mut deck = build_deck(&DeckSpec {
+        theme_name: "Two Layouts",
+        accent: "4472C4",
+        titles: vec!["Listed One"],
+        layouts: 2,
+        image_on: None,
+        notes_on: None,
+        chart_on: None,
+        handout: false,
+    });
+    let master_name = "ppt/slideMasters/slideMaster1.xml";
+    let master = deck.get_text(master_name).unwrap();
+    let entry = "<p:sldLayoutId id=\"2147483650\" r:id=\"rId2\"/>";
+    assert!(master.contains(entry), "fixture drift: {master}");
+    let doctored = master.replacen(entry, "", 1);
+    deck.parts.insert(master_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&deck, "master-layout");
+    assert!(
+        issues
+            .iter()
+            .any(|e| e.contains("rId2") && e.contains("未被 sldLayoutIdLst 引用")),
+        "master-layout missed the unlisted layout relationship: {issues:?}"
+    );
+}
+
+/// rels-nodes: three malformed relationship nodes in one
+/// .rels — no Id, no Type, no Target. The tolerant parser
+/// skips or flattens all three (that tolerance is the import
+/// path's contract and stays); the gate names each one.
+#[test]
+fn gate_catches_malformed_relationship_nodes() {
+    let mut a = deck_a();
+    let rels_name = "ppt/slides/_rels/slide1.xml.rels";
+    let rels = a.get_text(rels_name).unwrap();
+    let doctored = rels.replacen(
+        "</Relationships>",
+        &format!(
+            "<Relationship Type=\"{REL_NS}/image\" Target=\"../media/image1.png\"/><Relationship Id=\"rId21\" Target=\"../media/image1.png\"/><Relationship Id=\"rId22\" Type=\"{REL_NS}/image\"/></Relationships>"
+        ),
+        1,
+    );
+    assert_ne!(doctored, rels, "the injection must land");
+    a.parts.insert(rels_name.to_string(), doctored.into_bytes());
+    assert!(
+        structural_errors(&a).is_empty(),
+        "malformed nodes stay below the structural floor: {:?}",
+        structural_errors(&a)
+    );
+    let issues = family_issues(&a, "rels-nodes");
+    assert!(
+        issues.iter().any(|e| e.contains("缺少 Id")),
+        "rels-nodes missed the Id-less node: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|e| e.contains("缺少 Type")),
+        "rels-nodes missed the Type-less node: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|e| e.contains("缺少 Target")),
+        "rels-nodes missed the Target-less node: {issues:?}"
+    );
+}
+
+/// rels-nodes: a TargetMode that is not a legal value (the
+/// parser quietly reads it as "internal") and an Id that is
+/// not an XML identifier.
+#[test]
+fn gate_catches_illegal_target_mode_and_bad_rel_id() {
+    let mut a = deck_a();
+    let rels_name = "ppt/slides/_rels/slide1.xml.rels";
+    let rels = a.get_text(rels_name).unwrap();
+    let doctored = rels.replacen(
+        "</Relationships>",
+        &format!(
+            "<Relationship Id=\"rId23\" Type=\"{REL_NS}/image\" Target=\"../media/image1.png\" TargetMode=\"Extern\"/><Relationship Id=\"9 bad\" Type=\"{REL_NS}/image\" Target=\"../media/image1.png\"/></Relationships>"
+        ),
+        1,
+    );
+    assert_ne!(doctored, rels, "the injection must land");
+    a.parts.insert(rels_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&a, "rels-nodes");
+    assert!(
+        issues.iter().any(|e| e.contains("TargetMode") && e.contains("Extern")),
+        "rels-nodes missed the illegal TargetMode: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|e| e.contains("9 bad")),
+        "rels-nodes missed the malformed Id: {issues:?}"
     );
 }
 
