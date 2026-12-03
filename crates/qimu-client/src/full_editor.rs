@@ -120,6 +120,61 @@ pub(super) struct PageEditState {
     pub(super) ui_agg_ms: u128,
     pub(super) ui_agg_frames: u64,
     pub(super) ui_agg_since: std::time::Instant,
+    /// #106 Context isolation: the host Context state (fonts +
+    /// style + zoom) captured on this session's first draw and
+    /// restored when the overlay closes — the guest installs its
+    /// own fonts/theme into the shared Context, and the host must
+    /// get its own back (the show path's `restore_host_ui` remains
+    /// as the fallback underneath). None until the first draw.
+    pub(super) host_ctx: Option<HostCtxSnapshot>,
+    /// #106 black box: how many of this session's first frames have
+    /// been stage-traced (fork markers through the hosted_show
+    /// gate). Tracing stops at 3; only touched while the perf
+    /// switch is on.
+    pub(super) bb_frames: u8,
+}
+
+/// Host egui Context state captured when a 106 session starts
+/// drawing and restored when it closes (see
+/// `PageEditState::host_ctx`). The guest's fonts ride inside its
+/// `FontDefinitions`; its visuals ride inside the global `Style`
+/// (`Context::set_visuals` writes the current theme's style), so
+/// fonts + style + zoom cover the whole mutation surface the
+/// guest touches (`ui_setup` / `theme::apply`).
+pub(super) struct HostCtxSnapshot {
+    fonts: egui::FontDefinitions,
+    style: std::sync::Arc<egui::Style>,
+    zoom: f32,
+}
+
+impl HostCtxSnapshot {
+    fn capture(ctx: &egui::Context) -> Self {
+        Self {
+            fonts: ctx.fonts(|f| f.definitions().clone()),
+            style: ctx.global_style(),
+            zoom: ctx.zoom_factor(),
+        }
+    }
+}
+
+impl PageEditState {
+    /// Put the captured host Context state back. This is an
+    /// open/close-boundary restore, never per frame: the guest
+    /// keeps its own fonts/theme for its whole lifetime, and only
+    /// the close hands the Context back. No-op when the snapshot
+    /// was never taken (the editor never drew). The caller still
+    /// runs `HostedShow::restore_host_ui` afterwards as the
+    /// standing fallback, exactly as the show path does.
+    pub(super) fn restore_host_ctx(&self, ctx: &egui::Context) {
+        if let Some(snap) = &self.host_ctx {
+            ctx.set_fonts(snap.fonts.clone());
+            ctx.set_global_style(snap.style.clone());
+            if (ctx.zoom_factor() - snap.zoom).abs() > 1e-3 {
+                ctx.set_zoom_factor(snap.zoom);
+            }
+            crate::perf_log("editor.context restored");
+        }
+    }
 }
 
 /// The base a 106 session opened on, remembered for the
@@ -1394,6 +1449,8 @@ impl App {
             ui_agg_ms: 0,
             ui_agg_frames: 0,
             ui_agg_since: std::time::Instant::now(),
+            host_ctx: None,
+            bb_frames: 0,
         }));
         if damage.lost_slides > 0 || damage.import_warnings > 0 {
             self.msg = format!(
@@ -1423,6 +1480,16 @@ impl App {
                     .fill(palette_color(PANEL_BG))
                     .show(ui, |ui| {
                         ui.set_min_size(screen.size());
+                        if pe.host_ctx.is_none() {
+                            // #106 Context isolation: capture the
+                            // host's fonts + style + zoom before the
+                            // guest's first draw replaces them; the
+                            // close paths restore from this snapshot.
+                            // Runs regardless of the perf switch —
+                            // it is the fix, not a marker.
+                            pe.host_ctx = Some(HostCtxSnapshot::capture(ui.ctx()));
+                            crate::perf_log("editor.context captured");
+                        }
                         if crate::perf_enabled() {
                             // P4 editor draw attribution: the
                             // session's first draw gets its own
@@ -1451,6 +1518,20 @@ impl App {
                                 pe.ui_agg_ms = 0;
                                 pe.ui_agg_frames = 0;
                                 pe.ui_agg_since = std::time::Instant::now();
+                            }
+                            if pe.bb_frames < 3 {
+                                // #106 black box: close this traced
+                                // frame and shut the fork-marker gate
+                                // until the next frame's logic pass
+                                // reopens it (App::logic). After the
+                                // third frame the gate stays shut for
+                                // the rest of the session.
+                                crate::perf_log(&format!(
+                                    "editor.frame end n={}",
+                                    pe.bb_frames + 1
+                                ));
+                                pe.bb_frames += 1;
+                                hosted_show::bb_set(false);
                             }
                         } else {
                             pe.core.ui(ui);

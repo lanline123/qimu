@@ -546,6 +546,7 @@ impl NormalEditCore {
     }
 }
 
+
 /// One save the full editor handed to the host through
 /// `Services::host_save` (106 full replication, S1/S4): the guest
 /// exported its document as PPTX bytes and reported which of the
@@ -884,4 +885,34 @@ impl EmbeddedFullEditor {
         deckcraft_engine::cmd::file::save_bytes(&doc.doc, "pptx")
             .map_err(|e| e.to_string())
     }
+}
+
+// ---------------------------------------------------------------------------
+// #106 black box gate (markers only).
+//
+// The deckcraft fork reports editor stage markers through a
+// host-installed trace hook (`deckcraft_ui_egui::set_trace_hook`).
+// The hook must stay silent except while the editor's first frames
+// are being traced: the same guest code also draws the hosted show
+// and other views, and the perf log is not a firehose. `App::logic`
+// opens this gate for one of the editor's first three frames and
+// `page_edit_ui` closes it at that frame's end. With the perf log
+// off the hook is never installed at all, so the fork's trace calls
+// stay bare `OnceLock` reads and nothing here runs.
+static BB_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn bb_set(active: bool) {
+    BB_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn bb_trace(msg: &str) {
+    if BB_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::perf_log(msg);
+    }
+}
+
+/// Install the fork trace hook. Called once from `main`, only when
+/// the perf log is enabled.
+pub(crate) fn install_bb_trace() {
+    deckcraft_ui_egui::set_trace_hook(bb_trace);
 }

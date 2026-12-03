@@ -2229,7 +2229,16 @@ impl eframe::App for App {
         // 106 full editor: while it is the topmost overlay its
         // guest logic drives its clocks, like the hosted show's.
         if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
+            if perf_enabled() && pe.bb_frames < 3 {
+                // #106 black box: open the fork-marker gate for one
+                // of the editor's first three frames; page_edit_ui
+                // logs `editor.frame end` and shuts it again.
+                perf_log(&format!("editor.frame begin n={}", pe.bb_frames + 1));
+                hosted_show::bb_set(true);
+            }
             pe.core.logic(ctx);
+        } else if perf_enabled() {
+            hosted_show::bb_set(false);
         }
     }
 
@@ -2260,6 +2269,12 @@ impl eframe::App for App {
         // ended, drop the guest and restore qimu's fonts/visuals;
         // qimu's drill stack was never touched, so the user is back
         // on the exact frame they left.
+        if perf_enabled() {
+            // #106 black box belt-and-braces: a hosted show owns
+            // this frame, so the editor's fork-marker gate must not
+            // still be open from an editor frame that never drew.
+            hosted_show::bb_set(false);
+        }
         if let Some(mut h) = self.view_slots.show.take() {
             if h.ui(ui) {
                 self.view_slots.show = Some(h);
@@ -2943,6 +2958,11 @@ impl App {
                                 let key = key.clone();
                                 self.release_edit_lock(&vid, &key);
                             }
+                            // #106 Context isolation: give the host
+                            // its captured fonts + style + zoom back
+                            // before the standing fallback re-applies
+                            // the standard host setup.
+                            pe.restore_host_ctx(ui.ctx());
                         }
                         hosted_show::HostedShow::restore_host_ui(ui.ctx());
                     }
@@ -3506,6 +3526,12 @@ impl App {
                             }
                         }
                         if let Some(ctx) = &self.egui_ctx {
+                            if let Overlay::PageEdit(pe) = &removed {
+                                // #106 Context isolation: same
+                                // close-boundary restore as the
+                                // back/Esc path.
+                                pe.restore_host_ctx(ctx);
+                            }
                             hosted_show::HostedShow::restore_host_ui(ctx);
                         }
                     }
@@ -3781,6 +3807,35 @@ fn startup_log(msg: &str) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
 }
 
+/// Bridge for the forks' `log` facade: epaint / deckcraft report
+/// recoverable problems through `log` — e.g. epaint skipping an
+/// unparseable font face instead of panicking (the #106 hardening)
+/// — but the client installs no logger, so those records used to
+/// vanish. Error-level records are forwarded to the startup log,
+/// which is always written. Installed once from `main`.
+fn install_log_bridge() {
+    struct StartupLogBridge;
+    impl log::Log for StartupLogBridge {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Error
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                startup_log(&format!(
+                    "LOG {} {}: {}",
+                    record.level(),
+                    record.target(),
+                    record.args()
+                ));
+            }
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: StartupLogBridge = StartupLogBridge;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Error);
+}
+
 /// Route panics into the startup log before the default hook runs, so
 /// a startup panic leaves a diagnosable trace instead of just a flash.
 fn install_panic_logger() {
@@ -3806,6 +3861,12 @@ fn app_icon() -> Option<egui::IconData> {
 
 fn main() {
     install_panic_logger();
+    install_log_bridge();
+    if perf_enabled() {
+        // #106 black box: let the deckcraft fork report editor stage
+        // markers into the perf log (gate in hosted_show).
+        hosted_show::install_bb_trace();
+    }
     startup_log("qimu-client starting");
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])

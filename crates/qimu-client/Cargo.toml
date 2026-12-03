@@ -20,6 +20,10 @@ qimu-render = { path = "../qimu-render" }
 # x86_64-pc-windows-gnu (windows-crate version skew inside wgpu-hal),
 # which is the trial package's toolchain.
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+# Direct dep for the startup-log bridge (install_log_bridge in
+# main.rs): the forks report through the `log` facade and the
+# client forwards their Error records to client-startup.log.
+log = "0.4"
 egui = "0.37"
 # Match the workspace's egui revision so the native font provider uses the same epaint types.
 egui_system_font_provider = { git = "https://github.com/lanline123/egui.git", rev = "f411e882f5882f66dbe0f1d63f276dd3380b80f6" }
