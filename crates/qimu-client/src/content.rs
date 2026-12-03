@@ -207,6 +207,115 @@ pub(super) struct WallState {
 /// to virtualized rendering (see `App::content_wall`).
 pub(super) const FLOW_VIRTUALIZE_MIN: usize = 200;
 
+/// A unit row's folder id, borrowed in place: the wall's
+/// grouping comparisons run over the full unit list, so they
+/// read the field where it sits instead of cloning the row's
+/// `unit` sub-object for every comparison (perf line P1).
+/// Semantics are exactly `s(&row.unit, "folder_id")` — a
+/// missing `unit` or `folder_id` reads as "".
+pub(super) fn unit_folder_of(it: &Value) -> &str {
+    it.get("unit")
+        .and_then(|u| u.get("folder_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+/// The content wall's derived display structure: the
+/// content-scope folders in depth-first tree order, each
+/// folder's depth and unit rows, and the folder-less tail
+/// group. Built once per data generation and cached on the
+/// App (`App::wall_cache`, keyed by folders_gen / units_gen);
+/// a steady-state frame reads it verbatim instead of cloning
+/// both full lists and re-grouping them folder × unit on
+/// every frame (perf line P1 — the virtualization above only
+/// ever spared widget building, never this grouping pass).
+/// This builder is the single source of the wall's grouping
+/// semantics: `wall_display_order` flattens the same
+/// structure, so the range-select order cannot drift from
+/// the render order.
+pub(super) struct WallDerived {
+    /// Content-scope folders in display order: depth-first
+    /// tree walk over the sort-ordered folder list, with
+    /// folders the walk cannot reach (orphans) appended in
+    /// that same sorted order.
+    pub(super) folders: Vec<Value>,
+    /// Tree depth of each folder in `folders` (parallel).
+    pub(super) depths: Vec<usize>,
+    /// Each folder's unit rows, in units-list order
+    /// (parallel to `folders`).
+    pub(super) groups: Vec<Vec<Value>>,
+    /// Unit rows whose folder id is empty, names a folder
+    /// that no longer exists, or names another board's
+    /// folder: the one untitled tail group closing the flow.
+    pub(super) root: Vec<Value>,
+}
+
+impl WallDerived {
+    pub(super) fn build(folders_in: &[Value], units: &[Value]) -> WallDerived {
+        let mut folders: Vec<Value> = folders_in
+            .iter()
+            .filter(|f| s(f, "scope") == "content")
+            .cloned()
+            .collect();
+        folders.sort_by_key(|f| i(f, "sort"));
+        fn depth_of(folders: &[Value], f: &Value) -> usize {
+            let mut d = 0;
+            let mut cur = s(f, "parent_id");
+            while !cur.is_empty() && d < 8 {
+                d += 1;
+                match folders.iter().find(|x| s(x, "id") == cur) {
+                    Some(p) => cur = s(p, "parent_id"),
+                    None => break,
+                }
+            }
+            d
+        }
+        let mut ordered: Vec<Value> = Vec::new();
+        fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
+            for f in folders {
+                if s(f, "parent_id") == parent {
+                    out.push(f.clone());
+                    let id = s(f, "id");
+                    walk(folders, &id, out);
+                }
+            }
+        }
+        walk(&folders, "", &mut ordered);
+        for f in &folders {
+            if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
+                ordered.push(f.clone());
+            }
+        }
+        let depths: Vec<usize> =
+            ordered.iter().map(|f| depth_of(&folders, f)).collect();
+        let groups: Vec<Vec<Value>> = ordered
+            .iter()
+            .map(|f| {
+                let fid = s(f, "id");
+                units
+                    .iter()
+                    .filter(|it| unit_folder_of(it) == fid)
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        let root: Vec<Value> = units
+            .iter()
+            .filter(|it| {
+                let fid = unit_folder_of(it);
+                fid.is_empty() || !folders.iter().any(|f| s(f, "id") == fid)
+            })
+            .cloned()
+            .collect();
+        WallDerived {
+            folders: ordered,
+            depths,
+            groups,
+            root,
+        }
+    }
+}
+
 
 /// Layout heights the folder-flow virtualization measured from
 /// real widgets. Fonts come from the system provider, so a
@@ -1823,38 +1932,31 @@ impl App {
                     // sidebar tree (scope "content"). Other boards'
                     // folders (showroom plaza, index, …) never
                     // render as blocks here.
-                    let mut folders = self.folders.clone();
-                    folders.retain(|f| s(f, "scope") == "content");
-                    folders.sort_by_key(|f| i(f, "sort"));
-                    fn depth_of(folders: &[Value], f: &Value) -> usize {
-                        let mut d = 0;
-                        let mut cur = s(f, "parent_id");
-                        while !cur.is_empty() && d < 8 {
-                            d += 1;
-                            match folders.iter().find(|x| s(x, "id") == cur) {
-                                Some(p) => cur = s(p, "parent_id"),
-                                None => break,
-                            }
-                        }
-                        d
-                    }
-                    let mut ordered: Vec<Value> = Vec::new();
-                    fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
-                        for f in folders {
-                            if s(f, "parent_id") == parent {
-                                out.push(f.clone());
-                                let id = s(f, "id");
-                                walk(folders, &id, out);
-                            }
-                        }
-                    }
-                    walk(&folders, "", &mut ordered);
-                    for f in &folders {
-                        if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
-                            ordered.push(f.clone());
-                        }
-                    }
-                    let all_units = self.units.clone();
+                    // Derived wall structure (perf line P1):
+                    // the folder flow's grouping — the
+                    // content-scope folders in tree order, their
+                    // depths, each folder's unit rows, the
+                    // folder-less tail — is precomputed once per
+                    // data generation and cached on the App
+                    // (wall_cache, keyed by folders_gen /
+                    // units_gen). A steady-state frame takes the
+                    // cached structure out, reads it verbatim and
+                    // hands it back at the end of this closure,
+                    // instead of cloning both full lists and
+                    // re-grouping them folder × unit on every
+                    // frame. The cache is taken (not borrowed)
+                    // because the folder loop below calls &mut
+                    // self renderers; it is restored under the
+                    // generation key it was taken with, so a
+                    // mid-frame data landing (which moves a
+                    // generation) simply misses the key next
+                    // frame and rebuilds.
+                    let wall_gens = (self.folders_gen, self.units_gen);
+                    let derived = match self.wall_cache.take() {
+                        Some((gf, gu, d)) if (gf, gu) == wall_gens => d,
+                        _ => WallDerived::build(&self.folders, &self.units),
+                    };
+                    let ordered = &derived.folders;
                     // A paste scroll target whose block has
                     // left the wall before its row ever
                     // rendered (the paste undone, the block
@@ -1862,17 +1964,14 @@ impl App {
                     // survives until its row builds below.
                     let scroll_target_alive =
                         w.scroll_to_unit.as_ref().map(|target| {
-                            all_units.iter().any(|it| {
-                                s(&it.get("unit").cloned().unwrap_or(json!({})), "id")
+                            self.units.iter().any(|it| {
+                                it.get("unit").map(|u| s(u, "id")).unwrap_or_default()
                                     == *target
                             })
                         });
                     if scroll_target_alive == Some(false) {
                         w.scroll_to_unit = None;
                     }
-                    let unit_folder = |it: &Value| -> String {
-                        s(&it.get("unit").cloned().unwrap_or(json!({})), "folder_id")
-                    };
                     // Scroll positioning is event-driven (user
                     // ruling 2026-11-26, direction B): take the
                     // one-shot intent a sidebar folder click
@@ -1904,7 +2003,7 @@ impl App {
                     // the first frames render exactly like the
                     // un-virtualized wall; below the threshold the
                     // wall takes the original path verbatim.
-                    let virt = all_units.len() >= FLOW_VIRTUALIZE_MIN;
+                    let virt = self.units.len() >= FLOW_VIRTUALIZE_MIN;
                     let clip = ui.clip_rect();
                     wall_viewport = clip;
                     let band = egui::Rect::from_min_max(
@@ -1925,14 +2024,10 @@ impl App {
                     w.header_rects.clear();
                     let per_row_n = (per_row as usize).max(1);
                     let mut first_block = true;
-                    for f in &ordered {
+                    for (fi, f) in ordered.iter().enumerate() {
                         let fid = s(f, "id");
-                        let depth = depth_of(&folders, f);
-                        let items: Vec<Value> = all_units
-                            .iter()
-                            .filter(|it| unit_folder(it) == fid)
-                            .cloned()
-                            .collect();
+                        let depth = derived.depths[fi];
+                        let items = &derived.groups[fi];
                         if !first_block {
                             ui.add_space(14.0);
                         }
@@ -2191,7 +2286,7 @@ impl App {
                             self.flow_grid_virtual(
                                 ui,
                                 w,
-                                &items,
+                                items,
                                 card_w,
                                 card_h,
                                 cover_h,
@@ -2205,7 +2300,7 @@ impl App {
                             self.flow_grid_plain(
                                 ui,
                                 w,
-                                &items,
+                                items,
                                 card_w,
                                 card_h,
                                 per_row_n,
@@ -2231,15 +2326,7 @@ impl App {
                     // has no other home surface; it joins the loose
                     // group instead of vanishing (orphan check
                     // 2026-11-30).
-                    let root_items: Vec<Value> = all_units
-                        .iter()
-                        .filter(|it| {
-                            let fid = unit_folder(it);
-                            fid.is_empty()
-                                || !folders.iter().any(|f| s(f, "id") == fid)
-                        })
-                        .cloned()
-                        .collect();
+                    let root_items = &derived.root;
                     if !root_items.is_empty() {
                         if !first_block {
                             ui.add_space(14.0);
@@ -2249,7 +2336,7 @@ impl App {
                             self.flow_grid_virtual(
                                 ui,
                                 w,
-                                &root_items,
+                                root_items,
                                 card_w,
                                 card_h,
                                 cover_h,
@@ -2263,7 +2350,7 @@ impl App {
                             self.flow_grid_plain(
                                 ui,
                                 w,
-                                &root_items,
+                                root_items,
                                 card_w,
                                 card_h,
                                 per_row_n,
@@ -2279,6 +2366,10 @@ impl App {
                             ),
                         ));
                     }
+                    // Hand the derived structure back under the
+                    // generation key it was taken with (see the
+                    // take at the top of this closure).
+                    self.wall_cache = Some((wall_gens.0, wall_gens.1, derived));
                 });
             // Card drag: resolve the drop against this frame's
             // card geometry and paint the seam / ghost (see the
@@ -4443,42 +4534,24 @@ impl App {
     /// in; it is computed on demand (only a Shift+click needs
     /// it), so the render path itself is untouched.
     pub(super) fn wall_display_order(&self) -> Vec<String> {
-        let mut folders = self.folders.clone();
-        folders.retain(|f| s(f, "scope") == "content");
-        folders.sort_by_key(|f| i(f, "sort"));
-        let mut ordered: Vec<Value> = Vec::new();
-        fn walk(folders: &[Value], parent: &str, out: &mut Vec<Value>) {
-            for f in folders {
-                if s(f, "parent_id") == parent {
-                    out.push(f.clone());
-                    let id = s(f, "id");
-                    walk(folders, &id, out);
-                }
-            }
-        }
-        walk(&folders, "", &mut ordered);
-        for f in &folders {
-            if !ordered.iter().any(|x| s(x, "id") == s(f, "id")) {
-                ordered.push(f.clone());
-            }
-        }
-        let unit_folder = |it: &Value| -> String {
-            s(&it.get("unit").cloned().unwrap_or(json!({})), "folder_id")
-        };
-        let unit_id =
-            |it: &Value| -> String { s(&it.get("unit").cloned().unwrap_or(json!({})), "id") };
+        // Flatten the same derived structure the wall renders
+        // (WallDerived::build), so this order matches the
+        // render order by construction. (The retired hand-rolled
+        // copy keyed its tail group on the all-scope folder
+        // list, which dropped blocks filed under a foreign
+        // folder from the range-select order while the wall
+        // shows them in its tail group; the shared builder
+        // closes that drift.)
+        let derived = WallDerived::build(&self.folders, &self.units);
         let mut out: Vec<String> = Vec::new();
-        for f in &ordered {
-            let fid = s(f, "id");
-            for it in self.units.iter().filter(|it| unit_folder(it) == fid) {
-                out.push(unit_id(it));
+        for group in derived.groups.iter().chain(std::iter::once(&derived.root)) {
+            for it in group {
+                out.push(
+                    it.get("unit")
+                        .map(|u| s(u, "id"))
+                        .unwrap_or_default(),
+                );
             }
-        }
-        for it in self.units.iter().filter(|it| {
-            let fid = unit_folder(it);
-            fid.is_empty() || !self.folders.iter().any(|f| s(f, "id") == fid)
-        }) {
-            out.push(unit_id(it));
         }
         out
     }

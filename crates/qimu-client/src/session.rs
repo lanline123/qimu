@@ -1254,6 +1254,12 @@ impl App {
             self.groups.clear();
             self.units.clear();
             self.indexes.clear();
+            // The clears above are landings too: move both
+            // generations so gen-keyed caches (the index
+            // overview's partitions, the content wall's derived
+            // structure) never key on the pre-logout tables.
+            self.folders_gen += 1;
+            self.units_gen += 1;
         }
     }
 

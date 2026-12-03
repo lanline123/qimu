@@ -206,6 +206,7 @@ impl App {
                     .cloned()
                     .unwrap_or_default();
             }
+            self.units_gen += 1;
             self.prune_wall_selection();
         }
         if kinds.iter().any(|k| *k == "index") {

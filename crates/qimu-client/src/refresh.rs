@@ -188,6 +188,7 @@ impl App {
                 self.folders_gen += 1;
                 self.groups = groups;
                 self.units = units;
+                self.units_gen += 1;
                 if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
                     overview.graphs = None;
                 }
@@ -256,6 +257,7 @@ impl App {
             }
             if units {
                 self.units = local.list_units();
+                self.units_gen += 1;
             }
             if indexes {
                 if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
@@ -308,6 +310,7 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.units_gen += 1;
                 }
             }
             if indexes {
@@ -392,6 +395,7 @@ impl App {
         self.folders_gen += 1;
         self.groups = local.list_groups();
         self.units = local.list_units();
+        self.units_gen += 1;
         if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
             overview.graphs = None;
         }
@@ -875,6 +879,7 @@ impl App {
                 .and_then(|f| f.as_array())
                 .cloned()
                 .unwrap_or_default();
+            self.units_gen += 1;
         }
         if let Ok(v) = self.call("GET", "/v1/indexes", None) {
             if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
@@ -1356,6 +1361,7 @@ impl App {
     pub(super) fn reread_units(&mut self) {
         if let Some(local) = self.local.clone() {
             self.units = local.list_units();
+            self.units_gen += 1;
         }
     }
 

@@ -661,6 +661,21 @@ struct App {
     /// order's inputs may have changed (see OverviewState).
     folders_gen: u64,
     indexes_gen: u64,
+    /// Replacement generation of the `units` table: bumped by
+    /// every landing that assigns `units` (the refresh.rs
+    /// funnels, the trash-delete re-read, the logout clear).
+    /// Together with `folders_gen` it keys the content wall's
+    /// derived-structure cache below — the pair moving is the
+    /// one signal that the wall's grouping inputs may have
+    /// changed (perf line P1; see content.rs WallDerived).
+    units_gen: u64,
+    /// The content wall's derived display structure (folder
+    /// tree order, depths, per-folder unit groups, the
+    /// folder-less tail), precomputed once per
+    /// (folders_gen, units_gen) generation instead of being
+    /// re-cloned and re-grouped on every frame. Taken out by
+    /// the wall render and handed back under the same key.
+    wall_cache: Option<(u64, u64, WallDerived)>,
     org: Value,
     grants: Vec<Value>,
     showroom_live: Vec<Value>,
@@ -1308,6 +1323,8 @@ impl App {
             indexes: vec![],
             folders_gen: 0,
             indexes_gen: 0,
+            units_gen: 0,
+            wall_cache: None,
             org: json!({}),
             grants: vec![],
             showroom_live: vec![],
