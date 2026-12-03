@@ -620,7 +620,7 @@ fn page_merge_waits_on_working_draft_and_settles_on_publish() {
     // Interim: resolves to the target's published head.
     let interim = store.resolve_entry_version(&entries[0]).unwrap().unwrap();
     assert_eq!(interim.semver, "1.0.0");
-    assert_eq!(interim.rendition_id.0, landing.rendition_id.0);
+    assert_eq!(interim.rendition_id, landing.rendition_id);
 
     let published = store
         .publish_working_draft(&landing.id, "", "tester", Some("minor"), None)
