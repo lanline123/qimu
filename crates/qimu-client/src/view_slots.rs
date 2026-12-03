@@ -324,7 +324,7 @@ impl App {
         title: &str,
         pages: &[ShowroomPage],
         mode: DcMode,
-        from: i64,
+        from: usize,
     ) {
         if let Some(spec) = self.pages_deck_spec(pages) {
             if self.try_direct_show(title, &spec, mode, from) {
