@@ -60,7 +60,7 @@ pub(super) enum WallExportItem {
 impl WallExportItem {
     /// The card's display name: the batch summary's label
     /// for this file and the source of its file stem.
-    fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         match self {
             WallExportItem::Deck(item) => s(item, "title"),
             WallExportItem::Index { name, .. } => name.clone(),
@@ -76,12 +76,12 @@ impl WallExportItem {
 /// two export buttons stay greyed until it finishes.
 pub(super) struct ExportBatch {
     /// "pptx" | "pdf" — every file in a batch shares a kind.
-    kind: &'static str,
-    dir: std::path::PathBuf,
-    queue: std::collections::VecDeque<(WallExportItem, std::path::PathBuf)>,
-    total: usize,
-    done: usize,
-    failed: Vec<(String, String)>,
+    pub(super) kind: &'static str,
+    pub(super) dir: std::path::PathBuf,
+    pub(super) queue: std::collections::VecDeque<(WallExportItem, std::path::PathBuf)>,
+    pub(super) total: usize,
+    pub(super) done: usize,
+    pub(super) failed: Vec<(String, String)>,
 }
 
 /// A batch export's file stem from a deck title / index

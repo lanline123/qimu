@@ -155,7 +155,7 @@ fn render_report(deck: &[u8], form: &str, page: Option<usize>, text_layer: bool)
 
 /// The TextLoss error string the batch/index producers build
 /// (their sync template, verbatim).
-fn text_loss_error(count: i64, sample: &str) -> String {
+fn text_loss_error(count: usize, sample: &str) -> String {
     craft_i18n::fmt(
         tr("{count} 个字没有覆盖字体（首个：{sample}）"),
         &[("count", &count.to_string()), ("sample", sample)],
@@ -537,7 +537,7 @@ impl App {
     /// The wall batch's per-step bookkeeping (the sync
     /// export_batch_step tail, verbatim): one file's failure
     /// never stops the rest; the last step lands the summary.
-    fn finish_batch_step(&mut self, label: String, result: Result<(), String>) {
+    pub(super) fn finish_batch_step(&mut self, label: String, result: Result<(), String>) {
         let (done, total, finished) = {
             let Some(batch) = self.export_batch.as_mut() else {
                 return;

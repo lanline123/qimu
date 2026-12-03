@@ -410,7 +410,7 @@ impl App {
     /// captures and restores, reloads, change marks) runs
     /// here, in the synchronous arm's order, through the
     /// shared finishes.
-    pub(super) fn on_undo_chain_landed(
+    pub(crate) fn on_undo_chain_landed(
         &mut self,
         outcome: Result<Value, CallFail>,
         ctx: Option<UndoChainCtx>,

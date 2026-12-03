@@ -826,7 +826,7 @@ impl App {
     /// view slot (matched by item id). The save itself has
     /// already landed in the library; a slot that moved on
     /// to another deck only skips the state application.
-    pub(super) fn apply_present_note_save(
+    pub(crate) fn apply_present_note_save(
         &mut self,
         item_id: &str,
         vid: &str,

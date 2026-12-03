@@ -443,7 +443,7 @@ fn showroom_folders_flat(folders: &[Value]) -> Vec<(String, String)> {
 /// titles are user text, so path separators and control
 /// characters fold to underscores; a title with nothing
 /// usable left falls back to a neutral stem.
-fn sanitize_file_stem(title: &str) -> String {
+pub(super) fn sanitize_file_stem(title: &str) -> String {
     let cleaned: String = title
         .chars()
         .map(|c| {

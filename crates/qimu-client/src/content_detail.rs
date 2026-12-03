@@ -1575,7 +1575,7 @@ impl App {
     /// The post-resolution half of the locality gate
     /// (verbatim): re-key the act onto the copy through
     /// the resolved version map.
-    fn localize_finish(
+    pub(super) fn localize_finish(
         &mut self,
         unit_id: &str,
         act: DetailAct,
@@ -1840,7 +1840,7 @@ impl App {
 
     /// The act dispatch: everything `run_detail_act` did
     /// after the locality gate, verbatim.
-    fn dispatch_detail_act(
+    pub(super) fn dispatch_detail_act(
         &mut self,
         unit_id: &str,
         bindings: &[Value],

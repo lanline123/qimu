@@ -78,7 +78,7 @@ impl App {
         }
     }
 
-    pub(super) fn load_index_detail(&mut self) {
+    pub(crate) fn load_index_detail(&mut self) {
         let (id, branch) = match self.index.stack.top() {
             IndexFrame::Detail(d) => (
                 d.index_id.clone(),
@@ -684,7 +684,7 @@ impl App {
     /// resolve report and the frame's current detail, then
     /// applied to the frame in one write, exactly as the
     /// blocking chain applied them after its last GET.
-    pub(super) fn on_lang_apply_index_landed(&mut self, ev: RemoteEvent) {
+    pub(crate) fn on_lang_apply_index_landed(&mut self, ev: RemoteEvent) {
         let (index_id, target) = match self.index.stack.top() {
             IndexFrame::Detail(d) => match &d.lang_apply_flight {
                 Some((token, target)) if *token == ev.token => {

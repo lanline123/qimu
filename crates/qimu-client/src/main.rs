@@ -93,7 +93,8 @@ mod org_write;
 mod modal_kit;
 use present::*;
 use prototype_dialogs::{
-    PullDialogState, PushDialogState, ShareCodeState, ShareDialogState, ShareSentState,
+    sanitize_file_stem, PullDialogState, PushDialogState, ShareCodeState, ShareDialogState,
+    ShareSentState,
 };
 
 use cards::*;
@@ -123,7 +124,10 @@ use drag::*;
 use ext_open::*;
 use fonts::*;
 use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx};
-use org_copy::{MatCtx, MatJob};
+use org_copy::{
+    MatCont, MatCtx, MatGate, MatJob, NotesCont, NotesSurface, ResolveJob, ResolveMode,
+    ResolveThen,
+};
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
 use prototype_dialogs::{DialogCtx, NameProbeSite};

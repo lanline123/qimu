@@ -181,7 +181,7 @@ impl App {
     /// itself has already landed in the library; if the
     /// overlay closed meanwhile only the state application
     /// is skipped.
-    pub(super) fn apply_light_note_save(
+    pub(crate) fn apply_light_note_save(
         &mut self,
         vid: &str,
         result: Result<Vec<String>, String>,
@@ -354,7 +354,7 @@ impl App {
     /// the caller's filed tail — the row editor and failure
     /// mark the not-filed verdict left behind are cleared
     /// now that the save has landed.
-    pub(super) fn apply_unit_notes_save(
+    pub(crate) fn apply_unit_notes_save(
         &mut self,
         unit_id: &str,
         vid: &str,

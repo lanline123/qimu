@@ -3980,21 +3980,56 @@ impl App {
         let Some(local) = self.local.clone() else {
             return;
         };
-        let frame = self.showroom.stack.iter_mut().rev().find_map(|f| match f {
-            SrFrame::Deck(d) if s(&d.item, "id") == item_id => Some(d),
+        // Extract first, mutate last: the finish needs
+        // &mut self throughout, so the frame is re-found for
+        // its success mutations after the save (the same
+        // body finish_reordered_copy runs for a held frame).
+        let found = self.showroom.stack.iter().rev().find_map(|f| match f {
+            SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
+                d.reorder.clone().map(|order| (d.item.clone(), order))
+            }
             _ => None,
         });
-        let Some(st) = frame else { return };
-        let Some(order) = st.reorder.clone() else {
-            return;
-        };
-        let title = s(&st.item, "title");
+        let Some((item, order)) = found else { return };
+        let title = s(&item, "title");
         let title = if title.is_empty() {
             "演示稿".to_string()
         } else {
             title
         };
-        self.finish_reordered_copy(st, &local, &title, &order);
+        let pages: Vec<(String, usize)> = order
+            .iter()
+            .map(|p| {
+                (
+                    self.org_local_version(&p.version_id)
+                        .unwrap_or_else(|| p.version_id.clone()),
+                    p.slot,
+                )
+            })
+            .collect();
+        match local.save_reordered_showroom_copy(
+            &format!("{title}（调序副本）"),
+            &s(&item, "intro"),
+            &pages,
+        ) {
+            Ok(copy) => {
+                if let Some(st) =
+                    self.showroom.stack.iter_mut().rev().find_map(|f| match f {
+                        SrFrame::Deck(d) if s(&d.item, "id") == item_id => Some(d),
+                        _ => None,
+                    })
+                {
+                    st.reorder = None;
+                    st.selected_page = None;
+                    st.page_press = None;
+                    st.page_drag = None;
+                    st.saved_copy = Some(copy);
+                }
+                self.refresh_local();
+                self.msg = "已另存为我的演示，在演示厅「我的」· 本地演示".into();
+            }
+            Err(e) => self.msg = format!("另存失败：{e}"),
+        }
     }
 
     /// 保存到我的库 for the deck in the top toolbar (T1): the
