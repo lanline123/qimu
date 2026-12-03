@@ -1124,6 +1124,170 @@ pub(crate) fn strip_empty_ref_attrs(el: &mut El) {
     }
 }
 
+/// Export-only consistency between the bookkeeping parts and the
+/// deck they describe — the two ways an assembled package used to
+/// contradict itself and reach PowerPoint, which answers a
+/// self-contradicting file with its repair flow (and the repair
+/// deletes content):
+///
+/// * `docProps/app.xml` is a cache the authoring application
+///   maintains. Assembly carried the base fragment's copy verbatim,
+///   so it described the fragment's SOURCE deck: a two-slide
+///   export claiming sixteen slides, five notes and a forty-entry
+///   titles vector. Here: the Slides count and the slide-titles
+///   heading count must equal the deck's slide count, and the
+///   TitlesOfParts vector must agree with the HeadingPairs counts
+///   (size attribute, entry count and category sum all equal).
+/// * A `p14:sectionLst`, when one exists, must partition the
+///   deck: every id it names must be a slide of the deck, and
+///   every slide must appear in exactly one section. Assembly
+///   once rewrote only the base fragment's sections, leaving
+///   imported slides in no section at all.
+///
+/// These checks live in the export gate only, NOT in
+/// `structural_errors`: that check is the import safety net's as
+/// well, and neither a hint layer (sections — see `deck_sections`)
+/// nor a reader-recomputed cache (app.xml) may start failing
+/// imports of decks other tools wrote imperfectly. An export,
+/// though, is this program's own product: it must not ship a
+/// contradiction the gate could have caught.
+fn export_metadata_errors(pkg: &Package) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Ok(pres_text) = pkg.get_text(PRESENTATION) else {
+        return errors;
+    };
+    let Ok(pres_root) = parse_xml(&pres_text, PRESENTATION) else {
+        return errors;
+    };
+    let sld_ids: Vec<String> = pres_root
+        .find(Local("sldIdLst"))
+        .map(|lst| {
+            lst.children(Local("sldId"))
+                .filter_map(|el| el.attr("id").map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let slide_count = sld_ids.len();
+
+    // ---- docProps/app.xml against the deck ----
+    const APP_PROPS: &str = "docProps/app.xml";
+    if pkg.parts.contains_key(APP_PROPS) {
+        match pkg
+            .get_text(APP_PROPS)
+            .ok()
+            .and_then(|t| parse_xml(&t, APP_PROPS).ok())
+        {
+            None => errors.push("docProps/app.xml 不是可读的 XML".to_string()),
+            Some(root) => {
+                if let Some(el) = root.child(Local("Slides")) {
+                    let v = el.text().trim().to_string();
+                    if v.parse::<usize>() != Ok(slide_count) {
+                        errors.push(format!(
+                            "docProps/app.xml 的 Slides 计数为 {v}，与实际页数 {slide_count} 不一致"
+                        ));
+                    }
+                }
+                // HeadingPairs categories: (name, count) pairs.
+                let mut pairs: Vec<(String, i64)> = Vec::new();
+                let mut pairs_readable = true;
+                if let Some(vec) = root
+                    .child(Local("HeadingPairs"))
+                    .and_then(|hp| hp.child(Local("vector")))
+                {
+                    let variants: Vec<&El> = vec.children(Local("variant")).collect();
+                    for pair in variants.chunks(2) {
+                        if pair.len() == 2 {
+                            match pair[1].deep_text().trim().parse::<i64>() {
+                                Ok(n) => pairs.push((pair[0].deep_text(), n)),
+                                Err(_) => pairs_readable = false,
+                            }
+                        }
+                    }
+                }
+                let has_pairs = root.child(Local("HeadingPairs")).is_some();
+                let titles_part = root.child(Local("TitlesOfParts"));
+                if has_pairs && !pairs_readable {
+                    errors.push("docProps/app.xml 的 HeadingPairs 计数不可读".to_string());
+                }
+                if has_pairs && titles_part.is_none() {
+                    errors.push(
+                        "docProps/app.xml 有 HeadingPairs 却缺少 TitlesOfParts".to_string(),
+                    );
+                }
+                if let (true, Some(tp)) = (has_pairs && pairs_readable, titles_part) {
+                    if let Some(seg) = pairs.iter().find(|(n, _)| {
+                        n == "幻灯片标题" || n.eq_ignore_ascii_case("Slide Titles")
+                    }) {
+                        if seg.1 != slide_count as i64 {
+                            errors.push(format!(
+                                "docProps/app.xml 的幻灯片标题段计数为 {}，与实际页数 {slide_count} 不一致",
+                                seg.1
+                            ));
+                        }
+                    }
+                    let sum: i64 = pairs.iter().map(|(_, n)| *n).sum();
+                    if let Some(vec) = tp.child(Local("vector")) {
+                        let actual = vec.children(Local("lpstr")).count() as i64;
+                        let size: Option<i64> = vec.attr("size").and_then(|s| s.parse().ok());
+                        if actual != sum || size.is_some_and(|s| s != actual) {
+                            errors.push(format!(
+                                "docProps/app.xml 的 TitlesOfParts 向量（size={}，实际 {actual} 条）与 HeadingPairs 计数总和 {sum} 不一致",
+                                size.map(|s| s.to_string()).unwrap_or_else(|| "无".into())
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- sectionLst must partition the deck ----
+    let mut sectioned = false;
+    let mut occurrences: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut dangling: Vec<&str> = Vec::new();
+    let id_set: BTreeSet<&str> = sld_ids.iter().map(|s| s.as_str()).collect();
+    for ext_lst in pres_root.children(Local("extLst")) {
+        for ext in ext_lst.children(Local("ext")) {
+            for lst in ext.children(Local("sectionLst")) {
+                sectioned = true;
+                for sec in lst.children(Local("section")) {
+                    if let Some(id_lst) = sec.children(Local("sldIdLst")).next() {
+                        for el in id_lst.children(Local("sldId")) {
+                            if let Some(id) = el.attr("id") {
+                                if id_set.contains(id) {
+                                    *occurrences.entry(id).or_insert(0) += 1;
+                                } else if !dangling.contains(&id) {
+                                    dangling.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sectioned {
+        if !dangling.is_empty() {
+            errors.push(format!(
+                "presentation.xml 的 sectionLst 引用了不存在的幻灯片 id：{}",
+                dangling.join("、")
+            ));
+        }
+        let bad: Vec<&str> = sld_ids
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|id| occurrences.get(id).copied().unwrap_or(0) != 1)
+            .collect();
+        if !bad.is_empty() {
+            errors.push(format!(
+                "presentation.xml 的 sectionLst 中以下幻灯片的出现次数不是恰好 1 次：{}",
+                bad.join("、")
+            ));
+        }
+    }
+    errors
+}
+
 /// The export gate: the finished deck bytes, exactly as they
 /// would be written to disk, must be structurally sound — every
 /// part covered by [Content_Types].xml, every relationship target
@@ -1133,7 +1297,8 @@ pub(crate) fn strip_empty_ref_attrs(el: &mut El) {
 /// saving a broken file.
 pub fn check_exportable(deck: &[u8]) -> PptxResult<()> {
     let pkg = Package::load(deck)?;
-    let errs = structural_errors(&pkg);
+    let mut errs = structural_errors(&pkg);
+    errs.extend(export_metadata_errors(&pkg));
     if errs.is_empty() {
         Ok(())
     } else {

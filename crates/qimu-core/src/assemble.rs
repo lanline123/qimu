@@ -107,6 +107,16 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
         .iter()
         .map(|s| (s.part.clone(), s.rid.clone()))
         .collect();
+    // Where every final slide came from: (fragment index, the
+    // slide's part name in that fragment) -> position in the final
+    // order. The section rebuild below resolves each fragment's
+    // section membership through this map; base slides occupy the
+    // head of the final order, in order.
+    let mut slide_final_pos: BTreeMap<(usize, String), usize> = final_slides
+        .iter()
+        .enumerate()
+        .map(|(pos, (part, _))| ((0usize, part.clone()), pos))
+        .collect();
 
     // Fresh rIds for presentation.xml.rels, above the base's maximum.
     let base_pres_rels = base.get_text(PRESENTATION_RELS)?;
@@ -127,18 +137,6 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     // The base presentation tree, edited in place at the end (imports
     // never touch the shared presentation part itself).
     let mut pres_root = parse_xml(&base.get_text(PRESENTATION)?, PRESENTATION)?;
-    // The base's original slide ids, in sldIdLst order. The section
-    // list references slides by these numeric ids; once the final
-    // numbering is known they are rewritten through this list
-    // (base slides occupy the head of the final order, in order).
-    let base_old_ids: Vec<String> = pres_root
-        .find(Local("sldIdLst"))
-        .map(|lst| {
-            lst.children(Local("sldId"))
-                .filter_map(|el| el.attr("id").map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
     let mut master_id: u64 = pres_root
         .find(Local("sldMasterIdLst"))
         .and_then(|lst| {
@@ -302,6 +300,7 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
                     false,
                 ));
                 final_slides.push((new_part.clone(), new_rid));
+                slide_final_pos.insert((i, s.part.clone()), final_slides.len() - 1);
             }
         }
     }
@@ -334,15 +333,18 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
     rel_items.extend(new_pres_rel_items);
 
     // Sections reference slides by numeric id, not by relationship —
-    // the renumbering above just invalidated every id the base's
-    // section list carries. Rewrite the list through the old->new
-    // map before the tree is serialized.
-    let section_id_map: BTreeMap<String, String> = base_old_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, old)| (old.clone(), (256 + idx).to_string()))
-        .collect();
-    rewrite_section_list(&mut pres_root, &section_id_map);
+    // the renumbering above invalidated every id the fragments'
+    // section lists carry, and the imported fragments' sections are
+    // not the base's to rewrite (the old code remapped only the base
+    // fragment's list, so every imported slide landed in no section
+    // at all and strict readers repaired the deck over it). Rebuild
+    // the list from all fragments before the tree is serialized.
+    rebuild_section_list(
+        &mut pres_root,
+        fragments,
+        &slide_final_pos,
+        final_slides.len(),
+    );
 
     // Exit invariant, the same sweep split applies: no r:id-bearing
     // entry may survive in the presentation tree unless the output
@@ -365,6 +367,15 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
 
     out.parts
         .insert(CONTENT_TYPES.to_string(), serialize_xml(&ct_root));
+
+    // docProps/app.xml is the one bookkeeping part assembly has
+    // always carried verbatim from the base fragment — where it
+    // still describes that fragment's SOURCE deck (its slide and
+    // notes counts, its heading pairs, its slide titles), not the
+    // deck just assembled. Recompute it against the output package
+    // so the file agrees with itself; a self-contradicting app.xml
+    // is exactly what strict readers send to repair.
+    rebuild_app_props(&mut out);
     Ok(out)
 }
 
@@ -542,16 +553,422 @@ pub fn prune_unused_layouts(pkg: &mut Package) -> usize {
     dropped.len()
 }
 
-/// Rewrite the base presentation's section list (`p14:sectionLst`,
-/// inside the root `extLst`) through the slide-id renumbering:
-/// members are remapped to their new ids, members naming slides
-/// the output does not contain are dropped, and a section left
-/// empty — then the list itself, then its extension element — is
-/// removed rather than left pointing at slides that do not exist.
-/// Lossless for every slide actually assembled; section membership
-/// of slides that were never part of this assembly is the only
-/// thing dropped, and dropping it is what keeps the package valid.
-fn rewrite_section_list(pres_root: &mut El, id_map: &BTreeMap<String, String>) {
+/// Canonical child order of the extended-properties root
+/// (CT_Properties): a part created from scratch is inserted ahead
+/// of the first existing child that follows it in this sequence.
+const PROP_ORDER: &[&str] = &[
+    "Template",
+    "Manager",
+    "Company",
+    "Pages",
+    "Words",
+    "Characters",
+    "PresentationFormat",
+    "Lines",
+    "Paragraphs",
+    "Slides",
+    "Notes",
+    "HiddenSlides",
+    "MMClips",
+    "ScaleCrop",
+    "HeadingPairs",
+    "TitlesOfParts",
+    "LinksUpToDate",
+    "SharedDoc",
+    "HyperlinksChanged",
+    "AppVersion",
+];
+
+/// The named child of the properties root, created at its
+/// canonical position when the carried part lacks it.
+fn prop_slot<'a>(root: &'a mut El, name: &str) -> &'a mut El {
+    if root.child_mut(Local(name)).is_none() {
+        let my_idx = PROP_ORDER
+            .iter()
+            .position(|n| *n == name)
+            .unwrap_or(usize::MAX);
+        let pos = root.children.iter().position(|n| match n {
+            Node::El(e) => PROP_ORDER
+                .iter()
+                .position(|x| *x == e.local())
+                .is_some_and(|i| i > my_idx),
+            _ => false,
+        });
+        match pos {
+            Some(p) => root.children.insert(p, Node::El(El::new(name))),
+            None => root.push(El::new(name)),
+        }
+    }
+    root.child_mut(Local(name)).unwrap()
+}
+
+fn set_el_text(el: &mut El, text: &str) {
+    el.children.clear();
+    el.push(text);
+}
+
+/// The (category name, count) pairs of a properties root's
+/// HeadingPairs, read before the element is rebuilt: the category
+/// NAMES are locale strings the authoring application chose, and
+/// the rebuild keeps them rather than imposing one locale's.
+fn read_heading_pairs(root: &El) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(hp) = root.child(Local("HeadingPairs")) else {
+        return out;
+    };
+    let Some(vec) = hp.child(Local("vector")) else {
+        return out;
+    };
+    let variants: Vec<&El> = vec.children(Local("variant")).collect();
+    for pair in variants.chunks(2) {
+        if pair.len() == 2 {
+            out.push((pair[0].deep_text(), pair[1].deep_text()));
+        }
+    }
+    out
+}
+
+/// The source's own name for a heading category, matched against
+/// the names the authoring applications in the wild write for it,
+/// with this library's decks' prevailing locale as the fallback.
+fn category_name(pairs: &[(String, String)], keys: &[&str], fallback: &str) -> String {
+    pairs
+        .iter()
+        .find(|(n, _)| keys.iter().any(|k| n.eq_ignore_ascii_case(*k)))
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn vt_variant(tag: &str, text: &str) -> El {
+    let mut v = El::new("vt:variant");
+    let mut t = El::new(tag);
+    t.push(text);
+    v.push(t);
+    v
+}
+
+fn heading_pairs_el(pairs: &[(String, usize)]) -> El {
+    let mut vec = El::new("vt:vector");
+    vec.set_attr("size", (pairs.len() * 2).to_string());
+    vec.set_attr("baseType", "variant");
+    for (name, count) in pairs {
+        vec.push(vt_variant("vt:lpstr", name));
+        vec.push(vt_variant("vt:i4", &count.to_string()));
+    }
+    let mut hp = El::new("HeadingPairs");
+    hp.push(vec);
+    hp
+}
+
+fn titles_of_parts_el(entries: &[String]) -> El {
+    let mut vec = El::new("vt:vector");
+    vec.set_attr("size", entries.len().to_string());
+    vec.set_attr("baseType", "lpstr");
+    for e in entries {
+        let mut t = El::new("vt:lpstr");
+        t.push(e.as_str());
+        vec.push(t);
+    }
+    let mut top = El::new("TitlesOfParts");
+    top.push(vec);
+    top
+}
+
+fn walk_elements(el: &El, f: &mut impl FnMut(&El)) {
+    f(el);
+    for c in el.elements() {
+        walk_elements(c, f);
+    }
+}
+
+/// The title text of one slide: the concatenated text of its
+/// title (or centered-title) placeholder, empty when the slide
+/// has none — the same per-slide entry the authoring applications
+/// record in TitlesOfParts.
+fn slide_title(pkg: &Package, part: &str) -> String {
+    let Ok(text) = pkg.get_text(part) else {
+        return String::new();
+    };
+    let Ok(root) = parse_xml(&text, part) else {
+        return String::new();
+    };
+    let mut title = String::new();
+    walk_elements(&root, &mut |el| {
+        if !title.is_empty() || !el.is(Local("sp")) {
+            return;
+        }
+        let is_title = el.descendants().any(|d| {
+            d.is(Local("ph")) && matches!(d.attr("type"), Some("title") | Some("ctrTitle"))
+        });
+        if is_title {
+            if let Some(tb) = el.child(Local("txBody")) {
+                title = tb.deep_text();
+            }
+        }
+    });
+    title
+}
+
+/// One slide master's theme name for the TitlesOfParts theme
+/// segment: the name of the theme part the master references,
+/// falling back to the master's own name.
+fn master_theme_name(pkg: &Package, master_part: &str) -> String {
+    let rels_name = craft_opc::rels_path(master_part);
+    if let Some(bytes) = pkg.parts.get(&rels_name) {
+        let text = String::from_utf8_lossy(bytes);
+        for r in parse_rels(&text) {
+            if !r.external && r.ty.ends_with("/theme") {
+                let theme_part = resolve_target(master_part, &r.target);
+                if let Ok(t) = pkg.get_text(&theme_part) {
+                    if let Ok(troot) = parse_xml(&t, &theme_part) {
+                        if let Some(n) = troot.attr("name") {
+                            if !n.is_empty() {
+                                return n.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pkg.get_text(master_part)
+        .ok()
+        .and_then(|t| parse_xml(&t, master_part).ok())
+        .and_then(|root| {
+            root.find(Local("cSld"))
+                .and_then(|c| c.attr("name"))
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// Recompute `docProps/app.xml` against the assembled package.
+///
+/// Assembly carries this part verbatim from the base fragment,
+/// whose copy still describes the fragment's SOURCE deck: slide
+/// and notes counts of a deck that may have had sixteen slides,
+/// heading pairs and a titles vector naming fonts, themes and
+/// slide titles the output does not contain. PowerPoint compares
+/// the part against the package and sends the deck to repair over
+/// the contradiction (the sample export claimed 16 slides, 5
+/// notes and 40 titles for a 2-slide file) — and the repair then
+/// DELETES content, which is the second dialog the user saw.
+///
+/// The rebuild keeps everything that is the author's own record
+/// (application, timings, word counts and the other cache fields
+/// readers recompute anyway) and rewrites only what must agree
+/// with the package: Slides / Notes / HiddenSlides counts, and
+/// HeadingPairs + TitlesOfParts rebuilt from what the package
+/// actually holds — fonts referenced by its themes, masters and
+/// slides (parts the export funnel's layout pruning never drops,
+/// so the list stays true after pruning), one theme entry per
+/// slide master, and one title per slide in deck order. Vector
+/// sizes and category counts are consistent by construction.
+/// Categories that cannot be recomputed (the source's embedded
+/// OLE servers and kin) are dropped rather than carried stale:
+/// the part is a cache, and a shorter true cache is valid where
+/// a longer false one is not.
+fn rebuild_app_props(out: &mut Package) {
+    const APP_PROPS: &str = "docProps/app.xml";
+    if !out.parts.contains_key(APP_PROPS) {
+        return;
+    }
+    let Ok(text) = out.get_text(APP_PROPS) else {
+        return;
+    };
+    let Ok(mut root) = parse_xml(&text, APP_PROPS) else {
+        return;
+    };
+    let Ok(deck) = slides(out) else {
+        return;
+    };
+    let old_pairs = read_heading_pairs(&root);
+
+    // Counts.
+    let slide_count = deck.len();
+    let notes_count = out
+        .parts
+        .keys()
+        .filter(|k| k.starts_with("ppt/notesSlides/") && k.ends_with(".xml"))
+        .count();
+    let hidden_count = out
+        .get_text(PRESENTATION)
+        .ok()
+        .and_then(|t| parse_xml(&t, PRESENTATION).ok())
+        .and_then(|root| {
+            root.find(Local("sldIdLst")).map(|lst| {
+                lst.children(Local("sldId"))
+                    .filter(|el| el.attr("show") == Some("0"))
+                    .count()
+            })
+        })
+        .unwrap_or(0);
+    set_el_text(prop_slot(&mut root, "Slides"), &slide_count.to_string());
+    set_el_text(prop_slot(&mut root, "Notes"), &notes_count.to_string());
+    set_el_text(
+        prop_slot(&mut root, "HiddenSlides"),
+        &hidden_count.to_string(),
+    );
+
+    // Fonts: every typeface the package's themes, masters and
+    // slides name, first-seen order.
+    let mut fonts: Vec<String> = Vec::new();
+    let mut scan: Vec<String> = out
+        .parts
+        .keys()
+        .filter(|k| k.starts_with("ppt/theme/") && k.ends_with(".xml"))
+        .cloned()
+        .collect();
+    scan.extend(
+        out.parts
+            .keys()
+            .filter(|k| k.starts_with("ppt/slideMasters/") && k.ends_with(".xml"))
+            .cloned(),
+    );
+    scan.extend(deck.iter().map(|s| s.part.clone()));
+    for part in &scan {
+        let Ok(t) = out.get_text(part) else { continue };
+        let Ok(proot) = parse_xml(&t, part) else {
+            continue;
+        };
+        walk_elements(&proot, &mut |el| {
+            if let Some(tf) = el.attr("typeface") {
+                if !tf.is_empty() && !fonts.iter().any(|f| f == tf) {
+                    fonts.push(tf.to_string());
+                }
+            }
+        });
+    }
+
+    // Themes: one entry per slide master, in sldMasterIdLst order.
+    let mut themes: Vec<String> = Vec::new();
+    if let Ok(pres_text) = out.get_text(PRESENTATION) {
+        if let Ok(pres_root) = parse_xml(&pres_text, PRESENTATION) {
+            let pres_rels = parse_rels(&out.get_text(PRESENTATION_RELS).unwrap_or_default());
+            let rel_by_id: BTreeMap<&str, &crate::pptx::Rel> =
+                pres_rels.iter().map(|r| (r.id.as_str(), r)).collect();
+            if let Some(lst) = pres_root.find(Local("sldMasterIdLst")) {
+                for el in lst.children(Local("sldMasterId")) {
+                    if let Some(rel) = el.attr_local("r:id").and_then(|rid| rel_by_id.get(rid)) {
+                        let master_part = resolve_target(PRESENTATION, &rel.target);
+                        themes.push(master_theme_name(out, &master_part));
+                    }
+                }
+            }
+        }
+    }
+
+    // Slide titles, in deck order.
+    let titles: Vec<String> = deck.iter().map(|s| slide_title(out, &s.part)).collect();
+
+    let fonts_name = category_name(&old_pairs, &["已用的字体", "Fonts Used"], "已用的字体");
+    let themes_name = category_name(&old_pairs, &["主题", "Themes"], "主题");
+    let titles_name = category_name(&old_pairs, &["幻灯片标题", "Slide Titles"], "幻灯片标题");
+    let pairs: Vec<(String, usize)> = vec![
+        (fonts_name, fonts.len()),
+        (themes_name, themes.len()),
+        (titles_name, titles.len()),
+    ];
+    let mut entries: Vec<String> = Vec::new();
+    entries.extend(fonts);
+    entries.extend(themes);
+    entries.extend(titles);
+    *prop_slot(&mut root, "HeadingPairs") = heading_pairs_el(&pairs);
+    *prop_slot(&mut root, "TitlesOfParts") = titles_of_parts_el(&entries);
+
+    out.parts
+        .insert(APP_PROPS.to_string(), serialize_xml(&root));
+}
+
+/// The section element names of one presentation tree, captured
+/// from a real section list so rebuilt elements always use the
+/// prefixes the file itself declares: (sectionLst, section,
+/// sldIdLst, sldId).
+type SectionNames = (String, String, String, String);
+
+/// Every `p14:section` element of a presentation tree, in document
+/// order (extLst -> ext -> sectionLst -> section).
+fn section_elements(root: &El) -> Vec<&El> {
+    let mut out = Vec::new();
+    for ext_lst in root.children(Local("extLst")) {
+        for ext in ext_lst.children(Local("ext")) {
+            for lst in ext.children(Local("sectionLst")) {
+                out.extend(lst.children(Local("section")));
+            }
+        }
+    }
+    out
+}
+
+/// The element names of the tree's own section list, when it has
+/// one; sub-element names the list itself does not exhibit (an
+/// empty list) are derived from its prefix.
+fn section_lst_names(root: &El) -> Option<SectionNames> {
+    for ext_lst in root.children(Local("extLst")) {
+        for ext in ext_lst.children(Local("ext")) {
+            for lst in ext.children(Local("sectionLst")) {
+                let prefix = lst
+                    .name
+                    .split_once(':')
+                    .map(|(p, _)| format!("{p}:"))
+                    .unwrap_or_default();
+                let sec_name = lst
+                    .children(Local("section"))
+                    .next()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| format!("{prefix}section"));
+                let id_lst_name = lst
+                    .children(Local("section"))
+                    .next()
+                    .and_then(|s| s.children(Local("sldIdLst")).next())
+                    .map(|l| l.name.clone())
+                    .unwrap_or_else(|| format!("{prefix}sldIdLst"));
+                let id_name = lst
+                    .children(Local("section"))
+                    .next()
+                    .and_then(|s| s.children(Local("sldIdLst")).next())
+                    .and_then(|l| l.children(Local("sldId")).next())
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| format!("{prefix}sldId"));
+                return Some((lst.name.clone(), sec_name, id_lst_name, id_name));
+            }
+        }
+    }
+    None
+}
+
+/// One section of the assembled deck, merged across fragments:
+/// identity is the source section's `id` GUID when it carries one
+/// (name alone when it does not), the display name comes from the
+/// first fragment that defined it, and `members` holds FINAL
+/// numeric slide ids.
+struct MergedSection {
+    name: String,
+    id_attr: Option<String>,
+    members: std::collections::BTreeSet<u32>,
+}
+
+fn section_el(names: &SectionNames, sec: &MergedSection) -> El {
+    let mut id_lst = El::new(&names.2);
+    for id in &sec.members {
+        let mut s = El::new(&names.3);
+        s.set_attr("id", id.to_string());
+        id_lst.push(s);
+    }
+    let mut el = El::new(&names.1);
+    el.set_attr("name", &sec.name);
+    if let Some(g) = &sec.id_attr {
+        el.set_attr("id", g);
+    }
+    el.push(id_lst);
+    el
+}
+
+/// Remove every section list from the presentation tree (then any
+/// extension element it emptied, then an emptied extLst) — the
+/// end state of a deck whose slides no surviving section claims:
+/// exactly the sectionless shape, never a partial list.
+fn strip_section_lists(pres_root: &mut El) {
     let Some(ext_lst) = pres_root.child_mut(Local("extLst")) else {
         return;
     };
@@ -559,50 +976,10 @@ fn rewrite_section_list(pres_root: &mut El, id_map: &BTreeMap<String, String>) {
     while ext_idx < ext_lst.children.len() {
         let mut drop_ext = false;
         if let Node::El(ext) = &mut ext_lst.children[ext_idx] {
-            if let Some(lst) = ext.child_mut(Local("sectionLst")) {
-                let mut sec_idx = 0;
-                while sec_idx < lst.children.len() {
-                    let mut keep_sec = true;
-                    if let Node::El(sec) = &mut lst.children[sec_idx] {
-                        keep_sec = false;
-                        if let Some(id_lst) = sec.child_mut(Local("sldIdLst")) {
-                            let mut id_idx = 0;
-                            while id_idx < id_lst.children.len() {
-                                let mut keep_id = true;
-                                if let Node::El(id_el) = &mut id_lst.children[id_idx] {
-                                    keep_id = false;
-                                    if let Some(new) = id_el
-                                        .attr("id")
-                                        .and_then(|old| id_map.get(old))
-                                        .cloned()
-                                    {
-                                        id_el.set_attr("id", &new);
-                                        keep_id = true;
-                                    }
-                                }
-                                if keep_id {
-                                    id_idx += 1;
-                                } else {
-                                    id_lst.children.remove(id_idx);
-                                }
-                            }
-                            keep_sec = id_lst
-                                .children
-                                .iter()
-                                .any(|n| matches!(n, Node::El(_)));
-                        }
-                    }
-                    if keep_sec {
-                        sec_idx += 1;
-                    } else {
-                        lst.children.remove(sec_idx);
-                    }
-                }
-                if lst.children.iter().all(|n| !matches!(n, Node::El(_))) {
-                    ext.children
-                        .retain(|n| !matches!(n, Node::El(e) if e.is(Local("sectionLst"))));
-                    drop_ext = ext.elements().next().is_none();
-                }
+            if ext.child(Local("sectionLst")).is_some() {
+                ext.children
+                    .retain(|n| !matches!(n, Node::El(e) if e.is(Local("sectionLst"))));
+                drop_ext = ext.elements().next().is_none();
             }
         }
         if drop_ext {
@@ -615,6 +992,163 @@ fn rewrite_section_list(pres_root: &mut El, id_map: &BTreeMap<String, String>) {
         pres_root
             .children
             .retain(|n| !matches!(n, Node::El(e) if e.is(Local("extLst"))));
+    }
+}
+
+/// Rebuild the presentation's section list (`p14:sectionLst`,
+/// inside the root `extLst`) from the section lists of ALL input
+/// fragments, restricted to the slides actually assembled.
+///
+/// The pre-fix code rewrote only the BASE fragment's list through
+/// a base-only id map: sections of imported fragments never
+/// entered the output at all, and their slides belonged to no
+/// section — one of the two defects that sent assembled decks to
+/// PowerPoint's repair (the sample export's section list named
+/// the first slide only, its second slide sectionless). Here each
+/// fragment contributes its own sections: members are resolved
+/// through the fragment's own slide order into final numeric ids
+/// (`slide_final_pos`), sections sharing a GUID merge, a slide
+/// claimed by two sections stays with the first, and sections
+/// left empty are dropped.
+///
+/// Coverage is all-or-nothing. A surviving list must claim every
+/// assembled slide exactly once (the export gate enforces the
+/// same invariant), and assembly never invents membership — so
+/// when the merged sections cannot cover the deck (a fragment
+/// came from a sectionless or partially-sectioned source), the
+/// list is dropped wholesale rather than left partial: sections
+/// are a hint layer, and the sectionless shape is always valid.
+/// Sources with no sections at all therefore stay sectionless —
+/// nothing is fabricated for them either.
+fn rebuild_section_list(
+    pres_root: &mut El,
+    fragments: &[Package],
+    slide_final_pos: &BTreeMap<(usize, String), usize>,
+    final_count: usize,
+) {
+    let mut merged: Vec<MergedSection> = Vec::new();
+    let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
+    let mut names: Option<SectionNames> = None;
+    for (fi, frag) in fragments.iter().enumerate() {
+        let Ok(text) = frag.get_text(PRESENTATION) else {
+            continue;
+        };
+        let Ok(root) = parse_xml(&text, PRESENTATION) else {
+            continue;
+        };
+        if names.is_none() {
+            names = section_lst_names(&root);
+        }
+        // This fragment's numeric slide ids -> final numeric ids,
+        // through its own presentation order.
+        let Ok(frag_slides) = slides(frag) else {
+            continue;
+        };
+        let mut local_to_final: BTreeMap<String, u32> = BTreeMap::new();
+        if let Some(lst) = root.find(Local("sldIdLst")) {
+            for (el, s) in lst.children(Local("sldId")).zip(frag_slides.iter()) {
+                if let (Some(old), Some(pos)) =
+                    (el.attr("id"), slide_final_pos.get(&(fi, s.part.clone())))
+                {
+                    local_to_final.insert(old.to_string(), 256 + *pos as u32);
+                }
+            }
+        }
+        for sec in section_elements(&root) {
+            let name = sec.attr("name").unwrap_or_default().to_string();
+            let id_attr = sec.attr("id").map(str::to_string);
+            let key = id_attr.clone().unwrap_or_else(|| format!("name:{name}"));
+            let idx = *by_key.entry(key).or_insert_with(|| {
+                merged.push(MergedSection {
+                    name: name.clone(),
+                    id_attr: id_attr.clone(),
+                    members: std::collections::BTreeSet::new(),
+                });
+                merged.len() - 1
+            });
+            if let Some(id_lst) = sec.child(Local("sldIdLst")) {
+                for el in id_lst.children(Local("sldId")) {
+                    if let Some(fin) = el.attr("id").and_then(|old| local_to_final.get(old)) {
+                        merged[idx].members.insert(*fin);
+                    }
+                }
+            }
+        }
+    }
+    // First definition wins when a slide is claimed twice; empty
+    // sections go away.
+    let mut claimed: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for sec in merged.iter_mut() {
+        sec.members.retain(|id| claimed.insert(*id));
+    }
+    merged.retain(|s| !s.members.is_empty());
+    if merged.is_empty() || claimed.len() != final_count {
+        strip_section_lists(pres_root);
+        return;
+    }
+    // Element names: the output tree's own list is authoritative
+    // for its file; a fragment's names (then the standard p14
+    // literals) serve when the base carried no list at all.
+    let names = section_lst_names(pres_root).or(names).unwrap_or_else(|| {
+        (
+            "p14:sectionLst".to_string(),
+            "p14:section".to_string(),
+            "p14:sldIdLst".to_string(),
+            "p14:sldId".to_string(),
+        )
+    });
+    // Rewrite the existing list in place when the base had one.
+    let mut written = false;
+    if let Some(ext_lst) = pres_root.child_mut(Local("extLst")) {
+        for node in ext_lst.children.iter_mut() {
+            let Node::El(ext) = node else { continue };
+            if let Some(lst) = ext.child_mut(Local("sectionLst")) {
+                lst.children = merged
+                    .iter()
+                    .map(|s| Node::El(section_el(&names, s)))
+                    .collect();
+                written = true;
+                break;
+            }
+        }
+    }
+    if written {
+        return;
+    }
+    // The base had no section list but an imported fragment did:
+    // create the extension, declaring the section namespace on the
+    // root first if the base never declared that prefix.
+    let sec_prefix = names
+        .0
+        .split_once(':')
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_default();
+    if !sec_prefix.is_empty() {
+        let decl = format!("xmlns:{sec_prefix}");
+        if pres_root.attr(&decl).is_none() {
+            pres_root.set_attr(
+                &decl,
+                "http://schemas.microsoft.com/office/powerpoint/2010/main",
+            );
+        }
+    }
+    let (ext_lst_name, ext_name) = match pres_root.name.split_once(':') {
+        Some((p, _)) => (format!("{p}:extLst"), format!("{p}:ext")),
+        None => ("extLst".to_string(), "ext".to_string()),
+    };
+    let mut lst = El::new(&names.0);
+    for s in &merged {
+        lst.push(section_el(&names, s));
+    }
+    let mut ext = El::new(&ext_name);
+    ext.set_attr("uri", "{521415D9-36F0-4FBD-ABE6-6ED785790B25}");
+    ext.push(lst);
+    if let Some(ext_lst) = pres_root.child_mut(Local("extLst")) {
+        ext_lst.push(ext);
+    } else {
+        let mut el = El::new(&ext_lst_name);
+        el.push(ext);
+        pres_root.push(el);
     }
 }
 

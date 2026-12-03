@@ -526,7 +526,7 @@ impl App {
                     rendition_id: ctx.row.rendition_id.clone(),
                     form: ctx.row.form.clone(),
                     lang: ctx.row.lang.clone(),
-                    rows: rows.clone(),
+                    rows: rows.to_vec(),
                     is_super: ctx.is_super,
                 };
                 for (key, rect) in rects {
