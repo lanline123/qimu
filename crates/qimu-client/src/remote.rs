@@ -939,6 +939,22 @@ struct WriteLane {
     queue: VecDeque<QueuedWrite>,
 }
 
+/// The per-lane backlog bound (governance line B): a
+/// lane's waiting room, not counting the write in flight.
+/// Every face's legitimate depth is at most 2 — a
+/// deliberate gesture queued behind an in-flight write
+/// (a review withdrawal behind its decision is the
+/// designed case) — so 32 leaves that an order of
+/// magnitude of headroom while making the backlog, and
+/// the fill-in contexts waiting on it, finite even when
+/// a route stalls (a REST write can occupy its lane for
+/// the engine's full read-inactivity window, and the org
+/// face's save buttons submit unguarded meanwhile).
+/// Submissions past the bound are refused at the
+/// submission point: nothing already accepted is
+/// dropped, merged or reordered.
+const MAX_QUEUED_WRITES_PER_LANE: usize = 32;
+
 /// The TaskManager's UI-thread half: the pooled client, the
 /// completion channel, and the flight/lane bookkeeping. All of
 /// it is touched only from `App` methods on the frame thread;
@@ -957,6 +973,11 @@ pub(super) struct RemoteHub {
     flights: HashMap<u64, Flight>,
     get_flights: HashMap<(String, u64), u64>,
     write_lanes: HashMap<String, WriteLane>,
+    /// Fill-in events collected in an earlier frame whose
+    /// handling the per-frame processing budget deferred
+    /// (governance line A): they head the next drain's
+    /// queue, in original order — deferred, never dropped.
+    pending_events: VecDeque<RemoteEvent>,
 }
 
 impl RemoteHub {
@@ -971,6 +992,7 @@ impl RemoteHub {
             flights: HashMap::new(),
             get_flights: HashMap::new(),
             write_lanes: HashMap::new(),
+            pending_events: VecDeque::new(),
         }
     }
 
@@ -1074,6 +1096,25 @@ impl App {
         SubmitResult::Flight(token)
     }
 
+    /// The backlog bound's submission-point verdict
+    /// (governance line B): a refusal when the lane's
+    /// waiting room is already full. Callers land it
+    /// exactly like the identity guards' refusals — on
+    /// the spot, with nothing queued and nothing already
+    /// accepted disturbed.
+    fn write_lane_refusal(&self, res_key: &str) -> Option<SubmitResult> {
+        let waiting = self.remote.write_lanes.get(res_key)?.queue.len();
+        if waiting < MAX_QUEUED_WRITES_PER_LANE {
+            return None;
+        }
+        perf_log(&format!(
+            "remote lane backlog refusal lane={res_key} waiting={waiting} cap={MAX_QUEUED_WRITES_PER_LANE}"
+        ));
+        Some(SubmitResult::Refused(CallFail::Transport(format!(
+            "remote: write lane {res_key} backlog is full ({waiting} writes waiting); submission refused, nothing was queued"
+        ))))
+    }
+
     /// Submit a work call (local-first semantics) through the
     /// TM, serialized per resource (DESIGN §2.3): while a write
     /// for the same `ResKey` is in flight, later writes for
@@ -1091,6 +1132,9 @@ impl App {
             return SubmitResult::Refused(CallFail::Transport(
                 "remote: no active connection".into(),
             ));
+        }
+        if let Some(refusal) = self.write_lane_refusal(res_key) {
+            return refusal;
         }
         let snap = self.route_snap();
         let token = self.remote.alloc_token();
@@ -1143,6 +1187,9 @@ impl App {
                 "remote: no active connection".into(),
             ));
         }
+        if let Some(refusal) = self.write_lane_refusal(res_key) {
+            return refusal;
+        }
         let snap = self.route_snap();
         let token = self.remote.alloc_token();
         perf_log(&format!(
@@ -1194,6 +1241,9 @@ impl App {
             return SubmitResult::Refused(CallFail::Transport(
                 "remote: no local library and no active connection".into(),
             ));
+        }
+        if let Some(refusal) = self.write_lane_refusal(res_key) {
+            return refusal;
         }
         let snap = self.route_snap();
         let token = self.remote.alloc_token();
@@ -1567,13 +1617,24 @@ impl App {
     /// frame with the other channel drains, BEFORE
     /// `apply_dirty`, so a fill-in's data writes and dirty
     /// marks are consumed by the same frame's apply pass.
-    /// Budget: at most 16 events or 4 ms per frame, whichever
-    /// comes first; the remainder stays queued for the next
-    /// frame (never dropped). Returns whether anything landed.
+    /// Budgets, per phase: collection takes at most 16
+    /// completions or 4 ms per frame; handling the collected
+    /// events runs under its own 4 ms budget (governance
+    /// line A — the budget used to cover collection only,
+    /// so a heavy fill-in batch could hold the frame for as
+    /// long as its handlers took). Events the handling
+    /// budget defers stay in the hub's `pending_events` and
+    /// head the next frame's queue — deferred in order,
+    /// never dropped. Returns whether anything landed (or
+    /// is still deferred, which also wants the next frame
+    /// promptly).
     pub(super) fn drain_remote_events(&mut self) -> bool {
         let t0 = Instant::now();
         let mut consumed = 0usize;
-        let mut events: Vec<RemoteEvent> = Vec::new();
+        // Fill-ins deferred by an earlier frame are the
+        // oldest events in the system: they head the queue,
+        // ahead of anything collected below.
+        let mut events: VecDeque<RemoteEvent> = std::mem::take(&mut self.remote.pending_events);
         while consumed < 16 {
             if consumed > 0 && t0.elapsed() >= Duration::from_millis(4) {
                 break;
@@ -1594,7 +1655,7 @@ impl App {
                 }
             }
             for (kind, res_key) in &flight.waiters {
-                events.push(RemoteEvent {
+                events.push_back(RemoteEvent {
                     token,
                     kind: *kind,
                     res_key: res_key.clone(),
@@ -1608,10 +1669,26 @@ impl App {
                 self.pump_write_lane(&rk);
             }
         }
-        for ev in events {
+        // Handling phase, under its own budget: at least
+        // one event always runs (a single heavy handler
+        // cannot be preempted, but it can no longer drag
+        // the whole batch behind it), the rest defer.
+        let p0 = Instant::now();
+        let mut processed = 0usize;
+        while processed == 0 || p0.elapsed() < Duration::from_millis(4) {
+            let Some(ev) = events.pop_front() else { break };
             self.handle_remote_event(ev);
+            processed += 1;
         }
-        consumed > 0
+        let deferred = events.len();
+        if p0.elapsed() >= Duration::from_millis(8) {
+            perf_log(&format!(
+                "remote backfill slow processed={processed} deferred={deferred} ms={}",
+                p0.elapsed().as_millis()
+            ));
+        }
+        self.remote.pending_events = events;
+        consumed > 0 || processed > 0 || deferred > 0
     }
 
     /// One landed event: generation validation first (a stale
