@@ -87,6 +87,7 @@ impl App {
                 // the line either.
                     let (
                         name_show,
+                        name_full,
                         intro_render,
                         right_run,
                         badge_texts,
@@ -279,6 +280,7 @@ impl App {
                         }
                         (
                             name_show,
+                            name_full,
                             intro_render,
                             right_run,
                             badge_texts,
