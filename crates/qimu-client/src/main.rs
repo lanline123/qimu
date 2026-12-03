@@ -3865,7 +3865,10 @@ fn log_gl_identity(cc: &eframe::CreationContext<'_>) {
         startup_log("gl renderer=unavailable vendor=unavailable version=unavailable");
         return;
     };
-    // Same call shape as egui_glow's own Painter::new debug read.
+    // Same call shape as egui_glow's own Painter::new debug read
+    // (the trait import is function-local: the crate root's items
+    // are glob-imported by sibling modules).
+    use eframe::glow::HasContext as _;
     let (renderer, vendor, version) = unsafe {
         (
             gl.get_parameter_string(eframe::glow::RENDERER),
