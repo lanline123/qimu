@@ -85,6 +85,15 @@ impl StageSlides {
         self.map.retain(|k, v| f(k, v));
         self.order.retain(|k| self.map.contains_key(k));
     }
+
+    /// Session-reset wipe (session.rs clears every cache on
+    /// sign-out / library close). This is the deliberate
+    /// empty-everything call, distinct from the per-insert
+    /// LRU eviction above.
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 /// Decode a rendered thumbnail PNG to raw RGBA on the worker
