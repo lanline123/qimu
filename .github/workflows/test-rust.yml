@@ -70,10 +70,15 @@ jobs:
         run: cargo test --profile staging --no-fail-fast -p qimu-core
 
       # 非 GUI 的其余自有 crate：服务端 / CLI / 渲染 / 桥（非
-      # Windows 目标是 StubBridge）/ 授权中心。
+      # Windows 目标是 StubBridge）/ 授权中心。if: always() 让
+      # 前一步红时本步照跑（一轮看全所有 crate 的清单），任一步
+      # 红 job 仍红、不掩盖。
       - name: Cargo test (server / cli / render / bridge / license-center)
+        if: always()
         run: cargo test --profile staging --no-fail-fast -p qimu-server -p qimu-cli -p qimu-render -p qimu-bridge -p qimu-license-center
 
       # GUI 客户端：测试二进制只链接不启窗，单元测试真跑。
+      # if: always() 同上。
       - name: Cargo test (qimu-client)
+        if: always()
         run: cargo test --profile staging --no-fail-fast -p qimu-client
