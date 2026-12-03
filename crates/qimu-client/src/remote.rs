@@ -843,7 +843,7 @@ async fn exec_on_worker(
             priority_lang,
         } => {
             let mut body = json!({ "lang": target, "items": items });
-            if *published {
+            if published {
                 body["mode"] = json!("published");
                 body["priority_lang"] = json!(priority_lang);
             }
