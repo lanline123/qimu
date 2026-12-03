@@ -2286,7 +2286,42 @@ impl Store {
         // client throat retries it with backoff.
         conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(db_err)?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // WAL is load-bearing, not best-effort (dataconsist
+        // audit F7): the concurrency posture above — readers
+        // never waiting for a writer, the #106 read-only
+        // assembly seat, the 30s busy window's sizing — all
+        // assume WAL is actually in effect. This pragma used
+        // to be fired with `let _ =`, so a failed switch
+        // (another process holding the write lock at the exact
+        // moment a fresh database needs its exclusive instant,
+        // or a data directory on media without shared-memory
+        // support) silently degraded the whole library to
+        // DELETE rollback mode and surfaced later as random
+        // DB_BUSY stalls with no log line naming the cause.
+        // Set it, read it back, and refuse to open when the
+        // database does not report WAL: a loud, explained
+        // failure at startup beats a silent downgrade.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(db_err)?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(db_err)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(format!(
+                "本地数据库无法启用 WAL 日志模式（当前为 {journal_mode}），已拒绝打开：请确认数据目录不在网络盘/同步盘等不支持共享内存的介质上，且没有其他进程独占该数据库，然后重试。"
+            ));
+        }
+        // Durability posture, chosen deliberately (dataconsist
+        // audit F7): synchronous=FULL. Under WAL the SQLite
+        // default is NORMAL, which can lose the last committed
+        // transactions on power loss / OS crash (the database
+        // itself stays intact). This library is the user's own
+        // work data in a local-first product, so every
+        // committed transaction surviving a power cut beats
+        // the write throughput NORMAL would buy; the slower
+        // commits are the accepted cost.
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
         // Version-number uniqueness (audit L1), relaxed by
         // the binding same-number ruling (user, 2026-12-03):
