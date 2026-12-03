@@ -1389,13 +1389,24 @@ impl App {
     /// points at. The identity / already-importing gates
     /// stay with the callers; this body is the pipeline
     /// itself, unchanged.
+    ///
+    /// The plan this funnel runs is per-page (user ruling
+    /// 2026-12-03, reversing batch41's import-button
+    /// exception): every page lands as its own one-page
+    /// block, no section folding — the same caliber the
+    /// page wall's file paste and the page-side drop run.
+    /// The deck's auto-built index keeps its standing
+    /// shape: it still covers the whole deck, one locked
+    /// entry per page in deck order. An explicit `lang`
+    /// （导入为{语言}) rides as before, as every page's
+    /// import language, ahead of auto-detection.
     pub(super) fn import_ppt_path(
         &mut self,
         path: std::path::PathBuf,
         folder_id: Option<String>,
         lang: Option<String>,
     ) {
-        self.import_ppt_path_scoped(path, folder_id, None, lang, false);
+        self.import_ppt_path_scoped(path, folder_id, None, lang, true);
     }
 
     /// import_ppt_path with an index-side landing (drag-and-
