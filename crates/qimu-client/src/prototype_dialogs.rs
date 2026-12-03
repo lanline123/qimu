@@ -2569,7 +2569,13 @@ Err(error) => {
                 submit = super::modal_kit::footer(
                     ui,
                     tr("确认发布到演示"),
-                    can_publish && state.error.is_none(),
+                    // Async P2-B: while a submission for this
+                    // index is in flight, a reopened dialog's
+                    // confirm stays locked — the in-flight
+                    // landing speaks the verdict for both.
+                    can_publish
+                        && state.error.is_none()
+                        && !self.index_submit_pending(&state.index_id),
                 );
             },
         );

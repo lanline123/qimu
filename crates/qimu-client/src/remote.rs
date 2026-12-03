@@ -231,6 +231,15 @@ pub(super) enum RemoteKind {
     ContentSeedInsert,
     ContentInsertAt,
     ContentInsertDragged,
+    /// Index submission (async P2-B): the index domain's one
+    /// genuinely remote write — `push_index_to_showroom`'s
+    /// POST /v1/submissions (real-byte package) or POST
+    /// /v1/showroom (reference submission). Both shapes share
+    /// one landing: the verdict line in `App::msg`. Rides the
+    /// `index:{id}` write lane — submissions for one index
+    /// serialize in submission order, other indexes proceed
+    /// concurrently.
+    IndexSubmit,
 }
 
 /// Whether a kind is one of the content-write legs (P2-A):
@@ -248,6 +257,14 @@ pub(super) fn is_content_write_kind(kind: RemoteKind) -> bool {
             | RemoteKind::ContentInsertAt
             | RemoteKind::ContentInsertDragged
     )
+}
+
+/// Whether a kind is the index submission write (P2-B): its
+/// fill-in context rides `App::index_submit_ctx`, taken out
+/// at the drain's door under the same rule as the content
+/// writes (see `is_content_write_kind`).
+pub(super) fn is_index_submit_kind(kind: RemoteKind) -> bool {
+    matches!(kind, RemoteKind::IndexSubmit)
 }
 
 /// One landed task result, as dispatched to its surface.
@@ -697,6 +714,57 @@ impl App {
         SubmitResult::Flight(token)
     }
 
+    /// Submit a pure-REST write through the TM, serialized
+    /// per resource on the same write lanes as
+    /// `remote_submit_work` — the lane machinery is
+    /// request-agnostic, only the execution body differs (a
+    /// Rest leg always knocks; there is no local dispatch in
+    /// its way). For organization-surface writes whose
+    /// synchronous seat was `App::call` (the index submission
+    /// of async P2-B is the first rider). Guards mirror the
+    /// Work write's: no active connection refuses at the
+    /// submission point; writes are never backoff-gated (a
+    /// user action knocks at once, DESIGN §2.5.2).
+    pub(super) fn remote_submit_rest(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        method: &str,
+        path: String,
+        body: Option<Value>,
+    ) -> SubmitResult {
+        if self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no active connection".into(),
+            ));
+        }
+        let snap = self.route_snap();
+        let token = self.remote.alloc_token();
+        perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={} {method} {path}",
+            snap.session_gen
+        ));
+        let qw = QueuedWrite {
+            token,
+            snap,
+            req: CallReq::Rest {
+                method: method.to_string(),
+                path,
+                body,
+            },
+            kind,
+            res_key: res_key.to_string(),
+        };
+        self.remote
+            .write_lanes
+            .entry(res_key.to_string())
+            .or_default()
+            .queue
+            .push_back(qw);
+        self.pump_write_lane(res_key);
+        SubmitResult::Flight(token)
+    }
+
     /// Submit a local-first GET (call_work semantics) through
     /// the TM, with the same in-flight merging as
     /// `remote_submit_get` — the dedup key carries a `work:`
@@ -937,6 +1005,13 @@ impl App {
         } else {
             None
         };
+        // The index submission's context (P2-B) retires under
+        // the same rule.
+        let index_ctx = if is_index_submit_kind(ev.kind) {
+            self.index_submit_ctx.remove(&ev.token)
+        } else {
+            None
+        };
         if ev.session_gen != self.session_gen {
             perf_log(&format!(
                 "remote drop token={} kind={:?} gen={} (current {})",
@@ -1086,6 +1161,9 @@ impl App {
             | RemoteKind::ContentInsertDragged => {
                 self.on_content_write_landed(ev.kind, ev.outcome, content_ctx)
 
+            }
+            RemoteKind::IndexSubmit => {
+                self.on_index_submit_landed(ev.outcome, index_ctx)
             }
         }
     }

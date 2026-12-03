@@ -286,7 +286,7 @@ impl App {
                 return;
             }
         };
-        self.push_index_to_showroom(
+        let flew = self.push_index_to_showroom_inner(
             index_id,
             index_name,
             &tag_id,
@@ -294,14 +294,22 @@ impl App {
             pe.note.trim(),
             None,
             qimu_core::store::SCOPE_ORG_PUBLIC,
+            Some(saved_msg.to_string()),
         );
-        if self.msg == "已提交，等待审核" {
-            self.msg = format!("{saved_msg}，并已申请公开，等待审核");
-        } else {
-            let why = self.msg.clone();
-            if why != saved_msg {
-                self.msg = format!("{saved_msg}；提交未成：{why}");
-            }
+        if !flew {
+            // Settled on the spot (a gate, the F9 pre-check
+            // or a submission-point refusal spoke in
+            // `self.msg`): compose the verdict against the
+            // save's message exactly as the synchronous seat
+            // did on the call's return.
+            let verdict = self.msg.clone();
+            self.msg = crate::index_controls::compose_index_submit_msg(
+                Some(saved_msg),
+                &verdict,
+            );
         }
+        // In flight (async P2-B): the submission's landing
+        // composes the same line when its verdict arrives —
+        // the context rides with the flight.
     }
 }

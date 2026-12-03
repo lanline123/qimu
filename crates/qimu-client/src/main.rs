@@ -120,7 +120,7 @@ use deck_bar::*;
 use drag::*;
 use ext_open::*;
 use fonts::*;
-use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope};
+use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx};
 use index_lineage::IndexGraphs;
 use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
@@ -667,6 +667,14 @@ struct App {
     /// any entry names it; the entry retires when its event
     /// lands (or is voided at the drain's door).
     content_write_ctx: std::collections::HashMap<u64, ContentWriteCtx>,
+    /// In-flight TM index submissions (async P2-B): TM
+    /// token → fill-in context for `push_index_to_showroom`'s
+    /// remote landings. An entry naming an index IS that
+    /// index's submission Pending state — the push dialog's
+    /// confirm locks while any entry names it; the entry
+    /// retires when its event lands (or is voided at the
+    /// drain's door).
+    index_submit_ctx: std::collections::HashMap<u64, IndexSubmitCtx>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -1337,6 +1345,7 @@ impl App {
             msg_pull_state: CallState::Idle,
             sweep_flights: SweepFlights::default(),
             content_write_ctx: std::collections::HashMap::new(),
+            index_submit_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),

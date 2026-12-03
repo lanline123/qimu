@@ -1079,6 +1079,11 @@ impl App {
         // check — clearing the table here is what retires
         // their Pending locks with the context.
         self.content_write_ctx.clear();
+        // Async P2-B: index-submission fill-in contexts
+        // belong to the old identity too — same retirement
+        // as the content writes above (their Pending locks
+        // must not outlive the context that armed them).
+        self.index_submit_ctx.clear();
         // Credential drafts typed for the previous context.
         self.password.clear();
         self.add_pass.clear();

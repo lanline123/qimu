@@ -205,6 +205,58 @@ pub(super) enum IndexMoreAction {
     },
 }
 
+/// The submission success line, word for word as the
+/// synchronous seat spoke it (async P2-B): the plain verdict
+/// every submission path lands on, and the sentinel the
+/// editor's block-publish path composes against.
+pub(super) const INDEX_SUBMIT_OK: &str = "已提交，等待审核";
+
+/// Fill-in context for one TM index submission (async P2-B,
+/// DESIGN ~/workspace/qimu-async/DESIGN.md §2/§5-P2):
+/// everything the landing handler needs that the synchronous
+/// `push_index_to_showroom` used to read off its own stack.
+/// One entry lives in `App::index_submit_ctx` per in-flight
+/// (or lane-queued) submission, keyed by the TM token; an
+/// entry naming an index IS that index's submission Pending
+/// state — the push dialog's confirm locks while any entry
+/// names it.
+pub(super) struct IndexSubmitCtx {
+    pub(super) index_id: String,
+    pub(super) started: std::time::Instant,
+    /// The editor block-publish path's save message: when
+    /// set, the landing composes the verdict against it (the
+    /// composition `publish_saved_block_to_index` used to run
+    /// on the synchronous return). The push dialog's path
+    /// leaves it None — its landing speaks the bare verdict.
+    pub(super) after_saved_msg: Option<String>,
+}
+
+/// Compose the message a submission verdict lands as,
+/// exactly as the synchronous seat composed it: the plain
+/// path speaks the verdict itself; the block-publish path
+/// folds it into the save's message — success extends the
+/// save line, any other verdict that is not the save line
+/// itself is named as the reason the submission did not
+/// happen, and a verdict equal to the save line leaves the
+/// save line standing.
+pub(super) fn compose_index_submit_msg(
+    after_saved_msg: Option<&str>,
+    verdict: &str,
+) -> String {
+    match after_saved_msg {
+        None => verdict.to_string(),
+        Some(saved_msg) => {
+            if verdict == INDEX_SUBMIT_OK {
+                format!("{saved_msg}，并已申请公开，等待审核")
+            } else if verdict != saved_msg {
+                format!("{saved_msg}；提交未成：{verdict}")
+            } else {
+                saved_msg.to_string()
+            }
+        }
+    }
+}
+
 impl App {
     pub(super) fn index_toolbar(&mut self, ui: &mut egui::Ui) {
         let on_index = self.page == Page::Index;
@@ -585,11 +637,43 @@ impl App {
         folder_id: Option<&str>,
         scope: &str,
     ) {
+        self.push_index_to_showroom_inner(
+            id,
+            title,
+            published_tag_id,
+            pinned_versions,
+            note,
+            folder_id,
+            scope,
+            None,
+        );
+    }
+
+    /// The submission itself (async P2-B): the gates, the F9
+    /// pre-check and the package build stay on this
+    /// synchronous seat and speak in `self.msg` exactly as
+    /// before; only the POST rides the TM (see
+    /// `submit_index_remote`). Returns true when the POST
+    /// flew — its verdict lands in `on_index_submit_landed`,
+    /// composed against `after_saved_msg` when the caller
+    /// carries one; false when the action settled on the
+    /// spot, with `self.msg` already final.
+    pub(super) fn push_index_to_showroom_inner(
+        &mut self,
+        id: &str,
+        title: &str,
+        published_tag_id: &str,
+        pinned_versions: &[(IndexEntry, String)],
+        note: &str,
+        folder_id: Option<&str>,
+        scope: &str,
+        after_saved_msg: Option<String>,
+    ) -> bool {
         if !self.require_org_online("申请公开") {
-            return;
+            return false;
         }
         if !self.need_identity("申请公开") {
-            return;
+            return false;
         }
         if let Some(local) = &self.local {
             // F9 pre-check (the server enforces the same rule):
@@ -604,7 +688,7 @@ impl App {
                     "该索引已有一份待审提交（{}），请先在「我的提交」中撤回或等待审批完成",
                     s(prev, "title")
                 );
-                return;
+                return false;
             }
             match local.build_submission_package(id, published_tag_id, pinned_versions) {
                 Some(Ok(mut body)) => {
@@ -622,15 +706,16 @@ impl App {
                     }) {
                         body["supersedes"] = json!(s(prev, "id"));
                     }
-                    self.msg = match self.call("POST", "/v1/submissions", Some(body)) {
-                        Ok(_) => "已提交，等待审核".into(),
-                        Err(error) => error,
-                    };
-                    return;
+                    return self.submit_index_remote(
+                        id,
+                        "/v1/submissions",
+                        body,
+                        after_saved_msg,
+                    );
                 }
                 Some(Err(e)) => {
                     self.msg = format!("提交包构建失败：{e}");
-                    return;
+                    return false;
                 }
                 None => {}
             }
@@ -657,10 +742,86 @@ impl App {
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>());
         }
-        self.msg = match self.call("POST", "/v1/showroom", Some(body)) {
-            Ok(_) => "已提交，等待审核".into(),
-            Err(error) => error,
+        self.submit_index_remote(id, "/v1/showroom", body, after_saved_msg)
+    }
+
+    /// Send one submission POST on the TM (async P2-B): the
+    /// index's lane (`index:{id}`) serializes submissions for
+    /// one index in submission order; other indexes proceed
+    /// concurrently. On a submission-point refusal nothing has
+    /// queued (writes never wait out a refusal, ruling 7): the
+    /// refusal's wording is composed at once, exactly as a
+    /// synchronous failure of the POST would have been.
+    fn submit_index_remote(
+        &mut self,
+        index_id: &str,
+        path: &str,
+        body: Value,
+        after_saved_msg: Option<String>,
+    ) -> bool {
+        let lane = format!("index:{index_id}");
+        let ctx = IndexSubmitCtx {
+            index_id: index_id.to_string(),
+            started: std::time::Instant::now(),
+            after_saved_msg,
         };
+        match self.remote_submit_rest(
+            RemoteKind::IndexSubmit,
+            &lane,
+            "POST",
+            path.to_string(),
+            Some(body),
+        ) {
+            SubmitResult::Flight(token) => {
+                self.index_submit_ctx.insert(token, ctx);
+                true
+            }
+            SubmitResult::Gated(f) | SubmitResult::Refused(f) => {
+                self.msg = compose_index_submit_msg(
+                    ctx.after_saved_msg.as_deref(),
+                    &f.into_string(),
+                );
+                false
+            }
+        }
+    }
+
+    /// A TM submission for this index is in flight (or
+    /// queued on its lane): the push dialog's confirm stays
+    /// locked until it lands. An entry older than every
+    /// timeout the engine carries is stale — its event can
+    /// no longer arrive — and stops locking (the content
+    /// writes' overdue rule, same bound).
+    pub(super) fn index_submit_pending(&self, index_id: &str) -> bool {
+        self.index_submit_ctx.values().any(|c| {
+            c.index_id == index_id
+                && c.started.elapsed() < std::time::Duration::from_secs(150)
+        })
+    }
+
+    /// Fill-in for an index submission (async P2-B): the
+    /// verdict the synchronous POST used to return, spoken
+    /// in the same words — the success line itself, or the
+    /// failure's own wording — and composed against the
+    /// save message when the block-publish path sent it.
+    /// Nothing is re-read here: the submissions snapshot
+    /// refreshes on the standing sweep, exactly as it did
+    /// behind the synchronous call.
+    pub(super) fn on_index_submit_landed(
+        &mut self,
+        outcome: Result<Value, CallFail>,
+        ctx: Option<IndexSubmitCtx>,
+    ) {
+        // A missing context means the identity context was
+        // reset under the flight (its landing is void by the
+        // generation check's own rule); nothing lands.
+        let Some(ctx) = ctx else { return };
+        let verdict = match outcome {
+            Ok(_) => INDEX_SUBMIT_OK.to_string(),
+            Err(e) => e.into_string(),
+        };
+        self.msg =
+            compose_index_submit_msg(ctx.after_saved_msg.as_deref(), &verdict);
     }
 
     pub(super) fn index_more_dialog(
