@@ -1,0 +1,25 @@
+//! Storage domains that belong to no single `store_*` sibling:
+//! split out of `store.rs` along its section banners (structure
+//! audit 2026-12-01) and out of the old flat `store_misc.rs`
+//! into per-domain submodules (long-file split 2026-12-03).
+//! Every item is an `impl Store` block; no call site changes.
+//!
+//! Submodules:
+//! - `undo`: undo snapshots & restores (the client Ctrl+Z faces).
+//! - `assembly`: saved assemblies (named entry sets per user).
+//! - `groups`: custom groups and department reachability.
+//! - `products`: products, product folders and materials.
+//! - `sharing`: shares, link shares, library and access checks.
+//! - `profile`: profiles, company profile, settings and backup.
+//!
+//! Landing rule for new storage domains: give the domain its
+//! own submodule here (or its own `store_*` sibling) — never
+//! pile it into whichever file is nearest. This module stays a
+//! thin index; the old misc-bin habit is what filled it up.
+
+mod assembly;
+mod groups;
+mod products;
+mod profile;
+mod sharing;
+mod undo;

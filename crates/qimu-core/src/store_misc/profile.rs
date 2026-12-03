@@ -1,0 +1,194 @@
+//! Profiles, the company profile, key-value settings,
+//! languages-in-use and whole-library backup / seeding.
+
+use crate::store::*;
+use rusqlite::params;
+use std::path::Path;
+
+impl Store {
+    pub fn set_profile_field(&self, user_id: &str, field: &str, value: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO profile_fields(user_id, field, value) VALUES(?1,?2,?3) ON CONFLICT(user_id, field) DO UPDATE SET value=excluded.value",
+                params![user_id, field, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn profile(&self, user_id: &str) -> SResult<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT field, value FROM profile_fields WHERE user_id=?1 ORDER BY field")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn set_company_field(&self, field: &str, value: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO company_profile(field, value) VALUES(?1,?2) ON CONFLICT(field) DO UPDATE SET value=excluded.value",
+                params![field, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn company_profile(&self) -> SResult<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT field, value FROM company_profile ORDER BY field")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn get_setting(&self, key: &str) -> SResult<Option<String>> {
+        let v: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(v)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO settings(key, value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The content languages this library actually holds
+    /// content in (language priority, user ruling 2026-12-02):
+    /// the distinct languages of every version, plus every
+    /// language a version's language-mount row names.
+    /// Page-language marks live ON versions (per-version
+    /// language model, user ruling 2026-12-03) and #105 page
+    /// bindings point at versions, so both are covered by
+    /// the version leg; the mount leg catches a language a
+    /// version line tracks before any version carries it.
+    /// Raw stored strings — callers normalize with their
+    /// language-code table. The settings language manager
+    /// refuses to delete any language listed here.
+    pub fn languages_in_use(&self) -> SResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT lang FROM versions \
+                 UNION SELECT lang FROM version_lang_mounts",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Create a consistent snapshot backup of `qimu.db` (via `VACUUM INTO`)
+    /// plus all files in `files/` under `dest_dir`. Returns the number of
+    /// copied files from `files/`.
+    pub fn backup_to(&self, dest_dir: &Path) -> SResult<usize> {
+        std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        let dest_db = dest_dir.join("qimu.db");
+        if dest_db.exists() {
+            std::fs::remove_file(&dest_db).map_err(|e| format!("清理旧备份数据库失败：{e}"))?;
+        }
+        self.conn
+            .execute(
+                "VACUUM INTO ?1",
+                params![dest_db.to_string_lossy().as_ref()],
+            )
+            .map_err(db_err)?;
+
+        fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+            if !src.exists() {
+                return Ok(0);
+            }
+            std::fs::create_dir_all(dst)?;
+            let mut count = 0;
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                let ty = entry.file_type()?;
+                let to = dst.join(entry.file_name());
+                if ty.is_dir() {
+                    count += copy_dir_recursive(&entry.path(), &to)?;
+                } else if ty.is_file() {
+                    std::fs::copy(entry.path(), &to)?;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+
+        let files_src = self.root.join("files");
+        let files_dst = dest_dir.join("files");
+        copy_dir_recursive(&files_src, &files_dst).map_err(|e| format!("复制内容文件失败：{e}"))
+    }
+
+    /// First-run seed: super admin + one default content group + top folders.
+    pub fn ensure_seed(&self, admin_password: &str) -> SResult<()> {
+        if self.user_count()? > 0 {
+            return Ok(());
+        }
+        // Multi-open §4.4: two clients first-opening one fresh
+        // library in the same moment both pass the check above.
+        // The seed therefore runs under BEGIN IMMEDIATE — the
+        // write lock is taken BEFORE the re-check, so the loser
+        // waits (busy_timeout) and then finds the winner's seed
+        // already in place instead of duplicating it (a second
+        // admin, a second set of groups/folders) or dying on a
+        // constraint halfway through.
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        let seeded = (|| -> SResult<()> {
+            if self.user_count()? > 0 {
+                return Ok(());
+            }
+            let admin = self.create_user("admin", "超级管理员", admin_password, None, "super")?;
+            let _ = admin;
+            let g = self.create_group("公司介绍")?;
+            self.create_group("技术")?;
+            self.create_folder("公司介绍", None, "index", None)?;
+            self.create_folder("公司技术", None, "index", None)?;
+            self.create_folder("公司案例", None, "index", None)?;
+            self.set_setting(
+                "languages",
+                &serde_json::json!(["中文", "英语", "日语"]).to_string(),
+            )?;
+            let _ = g;
+            Ok(())
+        })();
+        match seeded {
+            Ok(()) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+}

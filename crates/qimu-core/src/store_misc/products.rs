@@ -1,0 +1,371 @@
+//! Products: product, product-folder and material CRUD
+//! (product module phase 1).
+
+use crate::auth::{new_id, now_ms};
+use crate::store::*;
+use rusqlite::params;
+
+impl Store {
+    // ---------------- products (product module phase 1) ----------------
+
+    fn row_to_product(r: &rusqlite::Row) -> rusqlite::Result<ProductRec> {
+        Ok(ProductRec {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            intro: r.get(2)?,
+            cover_ref: r.get(3)?,
+            origin: r.get(4)?,
+            owner_id: r.get(5)?,
+            folder_id: r.get(6)?,
+            created_ms: r.get(7)?,
+            updated_ms: r.get(8)?,
+            sort: r.get(9)?,
+            status: r.get(10)?,
+        })
+    }
+
+    pub fn create_product(
+        &self,
+        name: &str,
+        intro: &str,
+        origin: &str,
+        owner_id: &str,
+        folder_id: Option<&str>,
+    ) -> SResult<ProductRec> {
+        let id = new_id("prd");
+        let sort: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort),0)+1 FROM products", [], |r| {
+                r.get(0)
+            })
+            .map_err(db_err)?;
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort) VALUES(?1,?2,?3,'',?4,?5,?6,?7,?7,?8)",
+                params![id, name, intro, origin, owner_id, folder_id, now, sort],
+            )
+            .map_err(db_err)?;
+        self.get_product(&id)
+    }
+
+    pub fn get_product(&self, id: &str) -> SResult<ProductRec> {
+        self.conn
+            .query_row(
+                "SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status FROM products WHERE id=?1",
+                params![id],
+                Self::row_to_product,
+            )
+            .map_err(db_err)
+    }
+
+    /// Every product row in the store, wall order. Visibility
+    /// is the caller's business (owner / origin / share funnel
+    /// — see product_access); this is the raw list both faces
+    /// filter from.
+    pub fn list_products(&self) -> SResult<Vec<ProductRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status FROM products ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], Self::row_to_product)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Field patch for a product header: absent fields keep
+    /// their values; folder_id keeps the double-option
+    /// semantics (absent = keep, null = clear, string = set).
+    pub fn update_product(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        intro: Option<&str>,
+        cover_ref: Option<&str>,
+        folder_id: Option<Option<&str>>,
+    ) -> SResult<ProductRec> {
+        let cur = self.get_product(id)?;
+        self.conn
+            .execute(
+                "UPDATE products SET name=?2, intro=?3, cover_ref=?4, folder_id=?5, updated_ms=?6 WHERE id=?1",
+                params![
+                    id,
+                    name.unwrap_or(&cur.name),
+                    intro.unwrap_or(&cur.intro),
+                    cover_ref.unwrap_or(&cur.cover_ref),
+                    folder_id.unwrap_or(cur.folder_id.as_deref()),
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
+        self.get_product(id)
+    }
+
+    /// Set a product's shelf state ('on' | 'off', product
+    /// module phase 2): withdrawing a dispatched product
+    /// removes it from the dispatch catalog without deleting
+    /// the row or its materials, so re-shelving restores the
+    /// exact same catalog entry.
+    pub fn set_product_status(&self, id: &str, status: &str) -> SResult<ProductRec> {
+        self.conn
+            .execute(
+                "UPDATE products SET status=?2, updated_ms=?3 WHERE id=?1",
+                params![id, status, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product(id)
+    }
+
+    /// Land a full product snapshot under its existing id
+    /// (the dispatch-pull / cache landing): the row and its
+    /// materials are written verbatim — id, origin and owner
+    /// preserved — replacing any snapshot this store already
+    /// holds of the same product. This is how a server-side
+    /// product (a dispatched catalog entry) becomes a local
+    /// copy the library can serve offline; the server's own
+    /// row is untouched, and deleting the local copy
+    /// (delete_product) returns the product to reference-only.
+    pub fn import_product_snapshot(
+        &self,
+        product: &ProductRec,
+        materials: &[ProductMaterialRec],
+    ) -> SResult<ProductRec> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO products(id, name, intro, cover_ref, origin, owner_id, folder_id, created_ms, updated_ms, sort, status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    product.id,
+                    product.name,
+                    product.intro,
+                    product.cover_ref,
+                    product.origin,
+                    product.owner_id,
+                    product.folder_id,
+                    product.created_ms,
+                    product.updated_ms,
+                    product.sort,
+                    product.status
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM product_materials WHERE product_id=?1",
+                params![product.id],
+            )
+            .map_err(db_err)?;
+        for m in materials {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        m.id,
+                        product.id,
+                        m.kind,
+                        m.title,
+                        m.ref_kind,
+                        m.ref_id,
+                        m.path,
+                        m.url,
+                        m.sort,
+                        m.created_ms
+                    ],
+                )
+                .map_err(db_err)?;
+        }
+        self.get_product(&product.id)
+    }
+
+    /// Delete a product and its materials (the materials are
+    /// the product's own rows — references they pointed at are
+    /// untouched).
+    pub fn delete_product(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM product_materials WHERE product_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM products WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn create_product_folder(
+        &self,
+        name: &str,
+        owner_id: &str,
+        origin: &str,
+    ) -> SResult<ProductFolderRec> {
+        let id = new_id("prf");
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_folders",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO product_folders(id, name, owner_id, origin, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, name, owner_id, origin, sort, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_folder(&id)
+    }
+
+    pub fn get_product_folder(&self, id: &str) -> SResult<ProductFolderRec> {
+        self.conn
+            .query_row(
+                "SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok(ProductFolderRec {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        owner_id: r.get(2)?,
+                        origin: r.get(3)?,
+                        sort: r.get(4)?,
+                        created_ms: r.get(5)?,
+                    })
+                },
+            )
+            .map_err(db_err)
+    }
+
+    pub fn list_product_folders(&self) -> SResult<Vec<ProductFolderRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProductFolderRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    owner_id: r.get(2)?,
+                    origin: r.get(3)?,
+                    sort: r.get(4)?,
+                    created_ms: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Delete a product folder: member products are unfiled,
+    /// never deleted with it.
+    pub fn delete_product_folder(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "UPDATE products SET folder_id=NULL WHERE folder_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute("DELETE FROM product_folders WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn add_product_material(
+        &self,
+        product_id: &str,
+        kind: &str,
+        title: &str,
+        ref_kind: &str,
+        ref_id: &str,
+        path: &str,
+        url: &str,
+    ) -> SResult<ProductMaterialRec> {
+        let id = new_id("prm");
+        let sort: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort),0)+1 FROM product_materials WHERE product_id=?1",
+                params![product_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO product_materials(id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![id, product_id, kind, title, ref_kind, ref_id, path, url, sort, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "UPDATE products SET updated_ms=?2 WHERE id=?1",
+                params![product_id, now_ms()],
+            )
+            .map_err(db_err)?;
+        self.get_product_material(&id)
+    }
+
+    pub fn get_product_material(&self, id: &str) -> SResult<ProductMaterialRec> {
+        self.conn
+            .query_row(
+                "SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE id=?1",
+                params![id],
+                Self::row_to_product_material,
+            )
+            .map_err(db_err)
+    }
+
+    fn row_to_product_material(r: &rusqlite::Row) -> rusqlite::Result<ProductMaterialRec> {
+        Ok(ProductMaterialRec {
+            id: r.get(0)?,
+            product_id: r.get(1)?,
+            kind: r.get(2)?,
+            title: r.get(3)?,
+            ref_kind: r.get(4)?,
+            ref_id: r.get(5)?,
+            path: r.get(6)?,
+            url: r.get(7)?,
+            sort: r.get(8)?,
+            created_ms: r.get(9)?,
+        })
+    }
+
+    pub fn list_product_materials(&self, product_id: &str) -> SResult<Vec<ProductMaterialRec>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, product_id, kind, title, ref_kind, ref_id, path, url, sort, created_ms FROM product_materials WHERE product_id=?1 ORDER BY sort, created_ms")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![product_id], Self::row_to_product_material)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    pub fn delete_product_material(&self, id: &str) -> SResult<()> {
+        self.conn
+            .execute("DELETE FROM product_materials WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Can this user access a product: they own it, it is a
+    /// server-dispatched (admin) catalog product, or a product
+    /// share reaches them (the share itself is the grant — the
+    /// shareext posture for unit/index). A library reference
+    /// never grants access.
+    pub fn product_access(&self, user: &UserRec, product: &ProductRec) -> SResult<bool> {
+        if user.role == "super" || product.owner_id == user.id {
+            return Ok(true);
+        }
+        if product.origin == "admin" {
+            return Ok(true);
+        }
+        self.share_reaches_user(user, "product", &product.id)
+    }
+}
