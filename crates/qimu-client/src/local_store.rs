@@ -23,8 +23,9 @@
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
-    FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition, Store,
-    TrashRec, UnitPosition, UnitSnapshot, UserRec, VersionLineSnap, VersionRowSnap,
+    FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
+    PageBindingRec, Store, TrashRec, UnitPosition, UnitSnapshot, UserRec, VerTagRec,
+    VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -902,6 +903,41 @@ impl LocalStore {
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.redo_merge_new_draft(source, created)
+    }
+
+    /// Version-card merge (user ruling 2026-12-03): the
+    /// source version's full undo capture — row, tags and
+    /// bindings — taken before the merge dissolves it.
+    pub fn undo_snapshot_version_full(
+        &self,
+        version_id: &str,
+    ) -> Option<(VersionRowSnap, Vec<VerTagRec>, Vec<PageBindingRec>)> {
+        let store = self.store.lock().unwrap();
+        store.snapshot_version_full(version_id).ok()
+    }
+
+    pub fn undo_merge_version(
+        &self,
+        src: &VersionRowSnap,
+        tags: &[VerTagRec],
+        bindings: &[PageBindingRec],
+        dst_pre: &VersionRowSnap,
+        dst_post: &VersionRowSnap,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.undo_merge_version(src, tags, bindings, dst_pre, dst_post)
+    }
+
+    pub fn redo_merge_version(
+        &self,
+        src: &VersionRowSnap,
+        tags: &[VerTagRec],
+        bindings: &[PageBindingRec],
+        dst_pre: &VersionRowSnap,
+        dst_post: &VersionRowSnap,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.redo_merge_version(src, tags, bindings, dst_pre, dst_post)
     }
 
     pub fn redo_trash_apply(&self, rows: &[TrashRec]) -> Result<Vec<TrashRec>, String> {

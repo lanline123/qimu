@@ -1288,6 +1288,279 @@ impl Store {
         Ok(())
     }
 
+    /// The full undo capture of ONE version for the
+    /// version-card merge (user ruling 2026-12-03, #31
+    /// version card dropped onto a version card, same
+    /// language): the row verbatim plus every tag and page
+    /// binding addressed at it — exactly the rows
+    /// `delete_version`'s cascade removes when the merge
+    /// dissolves the source, so the undo can resurrect the
+    /// version exactly. Language mounts and the use
+    /// selection are NOT captured: the unit resurrection
+    /// (`insert_unit_snapshot`) sets the same scope, and a
+    /// dissolve drops them in both worlds.
+    pub fn snapshot_version_full(
+        &self,
+        version_id: &str,
+    ) -> SResult<(VersionRowSnap, Vec<VerTagRec>, Vec<PageBindingRec>)> {
+        let row = self.snapshot_version_row(version_id)?;
+        let tags = self.list_version_tags(version_id)?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1 ORDER BY created_ms, rowid",
+            )
+            .map_err(db_err)?;
+        let bindings = stmt
+            .query_map(params![version_id], |r| {
+                Ok(PageBindingRec {
+                    id: r.get(0)?,
+                    unit_id: r.get(1)?,
+                    from_version_id: r.get(2)?,
+                    from_slot: r.get(3)?,
+                    to_version_id: r.get(4)?,
+                    to_slot: r.get(5)?,
+                    kind: r.get(6)?,
+                    author: r.get(7)?,
+                    created_ms: r.get(8)?,
+                    from_page_id: r.get(9)?,
+                    to_page_id: r.get(10)?,
+                    lang: r.get(11)?,
+                    sort: r.get(12)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok((row, tags, bindings))
+    }
+
+    /// Undo a version-card merge (user ruling 2026-12-03):
+    /// the merge appended the source version's whole page
+    /// sequence into the target's editable endpoint (one
+    /// row, extended in place — `dst_pre` / `dst_post` are
+    /// that row before / after) and then dissolved the
+    /// source through `delete_version`. The inverse writes
+    /// the endpoint back to its pre-merge content and
+    /// resurrects the source row with its tags and
+    /// bindings. Guards, all before any write (undo_merge's
+    /// in-place discipline): the endpoint must still equal
+    /// its post-merge image; no binding created after the
+    /// merge may address a page the restore removes (slots
+    /// at or beyond the pre-merge page count); the source
+    /// id must still be free.
+    pub fn undo_merge_version(
+        &self,
+        src: &VersionRowSnap,
+        tags: &[VerTagRec],
+        bindings: &[PageBindingRec],
+        dst_pre: &VersionRowSnap,
+        dst_post: &VersionRowSnap,
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let cur_post = Self::version_snap_on(&tx, &dst_post.id)?
+            .ok_or("并入的目标版本已不存在，无法撤回并入".to_string())?;
+        if !Self::version_snap_same(&cur_post, dst_post) {
+            return Err(
+                "目标版本在并入后又被修改，无法撤回并入；请先处理其后续修改"
+                    .into(),
+            );
+        }
+        let dangling: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM page_bindings WHERE (from_version_id=?1 AND from_slot>=?2) OR (to_version_id=?1 AND to_slot>=?2)",
+                params![dst_post.id, dst_pre.page_count],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if dangling > 0 {
+            return Err(
+                "目标版本在并入后新增了指向被并入页的页面绑定，无法撤回并入"
+                    .into(),
+            );
+        }
+        let n = tx
+            .execute(
+                "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status IN ('draft','working')",
+                params![
+                    dst_pre.id,
+                    dst_pre.fragment_hash,
+                    dst_pre.page_count,
+                    dst_pre.pages_json,
+                    dst_pre.text_all,
+                    dst_pre.scripts_json
+                ],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("目标版本状态已变化，无法撤回并入".into());
+        }
+        if Self::object_exists_on(&tx, "version", &src.id)? {
+            return Err("源版本已重新存在，无法撤回并入".into());
+        }
+        tx.execute(
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                src.id,
+                src.rendition_id,
+                src.semver,
+                src.major,
+                src.minor,
+                src.patch,
+                src.basis_revision,
+                src.author,
+                src.note,
+                src.created_ms,
+                src.fragment_hash,
+                src.page_count,
+                src.pages_json,
+                src.text_all,
+                src.status,
+                src.scripts_json,
+                if src.status == "normal" || src.status == "recalled" {
+                    src.created_ms
+                } else {
+                    0
+                }
+            ],
+        )
+        .map_err(db_err)?;
+        for t in tags {
+            tx.execute(
+                "INSERT INTO version_tags(id, version_id, dim, value, strength, author) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![t.id, t.version_id, t.dim, t.value, t.strength, t.author],
+            )
+            .map_err(db_err)?;
+        }
+        for b in bindings {
+            tx.execute(
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    b.id,
+                    b.unit_id,
+                    b.from_version_id,
+                    b.from_slot,
+                    b.to_version_id,
+                    b.to_slot,
+                    b.kind,
+                    b.author,
+                    b.created_ms,
+                    b.from_page_id,
+                    b.to_page_id,
+                    b.lang,
+                    b.sort
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a version-card merge `undo_merge_version`
+    /// reversed (Ctrl+Y): write the endpoint's post-merge
+    /// content back and dissolve the source again through
+    /// the same cascade `delete_version` runs. Guards
+    /// mirror redo_merge_new_draft's: the endpoint must
+    /// still equal its pre-merge image, the resurrected
+    /// source must still match its snapshot (row, tags and
+    /// bindings all counted — an edit after the undo
+    /// refuses, since dissolving would destroy it), and
+    /// the publish-pin guard is re-checked.
+    pub fn redo_merge_version(
+        &self,
+        src: &VersionRowSnap,
+        tags: &[VerTagRec],
+        bindings: &[PageBindingRec],
+        dst_pre: &VersionRowSnap,
+        dst_post: &VersionRowSnap,
+    ) -> SResult<()> {
+        let cur_pre = Self::version_snap_on(&self.conn, &dst_pre.id)?
+            .ok_or("并入的目标版本已不存在，无法重做并入".to_string())?;
+        if !Self::version_snap_same(&cur_pre, dst_pre) {
+            return Err(
+                "目标版本在撤回并入后已变化，无法重做并入".into(),
+            );
+        }
+        let cur_src = Self::version_snap_on(&self.conn, &src.id)?
+            .ok_or("源版本已不存在，无法重做并入".to_string())?;
+        if !Self::version_snap_same(&cur_src, src) {
+            return Err(
+                "源版本在撤回并入后已被修改，无法重做并入；重做会丢失这些修改"
+                    .into(),
+            );
+        }
+        let refs: i64 = self
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                params![src.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if refs as usize != bindings.len() + tags.len() {
+            return Err(
+                "源版本在撤回并入后新增了页面绑定或标签，无法重做并入".into(),
+            );
+        }
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
+                params![src.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "源版本正被演示厅条目钉为正式版，不能重做并入；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let n = tx
+            .execute(
+                "UPDATE versions SET fragment_hash=?2, page_count=?3, pages_json=?4, text_all=?5, scripts_json=?6 WHERE id=?1 AND status IN ('draft','working')",
+                params![
+                    dst_post.id,
+                    dst_post.fragment_hash,
+                    dst_post.page_count,
+                    dst_post.pages_json,
+                    dst_post.text_all,
+                    dst_post.scripts_json
+                ],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("目标版本状态已变化，无法重做并入".into());
+        }
+        // The dissolve, delete_version's cascade verbatim.
+        tx.execute(
+            "DELETE FROM version_tags WHERE version_id=?1",
+            params![src.id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1",
+            params![src.id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM version_lang_mounts WHERE version_id=?1",
+            params![src.id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM version_use_sel WHERE version_id=?1",
+            params![src.id],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM versions WHERE id=?1", params![src.id])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
     /// Undo a batch of trash operations: drop the overlay rows
     /// the operations created, so the objects reappear exactly
     /// as they were. A row already gone with its object visible

@@ -261,6 +261,13 @@ pub(super) struct PagePress {
 #[derive(Clone)]
 pub(super) struct VhPress {
     pub(super) key: String,
+    /// The rendition line the pressed card belongs to
+    /// (version-wall full display, user ruling 2026-12-03):
+    /// with every language line on screen, a bare card key
+    /// no longer names a card — "working" exists once per
+    /// line — so the press carries its line, and only that
+    /// line's drag resolve may arm or click it.
+    pub(super) rid: String,
     pub(super) gate: LongPressGate,
 }
 

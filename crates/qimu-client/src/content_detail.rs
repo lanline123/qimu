@@ -864,6 +864,18 @@ pub(crate) enum DetailAct {
         rendition_id: String,
         seat: usize,
     },
+    /// Version card dropped onto another version card
+    /// (user ruling 2026-12-03): the source version's
+    /// pages run through the standing page-level language
+    /// split — same language as the target, they all move
+    /// into the target （成组， the source dissolves);
+    /// a different language, they bind to the target's
+    /// pages in sequence order. A working draft on either
+    /// side formalizes in place first （卷入即转正）.
+    VersionCardDrop {
+        source_version_id: String,
+        target_version_id: String,
+    },
     /// Version-use marker set / clear (USE_SEL).
     UseSel {
         rendition_id: String,
@@ -1343,6 +1355,16 @@ impl App {
                     slot,
                     &rendition_id,
                     seat,
+                );
+            }
+            DetailAct::VersionCardDrop {
+                source_version_id,
+                target_version_id,
+            } => {
+                self.drag_merge_version_card(
+                    unit_id,
+                    &source_version_id,
+                    &target_version_id,
                 );
             }
             DetailAct::UseSel {
@@ -2460,6 +2482,18 @@ impl App {
             self.say(tr("绑定失败：目标版本没有页面可配对（源页未动，待剪切保留）"));
             return Some(());
         }
+        // 卷入即转正 (user ruling 2026-12-03): the cut's
+        // binding names the source version and the anchor —
+        // a working draft on either side takes its number
+        // first, in place. A failed formalization refuses
+        // the split like any refused landing: the record
+        // and the source pages stand.
+        if !self.formalize_working_version(&cut.unit_id, &cut.version_id) {
+            return Some(());
+        }
+        if !self.formalize_working_version(open_unit_id, &anchor_vid) {
+            return Some(());
+        }
         let total = source_pages.len();
         let (landed, added) = self.bind_split_batch(
             open_unit_id,
@@ -2599,6 +2633,29 @@ impl App {
         }
         if groups.is_empty() {
             return None;
+        }
+        // 卷入即转正 (user ruling 2026-12-03): the copy's
+        // bindings name the anchor and every different-
+        // language source version — a working draft on any
+        // side takes its number first, in place. A failed
+        // formalization halts the split like a failed bind
+        // write (the standing halt shape below): nothing is
+        // pasted, the copy itself stands.
+        if !self.formalize_working_version(open_unit_id, &anchor_vid) {
+            return Some(CopySplitRest {
+                same_indices: Vec::new(),
+                note: String::new(),
+                halt: true,
+            });
+        }
+        for ((src_unit, src_version), _) in &groups {
+            if !self.formalize_working_version(src_unit, src_version) {
+                return Some(CopySplitRest {
+                    same_indices: Vec::new(),
+                    note: String::new(),
+                    halt: true,
+                });
+            }
         }
         let diff_total: usize = groups.iter().map(|(_, p)| p.len()).sum();
         let mut landed = 0usize;
@@ -3087,6 +3144,297 @@ impl App {
         }
     }
 
+    /// 卷入即转正 (user ruling 2026-12-03): when a drag /
+    /// cut / copy gesture is about to trigger a binding or
+    /// a grouping that NAMES a version, a working draft
+    /// caught in the gesture — as the source or as the
+    /// target — first takes its number IN PLACE through
+    /// the standing publish-working channel (the same row
+    /// keeps its id, so every reference the gesture is
+    /// about to write stays valid), and only then does the
+    /// gesture land. Drafts the gesture does not touch are
+    /// never formalized. Returns whether the caller may
+    /// proceed: a version that is not a working draft
+    /// needs nothing and passes; a failed publish refuses
+    /// the gesture with its own toast, before anything
+    /// else has moved. The formalization itself records
+    /// NO undo entry — publishing is not undoable anywhere
+    /// in this app, and the gesture's own undo (bindings
+    /// removal, the merge inverse) restores page content
+    /// while the version keeps the number it took.
+    /// The number's bump follows the two standing
+    /// precedents: a line holding no numbered version yet
+    /// bases on 0.0.0, where the receiving-birth publish
+    /// takes "major" (1.0.0); otherwise the publish
+    /// dialog's default "minor".
+    pub(super) fn formalize_working_version(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+    ) -> bool {
+        let Some(detail) = self.unit_detail_snapshot(unit_id) else {
+            // Nothing can be verified — and nothing may be
+            // published blind (core would refuse a
+            // non-working version anyway). The gesture
+            // proceeds unformalized, exactly as it did
+            // before this rule existed.
+            return true;
+        };
+        let Some(version) = find_version(&detail, version_id) else {
+            return true;
+        };
+        if s(version, "status") != "working" {
+            return true;
+        }
+        let bump = rendition_rows(&detail)
+            .iter()
+            .find(|r| {
+                r.working
+                    .as_ref()
+                    .is_some_and(|w| s(w, "id") == version_id)
+            })
+            .map(|r| if r.versions.is_empty() { "major" } else { "minor" })
+            .unwrap_or("minor");
+        match self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/publish-working"),
+            Some(json!({ "note": "", "bump": bump })),
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                self.say(format!("草稿转正失败：{e}（动作未执行）"));
+                false
+            }
+        }
+    }
+
+    /// Version card dropped onto another version card
+    /// (user ruling 2026-12-03): the source version's
+    /// pages run through the standing page-level language
+    /// split — the merge gestures' own semantics, widened
+    /// from one page to the whole version. Different
+    /// language: every source page binds to the target's
+    /// pages in sequence order (overflow onto the target's
+    /// last page, bind_split_batch's caliber) and the
+    /// source stands untouched. Same language: every page
+    /// moves into the target （成组） and the source
+    /// dissolves — see merge_version_card_same_lang. A
+    /// working draft on either side formalizes first
+    /// （卷入即转正）; an unresolved language on either
+    /// side refuses the whole gesture — a card drop never
+    /// half-lands on a guess.
+    pub(super) fn drag_merge_version_card(
+        &mut self,
+        unit_id: &str,
+        source_version_id: &str,
+        target_version_id: &str,
+    ) {
+        if source_version_id == target_version_id {
+            self.say("源版本与目标版本相同，未执行");
+            return;
+        }
+        let Some(detail) = self.unit_detail_snapshot(unit_id) else {
+            self.say("并入失败：无法读取内容块（源版本未动）");
+            return;
+        };
+        let (Some(src_lang), Some(dst_lang)) = (
+            detail_version_lang(&detail, source_version_id),
+            detail_version_lang(&detail, target_version_id),
+        ) else {
+            self.say("并入失败：无法确认版本语言（源版本未动）");
+            return;
+        };
+        if !self.formalize_working_version(unit_id, source_version_id) {
+            return;
+        }
+        if !self.formalize_working_version(unit_id, target_version_id) {
+            return;
+        }
+        if src_lang != dst_lang {
+            let anchor_ids =
+                detail_version_page_ids(&detail, target_version_id).unwrap_or_default();
+            let src_ids =
+                detail_version_page_ids(&detail, source_version_id).unwrap_or_default();
+            if anchor_ids.is_empty() {
+                self.say("绑定失败：目标版本没有页面可配对（源版本未动）");
+                return;
+            }
+            if src_ids.is_empty() {
+                self.say("绑定失败：源版本没有页面可绑定");
+                return;
+            }
+            let source_pages: Vec<(String, i64)> = src_ids
+                .iter()
+                .enumerate()
+                .map(|(idx, pid)| (pid.clone(), idx as i64))
+                .collect();
+            let total = source_pages.len();
+            let (landed, added) = self.bind_split_batch(
+                unit_id,
+                target_version_id,
+                anchor_ids.len(),
+                0,
+                unit_id,
+                source_version_id,
+                &source_pages,
+            );
+            if landed == 0 {
+                self.say("绑定失败：绑定未能写入（源版本未动）");
+                return;
+            }
+            self.push_bind_split_undo(unit_id, added);
+            self.reload_unit_detail(unit_id);
+            self.changed(Change::Units);
+            if landed < total {
+                self.say(format!(
+                    "已绑定 {landed}/{total} 页（{}，语言不同未并入页面）· 源版本保留",
+                    lang_display_name(&src_lang)
+                ));
+            } else {
+                self.say(format!(
+                    "已将 {total} 页按序绑定（{}，语言不同未并入页面）· 源版本保留",
+                    lang_display_name(&src_lang)
+                ));
+            }
+            return;
+        }
+        self.merge_version_card_same_lang(
+            unit_id,
+            source_version_id,
+            target_version_id,
+            &detail,
+        );
+    }
+
+    /// The same-language half of the version-card drop:
+    /// the source version's whole page sequence appends
+    /// into the target's editable endpoint (a published
+    /// target receives through its seeded working draft —
+    /// the standing move governance, never an in-place
+    /// rewrite of a published row) through the governed
+    /// insert channel, and the source then dissolves
+    /// through the standing version delete (its publish
+    /// pin guard included). A refused dissolve rolls the
+    /// insert back out, so the gesture is atomic-or-
+    /// nothing. The undo is ONE MergedVersion entry: the
+    /// source's full capture (row + tags + bindings, taken
+    /// before the insert) against the endpoint's pre /
+    /// post rows — core's undo writes the endpoint back
+    /// and resurrects the source exactly (the #30 card
+    /// merge's snapshot discipline, one version over).
+    fn merge_version_card_same_lang(
+        &mut self,
+        unit_id: &str,
+        source_version_id: &str,
+        target_version_id: &str,
+        detail: &Value,
+    ) {
+        // The local snapshots are taken one at a time and
+        // owned outright — no store borrow may be held
+        // across the &mut self landings between them (the
+        // drag_move_page_to_version discipline).
+        let snap_full = self
+            .local
+            .as_ref()
+            .and_then(|l| l.undo_snapshot_version_full(source_version_id));
+        let Some((src_row, src_tags, src_bindings)) = snap_full else {
+            self.say("并入失败：源版本不在本地库中（源版本未动）");
+            return;
+        };
+        let src_ids =
+            detail_version_page_ids(detail, source_version_id).unwrap_or_default();
+        if src_ids.is_empty() {
+            self.say("并入失败：源版本没有页面可并入");
+            return;
+        }
+        let eff_dst = match self.move_editable_endpoint(target_version_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(format!("并入失败：{e}（源版本未动）"));
+                return;
+            }
+        };
+        if eff_dst == source_version_id {
+            self.say("并入失败：目标版本的草稿即来源版本（未执行）");
+            return;
+        }
+        let snap_pre = self
+            .local
+            .as_ref()
+            .and_then(|l| l.undo_snapshot_version(&eff_dst));
+        let Some(dst_pre) = snap_pre else {
+            self.say("并入失败：目标版本不在本地库中（源版本未动）");
+            return;
+        };
+        let frag = match self.version_fragment_bytes(source_version_id) {
+            Ok(b) => b,
+            Err(e) => {
+                self.say(format!("并入失败：{e}（源版本未动）"));
+                return;
+            }
+        };
+        if let Err(e) = self.call_work(
+            "POST",
+            &format!("/v1/versions/{eff_dst}/insert-pages"),
+            Some(json!({
+                "at": dst_pre.page_count.max(0) as usize,
+                "data_base64": b64e(&frag),
+            })),
+        ) {
+            self.say(format!("并入失败：{e}（源版本未动）"));
+            return;
+        }
+        // The insert landed. From here the gesture must
+        // either complete (dissolve + undo entry) or roll
+        // the insert back out — never strand a copy.
+        let rollback_insert = |app: &mut Self| {
+            let _ = app.call_work(
+                "POST",
+                &format!("/v1/versions/{eff_dst}/remove-pages"),
+                Some(json!({ "page_ids": src_ids })),
+            );
+        };
+        let snap_post = self
+            .local
+            .as_ref()
+            .and_then(|l| l.undo_snapshot_version(&eff_dst));
+        let Some(dst_post) = snap_post else {
+            rollback_insert(self);
+            self.say("并入失败：无法记录目标版本状态（源版本未动）");
+            return;
+        };
+        if let Err(e) = self.call_work(
+            "POST",
+            &format!("/v1/versions/{source_version_id}/delete"),
+            None,
+        ) {
+            rollback_insert(self);
+            self.say(format!("并入失败：{e}（源版本未动）"));
+            return;
+        }
+        let n = src_ids.len();
+        self.push_undo(
+            format!("并入版本（{n} 页）"),
+            UndoAction::MergedVersion {
+                unit_id: unit_id.to_string(),
+                src: src_row,
+                src_tags,
+                src_bindings,
+                dst_pre,
+                dst_post,
+            },
+        );
+        self.reload_unit_detail(unit_id);
+        self.changed(Change::Units);
+        if eff_dst != target_version_id {
+            self.say(format!(
+                "已将源版本全部 {n} 页并入目标版本的未定号草稿（源版本已消解）"
+            ));
+        } else {
+            self.say(format!("已将源版本全部 {n} 页并入目标版本（源版本已消解）"));
+        }
+    }
+
     /// Page-wall drag dropped on a version card (user
     /// supplement 2026-12-02): the one dragged page moves
     /// into the target version — through both versions'
@@ -3123,6 +3471,18 @@ impl App {
                             .unwrap_or_default();
                     if anchor_ids.is_empty() {
                         self.say(tr("绑定失败：目标版本没有页面可配对（源页未动）"));
+                        return;
+                    }
+                    // 卷入即转正 (user ruling 2026-12-03):
+                    // the binding names both versions, so a
+                    // working draft on either side takes its
+                    // number first, in place, before the
+                    // binding lands. A failed formalization
+                    // stops the gesture with its own toast.
+                    if !self.formalize_working_version(unit_id, src_version_id) {
+                        return;
+                    }
+                    if !self.formalize_working_version(unit_id, target_version_id) {
                         return;
                     }
                     let anchor_slot = slot.min(anchor_ids.len() - 1);
@@ -3276,6 +3636,16 @@ impl App {
                     };
                     if anchor_ids.is_empty() {
                         self.say(tr("绑定失败：目标版本没有页面可配对（源页未动）"));
+                        return;
+                    }
+                    // 卷入即转正 (user ruling 2026-12-03):
+                    // the seam bind names the source version
+                    // and the anchor — a working draft on
+                    // either side takes its number first.
+                    if !self.formalize_working_version(unit_id, src_version_id) {
+                        return;
+                    }
+                    if !self.formalize_working_version(unit_id, &anchor_vid) {
                         return;
                     }
                     let anchor_slot = slot.min(anchor_ids.len() - 1);
@@ -4910,56 +5280,68 @@ pub(super) fn vh_drop_at(
     rendition_id: &str,
     pos: egui::Pos2,
 ) -> Option<VhDrop> {
-    let (rects_rendition, rects) = st.hist_card_rects.as_ref()?;
-    if rects_rendition != rendition_id {
-        return None;
-    }
-    let row = rows.iter().find(|r| r.rendition_id == rendition_id)?;
-    // Card first: the seam bands fill the gaps between
-    // cards and never overlap one, so the order only
-    // matters for the working card, which no seam
-    // addresses.
-    if let Some((key, rect)) = rects.iter().find(|(_, r)| r.contains(pos)) {
-        let version_id = if key == "working" {
-            row.working.as_ref().map(|v| s(v, "id"))?
-        } else {
-            key.clone()
-        };
-        if version_id.is_empty() {
-            return None;
+    // Card first, over EVERY line's rects (version-wall
+    // full display, user ruling 2026-12-03): a page drag
+    // may land on any language line's card — the landing
+    // resolves the language split itself. The seam bands
+    // fill the gaps between cards and never overlap one,
+    // so the order only matters for the working card,
+    // which no seam addresses.
+    for (rects_rendition, rects) in &st.hist_card_rects {
+        if let Some((key, rect)) = rects.iter().find(|(_, r)| r.contains(pos)) {
+            let row = rows.iter().find(|r| &r.rendition_id == rects_rendition)?;
+            let version_id = if key == "working" {
+                row.working.as_ref().map(|v| s(v, "id"))?
+            } else {
+                key.clone()
+            };
+            if version_id.is_empty() {
+                return None;
+            }
+            return Some(VhDrop::Card {
+                version_id,
+                rect: *rect,
+            });
         }
-        return Some(VhDrop::Card {
-            version_id,
-            rect: *rect,
-        });
     }
-    let versions = display_versions(row);
-    let numbered: Vec<egui::Rect> = versions
+    // Seam bands belong to the SHOWN line only (the page
+    // wall's own line): seats index the line's full
+    // display order, read off the versions that carry a
+    // rect — a binding-collapsed card has none and takes
+    // no band, exactly as in hist_seam_resolve.
+    let (_, rects) = st
+        .hist_card_rects
         .iter()
-        .filter_map(|v| {
+        .find(|(rid, _)| rid == rendition_id)?;
+    let row = rows.iter().find(|r| r.rendition_id == rendition_id)?;
+    let versions = display_versions(row);
+    let numbered: Vec<(usize, egui::Rect)> = versions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| {
             rects
                 .iter()
                 .find(|(k, _)| k == &s(v, "id"))
-                .map(|(_, r)| *r)
+                .map(|(_, r)| (idx, *r))
         })
         .collect();
-    if numbered.len() != versions.len() || numbered.is_empty() {
+    if numbered.is_empty() {
         return None;
     }
-    for (seat, r) in numbered.iter().enumerate() {
+    for (seat, r) in &numbered {
         let band = egui::Rect::from_min_max(
             egui::pos2(r.left() - 12.0, r.top()),
             egui::pos2(r.left(), r.bottom()),
         );
         if band.contains(pos) {
             return Some(VhDrop::Seam {
-                seat,
+                seat: *seat,
                 tail: false,
                 rect: *r,
             });
         }
     }
-    if let Some(r) = numbered.last() {
+    if let Some((_, r)) = numbered.last() {
         let band = egui::Rect::from_min_max(
             egui::pos2(r.right(), r.top()),
             egui::pos2(r.right() + 12.0, r.bottom()),
@@ -5157,9 +5539,19 @@ pub(super) struct UnitState {
     /// card being dragged once the gate arms.
     pub(super) vh_press: Option<VhPress>,
     pub(super) vh_drag: Option<String>,
-    /// Last history-card background click (card key, time) for
-    /// the double-click → open #406 rule.
-    pub(super) vh_last_click: Option<(String, f64)>,
+    /// The rendition line the dragged history card belongs
+    /// to (version-wall full display, user ruling
+    /// 2026-12-03): vh_drag's key alone no longer names a
+    /// card once every line is on screen ("working" exists
+    /// once per line), so the drag carries its home line —
+    /// set when the drag arms, cleared wherever vh_drag is.
+    pub(super) vh_drag_rid: Option<String>,
+    /// Last history-card background click (rendition id,
+    /// card key, time) for the double-click → open #406
+    /// rule: the line rides along (full display) so a click
+    /// on one line's working card and a click on another
+    /// line's working card never read as a double-click.
+    pub(super) vh_last_click: Option<(String, String, f64)>,
     /// History card row equalization (visual pass 2026-11-26,
     /// H2): last measured NATURAL outer height per card key
     /// ("working" or a version id) at `hist_card_w` card width.
@@ -5171,14 +5563,16 @@ pub(super) struct UnitState {
     /// The card width `hist_card_h` was measured at; a width
     /// change invalidates the measurements.
     pub(super) hist_card_w: f32,
-    /// Previous-frame history card rects, with the
-    /// rendition line they belong to: the version cards are
-    /// not widgets (their clicks resolve from raw pointer
-    /// state), so the whole-card right-click marking layer
-    /// rides these rects, created before the cards draw —
-    /// the hist_card_h previous-frame precedent. The line
-    /// id rides along so a rendition switch voids them.
-    pub(super) hist_card_rects: Option<(String, Vec<(String, egui::Rect)>)>,
+    /// Previous-frame history card rects for EVERY line
+    /// (version-wall full display, user ruling 2026-12-03):
+    /// (rendition id, that line's card rects). The version
+    /// cards are not widgets (their clicks resolve from raw
+    /// pointer state), so the whole-card right-click marking
+    /// layer rides these rects, created before the cards
+    /// draw — the hist_card_h previous-frame precedent.
+    /// Each line's entry is filed by that line's own
+    /// render, so a line switch no longer voids the others.
+    pub(super) hist_card_rects: Vec<(String, Vec<(String, egui::Rect)>)>,
     /// The pinned insertion seam of the VERSION wall (user
     /// ruling 2026-12-02 — the page wall's click-to-pin state
     /// machine on the version cards): (rendition id, seat) —
@@ -5311,10 +5705,11 @@ impl UnitState {
             renum_focus: false,
             vh_press: None,
             vh_drag: None,
+            vh_drag_rid: None,
             vh_last_click: None,
             hist_card_h: std::collections::HashMap::new(),
             hist_card_w: 0.0,
-            hist_card_rects: None,
+            hist_card_rects: Vec::new(),
             bind31_strip: None,
             bind31_target_rects: Vec::new(),
             bind31_clicks: Vec::new(),

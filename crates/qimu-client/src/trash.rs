@@ -154,6 +154,27 @@ pub(super) enum UndoAction {
         source: UnitSnapshot,
         created: VersionRowSnap,
     },
+    /// Version-card merge (user ruling 2026-12-03, #31
+    /// version card dropped onto a version card, same
+    /// language): the source version's pages were appended
+    /// into the target's editable endpoint — `dst_pre` /
+    /// `dst_post` are that one row before / after — and
+    /// the source was dissolved. The inverse restores the
+    /// endpoint's pre-merge content and resurrects the
+    /// source from its full capture (row + tags +
+    /// bindings), under core's guards. A working draft the
+    /// gesture formalized first is NOT un-published by the
+    /// undo: the capture post-dates the formalization, so
+    /// the source returns as the formal version it became
+    /// (publishing is never undoable in this app).
+    MergedVersion {
+        unit_id: String,
+        src: VersionRowSnap,
+        src_tags: Vec<VerTagRec>,
+        src_bindings: Vec<PageBindingRec>,
+        dst_pre: VersionRowSnap,
+        dst_post: VersionRowSnap,
+    },
     /// 缝位新建版本 (user ruling 2026-12-02): the inverse
     /// deletes the seam-born version and restores the whole
     /// line's pre-insert numbers + display positions. `pre` /
@@ -389,6 +410,18 @@ pub(super) enum RedoAction {
         target_id: String,
         source: UnitSnapshot,
         created: VersionRowSnap,
+    },
+    /// Version-card merge: re-apply — the target endpoint
+    /// returns to its post-merge row and the source version
+    /// (resurrected by the undo, verified unchanged against
+    /// its capture) dissolves again.
+    MergedVersion {
+        unit_id: String,
+        src: VersionRowSnap,
+        src_tags: Vec<VerTagRec>,
+        src_bindings: Vec<PageBindingRec>,
+        dst_pre: VersionRowSnap,
+        dst_post: VersionRowSnap,
     },
     /// 缝位新建版本： re-apply the insert from the recorded
     /// line snapshots — the shifted rows take their
@@ -1041,6 +1074,55 @@ impl App {
                             };
                             if open_target {
                                 self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], Some(redo)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            UndoAction::MergedVersion {
+                unit_id,
+                src,
+                src_tags,
+                src_bindings,
+                dst_pre,
+                dst_post,
+            } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the entry itself names
+                    // the merge's whole product (both endpoint
+                    // images and the source's full capture are
+                    // exactly what re-applying needs), so no
+                    // fresh grab is taken — the redo re-applies
+                    // the recorded merge under
+                    // redo_merge_version's own guards.
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::MergedVersion {
+                            unit_id: unit_id.clone(),
+                            src: src.clone(),
+                            src_tags: src_tags.clone(),
+                            src_bindings: src_bindings.clone(),
+                            dst_pre: dst_pre.clone(),
+                            dst_post: dst_post.clone(),
+                        },
+                    };
+                    match local.undo_merge_version(
+                        &src,
+                        &src_tags,
+                        &src_bindings,
+                        &dst_pre,
+                        &dst_post,
+                    ) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == unit_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&unit_id);
                             }
                             Ok((vec![Change::Units], Some(redo)))
                         }
@@ -1949,6 +2031,53 @@ impl App {
                                 self.reload_unit_detail(&target_id);
                             }
                             Ok((vec![Change::Units], counter))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            RedoAction::MergedVersion {
+                unit_id,
+                src,
+                src_tags,
+                src_bindings,
+                dst_pre,
+                dst_post,
+            } => match &self.local {
+                Some(local) => {
+                    // Counter-entry: the undo of this redo is
+                    // the same recorded merge (both endpoint
+                    // images plus the source's capture) — the
+                    // redo dissolves the source only while it
+                    // still equals the capture, so the recorded
+                    // images are exactly the state the undo
+                    // must restore (the MergeNewDraft redo's
+                    // discipline).
+                    let counter = UndoAction::MergedVersion {
+                        unit_id: unit_id.clone(),
+                        src: src.clone(),
+                        src_tags: src_tags.clone(),
+                        src_bindings: src_bindings.clone(),
+                        dst_pre: dst_pre.clone(),
+                        dst_post: dst_post.clone(),
+                    };
+                    match local.redo_merge_version(
+                        &src,
+                        &src_tags,
+                        &src_bindings,
+                        &dst_pre,
+                        &dst_post,
+                    ) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == unit_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&unit_id);
+                            }
+                            Ok((vec![Change::Units], Some(counter)))
                         }
                         Err(e) => Err(e),
                     }

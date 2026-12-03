@@ -95,11 +95,12 @@ struct HistCtx {
     /// The current published head version (first normal in
     /// payload order), for 新增 counts and derivations.
     head_normal: Option<Value>,
-    /// Bound languages per numbered version (user ruling
-    /// 2026-12-02: language labels follow bindings): version
-    /// id → the languages its pages are bound to, in
-    /// binding-creation order. These are the ONLY languages
-    /// whose chips a card renders (see bound_langs_of).
+    /// Languages per numbered version (user ruling
+    /// 2026-12-02, own-language half restored 2026-12-03):
+    /// the version's own language first, then the languages
+    /// its pages are bound to, in global priority order.
+    /// These are the ONLY languages whose chips a card
+    /// renders (see bound_langs_of).
     bound_langs: Vec<(String, Vec<String>)>,
     mounts: Vec<Value>,
     is_super: bool,
@@ -188,18 +189,23 @@ impl App {
     }
 
     // ------------------------------------------------------------
-    // History (SPEC §7, histHtmlForBlk @2555): ONE line for the
-    // shown rendition — the unnumbered working-draft card
-    // always first, then the numbered cards in display order.
-    // Card anatomy follows the final cascade (SPEC §10.2);
-    // interactions follow §10.10 as amended by the user's
-    // rulings: a card click only SELECTS (accent border + ring;
-    // the wall never follows — the bottom bar opens the
-    // selection), a thumbnail click selects the thumbnail, a
-    // thumbnail double-click opens #406 at that page, a card
-    // drag reorders the line (the working card's drag is the
-    // 定号插入）. Head segments hide under width pressure in
-    // the prototype's order (languages first, then badges).
+    // History (SPEC §7, histHtmlForBlk @2555): EVERY language
+    // line of the block (version-wall full display, user
+    // ruling 2026-12-03) — per line, the unnumbered
+    // working-draft card always first, then the numbered
+    // cards in display order, minus the binding-collapsed
+    // ones. Card anatomy follows the final cascade
+    // (SPEC §10.2); interactions follow §10.10 as amended
+    // by the user's rulings: a card click only SELECTS
+    // (accent border + ring; the wall never follows — the
+    // bottom bar opens the selection), a thumbnail click
+    // selects the thumbnail, a thumbnail double-click opens
+    // #406 at that page, a card drag reorders its line, the
+    // working card's edge drop is the 定号插入， and a card
+    // dropped on another card's centre (or on any card of
+    // another line) runs the version-card drop. Head
+    // segments hide under width pressure in the prototype's
+    // order (languages first, then badges).
     // ------------------------------------------------------------
     pub(super) fn unit_history_ui(
         &mut self,
@@ -218,14 +224,175 @@ impl App {
         ui.label(egui::RichText::new(tr("版本管理")).strong().size(16.0));
         ui.add_space(10.0);
         let rows = rendition_rows(&st.detail);
-        let Some(row) = rows
+        if rows.is_empty() {
+            return;
+        }
+        let selected = rows
             .iter()
             .find(|r| Some(&r.rendition_id) == st.selected_rendition.as_ref())
             .or_else(|| rows.first())
             .cloned()
-        else {
+            .unwrap();
+        // Version-wall full display (user ruling
+        // 2026-12-03): the wall renders EVERY language line
+        // at all times, grouped by line in global language
+        // priority order — the segctl's line choice no
+        // longer gates this face (it still drives the page
+        // wall above and the line a block opens on). While
+        // the bind31 pick owns the face it keeps the old
+        // single-line form: the pick's target strip is the
+        // selected line's working card, and the other lines
+        // would only add drop targets the pick cannot use.
+        let priority_order = self.lang_priority_codes();
+        let mut ordered = rows.clone();
+        ordered.sort_by_key(|r| {
+            priority_order
+                .iter()
+                .position(|c| c == &lang_code_of(&r.lang))
+                .unwrap_or(usize::MAX)
+        });
+        let hidden = self.hist_collapsed_versions(st, &rows, &priority_order);
+        let strip = self.bind31_strip_for(st, &rows);
+        st.bind31_target_rects.clear();
+        let has_strip = strip.is_some();
+        st.bind31_strip = strip;
+        if has_strip {
+            self.unit_history_line_ui(ui, st, acts, &rows, selected, &hidden, true);
             return;
-        };
+        }
+        let multi = rows.len() > 1;
+        for (n, row) in ordered.into_iter().enumerate() {
+            if multi {
+                if n > 0 {
+                    ui.add_space(18.0);
+                }
+                ui.label(
+                    egui::RichText::new(lang_display_name(&row.lang))
+                        .size(13.0)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+            }
+            let line_selected = row.rendition_id == selected.rendition_id;
+            self.unit_history_line_ui(ui, st, acts, &rows, row, &hidden, line_selected);
+        }
+    }
+
+    /// The binding-collapse set of the version wall (user
+    /// ruling 2026-12-03): versions joined by page bindings
+    /// — either direction, version-level connected
+    /// components over the same edges bound_langs_of reads
+    /// (missing-translation marks are not bindings) — form
+    /// a group, and inside a group only the versions of the
+    /// group's highest-priority language stay on the wall;
+    /// the rest are display-collapsed (their data and
+    /// bindings are untouched, and unbinding brings them
+    /// back). Versions bound only to versions of OTHER
+    /// blocks keep all their local cards: an outside end
+    /// cannot collapse a card it does not share the wall
+    /// with. Returns the version ids to hide.
+    fn hist_collapsed_versions(
+        &self,
+        st: &UnitState,
+        rows: &[RendRow],
+        priority_order: &[String],
+    ) -> std::collections::HashSet<String> {
+        let mut lang_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let idx = priority_order
+                .iter()
+                .position(|c| c == &lang_code_of(&row.lang))
+                .unwrap_or(usize::MAX);
+            if let Some(w) = &row.working {
+                lang_idx.insert(s(w, "id"), idx);
+            }
+            for v in &row.versions {
+                lang_idx.insert(s(v, "id"), idx);
+            }
+        }
+        let mut parent: std::collections::HashMap<String, String> = lang_idx
+            .keys()
+            .map(|id| (id.clone(), id.clone()))
+            .collect();
+        fn uf_find(
+            parent: &mut std::collections::HashMap<String, String>,
+            x: &str,
+        ) -> String {
+            let mut root = x.to_string();
+            while parent.get(&root).is_some_and(|p| p != &root) {
+                root = parent[&root].clone();
+            }
+            let mut cur = x.to_string();
+            while parent.get(&cur).is_some_and(|p| p != &root) {
+                let next = parent[&cur].clone();
+                parent.insert(cur, root.clone());
+                cur = next;
+            }
+            root
+        }
+        let mut joined: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for b in &st.bindings {
+            if s(b, "kind") == "missing" || i(b, "to_slot") < 0 {
+                continue;
+            }
+            let (f, t) = (s(b, "from_version_id"), s(b, "to_version_id"));
+            if f.is_empty()
+                || t.is_empty()
+                || f == t
+                || !lang_idx.contains_key(&f)
+                || !lang_idx.contains_key(&t)
+            {
+                continue;
+            }
+            joined.insert(f.clone());
+            joined.insert(t.clone());
+            let (rf, rt) = (uf_find(&mut parent, &f), uf_find(&mut parent, &t));
+            if rf != rt {
+                parent.insert(rf, rt);
+            }
+        }
+        let mut group_min: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for id in &joined {
+            let root = uf_find(&mut parent, id);
+            let idx = lang_idx[id];
+            let e = group_min.entry(root).or_insert(usize::MAX);
+            if idx < *e {
+                *e = idx;
+            }
+        }
+        let mut hidden = std::collections::HashSet::new();
+        for id in &joined {
+            let root = uf_find(&mut parent, id);
+            if lang_idx[id] > group_min[&root] {
+                hidden.insert(id.clone());
+            }
+        }
+        hidden
+    }
+
+    /// ONE language line of the version wall: its working
+    /// card first, then the numbered cards in display
+    /// order, minus the binding-collapsed ones (see
+    /// hist_collapsed_versions). `line_selected` marks the
+    /// segctl's line — the bind31 strip, the working-card
+    /// selection bookkeeping and the paste seams belong to
+    /// it; every line renders its cards and takes part in
+    /// drag resolution, so a version card can be dragged
+    /// onto any visible card of any line.
+    #[allow(clippy::too_many_arguments)]
+    fn unit_history_line_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut UnitState,
+        acts: &mut Vec<DetailAct>,
+        rows: &[RendRow],
+        row: RendRow,
+        hidden: &std::collections::HashSet<String>,
+        line_selected: bool,
+    ) {
         let head_normal = row
             .versions
             .iter()
@@ -235,12 +402,19 @@ impl App {
             .use_sel
             .clone()
             .or_else(|| head_normal.as_ref().map(|v| s(v, "id")));
-        // Bound languages per version (user ruling
-        // 2026-12-02): the history chips follow bindings, not
-        // the block's other language lines — a language with
-        // no page of a version bound in it wears no chip on
-        // that version's card.
+        // Languages per version (user ruling 2026-12-02
+        // 22:27, own-language half restored 2026-12-03):
+        // the version's OWN language first, then every
+        // language with a page of this version bound in it
+        // (bound_langs_of) in global priority order. The
+        // batch45 narrowing to bindings alone had dropped
+        // the own chip the page cards and the #30 cards
+        // kept — the set is own ∪ bound, NOT the block's
+        // other language lines (batch44's all-lines display
+        // stays retired: a language with no binding to this
+        // version wears no chip on it).
         let priority_order = self.lang_priority_codes();
+        let own_code = lang_code_of(&row.lang);
         let bound_langs: Vec<(String, Vec<String>)> = row
             .versions
             .iter()
@@ -249,6 +423,11 @@ impl App {
                 let mut langs =
                     bound_langs_of(&st.bindings, &st.detail, &self.units, &vid, None);
                 sort_langs_by_priority(&mut langs, &priority_order);
+                if !own_code.is_empty()
+                    && !langs.iter().any(|l| lang_code_of(l) == own_code)
+                {
+                    langs.insert(0, own_code.clone());
+                }
                 (vid, langs)
             })
             .collect();
@@ -289,15 +468,13 @@ impl App {
             editing_work,
             row,
         };
-        // Bind31 (user ruling 2026-12-01): while the #31
-        // bind pick is live on this frame, resolve its
-        // target strip into the frame scratch — the thumbs
-        // below read their state from it — and say how the
-        // face works while the pick owns it.
-        let strip = self.bind31_strip_for(st, &rows);
-        st.bind31_target_rects.clear();
-        let has_strip = strip.is_some();
-        st.bind31_strip = strip;
+        // Bind31 (user ruling 2026-12-01): the pick's
+        // target strip was resolved once by
+        // unit_history_ui into the frame scratch — the
+        // thumbs below read their state from it — and the
+        // hint says how the face works while the pick owns
+        // it. The strip lives on the selected line only.
+        let has_strip = st.bind31_strip.is_some();
         if has_strip {
             ui.label(
                 egui::RichText::new(tr("点选目标版本的页完成绑定，或把页拖到顶部当前页缩略图上"))
@@ -306,7 +483,7 @@ impl App {
             );
             ui.add_space(6.0);
         }
-        if ctx.row.working.is_none() {
+        if line_selected && ctx.row.working.is_none() {
             st.selected_working_card = false;
             // The visual source follows the functional
             // flag: a working card that no longer exists
@@ -334,12 +511,17 @@ impl App {
         // The pick is the whole line: every version of a
         // line shares the rendition's one language, so a
         // card marks its line — the #31 full-set relabel.
-        // The stored rects carry their rendition id; a
-        // line switch voids them.
-        if let Some((rects_rendition, rects)) =
-            st.hist_card_rects.clone().filter(|_| st.bind31_strip.is_none())
+        // The stored rects carry their rendition id, one
+        // entry per line (version-wall full display), and
+        // each line's render reads only its own entry.
+        if let Some(rects) = st
+            .hist_card_rects
+            .iter()
+            .find(|(rid, _)| rid == &ctx.row.rendition_id)
+            .map(|(_, rects)| rects.clone())
+            .filter(|_| st.bind31_strip.is_none())
         {
-            if rects_rendition == ctx.row.rendition_id {
+            {
                 let mark_ctx = HistMarkCtx {
                     rendition_id: ctx.row.rendition_id.clone(),
                     form: ctx.row.form.clone(),
@@ -405,12 +587,26 @@ impl App {
                 }
             }
         }
-        let mut keys: Vec<String> = if ctx.row.working.is_some() {
+        // The line's VISIBLE cards (binding collapse, user
+        // ruling 2026-12-03): a collapsed version renders
+        // no card and files no rect — every resolver below
+        // works off the rects, so a hidden card is neither
+        // clickable nor a drop target, while its data and
+        // bindings stand untouched.
+        let working_id = ctx.row.working.as_ref().map(|w| s(w, "id"));
+        let mut keys: Vec<String> = if ctx.row.working.is_some()
+            && !working_id.as_ref().is_some_and(|id| hidden.contains(id))
+        {
             vec!["working".to_string()]
         } else {
             Vec::new()
         };
-        keys.extend(versions.iter().map(|v| s(v, "id")));
+        keys.extend(
+            versions
+                .iter()
+                .map(|v| s(v, "id"))
+                .filter(|id| !hidden.contains(id)),
+        );
         // Geometry (user ruling 2026-11-30): the version
         // cards take the #6 width standard — showroom_columns
         // at the 280 minimum — replacing the prototype
@@ -486,6 +682,7 @@ impl App {
             // cleared so none can leak past the pick.
             st.vh_press = None;
             st.vh_drag = None;
+            st.vh_drag_rid = None;
             st.wp_press = None;
             st.wp_drag = None;
             st.hist_add_press = None;
@@ -496,12 +693,22 @@ impl App {
             st.vh_seam_press = None;
             st.vh_blank_press = None;
         } else {
-            self.hist_drag_resolve(ui, st, &ctx, &versions, &card_rects, &hot_rects, &thumb_rects, acts);
+            self.hist_drag_resolve(ui, st, &ctx, rows, &versions, &card_rects, &hot_rects, &thumb_rects, acts);
             self.hist_seam_resolve(ui, st, &ctx, &versions, &card_rects);
         }
-        // File this frame's card rects for the next frame's
-        // whole-card right-click layer (see above).
-        st.hist_card_rects = Some((ctx.row.rendition_id.clone(), card_rects));
+        // File this frame's card rects under this line for
+        // the next frame's whole-card right-click layer
+        // and the cross-line drag bookkeeping (see above).
+        if let Some(entry) = st
+            .hist_card_rects
+            .iter_mut()
+            .find(|(rid, _)| rid == &ctx.row.rendition_id)
+        {
+            entry.1 = card_rects;
+        } else {
+            st.hist_card_rects
+                .push((ctx.row.rendition_id.clone(), card_rects));
+        }
     }
 
     /// The menu body the version cards' right-click
@@ -961,14 +1168,15 @@ impl App {
                         }
                         v
                     };
-                    // The card's bound languages (user ruling
-                    // 2026-12-02): the chip row follows
-                    // bindings — only languages with a page of
-                    // THIS version bound in them render. The
-                    // chips themselves are the standing
-                    // mount-state chips and their states are
-                    // unchanged; this set decides WHICH
-                    // languages appear at all.
+                    // The card's languages (user ruling
+                    // 2026-12-02 22:27, own half restored
+                    // 2026-12-03): the chip row shows the
+                    // version's own language plus the
+                    // languages with a page of THIS version
+                    // bound in them. The chips themselves
+                    // are the standing mount-state chips and
+                    // their states are unchanged; this set
+                    // decides WHICH languages appear at all.
                     let card_langs: &[String] = ctx
                         .bound_langs
                         .iter()
@@ -995,17 +1203,37 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for lang in card_langs {
+                                // The version's OWN language
+                                // (restored 2026-12-03): it is
+                                // not a mount — hist_lang_state
+                                // only ever derives states for
+                                // OTHER languages and would call
+                                // this one "missing" — so the
+                                // chip wears the neutral ink of
+                                // the head's own tags and says
+                                // what it is. Bound languages
+                                // keep the standing mount-state
+                                // treatment below, untouched.
+                                let own = lang_code_of(lang)
+                                    == lang_code_of(&ctx.row.lang);
                                 let state = hist_lang_state(ctx, &st.detail, version, lang);
-                                let (fill, fg) = match state {
-                                    "synced" => (ACCENT, egui::Color32::WHITE),
-                                    "stale" => (
-                                        egui::Color32::TRANSPARENT,
-                                        palette_color(CHIP_ORANGE_FG),
-                                    ),
-                                    _ => (
-                                        palette_color(HOVER_BG),
-                                        palette_color(TEXT_FAINT),
-                                    ),
+                                let (fill, fg) = if own {
+                                    (
+                                        palette_color(PRESSED_BG),
+                                        palette_color(TEXT_MAIN),
+                                    )
+                                } else {
+                                    match state {
+                                        "synced" => (ACCENT, egui::Color32::WHITE),
+                                        "stale" => (
+                                            egui::Color32::TRANSPARENT,
+                                            palette_color(CHIP_ORANGE_FG),
+                                        ),
+                                        _ => (
+                                            palette_color(HOVER_BG),
+                                            palette_color(TEXT_FAINT),
+                                        ),
+                                    }
                                 };
                                 // Display-only language labels
                                 // (user ruling 2026-12-01): the
@@ -1018,19 +1246,26 @@ impl App {
                                 // in the line's REPORT (the data
                                 // layer's set_lang_mount API
                                 // remains, UI-less).
-                                let tip = match state {
-                                    "synced" => craft_i18n::fmt(
-                                        tr("{lang} · 已挂译文到该版"),
+                                let tip = if own {
+                                    craft_i18n::fmt(
+                                        tr("{lang} · 本版语言"),
                                         &[("lang", &lang_display_name(lang))],
-                                    ),
-                                    "stale" => craft_i18n::fmt(
-                                        tr("{lang} · 译文落后于该版"),
-                                        &[("lang", &lang_display_name(lang))],
-                                    ),
-                                    _ => craft_i18n::fmt(
-                                        tr("{lang} · 该版未挂译文"),
-                                        &[("lang", &lang_display_name(lang))],
-                                    ),
+                                    )
+                                } else {
+                                    match state {
+                                        "synced" => craft_i18n::fmt(
+                                            tr("{lang} · 已挂译文到该版"),
+                                            &[("lang", &lang_display_name(lang))],
+                                        ),
+                                        "stale" => craft_i18n::fmt(
+                                            tr("{lang} · 译文落后于该版"),
+                                            &[("lang", &lang_display_name(lang))],
+                                        ),
+                                        _ => craft_i18n::fmt(
+                                            tr("{lang} · 该版未挂译文"),
+                                            &[("lang", &lang_display_name(lang))],
+                                        ),
+                                    }
                                 };
                                 // A hand-painted chip in the head
                                 // tag family (user ruling
@@ -1799,22 +2034,28 @@ impl App {
     ) {
         // The numbered cards in display order, this frame's
         // rects (card_rects also carries the working card).
-        let numbered: Vec<egui::Rect> = versions
+        // Seats index the line's FULL display order: a
+        // binding-collapsed version carries no rect and
+        // takes no band, but the seats around it keep their
+        // full-order numbers, so a paste lands where the
+        // pin says in the line's own indexing.
+        let numbered: Vec<(usize, egui::Rect)> = versions
             .iter()
-            .filter_map(|v| {
+            .enumerate()
+            .filter_map(|(idx, v)| {
                 card_rects
                     .iter()
                     .find(|(k, _)| k == &s(v, "id"))
-                    .map(|(_, r)| *r)
+                    .map(|(_, r)| (idx, *r))
             })
             .collect();
-        // Pin validity: the line it names must be the one on
-        // screen, the seat must still exist, and the line
+        // Pin validity: only the line the pin names judges
+        // it (every line's resolver runs on the full-display
+        // wall) — the seat must still exist, and the line
         // must be non-empty.
         if let Some((rid, seat)) = &st.vh_pinned_seam {
-            if *rid != ctx.row.rendition_id
-                || *seat > versions.len()
-                || versions.is_empty()
+            if *rid == ctx.row.rendition_id
+                && (*seat > versions.len() || versions.is_empty())
             {
                 st.vh_pinned_seam = None;
                 st.vh_seam_press = None;
@@ -1836,16 +2077,16 @@ impl App {
             return;
         }
         let mut bands: Vec<(egui::Rect, usize)> = Vec::new();
-        for (seat, r) in numbered.iter().enumerate() {
+        for (seat, r) in &numbered {
             bands.push((
                 egui::Rect::from_min_max(
                     egui::pos2(r.left() - 12.0, r.top()),
                     egui::pos2(r.left(), r.bottom()),
                 ),
-                seat,
+                *seat,
             ));
         }
-        if let Some(r) = numbered.last() {
+        if let Some((_, r)) = numbered.last() {
             bands.push((
                 egui::Rect::from_min_max(
                     egui::pos2(r.right(), r.top()),
@@ -1873,13 +2114,13 @@ impl App {
         };
         let paint_seat = |ui: &egui::Ui, seat: usize, stroke: egui::Stroke| {
             let painter = ui.painter();
-            if let Some(r) = numbered.get(seat) {
+            if let Some((_, r)) = numbered.iter().find(|(idx, _)| *idx == seat) {
                 let x = r.left() - 6.0;
                 painter.line_segment(
                     [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
                     stroke,
                 );
-            } else if let Some(r) = numbered.last() {
+            } else if let Some((_, r)) = numbered.last() {
                 let x = r.right() + 6.0;
                 painter.line_segment(
                     [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
@@ -1889,46 +2130,64 @@ impl App {
         };
         let pointer = ui.input(|i| i.pointer.interact_pos());
         if ui.input(|i| i.pointer.primary_pressed()) {
-            st.vh_seam_press =
-                pointer.and_then(|p| seam_at(p).map(|seat| (p, seat)));
-            st.vh_blank_press = pointer.filter(|p| blank_at(*p));
+            // Only a press THIS line's geometry claims is
+            // recorded: with every line's resolver running,
+            // an unconditional write would let the next line
+            // erase this line's press with its own None.
+            if let Some(x) =
+                pointer.and_then(|p| seam_at(p).map(|seat| (p, seat)))
+            {
+                st.vh_seam_press = Some(x);
+            }
+            if let Some(p) = pointer.filter(|p| blank_at(*p)) {
+                st.vh_blank_press = Some(p);
+            }
         }
         if ui.input(|i| i.pointer.primary_released()) {
-            if let Some((origin, seat)) = st.vh_seam_press.take() {
-                let still = pointer.is_some_and(|p| {
-                    p.distance(origin) <= BLANK_CLICK_TRAVEL
-                        && seam_at(p) == Some(seat)
-                });
-                if still {
-                    st.vh_pinned_seam =
-                        Some((ctx.row.rendition_id.clone(), seat));
-                    // One paste pin per detail page: this
-                    // pin releases the page wall's.
-                    st.pinned_seam = None;
-                    st.seam_press = None;
-                    // Cross-face single activation (user
-                    // ruling 2026-12-02): the pin is a
-                    // version-face activation — it also
-                    // retires the page face's single
-                    // selection AND the version face's
-                    // own selection (seam/selection
-                    // mutual exclusion: a pin clears
-                    // every selection), unless a page
-                    // multi-selection stands (exempt).
-                    if st.page_sel.is_empty() {
-                        st.selected_page = None;
-                        st.page_anchor = None;
-                        st.selected_version = None;
-                        st.selected_working_card = false;
+            // Only the line whose band holds the press
+            // origin consumes it (the drag resolver's press
+            // ownership, one resolver over).
+            if let Some((origin, seat)) = st.vh_seam_press {
+                if seam_at(origin) == Some(seat) {
+                    st.vh_seam_press = None;
+                    let still = pointer.is_some_and(|p| {
+                        p.distance(origin) <= BLANK_CLICK_TRAVEL
+                            && seam_at(p) == Some(seat)
+                    });
+                    if still {
+                        st.vh_pinned_seam =
+                            Some((ctx.row.rendition_id.clone(), seat));
+                        // One paste pin per detail page: this
+                        // pin releases the page wall's.
+                        st.pinned_seam = None;
+                        st.seam_press = None;
+                        // Cross-face single activation (user
+                        // ruling 2026-12-02): the pin is a
+                        // version-face activation — it also
+                        // retires the page face's single
+                        // selection AND the version face's
+                        // own selection (seam/selection
+                        // mutual exclusion: a pin clears
+                        // every selection), unless a page
+                        // multi-selection stands (exempt).
+                        if st.page_sel.is_empty() {
+                            st.selected_page = None;
+                            st.page_anchor = None;
+                            st.selected_version = None;
+                            st.selected_working_card = false;
+                        }
                     }
                 }
             }
-            if let Some(origin) = st.vh_blank_press.take() {
-                let still = pointer.is_some_and(|p| {
-                    p.distance(origin) <= BLANK_CLICK_TRAVEL && blank_at(p)
-                });
-                if still {
-                    st.vh_pinned_seam = None;
+            if let Some(origin) = st.vh_blank_press {
+                if blank_at(origin) {
+                    st.vh_blank_press = None;
+                    let still = pointer.is_some_and(|p| {
+                        p.distance(origin) <= BLANK_CLICK_TRAVEL && blank_at(p)
+                    });
+                    if still {
+                        st.vh_pinned_seam = None;
+                    }
                 }
             }
         }
@@ -1947,36 +2206,58 @@ impl App {
                 }
             }
         }
-        if let Some((_, seat)) = &st.vh_pinned_seam {
-            let seat = *seat;
-            paint_seat(ui, seat, egui::Stroke::new(2.5, ACCENT));
+        if let Some((rid, seat)) = &st.vh_pinned_seam {
+            // Only the pin's own line paints it — every
+            // line's resolver runs on the full-display wall.
+            if *rid == ctx.row.rendition_id {
+                let seat = *seat;
+                paint_seat(ui, seat, egui::Stroke::new(2.5, ACCENT));
+            }
         }
     }
 
     /// History card pointer resolution: background clicks
     /// select, background double-clicks open #406 at page 0,
-    /// and drags reorder the line (numbered cards) or number
-    /// the working draft in (working card dropped on a version
-    /// card). Presses that start on a card's interactive
-    /// children (its hot rects) never arm anything here —
-    /// except the thumbnail strip: a thumb press belongs to
-    /// the CARD (user ruling 2026-12-02: version cards drag
-    /// whole, the thumbnails inside them never drag on their
-    /// own), so thumbs are collected apart in thumb_rects and
-    /// arm the card like card ground. A drag arms through the
-    /// shared long-press gate (2026-11-30 convergence ruling);
-    /// a press released before the gate arms, still on its own
-    /// card and clear of the hot rects, is the click that
-    /// selects — a short press ON a thumb keeps the thumb's
-    /// own click instead (its response handles it in
-    /// hist_thumbs_ui), so the release-select below keeps its
-    /// hot-rect gate unchanged.
+    /// and drags reorder the line (numbered cards), number
+    /// the working draft in (working card dropped on a
+    /// version card's edge), or run the version-card drop
+    /// (a card dropped on another card's CENTRE, or on any
+    /// card of another language line — user ruling
+    /// 2026-12-03: the whole source version runs through
+    /// the page-level language split). Presses that start
+    /// on a card's interactive children (its hot rects)
+    /// never arm anything here — except the thumbnail
+    /// strip: a thumb press belongs to the CARD (user
+    /// ruling 2026-12-02: version cards drag whole, the
+    /// thumbnails inside them never drag on their own), so
+    /// thumbs are collected apart in thumb_rects and arm
+    /// the card like card ground. A drag arms through the
+    /// shared long-press gate (2026-11-30 convergence
+    /// ruling); a press released before the gate arms,
+    /// still on its own card and clear of the hot rects, is
+    /// the click that selects — a short press ON a thumb
+    /// keeps the thumb's own click instead (its response
+    /// handles it in hist_thumbs_ui), so the release-select
+    /// below keeps its hot-rect gate unchanged.
+    ///
+    /// Full-display coordination (user ruling 2026-12-03):
+    /// this resolver runs once per rendered line. A press
+    /// belongs to the line whose card was pressed (VhPress
+    /// carries its rendition id) and only that line's
+    /// resolver arms or clicks it. A drag belongs to its
+    /// home line (st.vh_drag_rid): the resolver of the line
+    /// whose cards contain the release point owns the drop,
+    /// whichever line that is; the home line's resolver
+    /// cancels a drag released over no card of any line
+    /// (the other lines' previous-frame rects answer
+    /// whether the pointer is over a card at all).
     #[allow(clippy::too_many_arguments)]
     fn hist_drag_resolve(
         &mut self,
         ui: &mut egui::Ui,
         st: &mut UnitState,
         ctx: &HistCtx,
+        rows: &[RendRow],
         versions: &[Value],
         card_rects: &[(String, egui::Rect)],
         hot_rects: &[egui::Rect],
@@ -1990,11 +2271,13 @@ impl App {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             st.vh_press = None;
             st.vh_drag = None;
+            st.vh_drag_rid = None;
         }
         let Some(pos) = pointer else {
             if !primary_down {
                 st.vh_press = None;
                 st.vh_drag = None;
+                st.vh_drag_rid = None;
             }
             return;
         };
@@ -2008,6 +2291,7 @@ impl App {
                 let now = ui.input(|i| i.time);
                 st.vh_press = Some(VhPress {
                     key: key.clone(),
+                    rid: ctx.row.rendition_id.clone(),
                     gate: LongPressGate::start(now, pos),
                 });
             }
@@ -2016,28 +2300,70 @@ impl App {
             let mut cancel = false;
             let mut arm = None;
             if let Some(press) = &mut st.vh_press {
-                match press.gate.update(ui.ctx()) {
-                    LongPressStep::Keep => {}
-                    LongPressStep::Cancel => cancel = true,
-                    LongPressStep::Arm => arm = Some(press.key.clone()),
+                // Only the pressed card's own line advances
+                // its gate (the gate is stateful — a second
+                // resolver must not consume its Arm step).
+                if press.rid == ctx.row.rendition_id {
+                    match press.gate.update(ui.ctx()) {
+                        LongPressStep::Keep => {}
+                        LongPressStep::Cancel => cancel = true,
+                        LongPressStep::Arm => {
+                            arm = Some((press.key.clone(), press.rid.clone()))
+                        }
+                    }
                 }
             }
             if cancel {
                 st.vh_press = None;
             }
-            if let Some(key) = arm {
+            if let Some((key, rid)) = arm {
                 st.vh_drag = Some(key);
+                st.vh_drag_rid = Some(rid);
             }
         }
+        // What a release at the pointer would do — shared
+        // by the target highlight below and the release
+        // itself, so the card framed here is the drop that
+        // lands. The version-card drop (user ruling
+        // 2026-12-03) takes a card's CENTRE half, and any
+        // card of another line whole; a same-line EDGE
+        // keeps the standing forms (reorder for a numbered
+        // card, 定号插入 for the working card — and a
+        // numbered card's edge over the working card has
+        // never been a landing and stays none).
+        let drop_is_card = |same_line: bool, trect: &egui::Rect| -> bool {
+            if !same_line {
+                return true;
+            }
+            (pos.x - trect.center().x).abs() <= trect.width() * 0.25
+        };
         // Drag visuals: a seam at the target card's edge for a
         // line reorder; a highlight over the target card for a
-        // 定号插入 (the prototype's .dragover form).
+        // 定号插入 (the prototype's .dragover form); a dashed
+        // accent frame for a version-card drop (the page
+        // drag's version-face ink, one face over).
         if let Some(drag_key) = st.vh_drag.clone() {
+            let same_line =
+                st.vh_drag_rid.as_deref() == Some(ctx.row.rendition_id.as_str());
             let target = card_rects
                 .iter()
-                .find(|(k, r)| *k != drag_key && r.contains(pos));
+                .find(|(k, r)| !(same_line && *k == drag_key) && r.contains(pos));
             if let Some((tkey, trect)) = target {
-                if drag_key == "working" {
+                if drop_is_card(same_line, trect) {
+                    let r = trect.shrink(0.5);
+                    let stroke = egui::Stroke::new(1.0, ACCENT);
+                    let corners = [
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ];
+                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                        ui.painter().add(shape);
+                    }
+                    let _ = tkey;
+                } else if drag_key == "working" {
                     ui.painter()
                         .rect_filled(*trect, 6.0, palette_color(CHIP_ORANGE_BG));
                     dashed_card_border(
@@ -2048,7 +2374,7 @@ impl App {
                         1.0,
                     );
                     let _ = tkey;
-                } else {
+                } else if tkey != "working" {
                     let before = pos.x < trect.center().x;
                     let x = if before { trect.left() - 6.0 } else { trect.right() + 6.0 };
                     ui.painter().line_segment(
@@ -2057,6 +2383,11 @@ impl App {
                     );
                 }
             }
+            // The ghost is the SOURCE line's to paint — its
+            // own card rects and version rows are the ones
+            // that know the dragged card; every other line
+            // paints only its target highlight above.
+            if same_line {
             // The dragged card's ghost follows the pointer: the
             // WHOLE card lifts, not a version chip (user ruling
             // 2026-11-30). The ghost is the source card's own
@@ -2235,15 +2566,55 @@ impl App {
                     );
                 }
             }
+            }
         }
         if primary_released {
-            if let Some(drag_key) = st.vh_drag.take() {
+            if st.vh_drag.is_some() {
+                let drag_key = st.vh_drag.clone().unwrap_or_default();
+                let drag_rid = st.vh_drag_rid.clone().unwrap_or_default();
+                let same_line = drag_rid == ctx.row.rendition_id;
                 let target = card_rects
                     .iter()
-                    .find(|(k, r)| *k != drag_key && r.contains(pos))
+                    .find(|(k, r)| !(same_line && *k == drag_key) && r.contains(pos))
                     .cloned();
                 if let Some((tkey, trect)) = target {
-                    if drag_key == "working" {
+                    // This line holds the drop card: the drop
+                    // is ours to land, whichever line the
+                    // drag came from.
+                    st.vh_drag = None;
+                    st.vh_drag_rid = None;
+                    st.vh_press = None;
+                    if !same_line || drop_is_card(same_line, &trect) {
+                        // The version-card drop (user ruling
+                        // 2026-12-03): any card of another
+                        // line, or the centre of a card of
+                        // this line. The ids resolve through
+                        // the block's rows — a "working" key
+                        // names its own line's working row.
+                        let source_id = if drag_key == "working" {
+                            rows.iter()
+                                .find(|r| r.rendition_id == drag_rid)
+                                .and_then(|r| r.working.as_ref())
+                                .map(|w| s(w, "id"))
+                        } else {
+                            Some(drag_key.clone())
+                        };
+                        let target_id = if tkey == "working" {
+                            ctx.row.working.as_ref().map(|w| s(w, "id"))
+                        } else {
+                            Some(tkey.clone())
+                        };
+                        if let (Some(source_id), Some(target_id)) =
+                            (source_id, target_id)
+                        {
+                            if source_id != target_id {
+                                acts.push(DetailAct::VersionCardDrop {
+                                    source_version_id: source_id,
+                                    target_version_id: target_id,
+                                });
+                            }
+                        }
+                    } else if drag_key == "working" {
                         if tkey != "working" {
                             let base = versions
                                 .iter()
@@ -2261,7 +2632,7 @@ impl App {
                                 });
                             }
                         }
-                    } else {
+                    } else if tkey != "working" {
                         // Line reorder over the display order
                         // (numbered cards only).
                         let mut order: Vec<String> =
@@ -2292,11 +2663,37 @@ impl App {
                             }
                         }
                     }
+                    // (A numbered card's edge over the working
+                    // card lands nothing, as before.)
+                    return;
                 }
-                st.vh_press = None;
+                if same_line {
+                    // No card of this line took the drop: if
+                    // the pointer is over another line's card
+                    // (previous-frame rects), that line's
+                    // resolver owns the drop and this one
+                    // stands down; over no card at all, the
+                    // drag cancels here, in its home line.
+                    let over_other = st.hist_card_rects.iter().any(|(rid, rects)| {
+                        rid != &drag_rid && rects.iter().any(|(_, r)| r.contains(pos))
+                    });
+                    if !over_other {
+                        st.vh_drag = None;
+                        st.vh_drag_rid = None;
+                        st.vh_press = None;
+                    }
+                }
+                // Another line's drag, released away from
+                // this line's cards, is not ours to resolve.
                 return;
             }
             if let Some(press) = st.vh_press.take() {
+                if press.rid != ctx.row.rendition_id {
+                    // Another line's press: only its own
+                    // line's resolver may click it — hand it
+                    // back untouched.
+                    st.vh_press = Some(press);
+                } else {
                 let key = press.key;
                 if press.gate.origin.distance(pos) <= FOLDER_PRESS_MOVE_TOLERANCE {
                     if let Some((_, rect)) =
@@ -2345,7 +2742,11 @@ impl App {
                             let dbl = st
                                 .vh_last_click
                                 .as_ref()
-                                .is_some_and(|(k, t)| *k == key && now - *t < 0.4);
+                                .is_some_and(|(rid, k, t)| {
+                                    *rid == ctx.row.rendition_id
+                                        && *k == key
+                                        && now - *t < 0.4
+                                });
                             if dbl {
                                 let version = if key == "working" {
                                     ctx.row
@@ -2363,10 +2764,15 @@ impl App {
                                 }
                                 st.vh_last_click = None;
                             } else {
-                                st.vh_last_click = Some((key.clone(), now));
+                                st.vh_last_click = Some((
+                                    ctx.row.rendition_id.clone(),
+                                    key.clone(),
+                                    now,
+                                ));
                             }
                         }
                     }
+                }
                 }
             }
         }
