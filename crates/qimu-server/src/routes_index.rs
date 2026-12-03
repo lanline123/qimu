@@ -726,50 +726,97 @@ pub(crate) fn build_export_asof(
     include_notes: bool,
     as_of: Option<i64>,
 ) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
-    let store = st.store.lock().unwrap();
-    let mut pkgs: Vec<Package> = Vec::new();
-    let mut bindings: Vec<Binding> = Vec::new();
-    let mut binding_scripts: Vec<Vec<String>> = Vec::new();
-    for e in entries {
-        let version = (match as_of {
-            Some(t) => store.resolve_entry_version_at(e, t),
-            None => store.resolve_entry_version(e),
-        })
-        .map_err(bad)?
-        .ok_or_else(|| bad("有条目无法解析到版本（内容块尚无已发布版本）"))?;
-        let singles = store.version_page_packages(&version).map_err(bad)?;
-        let chosen: Vec<usize> = match &e.excerpt_slots {
-            Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
-            None => (0..singles.len()).collect(),
-        };
-        let mut fps = Vec::new();
-        let mut scripts = Vec::new();
-        for i in &chosen {
-            if let Some(p) = version.pages.get(*i) {
-                fps.push(p.fp.clone());
+    // Lock segmentation (server lock audit, 2026-12-03):
+    // this funnel used to hold the store lock across the
+    // WHOLE build — entry resolution, file-store reads,
+    // assembly, derivatives, pruning, personalization,
+    // serialization and the structural gate — the longest
+    // single hold in the server, with every other request
+    // (auth checks included) queued behind it. The build
+    // now runs in three segments: a short snapshot lock
+    // materializes everything the assembly needs (page
+    // packages are clones by construction, the derivative
+    // registry resolves into a plan, the personalization
+    // profiles are read out), the assembly itself runs
+    // with NO lock held, and registration stays where it
+    // always was — the callers' own short lock after this
+    // returns (file_put + insert_export). The snapshot is
+    // the view the old code assembled from: it read the
+    // same rows under the same lock at the same moment,
+    // so a concurrent edit mid-assembly lands in neither
+    // build — the exported deck is the snapshot's deck,
+    // exactly as before.
+    let (pkgs, bindings, binding_scripts, derivative_plan, company_profile, user_profile) = {
+        let store = st.store.lock().unwrap();
+        let mut pkgs: Vec<Package> = Vec::new();
+        let mut bindings: Vec<Binding> = Vec::new();
+        let mut binding_scripts: Vec<Vec<String>> = Vec::new();
+        for e in entries {
+            let version = (match as_of {
+                Some(t) => store.resolve_entry_version_at(e, t),
+                None => store.resolve_entry_version(e),
+            })
+            .map_err(bad)?
+            .ok_or_else(|| bad("有条目无法解析到版本（内容块尚无已发布版本）"))?;
+            let singles = store.version_page_packages(&version).map_err(bad)?;
+            let chosen: Vec<usize> = match &e.excerpt_slots {
+                Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
+                None => (0..singles.len()).collect(),
+            };
+            let mut fps = Vec::new();
+            let mut scripts = Vec::new();
+            for i in &chosen {
+                if let Some(p) = version.pages.get(*i) {
+                    fps.push(p.fp.clone());
+                }
+                scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
+                pkgs.push(singles[*i].clone());
             }
-            scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
-            pkgs.push(singles[*i].clone());
+            binding_scripts.push(scripts);
+            bindings.push(Binding {
+                unit_id: e.unit_id.0.clone(),
+                rendition_id: e.rendition_id.0.clone(),
+                version_id: version.id.clone(),
+                version_semver: version.semver.clone(),
+                page_fps: fps,
+            });
         }
-        binding_scripts.push(scripts);
-        bindings.push(Binding {
-            unit_id: e.unit_id.0.clone(),
-            rendition_id: e.rendition_id.0.clone(),
-            version_id: version.id.clone(),
-            version_semver: version.semver.clone(),
-            page_fps: fps,
-        });
-    }
-    if pkgs.is_empty() {
-        return Err(bad("没有可导出的页面"));
-    }
+        if pkgs.is_empty() {
+            return Err(bad("没有可导出的页面"));
+        }
+        // The derivative registry, resolved against the
+        // snapshotted packages while the store is still
+        // held; the swap itself replays from the plan in
+        // the assembly segment.
+        let derivative_plan = store.media_derivative_plan(&pkgs).map_err(bad)?;
+        // The personalization segment's two store reads,
+        // folded into the snapshot so the assembly never
+        // reaches back for the lock (a mid-assembly profile
+        // edit is next export's data, not this one's). The
+        // personal profile is read under exactly the
+        // condition the assembly consults it: a named
+        // exporter on a non-company export.
+        let company_profile = store.company_profile().map_err(bad)?;
+        let user_profile = match user {
+            Some(u) if kind != "company" => store.profile(&u.id).map_err(bad)?,
+            _ => Vec::new(),
+        };
+        (
+            pkgs,
+            bindings,
+            binding_scripts,
+            derivative_plan,
+            company_profile,
+            user_profile,
+        )
+    };
     let page_count = pkgs.len() as i64;
     let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
     // Media compression (derivative line): registered
     // derivatives replace their originals in the assembled
     // copy only; the library is untouched, and the export
     // gate below still runs on the result.
-    store.apply_media_derivatives(&mut assembled).map_err(bad)?;
+    qimu_core::store_media::apply_media_derivative_plan(&mut assembled, &derivative_plan);
     // Layout pruning (user ruling 2026-12-02): only the slide
     // layouts the exported slides actually use stay in the file;
     // the rest of the master family stays in the library.
@@ -795,7 +842,7 @@ pub(crate) fn build_export_asof(
         use qimu_core::personalize;
         use std::collections::BTreeMap;
         let mut values: BTreeMap<String, String> = BTreeMap::new();
-        for (k, v) in store.company_profile().map_err(bad)? {
+        for (k, v) in company_profile {
             let token = match k.as_str() {
                 "phone" => "company_phone",
                 "website" => "company_website",
@@ -814,7 +861,7 @@ pub(crate) fn build_export_asof(
             personalize::PERSONAL_FIELDS
         } else if let Some(user) = user {
             values.insert("name".to_string(), user.display_name.clone());
-            for (k, v) in store.profile(&user.id).map_err(bad)? {
+            for (k, v) in user_profile {
                 if !v.is_empty() {
                     values.insert(k, v);
                 }

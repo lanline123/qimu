@@ -1177,7 +1177,39 @@ impl Store {
     /// (local dispatch deck build, showroom deck assembly,
     /// server export build) between assembly and the gate.
     /// Returns the number of parts swapped.
+    ///
+    /// This is the fused form of the snapshot pair below
+    /// (`media_derivative_plan` + `apply_media_derivative_plan`):
+    /// the registry lookups and the swap loop live in exactly
+    /// one place each, so the live path and the server's
+    /// lock-free assembly path cannot drift apart.
     pub fn apply_media_derivatives(&self, pkg: &mut Package) -> SResult<usize> {
+        let plan = self.media_derivative_plan(std::slice::from_ref(&*pkg))?;
+        Ok(apply_media_derivative_plan(pkg, &plan))
+    }
+
+    /// Resolve the derivative registry against the content
+    /// hashes of `pkgs`' parts, for a caller that must apply
+    /// the swaps later without holding the store (the
+    /// server's export lock segmentation, 2026-12-03): the
+    /// plan is taken while the store is held, the assembly
+    /// then runs lock-free, and `apply_media_derivative_plan`
+    /// replays exactly the lookups this snapshot resolved.
+    ///
+    /// The seed set is every distinct part hash across
+    /// `pkgs`, closed over the derived hashes the winning
+    /// registrations point at: the swap loop re-reads each
+    /// part's CURRENT bytes, so after an earlier swap
+    /// rewrote a part to its derivative, a later part can
+    /// present the derived hash itself as a lookup key —
+    /// the plan must answer for those identically. Seed
+    /// coverage is the caller's contract: media parts (the
+    /// only content a registration can exist for) pass
+    /// through assembly byte-identical, so seeding from the
+    /// pre-assembly page packages covers every lookup the
+    /// post-assembly application can make.
+    pub fn media_derivative_plan(&self, pkgs: &[Package]) -> SResult<MediaDerivativePlan> {
+        let mut plan = MediaDerivativePlan::default();
         // A store whose schema predates the registry (a
         // read-only handle on an old library) has no
         // derivatives by definition.
@@ -1187,18 +1219,22 @@ impl Store {
                 .query_row("SELECT COUNT(*) FROM media_derivatives", [], |r| r.get(0))
             {
                 Ok(n) => n,
-                Err(_) => return Ok(0),
+                Err(_) => return Ok(plan),
             };
         if any == 0 {
-            return Ok(0);
+            return Ok(plan);
         }
-        let names: Vec<String> = pkg.parts.keys().cloned().collect();
-        let mut swapped = 0usize;
-        for name in names {
-            let Some(bytes) = pkg.parts.get(&name).cloned() else {
-                continue;
-            };
-            let hash = sha256_hex(&bytes);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = Vec::new();
+        for pkg in pkgs {
+            for bytes in pkg.parts.values() {
+                let hash = sha256_hex(bytes);
+                if seen.insert(hash.clone()) {
+                    queue.push(hash);
+                }
+            }
+        }
+        while let Some(hash) = queue.pop() {
             let rec: Option<MediaDerivativeRec> = self
                 .conn
                 .query_row(
@@ -1209,19 +1245,70 @@ impl Store {
                     row_to_derivative,
                 )
                 .ok();
-            let Some(rec) = rec else { continue };
-            if rec.derived_hash == hash {
-                continue;
-            }
-            let Ok(derived) = self.file_get(&rec.derived_hash) else {
-                continue;
+            let entry = match rec {
+                None => None,
+                Some(rec) => {
+                    if seen.insert(rec.derived_hash.clone()) {
+                        queue.push(rec.derived_hash.clone());
+                    }
+                    // A derivative whose bytes are missing
+                    // from the CAS resolves to a None payload:
+                    // the application keeps the original,
+                    // exactly the live path's failed-read arm.
+                    let bytes = self.file_get(&rec.derived_hash).ok();
+                    Some((rec.derived_hash, rec.format, bytes))
+                }
             };
-            if let Ok(n) = swap_media_parts(pkg, &hash, &derived, &rec.format) {
-                swapped += n;
-            }
+            plan.entries.insert(hash, entry);
         }
-        Ok(swapped)
+        Ok(plan)
     }
+}
+
+/// The registry resolved against a fixed set of content
+/// hashes at a point in time (see
+/// `Store::media_derivative_plan`): orig_hash → the winning
+/// registration as (derived_hash, format, derivative bytes),
+/// where a None value is a hash that was looked up and has
+/// no registration, and a None payload inside a registration
+/// is a CAS read that failed at snapshot time. A hash
+/// absent from the map was never seeded and reads the same
+/// as no registration.
+#[derive(Debug, Clone, Default)]
+pub struct MediaDerivativePlan {
+    entries: HashMap<String, Option<(String, String, Option<Vec<u8>>)>>,
+}
+
+/// Apply a derivative plan to an assembled package: the
+/// swap loop of `Store::apply_media_derivatives` with its
+/// store reads replaced by plan lookups, so it can run
+/// after the store has been released. Every skip rule is
+/// the live path's own — no registration, a registration
+/// pointing at the part's own hash, missing derivative
+/// bytes, a failed swap: the original bytes stay. Returns
+/// the number of parts swapped.
+pub fn apply_media_derivative_plan(pkg: &mut Package, plan: &MediaDerivativePlan) -> usize {
+    let names: Vec<String> = pkg.parts.keys().cloned().collect();
+    let mut swapped = 0usize;
+    for name in names {
+        let Some(bytes) = pkg.parts.get(&name).cloned() else {
+            continue;
+        };
+        let hash = sha256_hex(&bytes);
+        let Some(Some((derived_hash, format, derived))) = plan.entries.get(&hash) else {
+            continue;
+        };
+        if derived_hash == &hash {
+            continue;
+        }
+        let Some(derived) = derived else {
+            continue;
+        };
+        if let Ok(n) = swap_media_parts(pkg, &hash, derived, format) {
+            swapped += n;
+        }
+    }
+    swapped
 }
 
 // ---------------- the original line (explicit, irreversible) ----------------

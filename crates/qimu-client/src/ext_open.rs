@@ -327,6 +327,20 @@ pub(super) fn load_present_engine() -> PresentEngine {
     }
 }
 
+/// How long a PowerPoint open flight may run before the
+/// poll calls it (bridge anti-freeze 2026-12-03): the host
+/// is wedged (a modal dialog, a busy STA) and the open is
+/// cancelled with the not-responding line. Same timeout
+/// discipline as the capture gate's CLIP_CAPTURE_TIMEOUT;
+/// the worker thread is left to its fate — a blocked COM
+/// call cannot be cancelled — and a later open starts a
+/// fresh one. A worker that returns after the timeout may
+/// still complete its open in PowerPoint; the client has
+/// already reported the timeout by then, exactly the
+/// capture gate's disclosed trade-off.
+pub(super) const EXT_OPEN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(8);
+
 impl App {
     /// Persistent external-open failure notice (user
     /// ruling 2026-11-30): an open failure — a failed
@@ -534,6 +548,18 @@ impl App {
     /// asks for the presenter view, 普通视图 opens without a
     /// show. Any failure is reported and ends the open; no silent
     /// switch to another engine, so every outcome returns true.
+    ///
+    /// Two-stage since the bridge anti-freeze (2026-12-03):
+    /// this submit writes the cache file and hands the COM
+    /// open to a worker thread — open_and_present is a
+    /// blocking cross-process call with no timeout of its
+    /// own, and a PowerPoint wedged on a modal dialog used
+    /// to freeze the UI thread (and with it the whole
+    /// client) indefinitely. The outcome lands in
+    /// `poll_ext_open`, which speaks the lines below
+    /// verbatim; "handled" (true) now also covers the
+    /// in-flight middle state, the shape the capture gate
+    /// established for the same hazard.
     pub(super) fn open_via_powerpoint(
         &mut self,
         title: &str,
@@ -543,6 +569,14 @@ impl App {
     ) -> bool {
         if matches!(mode, DcMode::Thumbnails | DcMode::Notes) {
             self.msg = "PowerPoint 打开方式不支持缩略图或备注视图，请在 设置 → 演示偏好 切换到 DeckCraft".into();
+            return true;
+        }
+        // One open at a time (the capture gate's re-entry
+        // rule): a second submit while a flight is running
+        // is dropped with the in-progress line — the first
+        // open owns the host and reports when it lands.
+        if self.ext_open_rx.is_some() {
+            self.msg = "正在用 PowerPoint 打开，请稍候".into();
             return true;
         }
         let dir = cache_dir();
@@ -559,22 +593,87 @@ impl App {
             DcMode::Presenter => qimu_bridge::PresentMode::Presenter,
             DcMode::Thumbnails | DcMode::Notes => unreachable!(),
         };
-        match qimu_bridge::platform_bridge().open_and_present(&path, pmode, from) {
-            Ok(()) => {
-                self.msg = match mode {
-                    DcMode::Play => format!("已在 PowerPoint 开始演示：{title}"),
-                    DcMode::Normal => format!("已在 PowerPoint 打开：{title}"),
-                    DcMode::Presenter => {
-                        format!("已在 PowerPoint 开始演示：{title}（演示者视图）")
-                    }
-                    DcMode::Thumbnails | DcMode::Notes => unreachable!(),
-                };
-            }
-            Err(e) => {
-                self.msg = format!("PowerPoint 打开失败：{e}");
-            }
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome =
+                qimu_bridge::platform_bridge().open_and_present(&path, pmode, from);
+            // A timed-out open's receiver is gone by the
+            // time a wedged worker returns; the send simply
+            // fails and the thread ends.
+            let _ = tx.send(outcome);
+        });
+        self.ext_open_rx = Some(rx);
+        self.ext_open_started = Some(std::time::Instant::now());
+        self.ext_open_ctx = Some((title.to_string(), mode));
         true
+    }
+
+    /// The frame poll for the PowerPoint open flight
+    /// (bridge anti-freeze 2026-12-03), called from the app
+    /// update next to poll_clip_capture: a landed outcome
+    /// speaks the submit seat's success / failure lines
+    /// verbatim; a worker past the timeout is abandoned
+    /// with the host-not-responding line; a worker that
+    /// died without sending lands as a plain open failure.
+    /// While an open is in flight the poll keeps frames
+    /// coming, so the landing is prompt even with no user
+    /// input.
+    pub(super) fn poll_ext_open(&mut self, ctx: &egui::Context) {
+        if self.ext_open_rx.is_none() {
+            return;
+        }
+        // Extract the (owned) receive result first, then
+        // mutate the state fields — the disc_rx pattern.
+        let recv = self.ext_open_rx.as_ref().map(|rx| rx.try_recv());
+        match recv {
+            Some(Ok(outcome)) => {
+                self.ext_open_rx = None;
+                self.ext_open_started = None;
+                let Some((title, mode)) = self.ext_open_ctx.take() else {
+                    return;
+                };
+                match outcome {
+                    Ok(()) => {
+                        self.msg = match mode {
+                            DcMode::Play => {
+                                format!("已在 PowerPoint 开始演示：{title}")
+                            }
+                            DcMode::Normal => {
+                                format!("已在 PowerPoint 打开：{title}")
+                            }
+                            DcMode::Presenter => format!(
+                                "已在 PowerPoint 开始演示：{title}（演示者视图）"
+                            ),
+                            DcMode::Thumbnails | DcMode::Notes => unreachable!(),
+                        };
+                    }
+                    Err(e) => {
+                        self.msg = format!("PowerPoint 打开失败：{e}");
+                    }
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                let overdue = self
+                    .ext_open_started
+                    .map(|t| t.elapsed() > EXT_OPEN_TIMEOUT)
+                    .unwrap_or(false);
+                if overdue {
+                    self.ext_open_rx = None;
+                    self.ext_open_started = None;
+                    self.ext_open_ctx = None;
+                    self.msg = "PowerPoint 无响应，打开已取消（请确认 PowerPoint 没有弹窗待处理后重试）".into();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.ext_open_rx = None;
+                self.ext_open_started = None;
+                self.ext_open_ctx = None;
+                self.msg = "PowerPoint 打开失败：打开线程意外结束".into();
+            }
+            None => {}
+        }
     }
 
 }

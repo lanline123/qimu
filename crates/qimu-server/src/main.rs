@@ -21,7 +21,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 struct AppState {
-    store: Mutex<Store>,
+    /// The one global store lock, behind the timing wrapper
+    /// (lock_timing.rs): every acquisition that waits or
+    /// holds past the threshold is logged with its call
+    /// site, so long holds are measured, not guessed at.
+    store: lock_timing::TimedMutex<Store>,
     /// Background AI-translation jobs by id (long decks: clients start
     /// a job and poll progress instead of blocking on one request).
     translate_jobs: Mutex<HashMap<String, TranslateJobRec>>,
@@ -361,6 +365,7 @@ fn visible_set(
     store.visible_groups(user).map_err(bad)
 }
 
+mod lock_timing;
 mod routes_ai;
 mod routes_auth;
 mod routes_discovery;
@@ -663,7 +668,7 @@ async fn main() {
     }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state: St = Arc::new(AppState {
-        store: Mutex::new(store),
+        store: lock_timing::TimedMutex::new(store, "store"),
         translate_jobs: Mutex::new(HashMap::new()),
         data_dir: data_dir.clone(),
         standalone,

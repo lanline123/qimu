@@ -936,6 +936,18 @@ struct App {
     /// the counter always advances during a healthy capture and the
     /// start comparison discarded every capture on a real machine.
     clip_cap_end_sequence: Option<u32>,
+    // PowerPoint open flight (bridge anti-freeze
+    // 2026-12-03, ext_open.rs): the bridge's COM open runs
+    // on a worker thread for exactly the capture hazard
+    // above — a host call that can block indefinitely must
+    // never sit on the UI thread. `ext_open_rx` is the
+    // running worker's channel (None = no open in flight),
+    // `ext_open_started` its start instant (the poll
+    // enforces the timeout), `ext_open_ctx` the (title,
+    // mode) the landed outcome speaks with.
+    ext_open_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    ext_open_started: Option<std::time::Instant>,
+    ext_open_ctx: Option<(String, DcMode)>,
     cache_policy: Value,
     // 企业订阅信号缓存：GET /v1/enterprise/status 的生效布尔，默认全关。
     enterprise_status: Value,
@@ -1474,6 +1486,9 @@ impl App {
             clip_cap_armed: None,
             clip_cap_sequence: None,
             clip_cap_end_sequence: None,
+            ext_open_rx: None,
+            ext_open_started: None,
+            ext_open_ctx: None,
             cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
@@ -2813,6 +2828,13 @@ impl eframe::App for App {
         // keeps frames coming so the landing (or the timeout
         // line) is prompt even with no user input.
         self.poll_clip_capture(ui.ctx());
+
+        // PowerPoint open poll (bridge anti-freeze
+        // 2026-12-03): collect a landed COM open and speak
+        // its outcome, or call the timeout on a worker the
+        // host has wedged. Same placement and cadence as
+        // the capture poll above.
+        self.poll_ext_open(ui.ctx());
 
         // Keyboard Escape → the deckbar sdClose path (gates and
         // execution live in shell.rs::deckbar_back_key). Same
