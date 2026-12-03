@@ -900,6 +900,24 @@ pub(super) fn save_sidebar_width(width: f32) {
     save_client_settings(json!({ "sidebar_width": width }));
 }
 
+/// The #105 light's language-rail collapse state (user
+/// ruling 2026-12-03): persisted in client-settings.json
+/// under `light_rail_collapsed` as a plain bool, in the
+/// same settings family as `sidebar_width` above. Absent
+/// or unreadable means expanded — the rail only stays
+/// folded when a stored true says the user folded it.
+/// The live value rides on App (see
+/// `light_rail_collapsed` in main.rs).
+pub(super) fn load_light_rail_collapsed() -> bool {
+    client_settings()["light_rail_collapsed"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+pub(super) fn save_light_rail_collapsed(collapsed: bool) {
+    save_client_settings(json!({ "light_rail_collapsed": collapsed }));
+}
+
 /// The materialized local copies of server decks (org-copy
 /// line, user ruling 2026-12-02), persisted in
 /// client-settings.json under `org_copies` as

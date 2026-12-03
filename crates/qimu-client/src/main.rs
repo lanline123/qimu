@@ -567,6 +567,13 @@ struct App {
     /// (see load_sidebar_width) and clamped to
     /// SIDEBAR_WIDTH_MIN..=SIDEBAR_WIDTH_MAX.
     sidebar_width: f32,
+    /// The #105 light's language-rail collapse state (user
+    /// ruling 2026-12-03): while true the rail folds away
+    /// to a slim expand strip and the stage column takes
+    /// the rest of the content width. Persisted in
+    /// client-settings (see load_light_rail_collapsed);
+    /// display-layer only — no binding data reads it.
+    light_rail_collapsed: bool,
     /// The content-wall card currently being pressed (long-press
     /// card drag gate); see CardPress.
     card_press: Option<CardPress>,
@@ -1245,6 +1252,7 @@ impl App {
             folder_press: None,
             folder_collapsed: load_folder_collapsed(),
             sidebar_width: load_sidebar_width(),
+            light_rail_collapsed: load_light_rail_collapsed(),
             card_press: None,
             bind_drawer: None,
             cross_cache: std::collections::HashMap::new(),

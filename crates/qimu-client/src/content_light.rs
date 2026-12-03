@@ -171,14 +171,16 @@ pub(super) struct LightState {
     /// paste back onto the home group is a plain return.
     pub bind_cut: Option<BindCut>,
     /// A single click on a language module's merged "+"
-    /// button, waiting out the double-click window before
-    /// it commits to the #31 bind pick (user ruling
-    /// 2026-12-02: one "+" carries both picks — single
-    /// click #31, double click #30). Governed by the
-    /// light_ui epilogue: it fires only if nothing else
-    /// happened in the meantime; every other gesture
-    /// retires it silently. Lives here so it dies with
-    /// the light.
+    /// button — or on an unbound language's panel row,
+    /// which carries the same gestures (user ruling
+    /// 2026-12-03) — waiting out the double-click window
+    /// before it commits to the #31 bind pick (user
+    /// ruling 2026-12-02: one "+" carries both picks —
+    /// single click #31, double click #30). Governed by
+    /// the light_ui epilogue: it fires only if nothing
+    /// else happened in the meantime; every other
+    /// gesture retires it silently. Lives here so it
+    /// dies with the light.
     pub plus_pending: Option<PlusPending>,
     /// The add-language panel under the sidebar's 语言 header
     /// is expanded (language module phase 1). An inline
@@ -203,10 +205,12 @@ pub(super) struct LangModule {
 }
 
 /// The deferred commit behind a language module's "+"
-/// button (user ruling 2026-12-02): the module it was
-/// clicked on, the frame time by which it must fire,
-/// and the page context it was clicked in — the
-/// epilogue refuses to fire it for any other page.
+/// button (user ruling 2026-12-02) and behind an unbound
+/// panel row (user ruling 2026-12-03 — the same gestures
+/// from the panel seat): the language it was clicked
+/// for, the frame time by which it must fire, and the
+/// page context it was clicked in — the epilogue refuses
+/// to fire it for any other page.
 #[derive(Clone)]
 pub(super) struct PlusPending {
     pub code: String,
@@ -1968,6 +1972,14 @@ impl App {
         let mut cross_hits: Vec<CrossCardHit> = Vec::new();
         let mut cross_acts = CrossActs::default();
         let mut side_zone: Option<(f32, f32, f32)> = None;
+        // The language rail's collapse toggle clicked this
+        // frame (user ruling 2026-12-03): recorded by the
+        // render pass (the rail header's fold button, or the
+        // folded strip's expand button) and applied to the
+        // App state in the epilogue, beside the other
+        // deferred actions. Some(true) folds, Some(false)
+        // reopens.
+        let mut rail_toggle: Option<bool> = None;
         // #105 drawer (phase 2): its rail entry button was
         // removed by the 2026-12-01 module redesign (the
         // cross-source pick now lives on each module's +
@@ -2282,7 +2294,15 @@ impl App {
             .show(ui, |ui| {
                 let avail_w = ui.available_width();
                 let avail_h = ui.available_height();
-                let side_width = 300.0;
+                // Language-rail collapse (user ruling
+                // 2026-12-03): folded, the rail leaves only
+                // a slim expand strip and the stage column
+                // takes the rest of the content width; the
+                // stage's own fit below re-derives from
+                // left_width, so the slide grows into the
+                // freed space on its own.
+                let rail_collapsed = self.light_rail_collapsed;
+                let side_width = if rail_collapsed { 30.0 } else { 300.0 };
                 let left_width = (avail_w - 14.0 - side_width).max(260.0);
                 // The unbind zone's anchor for the drag resolve
                 // pass: the sidebar column's left edge and the
@@ -2868,6 +2888,31 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.set_width(side_width);
                                 let side_left = ui.cursor().min.x;
+                                if rail_collapsed {
+                                    // Folded rail (user ruling
+                                    // 2026-12-03): only the
+                                    // expand entry rides the
+                                    // strip — every module face
+                                    // below stays unrendered
+                                    // until it reopens. The
+                                    // click is recorded, not
+                                    // applied; the epilogue
+                                    // moves the App state.
+                                    if ChromeIcons
+                                        .tool(
+                                            ui,
+                                            ChromeIcon::ChevronLeft,
+                                            "展开语言栏",
+                                            true,
+                                            false,
+                                            true,
+                                        )
+                                        .clicked()
+                                    {
+                                        rail_toggle = Some(false);
+                                    }
+                                    return;
+                                }
                                 if matches!(light.ctx, LightCtx::Deck { .. }) {
                                     return;
                                 }
@@ -2907,15 +2952,42 @@ impl App {
                                             {
                                                 light.lang_menu_open = !light.lang_menu_open;
                                             }
+                                            // Rail fold button
+                                            // (user ruling
+                                            // 2026-12-03): sits
+                                            // beside 新增语言 in
+                                            // the same
+                                            // right-to-left group;
+                                            // the click is
+                                            // recorded for the
+                                            // epilogue like the
+                                            // strip's expand
+                                            // button.
+                                            if ChromeIcons
+                                                .tool(
+                                                    ui,
+                                                    ChromeIcon::ChevronRight,
+                                                    "折叠语言栏",
+                                                    true,
+                                                    false,
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
+                                                rail_toggle = Some(true);
+                                            }
                                         },
                                     );
                                 });
                                 if light.lang_menu_open {
                                     // The add-language panel (D1/D2): the
-                                    // settings page's preset nine, minus
-                                    // the ones already listed, plus a
-                                    // custom name. #105 only ever adds —
-                                    // removal stays on the settings page.
+                                    // unbound listed languages' bind door
+                                    // above, plus a custom name. The
+                                    // preset nine were removed (user
+                                    // ruling 2026-12-03) — custom input
+                                    // alone covers every language. #105
+                                    // only ever adds — removal stays on
+                                    // the settings page.
                                     ui.add_space(8.0);
                                     egui::Frame::NONE
                                         .fill(palette_color(PANEL_BG))
@@ -2928,25 +3000,23 @@ impl App {
                                         })
                                         .show(ui, |ui| {
                                             ui.set_width(side_width - 20.0);
-                                            let listed: Vec<String> = self
-                                                .content_language_pairs()
-                                                .into_iter()
-                                                .map(|(_, n)| n)
-                                                .collect();
                                             // Listed languages this
                                             // page has nothing bound
                                             // in yet (rail membership,
                                             // user ruling 2026-12-02):
                                             // they build no module, so
                                             // this panel is their bind
-                                            // door — a row jumps
-                                            // straight into the #31
-                                            // bind pick for that
-                                            // language (the module
-                                            // "+" single click from
-                                            // another seat); once the
-                                            // first binding lands the
-                                            // module appears.
+                                            // door — a row carries the
+                                            // module "+" gestures from
+                                            // another seat (single
+                                            // click, deferred, into
+                                            // the #31 bind pick;
+                                            // double click into the
+                                            // #30 wall pick; user
+                                            // ruling 2026-12-03);
+                                            // once the first binding
+                                            // lands the module
+                                            // appears.
                                             let unbound_listed: Vec<(String, String)> =
                                                 self.content_language_pairs()
                                                     .into_iter()
@@ -2965,7 +3035,7 @@ impl App {
                                                 );
                                                 ui.add_space(4.0);
                                                 for (code, name) in &unbound_listed {
-                                                    if ui
+                                                    let row = ui
                                                         .add(
                                                             egui::Button::new(format!(
                                                                 "{} · {}",
@@ -2977,48 +3047,76 @@ impl App {
                                                                 26.0,
                                                             )),
                                                         )
-                                                        .clicked()
-                                                    {
-                                                        bind31_jump =
-                                                            Some((code.clone(), name.clone()));
+                                                        .on_hover_text(tr(
+                                                            "单击：从版本中选页绑定 · 双击：从页面墙选页",
+                                                        ));
+                                                    // The module "+"
+                                                    // pattern from
+                                                    // another seat (user
+                                                    // ruling 2026-12-03):
+                                                    // the second click
+                                                    // of a double-click
+                                                    // reports clicked()
+                                                    // as well, so the
+                                                    // double form is
+                                                    // tested first — it
+                                                    // cancels the pending
+                                                    // single click and
+                                                    // jumps to the #30
+                                                    // wall pick at once.
+                                                    // The single form
+                                                    // registers the same
+                                                    // deferred pending
+                                                    // the module "+"
+                                                    // uses; the light_ui
+                                                    // epilogue fires the
+                                                    // #31 jump at the
+                                                    // deadline and closes
+                                                    // this menu then. The
+                                                    // menu stays open
+                                                    // during the window —
+                                                    // closing it on the
+                                                    // first click would
+                                                    // remove the row from
+                                                    // the next frame and
+                                                    // no second click
+                                                    // could ever land on
+                                                    // it.
+                                                    if row.double_clicked() {
+                                                        light.plus_pending = None;
+                                                        bind_jump = Some((
+                                                            code.clone(),
+                                                            name.clone(),
+                                                        ));
                                                         light.lang_menu_open = false;
+                                                        plus_touched = true;
+                                                    } else if row.clicked() {
+                                                        let now =
+                                                            ui.input(|inp| inp.time);
+                                                        let window =
+                                                            ui.ctx().options(|o| {
+                                                                o.input_options
+                                                                    .max_double_click_delay
+                                                            });
+                                                        light.plus_pending =
+                                                            Some(PlusPending {
+                                                                code: code.clone(),
+                                                                name: name.clone(),
+                                                                deadline: now + window,
+                                                                page_index: light.index,
+                                                                version_id: s(
+                                                                    &light.version,
+                                                                    "id",
+                                                                ),
+                                                            });
+                                                        plus_touched = true;
+                                                        ui.ctx().request_repaint_after(
+                                                            std::time::Duration::from_secs_f64(
+                                                                window,
+                                                            ),
+                                                        );
                                                     }
                                                 }
-                                                ui.add_space(6.0);
-                                                ui.separator();
-                                                ui.add_space(6.0);
-                                            }
-                                            let presets = [
-                                                "英语",
-                                                "日语",
-                                                "法语",
-                                                "德语",
-                                                "韩语",
-                                                "西班牙语",
-                                                "葡萄牙语",
-                                                "俄语",
-                                                "阿拉伯语",
-                                            ];
-                                            let mut any_preset = false;
-                                            for p in presets {
-                                                if listed.iter().any(|n| n == p) {
-                                                    continue;
-                                                }
-                                                any_preset = true;
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(format!("＋ {p}"))
-                                                            .min_size(egui::vec2(
-                                                                side_width - 20.0,
-                                                                26.0,
-                                                            )),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    add_lang = Some(p.to_string());
-                                                }
-                                            }
-                                            if any_preset {
                                                 ui.add_space(6.0);
                                                 ui.separator();
                                                 ui.add_space(6.0);
@@ -3638,6 +3736,15 @@ impl App {
                         });
                     });
             });
+
+        // Rail collapse toggle (user ruling 2026-12-03):
+        // the render pass only recorded the click; the App
+        // state and its persisted copy move here, so the
+        // next frame lays out with the new rail width.
+        if let Some(collapsed) = rail_toggle {
+            self.light_rail_collapsed = collapsed;
+            save_light_rail_collapsed(collapsed);
+        }
 
         // ---- Drag-bind resolve (drag-bind design §三/§四) ----
         // The press lives on the light; its gate advances here,
@@ -4519,7 +4626,9 @@ impl App {
         }
 
         // Merged "+" pending commit (user ruling
-        // 2026-12-02): a module "+" single click registered
+        // 2026-12-02; unbound panel rows joined the same
+        // pending 2026-12-03): a module "+" or an unbound
+        // panel row single click registered
         // a deferred #31 bind jump in the render pass; this
         // governor is its only consumer. Frames where a "+"
         // was clicked (plus_touched) stand down — the
@@ -4536,7 +4645,9 @@ impl App {
         // click at all retires it); the page flipped since
         // the click (index / version no longer the
         // click's); a drag-bind press in flight; the
-        // module left the rail (main-language swap
+        // click's seat vanished (the module left the
+        // rail, or the panel language was removed or
+        // became the stage's own — main-language swap
         // re-derivation, language removed). A light that
         // closes or navigates away takes the item with it
         // (it lives on LightState), and the bind jumps
@@ -4545,15 +4656,35 @@ impl App {
         if !plus_touched {
             if let Some(pending) = light.plus_pending.take() {
                 let now = ui.input(|inp| inp.time);
+                // The click's seat must still exist: a
+                // module of that code in the rail, or —
+                // for a pending registered by an unbound
+                // panel row — the language still listed,
+                // still not the stage's own, and still
+                // without a module (the panel's own
+                // unbound filter, recomputed here).
+                let seat_alive = modules.iter().any(|m| m.code == pending.code)
+                    || (pending.code != bind_cur_lang
+                        && self
+                            .content_language_pairs()
+                            .iter()
+                            .any(|(code, _)| *code == pending.code));
                 let retire = pending.page_index != light.index
                     || pending.version_id != s(&light.version, "id")
-                    || !modules.iter().any(|m| m.code == pending.code)
+                    || !seat_alive
                     || light.bind_press.is_some()
                     || ui.input(|inp| inp.key_pressed(egui::Key::Escape))
                     || ui.input(|inp| inp.pointer.any_click());
                 if !retire {
                     if now >= pending.deadline {
                         bind31_jump = Some((pending.code, pending.name));
+                        // A row-seat pending kept the
+                        // add-language menu open during its
+                        // window (its second click had to
+                        // land somewhere); the jump closes
+                        // it, as the row's old immediate
+                        // click did.
+                        light.lang_menu_open = false;
                     } else {
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
                             (pending.deadline - now).max(0.0),

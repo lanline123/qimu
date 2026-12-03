@@ -41,6 +41,7 @@ pub(super) enum ChromeIcon {
     Doc,
     Globe,
     ChevronRight,
+    ChevronLeft,
     ChevronDown,
     Link,
     Share,
@@ -143,6 +144,10 @@ static SVG_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/chevron-right.svg"),
     ),
     (
+        "chevron-left",
+        include_bytes!("../assets/icons/chevron-left.svg"),
+    ),
+    (
         "chevron-down",
         include_bytes!("../assets/icons/chevron-down.svg"),
     ),
@@ -241,6 +246,7 @@ impl ChromeIcon {
             Self::Doc => "doc",
             Self::Globe => "globe",
             Self::ChevronRight => "chevron-right",
+            Self::ChevronLeft => "chevron-left",
             Self::ChevronDown => "chevron-down",
             Self::Link => "link",
             Self::Share => "share",
