@@ -44,59 +44,200 @@ fn pd_cloud_tag(ui: &mut egui::Ui) {
 }
 
 impl App {
-    /// Refresh the product list + folder caches from
-    /// call_work. Runs when the page's stale flag is set (page
-    /// entry, toolbar refresh, any product mutation).
+    /// Refresh the product list + folder caches. Runs when
+    /// the page's stale flag is set (page entry, toolbar
+    /// refresh, any product mutation).
+    ///
+    /// Async P1-B (DESIGN §1.4 A class): the three reads ride
+    /// the TaskManager — the local list leg first, the
+    /// server-dispatched leg chained from its fill-in (it
+    /// merges over the list's rows), the folders leg in
+    /// parallel. The wall keeps its standing rows until the
+    /// merged rows land whole; a failed leg leaves the wall
+    /// with what it has, exactly the synchronous failure
+    /// shape. A mutation that lands mid-flight re-arms
+    /// `stale`, and the fill-in runs one more pass then.
     pub(super) fn reread_products(&mut self) {
+        if let CallState::Pending { started, .. } = self.products.list_state {
+            if started.elapsed() < std::time::Duration::from_secs(150) {
+                return;
+            }
+        }
         self.products.stale = false;
-        if let Ok(v) = self.call_work("GET", "/v1/products", None) {
-            let mut items = v["products"].as_array().cloned().unwrap_or_default();
-            // Stamp the rows this library itself served: an
-            // admin-origin row among them is a cached copy.
-            // (When the local library failed to open, call_work
-            // fell through to REST — then nothing here is a
-            // local copy and nothing may claim to be one.)
-            if self.local.is_some() {
-                for p in items.iter_mut() {
-                    p["_local"] = json!(true);
+        match self.remote_submit_work_get(
+            RemoteKind::ProductsList,
+            "products",
+            "/v1/products".to_string(),
+        ) {
+            SubmitResult::Flight(token) => {
+                self.products.list_state = CallState::Pending {
+                    token,
+                    started: std::time::Instant::now(),
+                };
+            }
+            SubmitResult::Gated(_) | SubmitResult::Refused(_) => {
+                // No flight exists; the wall keeps its rows,
+                // the synchronous failure shape.
+                self.products.list_state = CallState::Idle;
+            }
+        }
+        let _ = self.remote_submit_work_get(
+            RemoteKind::ProductsFolders,
+            "products",
+            "/v1/product-folders".to_string(),
+        );
+    }
+
+    /// The products reads' fill-in (async P1-B): the list
+    /// leg stamps and holds its rows, then chains the
+    /// dispatched leg while org-online (or finishes with
+    /// the local rows alone); the dispatched leg merges
+    /// over the held rows and finishes. The folders leg is
+    /// independent.
+    pub(super) fn on_products_read_landed(&mut self, ev: RemoteEvent) {
+        match ev.kind {
+            RemoteKind::ProductsList => match ev.outcome {
+                Ok(v) => {
+                    let mut items = v["products"].as_array().cloned().unwrap_or_default();
+                    // Stamp the rows this library itself served: an
+                    // admin-origin row among them is a cached copy.
+                    // (When the local library failed to open, the
+                    // work call fell through to REST — then nothing
+                    // here is a local copy and nothing may claim to
+                    // be one.)
+                    if self.local.is_some() {
+                        for p in items.iter_mut() {
+                            p["_local"] = json!(true);
+                        }
+                    }
+                    self.products.list_partial = Some(items);
+                    if self.org_online() {
+                        match self.remote_submit_get(
+                            RemoteKind::ProductsDispatched,
+                            "products",
+                            "/v1/products/dispatched".to_string(),
+                        ) {
+                            SubmitResult::Flight(_) => {}
+                            SubmitResult::Gated(_) | SubmitResult::Refused(_) => {
+                                self.finish_products_list();
+                            }
+                        }
+                    } else {
+                        self.finish_products_list();
+                    }
+                }
+                Err(_) => {
+                    self.products.list_state = CallState::Idle;
+                    self.products.list_partial = None;
+                    if self.products.stale {
+                        self.reread_products();
+                    }
+                }
+            },
+            RemoteKind::ProductsDispatched => {
+                // Merge the server-dispatched catalog into the
+                // same wall (user ruling 2026-11-30: one wall, no
+                // origin split). Rows the library already holds
+                // win by id — they are the cached copies. Any
+                // failure (offline, signed out, the enterprise
+                // 产品下发 gate shut server-side) just leaves the
+                // wall with what it has: the gate's hint lives in
+                // settings, never as a prompt here.
+                if let Ok(v) = ev.outcome {
+                    if let Some(items) = self.products.list_partial.as_mut() {
+                        let held: Vec<String> = items.iter().map(|p| s(p, "id")).collect();
+                        for mut p in v["products"].as_array().cloned().unwrap_or_default() {
+                            if held.contains(&s(&p, "id")) {
+                                continue;
+                            }
+                            // The dispatched payload carries the
+                            // full materials; the wall row wants
+                            // the counts the local list computes.
+                            let mats = p["materials"].as_array().cloned().unwrap_or_default();
+                            p["material_count"] = json!(mats.len());
+                            let mut kinds = serde_json::Map::new();
+                            for m in &mats {
+                                let k = s(m, "kind");
+                                let n = kinds.get(&k).and_then(|x| x.as_i64()).unwrap_or(0);
+                                kinds.insert(k, json!(n + 1));
+                            }
+                            p["material_kinds"] = Value::Object(kinds);
+                            p["_remote"] = json!(true);
+                            items.push(p);
+                        }
+                    }
+                }
+                self.finish_products_list();
+            }
+            RemoteKind::ProductsFolders => {
+                if let Ok(v) = ev.outcome {
+                    self.products.folders =
+                        v["folders"].as_array().cloned().unwrap_or_default();
                 }
             }
-            // Merge the server-dispatched catalog into the
-            // same wall (user ruling 2026-11-30: one wall, no
-            // origin split). Rows the library already holds
-            // win by id — they are the cached copies. Any
-            // failure (offline, signed out, the enterprise
-            // 产品下发 gate shut server-side) just leaves the
-            // wall with what it has: the gate's hint lives in
-            // settings, never as a prompt here.
-            if self.org_online() {
-                if let Ok(v) = self.call("GET", "/v1/products/dispatched", None) {
-                    let held: Vec<String> = items.iter().map(|p| s(p, "id")).collect();
-                    for mut p in v["products"].as_array().cloned().unwrap_or_default() {
-                        if held.contains(&s(&p, "id")) {
-                            continue;
+            RemoteKind::ProductsDetail => {
+                // The detail open's fill-in: land the payload
+                // on the frame that asked for it (still
+                // standing, still waiting), seeding the
+                // header drafts; a failure retires the frame
+                // (or unwedges it if covered) with the
+                // synchronous open failure message.
+                let pid = ev.res_key.clone();
+                match ev.outcome {
+                    Ok(detail) => {
+                        for frame in self.products.stack.iter_mut() {
+                            if let ProductsFrame::Detail(d) = frame {
+                                if d.product_id == pid && d.open_in_flight {
+                                    d.name_draft = s(&detail["product"], "name");
+                                    d.intro_draft = s(&detail["product"], "intro");
+                                    d.detail = detail;
+                                    d.open_in_flight = false;
+                                    break;
+                                }
+                            }
                         }
-                        // The dispatched payload carries the
-                        // full materials; the wall row wants
-                        // the counts the local list computes.
-                        let mats = p["materials"].as_array().cloned().unwrap_or_default();
-                        p["material_count"] = json!(mats.len());
-                        let mut kinds = serde_json::Map::new();
-                        for m in &mats {
-                            let k = s(m, "kind");
-                            let n = kinds.get(&k).and_then(|x| x.as_i64()).unwrap_or(0);
-                            kinds.insert(k, json!(n + 1));
+                    }
+                    Err(e) => {
+                        let mut retired = false;
+                        let is_top = matches!(
+                            self.products.stack.top(),
+                            ProductsFrame::Detail(d)
+                                if d.product_id == pid && d.open_in_flight
+                        );
+                        if is_top {
+                            self.products.stack.pop();
+                            retired = true;
+                        } else {
+                            for frame in self.products.stack.iter_mut() {
+                                if let ProductsFrame::Detail(d) = frame {
+                                    if d.product_id == pid && d.open_in_flight {
+                                        d.open_in_flight = false;
+                                        retired = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        p["material_kinds"] = Value::Object(kinds);
-                        p["_remote"] = json!(true);
-                        items.push(p);
+                        if retired {
+                            self.msg = format!("打开产品失败：{}", e.into_string());
+                        }
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// Close out one products reread pass (async P1-B): the
+    /// held rows become the wall's rows, the slot frees, and
+    /// a `stale` re-armed mid-flight buys one more pass.
+    fn finish_products_list(&mut self) {
+        if let Some(items) = self.products.list_partial.take() {
             self.products.items = items;
         }
-        if let Ok(v) = self.call_work("GET", "/v1/product-folders", None) {
-            self.products.folders = v["folders"].as_array().cloned().unwrap_or_default();
+        self.products.list_state = CallState::Idle;
+        if self.products.stale {
+            self.reread_products();
         }
     }
 
@@ -149,27 +290,43 @@ impl App {
     /// editability: local rows and the owner's own rows are
     /// editable, shared / dispatched rows read-only).
     pub(super) fn open_product_detail(&mut self, product_id: &str) {
-        match self.call_work("GET", &format!("/v1/products/{product_id}"), None) {
-            Ok(detail) => {
-                let name_draft = s(&detail["product"], "name");
-                let intro_draft = s(&detail["product"], "intro");
-                self.products
-                    .stack
-                    .push(ProductsFrame::Detail(ProductDetailState {
-                        product_id: product_id.to_string(),
-                        detail,
-                        name_draft,
-                        intro_draft,
-                        mat_tab: 0,
-                        pdf_title: String::new(),
-                        pdf_path: String::new(),
-                        link_title: String::new(),
-                        link_url: String::new(),
-                        confirm_delete_material: None,
-                        confirm_delete_product: false,
-                    }));
+        // Async P1-B: the frame pushes at once with an
+        // empty detail (its body renders the empty state)
+        // and the read rides the TM; the fill-in lands the
+        // payload and seeds the header drafts, or retires
+        // the frame with the synchronous failure message.
+        self.products
+            .stack
+            .push(ProductsFrame::Detail(ProductDetailState {
+                product_id: product_id.to_string(),
+                detail: json!({}),
+                open_in_flight: true,
+                name_draft: String::new(),
+                intro_draft: String::new(),
+                mat_tab: 0,
+                pdf_title: String::new(),
+                pdf_path: String::new(),
+                link_title: String::new(),
+                link_url: String::new(),
+                confirm_delete_material: None,
+                confirm_delete_product: false,
+            }));
+        match self.remote_submit_work_get(
+            RemoteKind::ProductsDetail,
+            product_id,
+            format!("/v1/products/{product_id}"),
+        ) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_products_read_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::ProductsDetail,
+                    res_key: product_id.to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
             }
-            Err(e) => self.msg = format!("打开产品失败：{e}"),
         }
     }
 
@@ -1313,6 +1470,15 @@ pub(super) struct ProductsState {
     /// Set whenever the list may have changed; the wall takes
     /// it on entry and after every mutation.
     pub(super) stale: bool,
+    /// Async P1-B: the standing reread's slot (the list leg
+    /// chains into the dispatched leg before the wall's rows
+    /// are replaced).
+    pub(super) list_state: CallState<()>,
+    /// Async P1-B: the list leg's rows, held while the
+    /// dispatched leg is in flight — the merge that used to
+    /// run inline in `reread_products` runs in the fill-in
+    /// over exactly these rows.
+    pub(super) list_partial: Option<Vec<Value>>,
     pub(super) selected: Option<String>,
     /// Ctrl/⌘ multi-selection under the shared selection model.
     pub(super) multi: Vec<String>,
@@ -1335,6 +1501,8 @@ impl Default for ProductsState {
             items: Vec::new(),
             folders: Vec::new(),
             stale: true,
+            list_state: CallState::Idle,
+            list_partial: None,
             selected: None,
             multi: Vec::new(),
             frame_rects: Vec::new(),
@@ -1361,6 +1529,10 @@ pub(super) enum ProductsFrame {
 pub(super) struct ProductDetailState {
     pub(super) product_id: String,
     pub(super) detail: Value,
+    /// Async P1-B: the open read is in flight; the frame
+    /// renders its empty-detail body until the fill-in
+    /// lands the payload (or retires the frame).
+    pub(super) open_in_flight: bool,
     /// Header edit drafts (name / intro), seeded from the
     /// payload at open time.
     pub(super) name_draft: String,

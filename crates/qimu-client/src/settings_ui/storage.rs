@@ -627,26 +627,29 @@ impl App {
     pub(crate) fn settings_advanced_and_backup(&mut self, ui: &mut egui::Ui) {
         if !self.settings.sub_ttl_loaded {
             self.settings.sub_ttl_loaded = true;
-            if let Ok(v) = self.call("GET", "/v1/settings/submissions", None) {
-                if let Some(d) = v.get("pending_ttl_days").and_then(|x| x.as_i64()) {
-                    self.settings.sub_ttl_days = d;
-                }
-                if let Some(b) = v.get("self_maint_enabled").and_then(|x| x.as_bool()) {
-                    self.settings.pub_self_maint = b;
-                }
-                if let Some(m) = v.get("default_publish_mode").and_then(|x| x.as_str()) {
-                    self.settings.pub_default_mode = m.to_string();
-                }
-                if let Some(m) = v.get("minor_edit_mode").and_then(|x| x.as_str()) {
-                    self.settings.pub_minor_mode = m.to_string();
-                }
-            }
+            // Async P1-B: both first reads ride the TM; the
+            // submissions card's fill-in applies through its
+            // pre-submit snapshot (an in-flight edit is never
+            // overwritten), the backup card is read-only.
+            self.settings.sub_snap = Some((
+                self.settings.sub_ttl_days,
+                self.settings.pub_self_maint,
+                self.settings.pub_default_mode.clone(),
+                self.settings.pub_minor_mode.clone(),
+            ));
+            let _ = self.remote_submit_get(
+                RemoteKind::SettingsSubmissions,
+                "settings",
+                "/v1/settings/submissions".to_string(),
+            );
         }
         if !self.settings.server_backup_loaded {
             self.settings.server_backup_loaded = true;
-            if let Ok(v) = self.call("GET", "/v1/admin/backup", None) {
-                self.settings.server_backup_info = Some(v);
-            }
+            let _ = self.remote_submit_get(
+                RemoteKind::SettingsBackup,
+                "settings",
+                "/v1/admin/backup".to_string(),
+            );
         }
 
         settings_card(ui, |ui| {

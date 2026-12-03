@@ -32,6 +32,12 @@ pub(super) enum CallState<T> {
     Failed { err: CallFail, retry: Option<RetrySpec> },
 }
 
+impl<T> Default for CallState<T> {
+    fn default() -> Self {
+        CallState::Idle
+    }
+}
+
 /// The re-submission shape a failed slot may offer (DESIGN
 /// §2.4): the surface can hang a manual retry entry on it.
 /// Writes are never auto-retried (decision 2 of the design's
@@ -93,6 +99,98 @@ pub(super) enum RemoteKind {
     MessagesPull,
     /// messages 拉取 second leg: the local mirror merge write.
     MessagesMerge,
+    // ---- P1-B: surface first reads (DESIGN §1.4 A class) ----
+    /// Attachment list for a unit / index (content.rs
+    /// `load_attachments`): res_key = the parent id.
+    Attachments,
+    /// #31 open: the unit detail GET (content.rs
+    /// `open_unit_detail_with_stack`): res_key = unit id.
+    UnitOpenDetail,
+    /// #31 open: the page-bindings GET riding the same open.
+    UnitOpenBindings,
+    /// #31 reload: the unit detail GET (content.rs
+    /// `reload_unit_detail`): res_key = unit id.
+    UnitReloadDetail,
+    /// #31 reload: the page-bindings GET riding the reload.
+    UnitReloadBindings,
+    /// #20.1.1 open: the index detail GET (index/detail.rs
+    /// `open_index_detail_as`): res_key = index id.
+    IndexOpenDetail,
+    /// #20.1.1 reload: the same GET, keep-standing fill-in
+    /// (`load_index_detail`).
+    IndexLoadDetail,
+    /// #20.1.1 branch switch: the detail GET for the new
+    /// branch (`change_index_branch`).
+    IndexBranchDetail,
+    /// #20.1.1 related load: one entry unit's detail GET
+    /// (version prefetch): res_key = "{index_id}:{unit_id}".
+    IndexRelatedUnit,
+    /// #20.1.1 related load: the branch commits GET:
+    /// res_key = index id.
+    IndexCommits,
+    /// #20.1.1 related load: the exports list GET:
+    /// res_key = index id.
+    IndexExports,
+    /// #20.1.1 language probe: one language's lang-resolve
+    /// harvest POST (`refresh_lang_switch`): res_key =
+    /// "{probe_seq}:{lang_code}".
+    LangProbe,
+    /// Showroom deck open: the source index GET that backs a
+    /// deck whose item payload carries no pages
+    /// (`push_showroom_deck`): res_key = the item id.
+    DeckPages,
+    /// Showroom deck language probe: the lang-resolve
+    /// harvest POST (`probe_deck_lang`): res_key = item id.
+    DeckLangProbe,
+    /// Products wall: the local product list GET
+    /// (`reread_products` first leg).
+    ProductsList,
+    /// Products wall: the server-dispatched catalog GET
+    /// (second leg, only while org-online).
+    ProductsDispatched,
+    /// Products wall: the product folders GET.
+    ProductsFolders,
+    /// Product detail open GET (`open_product_detail`):
+    /// res_key = product id.
+    ProductsDetail,
+    /// Review records: one leg of `review_records_load`:
+    /// res_key = "live" | "rejected" | "sub:rejected" |
+    /// "sub:expired".
+    ReviewRecords,
+    /// Review submission detail: the manifest GET:
+    /// res_key = the submission id.
+    ReviewManifest,
+    /// Settings: the grants list GET (org.rs first read).
+    SettingsGrants,
+    /// Settings: the grants list GET from the manual
+    /// 「刷新授权列表」 button (same fill-in, errors surface).
+    SettingsGrantsRefresh,
+    /// Settings: the enterprise subscription GET
+    /// (enterprise.rs first read).
+    SettingsEnterprise,
+    /// Settings: the dispatched-product admin catalog GET.
+    SettingsPdProducts,
+    /// Settings: the product folders GET riding the admin
+    /// catalog reload.
+    SettingsPdFolders,
+    /// Settings: the submissions policy GET (storage.rs
+    /// first read).
+    SettingsSubmissions,
+    /// Settings: the server backup info GET (storage.rs).
+    SettingsBackup,
+    /// Settings: the AI service settings GET (lang.rs).
+    SettingsAi,
+    /// Settings: the glossary GET riding the AI section's
+    /// first read.
+    SettingsGlossary,
+    /// Settings: the AI status GET (「刷新状态」 button).
+    SettingsAiStatus,
+    /// Settings: the company contacts GET (personal.rs
+    /// picker first read).
+    SettingsOrgContacts,
+    /// Settings: the content-language list GET (lang.rs
+    /// `lang_mgmt_reload`'s first-read door).
+    SettingsLanguages,
     // ---- Refresh sweep slices (async P1-A, DESIGN §5-P1):
     // one kind per `reread_*` / table slice of refresh.rs;
     // their fill-ins all live in `App::on_sweep_event`. The
@@ -599,6 +697,137 @@ impl App {
         SubmitResult::Flight(token)
     }
 
+    /// Submit a local-first GET (call_work semantics) through
+    /// the TM, with the same in-flight merging as
+    /// `remote_submit_get` — the dedup key carries a `work:`
+    /// prefix because a Work GET and a Rest GET of the same
+    /// path are different calls (the local library's rows vs
+    /// the server's) and must never share a flight.
+    ///
+    /// The submission guards mirror `call_work`'s lawful
+    /// landings rather than the Rest guard: a local library
+    /// answers most of these reads without any connection at
+    /// all (the standalone local-first face), so refusal
+    /// requires BOTH stores absent — no local library AND no
+    /// active connection, the one state in which the
+    /// synchronous call could only knock at an unconfigured
+    /// seed address. The GET backoff gate applies exactly as
+    /// on the Rest path (DESIGN §2.5.2): the worker seat's
+    /// dispatch answers locally-held reads without knocking,
+    /// but a read this library does not hold would fall
+    /// through to REST — the gate is what keeps that knock
+    /// from being paid against a dead server, exactly as
+    /// `call_k` gates the synchronous fallthrough.
+    pub(super) fn remote_submit_work_get(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        path: String,
+    ) -> SubmitResult {
+        if self.local.is_none() && self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no local library and no active connection".into(),
+            ));
+        }
+        if self.org_cooldown_active() {
+            return SubmitResult::Gated(CallFail::Transport(format!(
+                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
+            )));
+        }
+        let snap = self.route_snap();
+        let key = (format!("work:{path}"), snap.session_gen);
+        if let Some(&token) = self.remote.get_flights.get(&key) {
+            if let Some(f) = self.remote.flights.get_mut(&token) {
+                f.waiters.push((kind, res_key.to_string()));
+                perf_log(&format!(
+                    "remote dedup token={token} kind={kind:?} gen={}",
+                    snap.session_gen
+                ));
+                return SubmitResult::Flight(token);
+            }
+        }
+        let token = self.remote.alloc_token();
+        self.remote.flights.insert(
+            token,
+            Flight {
+                session_gen: snap.session_gen,
+                res_key: res_key.to_string(),
+                is_write: false,
+                get_key: Some(key.clone()),
+                waiters: vec![(kind, res_key.to_string())],
+            },
+        );
+        self.remote.get_flights.insert(key, token);
+        perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={} GET(work) {path}",
+            snap.session_gen
+        ));
+        self.remote.spawn_flight(
+            token,
+            snap,
+            CallReq::Work {
+                method: "GET".to_string(),
+                path,
+                body: None,
+            },
+        );
+        SubmitResult::Flight(token)
+    }
+
+    /// Submit a read-only work QUERY (a POST-shaped probe —
+    /// the lang-resolve harvests) through the TM. Queries are
+    /// not writes: nothing is created or mutated, the answer
+    /// is a computed view — so they take neither the write
+    /// lane (a probe must not queue behind an unrelated write
+    /// on the same resource) nor the GET dedup (two probes to
+    /// the same path carry different bodies and are different
+    /// questions). Staleness is the surface's own business
+    /// (probe sequence + session generation, both checked at
+    /// the fill-in). Guards mirror `remote_submit_work_get`:
+    /// the local route answers these with no connection at
+    /// all, so refusal needs both stores absent; POSTs are
+    /// not backoff-gated, exactly as `call_work` never gates
+    /// them.
+    pub(super) fn remote_submit_work_query(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        path: String,
+        body: Value,
+    ) -> SubmitResult {
+        if self.local.is_none() && self.active.is_none() {
+            return SubmitResult::Refused(CallFail::Transport(
+                "remote: no local library and no active connection".into(),
+            ));
+        }
+        let snap = self.route_snap();
+        let token = self.remote.alloc_token();
+        perf_log(&format!(
+            "remote submit token={token} kind={kind:?} gen={} POST(work-query) {path}",
+            snap.session_gen
+        ));
+        self.remote.flights.insert(
+            token,
+            Flight {
+                session_gen: snap.session_gen,
+                res_key: res_key.to_string(),
+                is_write: false,
+                get_key: None,
+                waiters: vec![(kind, res_key.to_string())],
+            },
+        );
+        self.remote.spawn_flight(
+            token,
+            snap,
+            CallReq::Work {
+                method: "POST".to_string(),
+                path,
+                body: Some(body),
+            },
+        );
+        SubmitResult::Flight(token)
+    }
+
     /// Start the next queued write on a free lane. A queued
     /// write whose session generation has gone stale while it
     /// waited is dropped, never executed: it would run under a
@@ -742,6 +971,47 @@ impl App {
         match ev.kind {
             RemoteKind::MessagesPull => self.on_notifications_pulled(ev.outcome),
             RemoteKind::MessagesMerge => self.on_notifications_merged(ev.outcome),
+            // P1-B first-read fill-ins: each surface's handler
+            // lives with its surface and re-checks its own
+            // identity (frame / state) before applying — the
+            // generation check above is the cross-session line,
+            // the surface check is the cross-page one.
+            RemoteKind::Attachments => self.on_attachments_landed(ev),
+            RemoteKind::UnitOpenDetail | RemoteKind::UnitOpenBindings => {
+                self.on_unit_open_landed(ev)
+            }
+            RemoteKind::UnitReloadDetail | RemoteKind::UnitReloadBindings => {
+                self.on_unit_reload_landed(ev)
+            }
+            RemoteKind::IndexOpenDetail
+            | RemoteKind::IndexLoadDetail
+            | RemoteKind::IndexBranchDetail
+            | RemoteKind::IndexRelatedUnit
+            | RemoteKind::IndexCommits
+            | RemoteKind::IndexExports
+            | RemoteKind::LangProbe => self.on_index_read_landed(ev),
+            RemoteKind::DeckPages | RemoteKind::DeckLangProbe => {
+                self.on_deck_read_landed(ev)
+            }
+            RemoteKind::ProductsList
+            | RemoteKind::ProductsDispatched
+            | RemoteKind::ProductsFolders
+            | RemoteKind::ProductsDetail => self.on_products_read_landed(ev),
+            RemoteKind::ReviewRecords | RemoteKind::ReviewManifest => {
+                self.on_review_read_landed(ev)
+            }
+            RemoteKind::SettingsGrants
+            | RemoteKind::SettingsGrantsRefresh
+            | RemoteKind::SettingsEnterprise
+            | RemoteKind::SettingsPdProducts
+            | RemoteKind::SettingsPdFolders
+            | RemoteKind::SettingsSubmissions
+            | RemoteKind::SettingsBackup
+            | RemoteKind::SettingsAi
+            | RemoteKind::SettingsGlossary
+            | RemoteKind::SettingsAiStatus
+            | RemoteKind::SettingsOrgContacts
+            | RemoteKind::SettingsLanguages => self.on_settings_read_landed(ev),
             // The refresh sweep's kinds share one fill-in
             // dispatcher in refresh.rs (async P1-A).
             RemoteKind::SweepFolders

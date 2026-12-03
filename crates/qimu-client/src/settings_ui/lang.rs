@@ -52,6 +52,60 @@ impl App {
         }
     }
 
+    /// The first-read door of `lang_mgmt_reload` (async
+    /// P1-B): the settings page's entry read rides the TM —
+    /// same channel choice (the server's list while a
+    /// session is attached, the local library's otherwise),
+    /// with the fill-in applying the payload exactly as
+    /// the synchronous version did. The save path keeps
+    /// the synchronous reload: its re-read is the write's
+    /// own verification tail (P2 territory). While a read
+    /// is in flight — or in the short pause after a
+    /// failure — re-entry submits nothing: the synchronous
+    /// version retried on every frame of a dead server,
+    /// which is precisely the freeze this line removes.
+    fn lang_mgmt_reload_async(&mut self) {
+        if matches!(self.settings.lang_mgmt_state, CallState::Pending { .. }) {
+            return;
+        }
+        if let Some(after) = self.settings.lang_mgmt_retry_after {
+            if std::time::Instant::now() < after {
+                return;
+            }
+        }
+        let submitted = if self.token.is_some() {
+            self.remote_submit_get(
+                RemoteKind::SettingsLanguages,
+                "settings",
+                "/v1/settings/languages".to_string(),
+            )
+        } else {
+            self.remote_submit_work_get(
+                RemoteKind::SettingsLanguages,
+                "settings",
+                "/v1/settings/languages".to_string(),
+            )
+        };
+        match submitted {
+            SubmitResult::Flight(token) => {
+                self.settings.lang_mgmt_state = CallState::Pending {
+                    token,
+                    started: std::time::Instant::now(),
+                };
+            }
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_settings_read_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::SettingsLanguages,
+                    res_key: "settings".to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+            }
+        }
+    }
+
     /// Write the manager's list back through the same
     /// channel, then re-read what actually stands (a write
     /// can be refused — a removal by a non-super server
@@ -93,7 +147,7 @@ impl App {
     /// door.
     pub(crate) fn settings_lang_priority(&mut self, ui: &mut egui::Ui) {
         if self.settings.lang_mgmt.is_none() {
-            self.lang_mgmt_reload();
+            self.lang_mgmt_reload_async();
         }
         let mut names = self.settings.lang_mgmt.clone().unwrap_or_default();
         let used = self.settings.lang_mgmt_used.clone();
@@ -367,24 +421,29 @@ impl App {
         let is_super = self.role() == "super";
         if !self.settings.ai_loaded {
             self.settings.ai_loaded = true;
+            // Async P1-B: both first reads ride the TM; the
+            // fill-ins apply through the pre-submit snapshot,
+            // so an edit made while a read was in flight is
+            // never overwritten by it.
+            self.settings.ai_snap = Some((
+                self.settings.ai_provider.clone(),
+                self.settings.ai_endpoint.clone(),
+                self.settings.ai_model.clone(),
+                self.settings.ai_has_key,
+                self.settings.glossary_text.clone(),
+            ));
             if is_super {
-                if let Ok(v) = self.call("GET", "/v1/settings/ai", None) {
-                    self.settings.ai_provider = s(&v, "provider");
-                    self.settings.ai_endpoint = s(&v, "endpoint");
-                    self.settings.ai_model = s(&v, "model");
-                    self.settings.ai_has_key =
-                        v.get("has_key").and_then(|x| x.as_bool()).unwrap_or(false);
-                }
+                let _ = self.remote_submit_get(
+                    RemoteKind::SettingsAi,
+                    "settings",
+                    "/v1/settings/ai".to_string(),
+                );
             }
-            if let Ok(v) = self.call("GET", "/v1/settings/glossary", None) {
-                if let Some(pairs) = v.get("pairs").and_then(|x| x.as_array()) {
-                    self.settings.glossary_text = pairs
-                        .iter()
-                        .map(|pr| format!("{}={}", s(pr, "src"), s(pr, "dst")))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                }
-            }
+            let _ = self.remote_submit_get(
+                RemoteKind::SettingsGlossary,
+                "settings",
+                "/v1/settings/glossary".to_string(),
+            );
         }
 
         settings_card(ui, |ui| {
@@ -425,10 +484,15 @@ impl App {
                         .color(palette_color(TEXT_WEAK)),
                     );
                     if ui.button(tr("刷新状态")).clicked() {
-                        if let Ok(v) = self.call("GET", "/v1/ai/status", None) {
-                            self.ai_status = Some(v);
-                            self.say("AI 服务状态已刷新");
-                        }
+                        // Async P1-B: the status read rides
+                        // the TM; the fill-in sets the status
+                        // and says so, as synchronously (a
+                        // failure stays silent).
+                        let _ = self.remote_submit_get(
+                            RemoteKind::SettingsAiStatus,
+                            "settings",
+                            "/v1/ai/status".to_string(),
+                        );
                     }
                 });
                 ui.add_space(10.0);

@@ -396,6 +396,16 @@ pub(super) struct DeckState {
     /// unanswered (the deck's pages are not in this library —
     /// an organization deck): the Swap slot renders disabled.
     pub(super) lang_avail: Option<Vec<String>>,
+    /// Async P1-B: the source-index GET backing this deck's
+    /// pages is still in flight (the item payload carried no
+    /// pages); the fill-in settles the pages (server payload,
+    /// then the offline cache) and only then runs the
+    /// language probe, as the synchronous open sequenced it.
+    pub(super) pages_pending: bool,
+    /// Async P1-B: the language probe's inputs, stashed at
+    /// submission — the fill-in sets lang_src / lang_spans /
+    /// lang_avail together, as the synchronous probe did.
+    pub(super) lang_probe_stash: Option<(Vec<Value>, Vec<(usize, usize)>)>,
     /// Per-entry kept-original flags under the current
     /// switch (parallel to lang_src): true where the entry
     /// stayed in its original language because no usable
@@ -994,6 +1004,8 @@ impl App {
                 lang_src: None,
                 lang_spans: Vec::new(),
                 lang_avail: None,
+                pages_pending: false,
+                lang_probe_stash: None,
                 lang_kept: Vec::new(),
                 lang_scattered: Vec::new(),
                 lang_unavail: Vec::new(),
@@ -1059,6 +1071,8 @@ impl App {
             lang_src: None,
             lang_spans: Vec::new(),
             lang_avail: None,
+            pages_pending: false,
+            lang_probe_stash: None,
             lang_kept: Vec::new(),
             lang_scattered: Vec::new(),
             lang_unavail: Vec::new(),
@@ -1070,28 +1084,66 @@ impl App {
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                 d.pages = item_pages;
             }
-        } else {
-            let src = s(item, "source_index_id");
-            if !src.is_empty() {
-                if let Ok(v) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
-                    if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                        d.pages = showroom_pages(&v);
-                    }
-                }
+            self.settle_deck_pages();
+            return;
+        }
+        let src = s(item, "source_index_id");
+        if src.is_empty() {
+            self.settle_deck_pages();
+            return;
+        }
+        // Async P1-B (DESIGN §1.4 A class): the source index
+        // read rides the TaskManager; the deck stands open
+        // with its page wall empty (its own loading face)
+        // until `on_deck_read_landed` settles the pages and
+        // runs the tail below. A submission-point refusal is
+        // the read's failure verdict and lands at once.
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            d.pages_pending = true;
+        }
+        match self.remote_submit_get(
+            RemoteKind::DeckPages,
+            &s(item, "id"),
+            format!("/v1/indexes/{src}"),
+        ) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_deck_read_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::DeckPages,
+                    res_key: s(item, "id"),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
             }
         }
+    }
+
+    /// The deck open's tail (async P1-B): the offline cache
+    /// fallback for pages still unsettled, then the language
+    /// probe. Runs synchronously when the item payload
+    /// settled the pages itself, and from the DeckPages
+    /// fill-in otherwise — the synchronous open's order
+    /// (server payload, cache last, probe after the pages
+    /// settle) is preserved either way.
+    fn settle_deck_pages(&mut self) {
         // Offline: the deck's cache bundle carries the index, so
         // its pages (and their speaker scripts) still resolve.
         // The cache lookup borrows `self`, so it runs before the
         // mutable borrow of the deck frame; it stays gated on the
         // same condition, read through the immutable `top()`: the
         // top frame is a deck whose pages are still empty.
+        let item = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => d.item.clone(),
+            _ => return,
+        };
         let pages_empty = match self.showroom.stack.top() {
             SrFrame::Deck(d) => d.pages.is_empty(),
             _ => false,
         };
         let cached_pages = if pages_empty {
-            self.cached_index_detail(&s(item, "id"))
+            self.cached_index_detail(&s(&item, "id"))
                 .map(|v| showroom_pages(&v))
         } else {
             None
@@ -1106,6 +1158,62 @@ impl App {
         // the toolbar's Swap slot reads the stored outcome
         // and never calls from a render.
         self.probe_deck_lang();
+    }
+
+    /// The showroom read fill-ins (async P1-B): the deck
+    /// pages leg settles the open deck and runs its tail;
+    /// the language probe leg completes the frame's probe
+    /// trio from its stash. Both re-check the standing deck
+    /// is the one the read was submitted for.
+    pub(super) fn on_deck_read_landed(&mut self, ev: RemoteEvent) {
+        match ev.kind {
+            RemoteKind::DeckPages => {
+                let item_id = ev.res_key.clone();
+                let standing = matches!(self.showroom.stack.top(), SrFrame::Deck(d) if s(&d.item, "id") == item_id && d.pages_pending);
+                if !standing {
+                    return;
+                }
+                if let Ok(v) = ev.outcome {
+                    if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                        d.pages = showroom_pages(&v);
+                    }
+                }
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    d.pages_pending = false;
+                }
+                self.settle_deck_pages();
+            }
+            RemoteKind::DeckLangProbe => {
+                let item_id = ev.res_key.clone();
+                let stash = match self.showroom.stack.top_mut() {
+                    SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
+                        d.lang_probe_stash.take()
+                    }
+                    _ => None,
+                };
+                let Some((items, spans)) = stash else {
+                    return;
+                };
+                let avail = ev.outcome.ok().map(|out| {
+                    let mut codes: Vec<String> = Vec::new();
+                    for c in out["available_langs"].as_array().into_iter().flatten() {
+                        let code = lang_code_of(c.as_str().unwrap_or_default());
+                        if !code.is_empty() && !codes.contains(&code) {
+                            codes.push(code);
+                        }
+                    }
+                    codes
+                });
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    if s(&d.item, "id") == item_id {
+                        d.lang_src = Some(items);
+                        d.lang_spans = spans;
+                        d.lang_avail = avail;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Probe the top deck frame's switchable languages
@@ -1127,30 +1235,41 @@ impl App {
         let Some((items, spans)) = deck_lang_src(&item, &pages) else {
             return;
         };
-        let avail = if items.is_empty() {
-            Some(Vec::new())
-        } else {
-            self.call_work(
-                "POST",
-                "/v1/lang-resolve",
-                Some(json!({ "items": items.clone() })),
-            )
-            .ok()
-            .map(|out| {
-                let mut codes: Vec<String> = Vec::new();
-                for c in out["available_langs"].as_array().into_iter().flatten() {
-                    let code = lang_code_of(c.as_str().unwrap_or_default());
-                    if !code.is_empty() && !codes.contains(&code) {
-                        codes.push(code);
-                    }
-                }
-                codes
-            })
-        };
+        if items.is_empty() {
+            if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                d.lang_src = Some(items);
+                d.lang_spans = spans;
+                d.lang_avail = Some(Vec::new());
+            }
+            return;
+        }
+        // Async P1-B: the harvest rides the TM as a read-only
+        // work query; the inputs ride the frame's stash and
+        // the fill-in (`on_deck_read_landed`) sets the trio
+        // together when the answer lands — an unanswered
+        // probe still ends with lang_avail None, exactly the
+        // synchronous outcome.
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-            d.lang_src = Some(items);
-            d.lang_spans = spans;
-            d.lang_avail = avail;
+            d.lang_probe_stash = Some((items.clone(), spans));
+        }
+        let item_id = s(&item, "id");
+        match self.remote_submit_work_query(
+            RemoteKind::DeckLangProbe,
+            &item_id,
+            "/v1/lang-resolve".to_string(),
+            json!({ "items": items }),
+        ) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_deck_read_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::DeckLangProbe,
+                    res_key: item_id,
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+            }
         }
     }
 

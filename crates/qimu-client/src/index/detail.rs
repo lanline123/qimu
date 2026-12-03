@@ -17,31 +17,49 @@ impl App {
     /// "main": the old overview double-click reset the branch
     /// selector before opening.
     pub(crate) fn open_index_detail_as(&mut self, index_id: &str, branch: String) {
-        // Load first; only drill in on success (the old behavior on
-        // a failed load was to stay on the overview).
+        // Async P1-B (DESIGN §1.4 A class): the detail read
+        // rides the TaskManager — the frame is pushed at once
+        // over an empty detail (the detail page's own empty
+        // state is the loading face) and `on_index_read_landed`
+        // completes it. The outcome set is the synchronous
+        // open's: success drills in with the payload; failure
+        // retires the frame, stays on the overview and reports
+        // 打开索引失败 — only the wait moved off the frame
+        // thread.
         let mut st = IndexDetailState::new(index_id, branch);
         let b = if st.branch.is_empty() {
             "main".to_string()
         } else {
             st.branch.clone()
         };
-        match self.call_work(
-            "GET",
-            &format!("/v1/indexes/{index_id}?branch={}", query_component(&b)),
-            None,
-        ) {
-            Ok(v) => st.detail = v,
-            Err(e) => {
-                self.msg = format!("打开索引失败：{e}");
-                return;
-            }
-        }
-        let idx = st.detail.get("index").cloned().unwrap_or(json!({}));
-        self.remember_index_tags(index_id, &st.detail);
+        st.open_in_flight = true;
         self.index.stack.pop_to(0);
         self.index.stack.push(IndexFrame::Detail(st));
-        self.load_index_related(index_id);
-        self.note_recent("index", index_id, &s(&idx, "name"), "");
+        self.submit_index_detail_read(
+            RemoteKind::IndexOpenDetail,
+            index_id,
+            &format!("/v1/indexes/{index_id}?branch={}", query_component(&b)),
+        );
+    }
+
+    /// Submit one index detail GET through the TM, running
+    /// a submission-point refusal (backoff gate / no lawful
+    /// landing) through the fill-in at once — the refusal is
+    /// the read's failure verdict, worded by the gate itself.
+    fn submit_index_detail_read(&mut self, kind: RemoteKind, index_id: &str, path: &str) {
+        match self.remote_submit_work_get(kind, index_id, path.to_string()) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_index_read_landed(RemoteEvent {
+                    token: 0,
+                    kind,
+                    res_key: index_id.to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+            }
+        }
     }
 
     pub(crate) fn remember_index_tags(&mut self, id: &str, detail: &Value) {
@@ -72,23 +90,15 @@ impl App {
             ),
             _ => return,
         };
-        match self.call_work(
-            "GET",
+        // Async P1-B: the standing detail stays on screen
+        // while the re-read is in flight; the fill-in swaps
+        // the payload and re-runs the related load, exactly
+        // the synchronous tail.
+        self.submit_index_detail_read(
+            RemoteKind::IndexLoadDetail,
+            &id,
             &format!("/v1/indexes/{id}?branch={}", query_component(&branch)),
-            None,
-        ) {
-            Ok(v) => {
-                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                    overview.graphs = None;
-                }
-                self.remember_index_tags(&id, &v);
-                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-                    d.detail = v;
-                }
-            }
-            Err(e) => self.msg = format!("打开索引失败：{e}"),
-        }
-        self.load_index_related(&id);
+        );
     }
 
     pub(super) fn change_index_branch(&mut self, branch: String) {
@@ -96,27 +106,19 @@ impl App {
             return;
         };
         let id = st.index_id.clone();
-        match self.call_work(
-            "GET",
-            &format!("/v1/indexes/{id}?branch={}", query_component(&branch)),
-            None,
-        ) {
-            Ok(detail) => {
-                if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                    st.branch = branch;
-                    st.detail = detail;
-                    st.selected_commit = None;
-                    st.selected_tag = None;
-                    st.tag_snapshots.clear();
-                    st.snapshot = None;
-                    st.compare = None;
-                    st.compare_pick = None;
-                    st.merge_dialog = None;
-                }
-                self.load_index_related(&id);
-            }
-            Err(e) => self.msg = format!("切换分支失败：{e}"),
+        // Async P1-B: the switch lands with the read — the
+        // frame keeps standing on the old branch until the
+        // fill-in applies the pair (branch + detail + the
+        // selection clears) atomically, as the synchronous
+        // version did on its success arm.
+        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+            st.branch_pending = Some(branch.clone());
         }
+        self.submit_index_detail_read(
+            RemoteKind::IndexBranchDetail,
+            &id,
+            &format!("/v1/indexes/{id}?branch={}", query_component(&branch)),
+        );
     }
 
     /// Attachments, per-rendition version prefetch, commits and
@@ -145,61 +147,44 @@ impl App {
                 }
             }
         }
-        let mut unit_versions: std::collections::HashMap<String, Vec<Value>> = Default::default();
-        let mut unit_rendition_lang: std::collections::HashMap<String, String> =
-            Default::default();
+        // Async P1-B: the prefetch fans out — one TM flight
+        // per unit, each fill-in folding its renditions into
+        // the frame's maps (the maps are keyed by rendition,
+        // so landing order cannot matter). The maps reset
+        // here, at load time, as the synchronous version's
+        // fresh maps did.
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.unit_versions = Default::default();
+            d.unit_rendition_lang = Default::default();
+        }
         for uid in seen_units {
-            if let Ok(u) = self.call_work("GET", &format!("/v1/units/{uid}"), None) {
-                if let Some(rends) = u.get("renditions").and_then(|r| r.as_array()) {
-                    for r in rends {
-                        let rid = r.get("rendition").map(|x| s(x, "id")).unwrap_or_default();
-                        let birth_lang =
-                            r.get("rendition").map(|x| s(x, "lang")).unwrap_or_default();
-                        unit_rendition_lang.insert(rid.clone(), birth_lang);
-                        let mut vs: Vec<Value> = r
-                            .get("versions")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|v| {
-                                let st = s(v, "status");
-                                st.is_empty() || st == "normal"
-                            })
-                            .collect();
-                        vs.sort_by(|a, b| {
-                            semver_key(&s(b, "semver")).cmp(&semver_key(&s(a, "semver")))
-                        });
-                        unit_versions.insert(rid, vs);
-                    }
-                }
-            }
+            let _ = self.remote_submit_work_get(
+                RemoteKind::IndexRelatedUnit,
+                &format!("{id}:{uid}"),
+                format!("/v1/units/{uid}"),
+            );
         }
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-            d.unit_versions = unit_versions;
-            d.unit_rendition_lang = unit_rendition_lang;
-        }
-        let commits = self
-            .call_work(
-                "GET",
-                &format!(
-                    "/v1/indexes/{id}/commits?branch={}",
-                    query_component(&branch)
-                ),
-                None,
-            )
-            .ok();
-        let exports = self
-            .call_work("GET", &format!("/v1/exports?index_id={id}"), None)
-            .ok();
-        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-            d.commits = commits;
-            d.exports = exports;
+            d.commits = None;
+            d.exports = None;
             d.lineage = None;
             d.lineage_all = None;
             d.commit_graph = None;
             d.tag_snapshots.clear();
         }
+        let _ = self.remote_submit_work_get(
+            RemoteKind::IndexCommits,
+            id,
+            format!(
+                "/v1/indexes/{id}/commits?branch={}",
+                query_component(&branch)
+            ),
+        );
+        let _ = self.remote_submit_work_get(
+            RemoteKind::IndexExports,
+            id,
+            format!("/v1/exports?index_id={id}"),
+        );
         // Every detail (re)load funnels through here
         // (open, reload, branch change): re-probe the
         // language switch for the fresh resolution — any
@@ -276,17 +261,75 @@ impl App {
             return;
         }
         let items = Value::Array(items);
+        // Async P1-B: the per-language probes ride the TM as
+        // read-only work queries (the route is a computed
+        // view, nothing is written); they land independently
+        // into the frame's probe run and `assemble_lang_probe`
+        // folds them when the last one arrives — walking the
+        // priority order and stopping at the first failure,
+        // exactly the synchronous loop's result.
+        let codes = self.lang_priority_codes();
+        let seq = match self.index.stack.top_mut() {
+            IndexFrame::Detail(d) => {
+                d.probe_seq += 1;
+                d.probe_run = Some(LangProbeRun {
+                    results: Default::default(),
+                    pending: codes.len(),
+                });
+                d.probe_seq
+            }
+            _ => return,
+        };
+        if codes.is_empty() {
+            if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                d.probe_run = None;
+                d.switch_probe = Some(Ok(Vec::new()));
+            }
+            return;
+        }
+        for code in &codes {
+            let res_key = format!("{seq}:{code}");
+            match self.remote_submit_work_query(
+                RemoteKind::LangProbe,
+                &res_key,
+                "/v1/lang-resolve".to_string(),
+                json!({ "lang": code, "items": items.clone() }),
+            ) {
+                SubmitResult::Flight(_) => {}
+                SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                    self.on_index_read_landed(RemoteEvent {
+                        token: 0,
+                        kind: RemoteKind::LangProbe,
+                        res_key,
+                        session_gen: self.session_gen,
+                        knocked: false,
+                        outcome: Err(fail),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Fold one probe run's landed legs into the frame's
+    /// `switch_probe` (async P1-B): the synchronous probe
+    /// loop's body, replayed over the collected outcomes in
+    /// priority order — the union of available_langs and the
+    /// per-language coverage counts are computed from the
+    /// same payloads, and the first failure in priority
+    /// order ends the walk with the probe failed, as the
+    /// loop's break did.
+    fn assemble_lang_probe(&mut self, run: LangProbeRun) {
         let mut langs: Vec<(String, Option<LangSwitchCounts>)> = Vec::new();
         let mut failure: Option<String> = None;
         for code in self.lang_priority_codes() {
-            let out = match self.call_work(
-                "POST",
-                "/v1/lang-resolve",
-                Some(json!({ "lang": code, "items": items.clone() })),
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    failure = Some(e);
+            let out = match run.results.get(&code) {
+                Some(Ok(v)) => v,
+                Some(Err(e)) => {
+                    failure = Some(e.clone());
+                    break;
+                }
+                None => {
+                    failure = Some(tr("语言探针未完成").to_string());
                     break;
                 }
             };
@@ -349,6 +392,197 @@ impl App {
                 Some(e) => Err(e),
                 None => Ok(langs),
             });
+        }
+    }
+
+    /// The index surfaces' TM fill-in (async P1-B): every
+    /// index first-read kind lands here. Each arm re-checks
+    /// that the frame it was submitted for is still the one
+    /// standing (same index, still in the state the read was
+    /// feeding) before applying — a read whose page has
+    /// closed or moved on is dropped, never applied to a
+    /// different page.
+    pub(super) fn on_index_read_landed(&mut self, ev: RemoteEvent) {
+        match ev.kind {
+            RemoteKind::IndexOpenDetail => {
+                let id = ev.res_key.clone();
+                match ev.outcome {
+                    Ok(v) => {
+                        let mut landed = false;
+                        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                            if d.index_id == id && d.open_in_flight {
+                                d.detail = v.clone();
+                                d.open_in_flight = false;
+                                landed = true;
+                            }
+                        }
+                        if landed {
+                            let idx = v.get("index").cloned().unwrap_or(json!({}));
+                            self.remember_index_tags(&id, &v);
+                            self.load_index_related(&id);
+                            self.note_recent("index", &id, &s(&idx, "name"), "");
+                        }
+                    }
+                    Err(e) => {
+                        let mut retired = false;
+                        if matches!(self.index.stack.top(), IndexFrame::Detail(d) if d.index_id == id && d.open_in_flight)
+                        {
+                            self.index.stack.pop();
+                            retired = true;
+                        } else {
+                            for frame in self.index.stack.iter_mut() {
+                                if let IndexFrame::Detail(d) = frame {
+                                    if d.index_id == id && d.open_in_flight {
+                                        d.open_in_flight = false;
+                                        retired = true;
+                                    }
+                                }
+                            }
+                        }
+                        if retired {
+                            self.msg = format!("打开索引失败：{}", e.into_string());
+                        }
+                    }
+                }
+            }
+            RemoteKind::IndexLoadDetail => {
+                let id = ev.res_key.clone();
+                let standing = matches!(self.index.stack.top(), IndexFrame::Detail(d) if d.index_id == id);
+                if !standing {
+                    return;
+                }
+                match ev.outcome {
+                    Ok(v) => {
+                        if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
+                            overview.graphs = None;
+                        }
+                        self.remember_index_tags(&id, &v);
+                        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                            d.detail = v;
+                        }
+                        self.load_index_related(&id);
+                    }
+                    Err(e) => self.msg = format!("打开索引失败：{}", e.into_string()),
+                }
+            }
+            RemoteKind::IndexBranchDetail => {
+                let id = ev.res_key.clone();
+                let standing = matches!(self.index.stack.top(), IndexFrame::Detail(d) if d.index_id == id && d.branch_pending.is_some());
+                if !standing {
+                    return;
+                }
+                match ev.outcome {
+                    Ok(detail) => {
+                        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                            if let Some(branch) = st.branch_pending.take() {
+                                st.branch = branch;
+                            }
+                            st.detail = detail;
+                            st.selected_commit = None;
+                            st.selected_tag = None;
+                            st.tag_snapshots.clear();
+                            st.snapshot = None;
+                            st.compare = None;
+                            st.compare_pick = None;
+                            st.merge_dialog = None;
+                        }
+                        self.load_index_related(&id);
+                    }
+                    Err(e) => {
+                        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                            st.branch_pending = None;
+                        }
+                        self.msg = format!("切换分支失败：{}", e.into_string());
+                    }
+                }
+            }
+            RemoteKind::IndexRelatedUnit => {
+                let Some((id, _uid)) = ev.res_key.split_once(':') else {
+                    return;
+                };
+                let id = id.to_string();
+                if let Ok(u) = ev.outcome {
+                    if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                        if d.index_id != id {
+                            return;
+                        }
+                        if let Some(rends) = u.get("renditions").and_then(|r| r.as_array()) {
+                            for r in rends {
+                                let rid = r
+                                    .get("rendition")
+                                    .map(|x| s(x, "id"))
+                                    .unwrap_or_default();
+                                let birth_lang = r
+                                    .get("rendition")
+                                    .map(|x| s(x, "lang"))
+                                    .unwrap_or_default();
+                                d.unit_rendition_lang.insert(rid.clone(), birth_lang);
+                                let mut vs: Vec<Value> = r
+                                    .get("versions")
+                                    .and_then(|v| v.as_array())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|v| {
+                                        let st = s(v, "status");
+                                        st.is_empty() || st == "normal"
+                                    })
+                                    .collect();
+                                vs.sort_by(|a, b| {
+                                    semver_key(&s(b, "semver")).cmp(&semver_key(&s(a, "semver")))
+                                });
+                                d.unit_versions.insert(rid, vs);
+                            }
+                        }
+                    }
+                }
+            }
+            RemoteKind::IndexCommits => {
+                let id = ev.res_key.clone();
+                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                    if d.index_id == id {
+                        d.commits = ev.outcome.ok();
+                    }
+                }
+            }
+            RemoteKind::IndexExports => {
+                let id = ev.res_key.clone();
+                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                    if d.index_id == id {
+                        d.exports = ev.outcome.ok();
+                    }
+                }
+            }
+            RemoteKind::LangProbe => {
+                let Some((seq_s, code)) = ev.res_key.split_once(':') else {
+                    return;
+                };
+                let Ok(seq) = seq_s.parse::<u64>() else {
+                    return;
+                };
+                let code = code.to_string();
+                let mut assembled: Option<LangProbeRun> = None;
+                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                    if d.probe_seq != seq {
+                        return;
+                    }
+                    let Some(run) = d.probe_run.as_mut() else {
+                        return;
+                    };
+                    run.results.insert(
+                        code,
+                        ev.outcome.map_err(|e| e.into_string()),
+                    );
+                    run.pending = run.pending.saturating_sub(1);
+                    if run.pending == 0 {
+                        assembled = d.probe_run.take();
+                    }
+                }
+                if let Some(run) = assembled {
+                    self.assemble_lang_probe(run);
+                }
+            }
+            _ => {}
         }
     }
 

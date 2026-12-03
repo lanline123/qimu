@@ -24,6 +24,9 @@ pub(super) struct SubmissionDetailState {
     /// The endpoint's `{submission, manifest}` payload.
     pub(super) manifest: Option<Value>,
     pub(super) loaded: bool,
+    /// Async P1-B: the manifest read is in flight (the
+    /// frame renders its standing empty body meanwhile).
+    pub(super) manifest_pending: bool,
     pub(super) load_error: String,
     pub(super) reject_open: bool,
     pub(super) reject_text: String,
@@ -46,6 +49,14 @@ pub(super) struct ReviewState {
     pub(super) stack: NavStack<ReviewFrame>,
     pub(super) records: Vec<Value>,
     pub(super) records_loaded: bool,
+    /// Async P1-B: the standing records load's slot, its
+    /// per-leg landed rows (keyed by leg: "live" /
+    /// "rejected" / "sub:rejected" / "sub:expired") and the
+    /// legs still out — the load assembles in fixed leg
+    /// order when the last leg lands.
+    pub(super) records_state: CallState<()>,
+    pub(super) records_leg_rows: std::collections::HashMap<String, Vec<Value>>,
+    pub(super) records_pending: usize,
     /// Cross-page deep-jump source (nav ruler 3): the showroom
     /// review bar's reject action lands on the detail frame here;
     /// at the queue root a back row returns to the source page.
@@ -58,6 +69,9 @@ impl ReviewState {
             stack: NavStack::new(ReviewFrame::Queue(ReviewQueueState::default())),
             records: vec![],
             records_loaded: false,
+            records_state: CallState::Idle,
+            records_leg_rows: Default::default(),
+            records_pending: 0,
             jump_source: None,
         }
     }
@@ -166,44 +180,123 @@ impl App {
     /// Handled records = approved + rejected items that carry a
     /// review stamp (reviewer / time / reason).
     pub(super) fn review_records_load(&mut self) {
-        let mut all: Vec<Value> = Vec::new();
-        for st in ["live", "rejected"] {
-            if let Ok(v) = self.call("GET", &format!("/v1/showroom?state={st}"), None) {
-                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
-                    all.extend(arr.iter().cloned());
+        // Async P1-B (DESIGN §1.4 A class): the records legs
+        // ride the TM in parallel — the two showroom states,
+        // plus the two submission states for a super — and
+        // `review_records_leg` assembles them in the
+        // synchronous version's fixed order when the last
+        // leg lands. A failed leg contributes nothing, as
+        // its `if let Ok` did.
+        if matches!(self.review.records_state, CallState::Pending { .. }) {
+            return;
+        }
+        self.review.records_leg_rows.clear();
+        let mut legs: Vec<(&'static str, String)> = vec![
+            ("live", "/v1/showroom?state=live".to_string()),
+            ("rejected", "/v1/showroom?state=rejected".to_string()),
+        ];
+        if self.role() == "super" {
+            legs.push((
+                "sub:rejected",
+                "/v1/submissions?state=rejected".to_string(),
+            ));
+            legs.push((
+                "sub:expired",
+                "/v1/submissions?state=expired".to_string(),
+            ));
+        }
+        self.review.records_pending = legs.len();
+        self.review.records_state = CallState::Pending {
+            token: 0,
+            started: std::time::Instant::now(),
+        };
+        for (leg, path) in legs {
+            match self.remote_submit_get(RemoteKind::ReviewRecords, leg, path) {
+                SubmitResult::Flight(_) => {}
+                SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                    self.review_records_leg(leg, Err(fail));
                 }
             }
         }
-        all.retain(|x| i(x, "reviewed_ms") > 0);
-        // P3 submissions: a rejected submission produces no
-        // showroom row, so its processed record comes from the
-        // submissions table itself (landed submissions are already
-        // represented by their live showroom records above — never
-        // counted twice).
-        if self.role() == "super" {
-            for sub_state in ["rejected", "expired"] {
-                if let Ok(v) =
-                    self.call("GET", &format!("/v1/submissions?state={sub_state}"), None)
-                {
-                    if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
-                        for sub in arr {
-                            all.push(json!({
-                                "id": s(sub, "id"),
-                                "title": s(sub, "title"),
-                                "state": sub_state,
-                                "submitted_by": s(sub, "submitter_name"),
-                                "reviewed_by": s(sub, "reviewed_by"),
-                                "reviewed_ms": i(sub, "reviewed_ms"),
-                                "review_note": s(sub, "review_note"),
-                            }));
+    }
+
+    /// One records leg's landing (async P1-B): transform and
+    /// stash the leg's rows; when the last leg lands,
+    /// assemble the records in fixed leg order (the
+    /// synchronous concatenation order), sorted by review
+    /// time, and mark the load done.
+    fn review_records_leg(&mut self, leg: &str, outcome: Result<Value, CallFail>) {
+        if !matches!(self.review.records_state, CallState::Pending { .. }) {
+            return;
+        }
+        let mut rows: Vec<Value> = Vec::new();
+        if let Ok(v) = outcome {
+            if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                if let Some(sub_state) = leg.strip_prefix("sub:") {
+                    // P3 submissions: a rejected submission produces no
+                    // showroom row, so its processed record comes from the
+                    // submissions table itself (landed submissions are already
+                    // represented by their live showroom records above — never
+                    // counted twice).
+                    for sub in arr {
+                        rows.push(json!({
+                            "id": s(sub, "id"),
+                            "title": s(sub, "title"),
+                            "state": sub_state,
+                            "submitted_by": s(sub, "submitter_name"),
+                            "reviewed_by": s(sub, "reviewed_by"),
+                            "reviewed_ms": i(sub, "reviewed_ms"),
+                            "review_note": s(sub, "review_note"),
+                        }));
+                    }
+                } else {
+                    rows = arr
+                        .iter()
+                        .cloned()
+                        .filter(|x| i(x, "reviewed_ms") > 0)
+                        .collect();
+                }
+            }
+        }
+        self.review.records_leg_rows.insert(leg.to_string(), rows);
+        self.review.records_pending = self.review.records_pending.saturating_sub(1);
+        if self.review.records_pending == 0 {
+            let mut all: Vec<Value> = Vec::new();
+            for leg in ["live", "rejected", "sub:rejected", "sub:expired"] {
+                if let Some(rows) = self.review.records_leg_rows.get(leg) {
+                    all.extend(rows.iter().cloned());
+                }
+            }
+            all.sort_by_key(|x| -i(x, "reviewed_ms"));
+            self.review.records = all;
+            self.review.records_loaded = true;
+            self.review.records_state = CallState::Idle;
+            self.review.records_leg_rows.clear();
+        }
+    }
+
+    /// The review surfaces' TM fill-in (async P1-B): the
+    /// records legs and the submission manifest read.
+    pub(super) fn on_review_read_landed(&mut self, ev: RemoteEvent) {
+        match ev.kind {
+            RemoteKind::ReviewRecords => {
+                self.review_records_leg(&ev.res_key.clone(), ev.outcome);
+            }
+            RemoteKind::ReviewManifest => {
+                let sub_id = ev.res_key.clone();
+                if let ReviewFrame::Submission(d) = self.review.stack.top_mut() {
+                    if d.sub_id == sub_id && d.manifest_pending {
+                        d.manifest_pending = false;
+                        match ev.outcome {
+                            Ok(v) => d.manifest = Some(v),
+                            Err(e) => d.load_error = e.into_string(),
                         }
+                        d.loaded = true;
                     }
                 }
             }
+            _ => {}
         }
-        all.sort_by_key(|x| -i(x, "reviewed_ms"));
-        self.review.records = all;
-        self.review.records_loaded = true;
     }
 
     /// 「我的提交」 (Settings, named users): the submitter's own
@@ -617,6 +710,7 @@ impl App {
                     sub_id: sid,
                     manifest: None,
                     loaded: false,
+                    manifest_pending: false,
                     load_error: String::new(),
                     reject_open: false,
                     reject_text: String::new(),
@@ -976,17 +1070,36 @@ impl App {
             _ => false,
         };
         if need {
-            let got = self.call(
-                "GET",
-                &format!("/v1/submissions/{sub_id}/manifest"),
-                None,
-            );
+            // Async P1-B: the manifest read rides the TM; the
+            // frame renders its standing body until the
+            // fill-in (`on_review_read_landed`) lands the
+            // payload or the error, marking the frame loaded
+            // either way — the synchronous outcome set.
+            let mut submit = false;
             if let ReviewFrame::Submission(d) = self.review.stack.top_mut() {
-                match got {
-                    Ok(v) => d.manifest = Some(v),
-                    Err(e) => d.load_error = e,
+                if !d.manifest_pending {
+                    d.manifest_pending = true;
+                    submit = true;
                 }
-                d.loaded = true;
+            }
+            if submit {
+                match self.remote_submit_get(
+                    RemoteKind::ReviewManifest,
+                    &sub_id,
+                    format!("/v1/submissions/{sub_id}/manifest"),
+                ) {
+                    SubmitResult::Flight(_) => {}
+                    SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                        self.on_review_read_landed(RemoteEvent {
+                            token: 0,
+                            kind: RemoteKind::ReviewManifest,
+                            res_key: sub_id.clone(),
+                            session_gen: self.session_gen,
+                            knocked: false,
+                            outcome: Err(fail),
+                        });
+                    }
+                }
             }
         }
         let (payload, load_error, reject_open) = match self.review.stack.top() {

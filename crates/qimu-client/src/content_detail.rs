@@ -6799,9 +6799,25 @@ pub(super) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, 
     }
 }
 
+/// The #31 reload's two-leg accumulator (async P1-B): the
+/// detail and page-bindings reads land independently and
+/// apply together, or not at all (content.rs
+/// `on_unit_reload_landed`).
+pub(super) struct UnitReloadAcc {
+    pub(super) detail: Option<Value>,
+    pub(super) bindings: Option<Value>,
+}
+
 pub(super) struct UnitState {
     pub(super) unit_id: String,
     pub(super) detail: Value,
+    /// Async P1-B: the open's detail read is still in flight
+    /// (the frame was pushed over an empty detail); the
+    /// fill-in completes the frame or retires it.
+    pub(super) open_in_flight: bool,
+    /// Async P1-B: the standing reload's landed legs, if a
+    /// reload is in flight.
+    pub(super) reload_acc: Option<UnitReloadAcc>,
     /// The entry policy carried in by the opening path (see
     /// EntryPolicyView); survives detail reloads, which mutate
     /// this state in place.
@@ -7031,6 +7047,8 @@ impl UnitState {
         Self {
             unit_id: unit_id.to_string(),
             detail,
+            open_in_flight: false,
+            reload_acc: None,
             entry_policy: None,
             publish_bump: 1, // default preselect: minor （小版本）, as at App::new before
             publish_form: String::new(),

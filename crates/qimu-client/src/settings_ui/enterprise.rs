@@ -56,20 +56,20 @@ impl App {
     pub(crate) fn settings_enterprise(&mut self, ui: &mut egui::Ui) {
         if !self.settings.ent_loaded {
             self.settings.ent_loaded = true;
-            if let Ok(v) = self.call("GET", "/v1/settings/enterprise", None) {
-                if let Some(b) = v.get("subscribed").and_then(|x| x.as_bool()) {
-                    self.settings.ent_subscribed = b;
-                }
-                if let Some(obj) = v.get("features").and_then(|x| x.as_object()) {
-                    self.settings.ent_features = obj
-                        .iter()
-                        .map(|(k, val)| (k.clone(), val.as_bool().unwrap_or(false)))
-                        .collect();
-                }
-                if let Some(ms) = v.get("expires_ms").and_then(|x| x.as_i64()) {
-                    self.settings.ent_expires_ms = ms;
-                }
-            }
+            // Async P1-B: the first read rides the TM; the
+            // fill-in applies it through the pre-submit
+            // snapshot, so an edit made while the read was
+            // in flight is never overwritten by it.
+            self.settings.ent_snap = Some((
+                self.settings.ent_subscribed,
+                self.settings.ent_features.clone(),
+                self.settings.ent_expires_ms,
+            ));
+            let _ = self.remote_submit_get(
+                RemoteKind::SettingsEnterprise,
+                "settings",
+                "/v1/settings/enterprise".to_string(),
+            );
         }
 
         settings_card(ui, |ui| {
@@ -179,25 +179,25 @@ impl App {
     /// so `call` falls through to the organization server,
     /// which super-gates every one of them.
     fn pd_admin_reload(&mut self) {
+        // Async P1-B: both reads ride the TM; the fill-in
+        // applies them (a products failure still lands in
+        // the note, the folders read stays silent, as
+        // synchronously). The many post-mutation callers of
+        // this helper now converge a few frames later
+        // instead of inside the click — the read itself was
+        // never part of a write's confirmation.
         self.settings.pd_admin_loaded = true;
         self.settings.pd_admin_note = String::new();
-        match self.call("GET", "/v1/admin/products", None) {
-            Ok(v) => {
-                if let Some(arr) = v.get("products").and_then(|x| x.as_array()) {
-                    self.settings.pd_admin_items = arr.clone();
-                }
-            }
-            Err(e) => self.settings.pd_admin_note = e,
-        }
-        if let Ok(v) = self.call("GET", "/v1/product-folders", None) {
-            if let Some(arr) = v.get("folders").and_then(|x| x.as_array()) {
-                self.settings.pd_admin_folders = arr
-                    .iter()
-                    .filter(|f| s(f, "origin") == "admin")
-                    .cloned()
-                    .collect();
-            }
-        }
+        let _ = self.remote_submit_get(
+            RemoteKind::SettingsPdProducts,
+            "settings",
+            "/v1/admin/products".to_string(),
+        );
+        let _ = self.remote_submit_get(
+            RemoteKind::SettingsPdFolders,
+            "settings",
+            "/v1/product-folders".to_string(),
+        );
     }
 
     /// The dispatch catalog's management card (product

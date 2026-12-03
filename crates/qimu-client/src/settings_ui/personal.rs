@@ -147,10 +147,16 @@ impl App {
                         self.settings.contact_picker_open = !self.settings.contact_picker_open;
                         if self.settings.contact_picker_open && !self.settings.org_contacts_loaded {
                             self.settings.org_contacts_loaded = true;
-                            if let Ok(resp) = self.call("GET", "/v1/org/contacts", None) {
-                                self.settings.org_contacts =
-                                    resp["users"].as_array().cloned().unwrap_or_default();
-                            }
+                            // Async P1-B: the picker's first
+                            // read rides the TM; the fill-in
+                            // sets the contacts (a failure
+                            // leaves the standing list, as
+                            // the synchronous read did).
+                            let _ = self.remote_submit_get(
+                                RemoteKind::SettingsOrgContacts,
+                                "settings",
+                                "/v1/org/contacts".to_string(),
+                            );
                         }
                     }
                 }

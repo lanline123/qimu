@@ -554,13 +554,15 @@ impl App {
         let is_super = self.role() == "super";
         if !self.settings.grants_loaded {
             self.settings.grants_loaded = true;
-            if let Ok(v) = self.call("GET", "/v1/grants", None) {
-                self.grants = v
-                    .get("grants")
-                    .and_then(|g| g.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-            }
+            // Async P1-B: the first read rides the TM; the
+            // fill-in (`on_settings_read_landed`) sets
+            // `self.grants`, and a failure leaves the standing
+            // list, as the synchronous read did.
+            let _ = self.remote_submit_get(
+                RemoteKind::SettingsGrants,
+                "settings",
+                "/v1/grants".to_string(),
+            );
         }
         let depts = self
             .org
@@ -659,16 +661,14 @@ impl App {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(tr("刷新授权列表")).clicked() {
-                        match self.call("GET", "/v1/grants", None) {
-                            Ok(v) => {
-                                self.grants = v
-                                    .get("grants")
-                                    .and_then(|g| g.as_array())
-                                    .cloned()
-                                    .unwrap_or_default();
-                            }
-                            Err(e) => self.msg = e,
-                        }
+                        // Async P1-B: same fill-in as the first
+                        // read; its failure surfaces as the
+                        // message, as the synchronous read's did.
+                        let _ = self.remote_submit_get(
+                            RemoteKind::SettingsGrantsRefresh,
+                            "settings",
+                            "/v1/grants".to_string(),
+                        );
                     }
                 });
             });

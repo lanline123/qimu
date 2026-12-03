@@ -337,10 +337,32 @@ pub(super) struct LangSwitchCounts {
 }
 
 /// 索引详情帧状态：一个打开的索引的全部工作状态，随帧销毁。
+/// One standing language-probe run (async P1-B): the
+/// per-language lang-resolve harvests of
+/// `refresh_lang_switch` land independently and assemble
+/// when the last one arrives (index/detail.rs).
+pub(super) struct LangProbeRun {
+    pub(super) results: std::collections::HashMap<String, Result<Value, String>>,
+    pub(super) pending: usize,
+}
+
 pub(super) struct IndexDetailState {
     pub(super) index_id: String,
     pub(super) detail: Value,
     pub(super) branch: String,
+    /// Async P1-B: the open's detail read is still in flight
+    /// (the frame was pushed over an empty detail); the
+    /// fill-in completes the frame or retires it.
+    pub(super) open_in_flight: bool,
+    /// Async P1-B: the branch whose detail read is in
+    /// flight, while a branch switch is landing.
+    pub(super) branch_pending: Option<String>,
+    /// Async P1-B: probe generation — bumped by every
+    /// `refresh_lang_switch`, so a superseded probe's late
+    /// legs recognize themselves as stale.
+    pub(super) probe_seq: u64,
+    /// Async P1-B: the standing probe run's landed legs.
+    pub(super) probe_run: Option<LangProbeRun>,
     pub(super) commits: Option<Value>,
     pub(super) exports: Option<Value>,
     pub(super) lineage: Option<Result<IndexGraph, String>>,
@@ -476,6 +498,10 @@ impl IndexDetailState {
             index_id: index_id.to_string(),
             detail: json!({}),
             branch,
+            open_in_flight: false,
+            branch_pending: None,
+            probe_seq: 0,
+            probe_run: None,
             commits: None,
             exports: None,
             lineage: None,

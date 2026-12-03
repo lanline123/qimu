@@ -214,6 +214,186 @@ impl App {
         }
     }
 
+    /// The settings surfaces' TM fill-in (async P1-B): every
+    /// settings first read lands here. The flag-guarded
+    /// first reads keep the synchronous failure shape —
+    /// defaults stand, no complaint — except where the
+    /// synchronous version itself reported (the manual
+    /// grants refresh, the pd-admin note). Editable cards
+    /// apply through their pre-submit snapshot: if the
+    /// user has touched the card since submission, the
+    /// landed read is dropped rather than overwriting the
+    /// edit (see `ent_snap` / `ai_snap` / `sub_snap`).
+    pub(super) fn on_settings_read_landed(&mut self, ev: RemoteEvent) {
+        match ev.kind {
+            RemoteKind::SettingsGrants | RemoteKind::SettingsGrantsRefresh => {
+                match ev.outcome {
+                    Ok(v) => {
+                        self.grants = v
+                            .get("grants")
+                            .and_then(|g| g.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    Err(e) => {
+                        if ev.kind == RemoteKind::SettingsGrantsRefresh {
+                            self.msg = e.into_string();
+                        }
+                    }
+                }
+            }
+            RemoteKind::SettingsEnterprise => {
+                if let Ok(v) = ev.outcome {
+                    let untouched = self.settings.ent_snap.as_ref().is_some_and(|snap| {
+                        snap.0 == self.settings.ent_subscribed
+                            && snap.1 == self.settings.ent_features
+                            && snap.2 == self.settings.ent_expires_ms
+                    });
+                    if untouched {
+                        if let Some(b) = v.get("subscribed").and_then(|x| x.as_bool()) {
+                            self.settings.ent_subscribed = b;
+                        }
+                        if let Some(obj) = v.get("features").and_then(|x| x.as_object()) {
+                            self.settings.ent_features = obj
+                                .iter()
+                                .map(|(k, val)| (k.clone(), val.as_bool().unwrap_or(false)))
+                                .collect();
+                        }
+                        if let Some(ms) = v.get("expires_ms").and_then(|x| x.as_i64()) {
+                            self.settings.ent_expires_ms = ms;
+                        }
+                    }
+                }
+            }
+            RemoteKind::SettingsPdProducts => match ev.outcome {
+                Ok(v) => {
+                    if let Some(arr) = v.get("products").and_then(|x| x.as_array()) {
+                        self.settings.pd_admin_items = arr.clone();
+                    }
+                }
+                Err(e) => self.settings.pd_admin_note = e.into_string(),
+            },
+            RemoteKind::SettingsPdFolders => {
+                if let Ok(v) = ev.outcome {
+                    if let Some(arr) = v.get("folders").and_then(|x| x.as_array()) {
+                        self.settings.pd_admin_folders = arr
+                            .iter()
+                            .filter(|f| s(f, "origin") == "admin")
+                            .cloned()
+                            .collect();
+                    }
+                }
+            }
+            RemoteKind::SettingsSubmissions => {
+                if let Ok(v) = ev.outcome {
+                    let untouched = self.settings.sub_snap.as_ref().is_some_and(|snap| {
+                        snap.0 == self.settings.sub_ttl_days
+                            && snap.1 == self.settings.pub_self_maint
+                            && snap.2 == self.settings.pub_default_mode
+                            && snap.3 == self.settings.pub_minor_mode
+                    });
+                    if untouched {
+                        if let Some(d) = v.get("pending_ttl_days").and_then(|x| x.as_i64()) {
+                            self.settings.sub_ttl_days = d;
+                        }
+                        if let Some(b) = v.get("self_maint_enabled").and_then(|x| x.as_bool()) {
+                            self.settings.pub_self_maint = b;
+                        }
+                        if let Some(m) = v.get("default_publish_mode").and_then(|x| x.as_str()) {
+                            self.settings.pub_default_mode = m.to_string();
+                        }
+                        if let Some(m) = v.get("minor_edit_mode").and_then(|x| x.as_str()) {
+                            self.settings.pub_minor_mode = m.to_string();
+                        }
+                    }
+                }
+            }
+            RemoteKind::SettingsBackup => {
+                if let Ok(v) = ev.outcome {
+                    self.settings.server_backup_info = Some(v);
+                }
+            }
+            RemoteKind::SettingsAi => {
+                if let Ok(v) = ev.outcome {
+                    let untouched = self.settings.ai_snap.as_ref().is_some_and(|snap| {
+                        snap.0 == self.settings.ai_provider
+                            && snap.1 == self.settings.ai_endpoint
+                            && snap.2 == self.settings.ai_model
+                            && snap.3 == self.settings.ai_has_key
+                    });
+                    if untouched {
+                        self.settings.ai_provider = s(&v, "provider");
+                        self.settings.ai_endpoint = s(&v, "endpoint");
+                        self.settings.ai_model = s(&v, "model");
+                        self.settings.ai_has_key =
+                            v.get("has_key").and_then(|x| x.as_bool()).unwrap_or(false);
+                    }
+                }
+            }
+            RemoteKind::SettingsGlossary => {
+                if let Ok(v) = ev.outcome {
+                    let untouched = self.settings.ai_snap.as_ref().is_some_and(|snap| {
+                        snap.4 == self.settings.glossary_text
+                    });
+                    if untouched {
+                        if let Some(pairs) = v.get("pairs").and_then(|x| x.as_array()) {
+                            self.settings.glossary_text = pairs
+                                .iter()
+                                .map(|pr| format!("{}={}", s(pr, "src"), s(pr, "dst")))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                        }
+                    }
+                }
+            }
+            RemoteKind::SettingsAiStatus => {
+                if let Ok(v) = ev.outcome {
+                    self.ai_status = Some(v);
+                    self.say("AI 服务状态已刷新");
+                }
+            }
+            RemoteKind::SettingsOrgContacts => {
+                if let Ok(resp) = ev.outcome {
+                    self.settings.org_contacts =
+                        resp["users"].as_array().cloned().unwrap_or_default();
+                }
+            }
+            RemoteKind::SettingsLanguages => {
+                match ev.outcome {
+                    Ok(v) => {
+                        self.settings.lang_mgmt_state = CallState::Idle;
+                        self.apply_languages_payload(&v);
+                        if let Some(arr) = v.get("languages").and_then(|x| x.as_array()) {
+                            self.settings.lang_mgmt = Some(
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect(),
+                            );
+                        }
+                        self.settings.lang_mgmt_used = v
+                            .get("used_codes")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                    Err(e) => {
+                        self.settings.lang_mgmt_state = CallState::Failed {
+                            err: e,
+                            retry: None,
+                        };
+                        self.settings.lang_mgmt_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn st_nav_body(&mut self, ui: &mut egui::Ui) {
         let sections = self.settings_sections();
         if self.settings.section >= sections.len() {
@@ -641,6 +821,23 @@ pub(super) struct SettingsState {
     pub(super) lang_mgmt_input: String,
     pub(super) lang_mgmt_drag: Option<usize>,
     pub(super) lang_mgmt_dirty: bool,
+    /// Async P1-B: the language manager's first-read slot
+    /// and its failure retry point (the synchronous read
+    /// retried on every frame while it kept failing; the
+    /// TM version retries at a human cadence instead).
+    pub(super) lang_mgmt_state: CallState<()>,
+    pub(super) lang_mgmt_retry_after: Option<std::time::Instant>,
+    /// Async P1-B: pre-submit snapshots of the editable
+    /// settings cards whose first reads now land
+    /// asynchronously — a fill-in applies only while the
+    /// card still holds exactly the values it held at
+    /// submission, so a late read can never overwrite an
+    /// edit the user made while it was in flight (the
+    /// synchronous read made the race impossible; the
+    /// snapshot is what keeps it impossible).
+    pub(super) ent_snap: Option<(bool, BTreeMap<String, bool>, i64)>,
+    pub(super) ai_snap: Option<(String, String, String, bool, String)>,
+    pub(super) sub_snap: Option<(i64, bool, String, String)>,
     pub(super) dept_name: String,
     pub(super) dept_rename: String,
     pub(super) org_sel_dept: Option<String>,

@@ -776,40 +776,148 @@ impl App {
                 w.empty_selected = None;
             }
         }
-        match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
-            Ok(v) => {
-                let mut st = UnitState::new(unit_id, v.clone());
-                // default the publish target to the unit's first rendition
-                if let Some(first) = v
-                    .get("renditions")
-                    .and_then(|r| r.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|r| r.get("rendition"))
-                {
-                    st.publish_form = s(first, "form");
-                    st.publish_lang = s(first, "lang");
-                }
-                if let Some(u) = v.get("unit") {
-                    let rev = i(u, "current_revision");
-                    let ver = if rev > 0 {
-                        format!("r{rev}")
-                    } else {
-                        String::new()
-                    };
-                    self.note_recent("unit", unit_id, &s(u, "name"), &ver);
-                }
-                self.load_attachments(unit_id);
-                st.bindings = self
-                    .call_work("GET", &format!("/v1/units/{unit_id}/page-bindings"), None)
-                    .ok()
-                    .and_then(|b| b.get("bindings").and_then(|x| x.as_array()).cloned())
-                    .unwrap_or_default();
-                if !push {
-                    self.content.stack.pop_to(0);
-                }
-                self.content.stack.push(ContentFrame::Unit(st));
+        // Async P1-B (DESIGN §1.4 A class): the open's reads
+        // ride the TaskManager — the frame is pushed at once
+        // over an empty detail (the detail page's own empty
+        // state is the loading face) and the fill-ins in
+        // `on_unit_open_landed` land the payload. A failed
+        // detail read pops the frame back off and reports
+        // exactly as the synchronous open did; the outcome set
+        // (frame + data, or no frame + 打开失败） is unchanged.
+        let mut st = UnitState::new(unit_id, json!({}));
+        st.open_in_flight = true;
+        if !push {
+            self.content.stack.pop_to(0);
+        }
+        self.content.stack.push(ContentFrame::Unit(st));
+        self.load_attachments(unit_id);
+        match self.remote_submit_work_get(
+            RemoteKind::UnitOpenDetail,
+            unit_id,
+            format!("/v1/units/{unit_id}"),
+        ) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_unit_open_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::UnitOpenDetail,
+                    res_key: unit_id.to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+                return;
             }
-            Err(e) => self.msg = format!("打开失败：{e}"),
+        }
+        match self.remote_submit_work_get(
+            RemoteKind::UnitOpenBindings,
+            unit_id,
+            format!("/v1/units/{unit_id}/page-bindings"),
+        ) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_unit_open_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::UnitOpenBindings,
+                    res_key: unit_id.to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+            }
+        }
+    }
+
+    /// Fill-in for the #31 open's two reads (async P1-B): the
+    /// detail leg completes the frame the open pushed (or
+    /// retires it, on failure), the bindings leg fills the
+    /// frame's binding rows. A frame that has since closed or
+    /// been replaced makes both legs no-ops — the synchronous
+    /// open had no such window, the checks are what keep the
+    /// asynchronous one honest.
+    pub(super) fn on_unit_open_landed(&mut self, ev: RemoteEvent) {
+        let unit_id = ev.res_key.clone();
+        match ev.kind {
+            RemoteKind::UnitOpenDetail => match ev.outcome {
+                Ok(v) => {
+                    let mut landed = false;
+                    for frame in self.content.stack.iter_mut() {
+                        if let ContentFrame::Unit(st) = frame {
+                            if st.unit_id == unit_id && st.open_in_flight {
+                                st.detail = v.clone();
+                                // default the publish target to
+                                // the unit's first rendition
+                                if let Some(first) = v
+                                    .get("renditions")
+                                    .and_then(|r| r.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|r| r.get("rendition"))
+                                {
+                                    st.publish_form = s(first, "form");
+                                    st.publish_lang = s(first, "lang");
+                                }
+                                st.open_in_flight = false;
+                                landed = true;
+                            }
+                        }
+                    }
+                    if landed {
+                        if let Some(u) = v.get("unit") {
+                            let rev = i(u, "current_revision");
+                            let ver = if rev > 0 {
+                                format!("r{rev}")
+                            } else {
+                                String::new()
+                            };
+                            self.note_recent("unit", &unit_id, &s(u, "name"), &ver);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Retire the pending frame and report,
+                    // exactly the synchronous open's failure
+                    // shape. The frame is popped when it is the
+                    // stack top; a pending frame somehow covered
+                    // by a later push is marked dead instead
+                    // (its empty detail never fills, and the
+                    // user's current page is not yanked away).
+                    let mut retired = false;
+                    if matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id && st.open_in_flight)
+                    {
+                        self.content.stack.pop();
+                        retired = true;
+                    } else {
+                        for frame in self.content.stack.iter_mut() {
+                            if let ContentFrame::Unit(st) = frame {
+                                if st.unit_id == unit_id && st.open_in_flight {
+                                    st.open_in_flight = false;
+                                    retired = true;
+                                }
+                            }
+                        }
+                    }
+                    if retired {
+                        self.msg = format!("打开失败：{}", e.into_string());
+                    }
+                }
+            },
+            RemoteKind::UnitOpenBindings => {
+                if let Ok(b) = ev.outcome {
+                    let rows = b
+                        .get("bindings")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    for frame in self.content.stack.iter_mut() {
+                        if let ContentFrame::Unit(st) = frame {
+                            if st.unit_id == unit_id {
+                                st.bindings = rows.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -823,38 +931,122 @@ impl App {
             self.open_unit_detail(unit_id);
             return;
         }
-        let detail = match self.call_work("GET", &format!("/v1/units/{unit_id}"), None) {
-            Ok(detail) => detail,
-            Err(error) => {
-                self.msg = format!("刷新失败：{error}");
-                return;
-            }
-        };
-        let bindings = match self.call_work(
-            "GET",
-            &format!("/v1/units/{unit_id}/page-bindings"),
-            None,
-        ) {
-            Ok(value) => value
-                .get("bindings")
-                .and_then(|x| x.as_array())
-                .cloned()
-                .unwrap_or_default(),
-            Err(error) => {
-                self.msg = format!("刷新绑定失败：{error}");
-                return;
-            }
-        };
+        // Async P1-B: both reads ride the TM; the pair is
+        // applied together by `on_unit_reload_landed` when
+        // both legs have landed — the synchronous version
+        // applied nothing unless both reads succeeded, and
+        // the asynchronous one keeps that all-or-nothing
+        // shape (a failed leg reports and discards the pair).
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-            st.detail = detail.clone();
-            st.bindings = bindings.clone();
-            st.bind_pick = None;
+            st.reload_acc = Some(UnitReloadAcc {
+                detail: None,
+                bindings: None,
+            });
         }
-        for overlay in &mut self.overlays {
-            if let Overlay::Light(light) = overlay {
-                if light.unit_id == unit_id {
-                    light.bindings = bindings.clone();
-                    light.targets = binding_targets(&detail, &s(&light.version, "id"));
+        match self.remote_submit_work_get(
+            RemoteKind::UnitReloadDetail,
+            unit_id,
+            format!("/v1/units/{unit_id}"),
+        ) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_unit_reload_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::UnitReloadDetail,
+                    res_key: unit_id.to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+                return;
+            }
+        }
+        match self.remote_submit_work_get(
+            RemoteKind::UnitReloadBindings,
+            unit_id,
+            format!("/v1/units/{unit_id}/page-bindings"),
+        ) {
+            SubmitResult::Flight(_) => {}
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_unit_reload_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::UnitReloadBindings,
+                    res_key: unit_id.to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+            }
+        }
+    }
+
+    /// Fill-in for the #31 reload's two reads (async P1-B):
+    /// legs accumulate in the frame's `reload_acc`; the pair
+    /// applies together, or the first failure reports with
+    /// the synchronous version's own wording and discards
+    /// the pair. Legs that arrive after the frame has closed
+    /// or changed are dropped.
+    pub(super) fn on_unit_reload_landed(&mut self, ev: RemoteEvent) {
+        let unit_id = ev.res_key.clone();
+        let is_detail = ev.kind == RemoteKind::UnitReloadDetail;
+        // Stage the leg into the accumulator.
+        let mut failed: Option<String> = None;
+        let mut ready: Option<(Value, Value)> = None;
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id != unit_id {
+                return;
+            }
+            if st.reload_acc.is_none() {
+                return;
+            }
+            match ev.outcome {
+                Ok(v) => {
+                    let acc = st.reload_acc.as_mut().unwrap();
+                    if is_detail {
+                        acc.detail = Some(v);
+                    } else {
+                        acc.bindings = Some(
+                            v.get("bindings")
+                                .and_then(|x| x.as_array())
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if acc.detail.is_some() && acc.bindings.is_some() {
+                        let acc = st.reload_acc.take().unwrap();
+                        ready = Some((acc.detail.unwrap(), acc.bindings.unwrap()));
+                    }
+                }
+                Err(e) => {
+                    st.reload_acc = None;
+                    failed = Some(
+                        if is_detail {
+                            format!("刷新失败：{}", e.into_string())
+                        } else {
+                            format!("刷新绑定失败：{}", e.into_string())
+                        },
+                    );
+                }
+            }
+        } else {
+            return;
+        }
+        if let Some(msg) = failed {
+            self.msg = msg;
+            return;
+        }
+        if let Some((detail, bindings)) = ready {
+            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                st.detail = detail.clone();
+                st.bindings = bindings.clone();
+                st.bind_pick = None;
+            }
+            for overlay in &mut self.overlays {
+                if let Overlay::Light(light) = overlay {
+                    if light.unit_id == unit_id {
+                        light.bindings = bindings.clone();
+                        light.targets = binding_targets(&detail, &s(&light.version, "id"));
+                    }
                 }
             }
         }
@@ -911,17 +1103,28 @@ impl App {
     }
 
     pub(super) fn load_attachments(&mut self, parent_id: &str) {
-        if let Ok(v) = self.call_work(
-            "GET",
-            &format!("/v1/attachments?parent_id={parent_id}"),
-            None,
-        ) {
+        // Async P1-B: a pure cache fill — the synchronous
+        // version's failure shape was silence (the cache
+        // simply stayed unfilled), so the TM flight is
+        // fire-and-forget and `on_attachments_landed` keeps
+        // the same silence. Repeated opens of the same parent
+        // merge into the one in-flight GET (TM dedup).
+        let _ = self.remote_submit_work_get(
+            RemoteKind::Attachments,
+            parent_id,
+            format!("/v1/attachments?parent_id={parent_id}"),
+        );
+    }
+
+    /// Fill-in for the attachment list read (async P1-B).
+    pub(super) fn on_attachments_landed(&mut self, ev: RemoteEvent) {
+        if let Ok(v) = ev.outcome {
             let arr = v
                 .get("attachments")
                 .and_then(|a| a.as_array())
                 .cloned()
                 .unwrap_or_default();
-            self.att_cache.insert(parent_id.to_string(), arr);
+            self.att_cache.insert(ev.res_key.clone(), arr);
         }
     }
 
