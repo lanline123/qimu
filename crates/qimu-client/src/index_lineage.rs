@@ -481,7 +481,6 @@ fn rg_clone_pill(
     let amber = palette_color(CHIP_ORANGE_FG);
     let frame = egui::Frame::NONE
         .fill(palette_color(CHIP_ORANGE_BG))
-        .stroke(egui::Stroke::new(1.0, amber))
         .corner_radius(13)
         .inner_margin(egui::Margin {
             left: 12,
@@ -515,6 +514,21 @@ fn rg_clone_pill(
                 );
             });
         });
+    // The prototype uses a dashed amber outline for .rg-clone.
+    // egui Frame only supports solid strokes, so draw the four
+    // dashed edges explicitly instead of changing it to solid.
+    let border = frame.response.rect.shrink(0.5);
+    let dash = egui::Stroke::new(1.0, amber);
+    for (a, b) in [
+        (border.left_top(), border.right_top()),
+        (border.right_top(), border.right_bottom()),
+        (border.right_bottom(), border.left_bottom()),
+        (border.left_bottom(), border.left_top()),
+    ] {
+        for shape in egui::Shape::dashed_line(&[a, b], dash, 4.0, 3.0) {
+            ui.painter().add(shape);
+        }
+    }
     ui.interact(
         frame.response.rect,
         ui.make_persistent_id(("rg-clone", id)),
@@ -779,12 +793,16 @@ fn lineage_row(
     let mut button3_rect = egui::Rect::NOTHING;
     let dot_color = rg_fade(dot_color, dim);
     let frame = egui::Frame::NONE
+        // Match .rg-branch: panel2 surface, 1px separator,
+        // 8px radius and 8px/12px padding. The previous
+        // FIELD_BG + 1.5px + 6px combination made each row
+        // read like a compact form field rather than a tree node.
         .fill(rg_fade(
-            palette_color(if cur { ACCENT_SOFT } else { FIELD_BG }),
+            palette_color(if cur { ACCENT_SOFT } else { CARD_BG }),
             dim,
         ))
         .stroke(egui::Stroke::new(
-            1.5,
+            1.0,
             rg_fade(
                 if cur || pos {
                     ACCENT
@@ -794,7 +812,7 @@ fn lineage_row(
                 dim,
             ),
         ))
-        .corner_radius(6)
+        .corner_radius(8)
         .inner_margin(egui::Margin {
             left: 12,
             right: 12,
@@ -943,18 +961,12 @@ fn lineage_row(
         // (prototype CSS: box-shadow 0 0 0 1px
         // var(--accent) inset, identically on
         // .rg-vernode.rg-pos > .rg-verrow and on
-        // .rg-branch.cur): a 1px accent band
-        // immediately inside the row's border,
-        // concentric with its radius (6 - 1.5 border =
-        // 4.5), in the border's own colour pipeline so a
-        // faded row fades its ring with it (the S4
-        // whole-node rule). `pos` and `cur` never
-        // coincide at a call site, so the band still
-        // paints exactly once per row.
+        // .rg-branch.cur): a 1px accent band immediately
+        // inside the 1px outer border (8px radius).
         ui.painter().rect_stroke(
-            rect.shrink(1.5),
-            4.5,
-            egui::Stroke::new(1.0, rg_fade(ACCENT, dim)),
+            rect.shrink(1.0),
+            7.0,
+            egui::Stroke::new(1.0, rg_fade(palette_color(ACCENT), dim)),
             egui::StrokeKind::Inside,
         );
     }
