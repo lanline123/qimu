@@ -1604,6 +1604,109 @@ impl Store {
             available_langs: available,
         }
     }
+
+    /// The historical snapshot face's language
+    /// counterpart of one as-of anchor version (user
+    /// ruling 2026-12-04 01:01): a publish (tag) stands
+    /// for the SET of a block's language versions — the
+    /// stored commit pins one anchor version per entry,
+    /// and the set is derived here, at view time, so a
+    /// language line added after the publish still joins
+    /// the set. The pick over the anchor block's standing
+    /// PUBLISHED versions (status `normal`, the block
+    /// harvest's own caliber) in the target language:
+    /// the version carrying the anchor's own number when
+    /// the line has it (versions fixed by one publish
+    /// share a number), else the line's number NEAREST
+    /// the anchor's (see `semver_distance`; an equal
+    /// distance takes the higher number). When the block
+    /// holds no published version in the target language
+    /// at all, the same pick runs over the caller's
+    /// first-priority language (`top_lang`) and the
+    /// result comes back FLAGGED as a fallback (the
+    /// fourth return element): the face presents the
+    /// primary language's content as a stand-in and
+    /// marks it with the standing missing-translation
+    /// chip, exactly the entry wall's mark (user
+    /// correction 2026-12-04 01:09 — an earlier caliber
+    /// for this face carried no mark; it is void).
+    /// Returns the chosen version plus its
+    /// rendition's form and language; None when neither
+    /// language yields a version (the caller presents
+    /// the anchor row untouched, so a block that no
+    /// longer exists keeps the snapshot's own
+    /// not-in-library presentation). An anchor already
+    /// standing in the target language is its own
+    /// counterpart. Presentation only: reads standing
+    /// versions, writes nothing, and the publish record
+    /// is never touched. The entry wall's resolver above
+    /// is a different instrument (page-level bindings;
+    /// same number, else the line's LATEST) and is
+    /// deliberately not reused for the pick — only its
+    /// block harvest (`block_versions`) and language
+    /// truth (`binding_lang_of`) are shared, so the two
+    /// faces' selection calibers stand side by side
+    /// without bending each other.
+    pub fn snapshot_lang_counterpart(
+        &self,
+        anchor_version_id: &str,
+        target_lang: &str,
+        top_lang: &str,
+    ) -> Option<(VersionRec, String, String, bool)> {
+        let target = crate::store::lang_code_of(target_lang);
+        if target.is_empty() {
+            return None;
+        }
+        let anchor = self.get_version(anchor_version_id).ok()?;
+        let anchor_rend = self.get_rendition(&anchor.rendition_id).ok()?;
+        if target == self.binding_lang_of(&anchor.id) {
+            return Some((
+                anchor,
+                anchor_rend.form.clone(),
+                anchor_rend.lang.clone(),
+                false,
+            ));
+        }
+        let anchor_num = crate::semver::SemVer::parse(&anchor.semver).ok()?;
+        let block = self.block_versions(&anchor_rend.unit_id);
+        let pick = |lang: &str| -> Option<VersionRec> {
+            let mut same: Option<VersionRec> = None;
+            let mut nearest: Option<(u64, crate::semver::SemVer, VersionRec)> = None;
+            for (v, held) in &block {
+                if v.status != "normal" || held != lang {
+                    continue;
+                }
+                let Ok(num) = crate::semver::SemVer::parse(&v.semver) else {
+                    continue;
+                };
+                if num == anchor_num {
+                    same = Some(v.clone());
+                    break;
+                }
+                let dist = semver_distance(anchor_num, num);
+                let better = match &nearest {
+                    None => true,
+                    Some((d, n, _)) => dist < *d || (dist == *d && num > *n),
+                };
+                if better {
+                    nearest = Some((dist, num, v.clone()));
+                }
+            }
+            same.or_else(|| nearest.map(|(_, _, v)| v))
+        };
+        let (chosen, fell_back) = match pick(&target) {
+            Some(v) => (v, false),
+            None => {
+                let top = crate::store::lang_code_of(top_lang);
+                if top.is_empty() || top == target {
+                    return None;
+                }
+                (pick(&top)?, true)
+            }
+        };
+        let rend = self.get_rendition(&chosen.rendition_id).ok()?;
+        Some((chosen, rend.form.clone(), rend.lang.clone(), fell_back))
+    }
 }
 
 /// Note a language in a switch outcome's available set
@@ -1613,4 +1716,16 @@ fn note_available(available: &mut Vec<String>, code: &str) {
     if !code.is_empty() && !available.iter().any(|c| c == code) {
         available.push(code.to_string());
     }
+}
+
+/// Lexicographic distance between two version numbers,
+/// for the snapshot counterpart pick: the major
+/// component weighs most, then minor, then patch, each
+/// component's difference capped so the weighted sum
+/// stays comparable across the whole range.
+fn semver_distance(a: crate::semver::SemVer, b: crate::semver::SemVer) -> u64 {
+    fn part(x: u64, y: u64) -> u64 {
+        x.abs_diff(y).min(999_999)
+    }
+    part(a.major, b.major) * 1_000_000 + part(a.minor, b.minor) * 1_000 + part(a.patch, b.patch)
 }

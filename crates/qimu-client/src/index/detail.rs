@@ -888,6 +888,10 @@ impl App {
             d.pinned_seam = None;
             d.idx_edit = None;
         }
+        // An open snapshot follows the switch that just
+        // landed (user ruling 2026-12-04 01:01): its
+        // entries present in the same language.
+        self.ensure_snapshot_lang();
     }
 
     /// Leave the switched view (langswitch line B): the
@@ -910,6 +914,9 @@ impl App {
             d.insert_choice = None;
             d.pinned_seam = None;
         }
+        // The open snapshot's language presentation
+        // retires with the switch.
+        self.ensure_snapshot_lang();
     }
 
     /// The switched view's display pages as an explicit

@@ -648,13 +648,43 @@ pub(crate) fn resolved_entries_at(
     store: &Store,
     commit: &qimu_core::store::CommitRec,
 ) -> Vec<Value> {
+    resolved_entries_at_impl(store, commit, None)
+}
+
+/// The snapshot face's language presentation (user
+/// ruling 2026-12-04 01:01), the local mirror of the
+/// server's `resolved_entries_at_lang`: the as-of rows
+/// with each entry's anchor version presented by its
+/// block counterpart in `target` — same number, else
+/// nearest, else the `top` language's pick (core
+/// `snapshot_lang_counterpart` carries the pick; this
+/// layer only rewrites the row's presented version,
+/// form and language, and flags the row
+/// `lang_presented` (`lang_missing` too when the pick
+/// fell back to the top language). Presentation only:
+/// the commit's
+/// stored entries are never rewritten.
+pub(crate) fn resolved_entries_at_lang(
+    store: &Store,
+    commit: &qimu_core::store::CommitRec,
+    target: &str,
+    top: &str,
+) -> Vec<Value> {
+    resolved_entries_at_impl(store, commit, Some((target, top)))
+}
+
+fn resolved_entries_at_impl(
+    store: &Store,
+    commit: &qimu_core::store::CommitRec,
+    lang_pick: Option<(&str, &str)>,
+) -> Vec<Value> {
     commit
         .entries
         .iter()
         .map(|e| {
             let unit = store.get_unit(&e.unit_id.0).ok();
             let rend = store.get_rendition(&e.rendition_id.0).ok();
-            let resolved = store
+            let mut resolved = store
                 .resolve_entry_version_at(e, commit.created_ms)
                 .ok()
                 .flatten();
@@ -664,18 +694,58 @@ pub(crate) fn resolved_entries_at(
                 }
                 _ => None,
             };
-            let substituted = match (&locked_id, &resolved) {
+            let mut substituted = match (&locked_id, &resolved) {
                 (Some(lid), Some(v)) => &v.id != lid,
                 _ => false,
             };
-            json!({
+            let mut form = rend.as_ref().map(|r| r.form.clone());
+            let mut lang = rend.as_ref().map(|r| r.lang.clone());
+            let mut lang_presented = false;
+            let mut lang_missing = false;
+            if let (Some(anchor), Some((target, top))) = (&resolved, lang_pick) {
+                if let Some((v, f, l, fell_back)) =
+                    store.snapshot_lang_counterpart(&anchor.id, target, top)
+                {
+                    if v.id != anchor.id {
+                        form = Some(f);
+                        lang = Some(l);
+                        substituted = false;
+                        resolved = Some(v);
+                    }
+                    if fell_back {
+                        // The block holds nothing in the
+                        // target language: what presents is
+                        // the first-priority language's
+                        // content, and the row says so — the
+                        // face marks it with the standing
+                        // missing-translation chip (user
+                        // correction 2026-12-04 01:09). The
+                        // fallback can land on the anchor
+                        // itself (it already stands in the
+                        // top language); the mark rides
+                        // either way.
+                        lang_missing = true;
+                    }
+                    if fell_back || v.id != anchor.id {
+                        lang_presented = true;
+                    }
+                }
+            }
+            let mut row = json!({
                 "entry": e,
                 "unit_name": unit.map(|u| u.name),
-                "form": rend.as_ref().map(|r| r.form.clone()),
-                "lang": rend.as_ref().map(|r| r.lang.clone()),
+                "form": form,
+                "lang": lang,
                 "resolved": resolved,
                 "substituted": substituted,
-            })
+            });
+            if lang_presented {
+                row["lang_presented"] = Value::Bool(true);
+            }
+            if lang_missing {
+                row["lang_missing"] = Value::Bool(true);
+            }
+            row
         })
         .collect()
 }

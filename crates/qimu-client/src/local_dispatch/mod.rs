@@ -28,7 +28,8 @@ pub(super) use dispatch::DispatchOutcome;
 pub(super) use lease::{claimed_write, lazy_lease_id, EDIT_LOCK_TTL_MS, LAZY_LEASE_TTL_MS};
 pub(crate) use deck::{
     build_deck_local, build_deck_local_asof, entries_deck_spec, entry_set_entries,
-    entry_set_pages_of, resolved_entries, resolved_entries_at, resolved_entries_pinned,
+    entry_set_pages_of, resolved_entries, resolved_entries_at, resolved_entries_at_lang,
+    resolved_entries_pinned,
     spec_pages_for, unit_json, unit_pages_entries, unit_pages_specs_of, EntrySetPage,
     UnitPagesSpec,
 };

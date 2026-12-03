@@ -2187,10 +2187,25 @@ impl LocalStore {
                     if commit.index_id != *id {
                         return Err(NOT_FOUND.to_string());
                     }
+                    // The language presentation rides the
+                    // same door (user ruling 2026-12-04
+                    // 01:01): with `lang` named, the rows
+                    // present each anchor's block
+                    // counterpart in it (the deck twin of
+                    // the server handler's pick).
+                    let rows = match query_param(q, "lang").filter(|l| !l.is_empty()) {
+                        Some(lang) => resolved_entries_at_lang(
+                            &store,
+                            &commit,
+                            &lang,
+                            &query_param(q, "top").unwrap_or_default(),
+                        ),
+                        None => resolved_entries_at(&store, &commit),
+                    };
                     Ok(json!({
                         "commit": serde_json::to_value(&commit)
                             .unwrap_or(Value::Null),
-                        "resolved_entries": resolved_entries_at(&store, &commit),
+                        "resolved_entries": rows,
                     }))
                 }
                 ("POST", ["v1", "indexes"]) => {

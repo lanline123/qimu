@@ -315,10 +315,16 @@ impl App {
                                     commit_id,
                                     label,
                                     data,
+                                    lang_data: None,
                                 });
                                 st.compare = None;
                             }
                         }
+                        // A snapshot opened under a standing
+                        // switch presents in the switched
+                        // language from its first frame (user
+                        // ruling 2026-12-04 01:01).
+                        self.ensure_snapshot_lang();
                     }
                 }
                 Some(IndexDetailAction::CloseSnapshot) => {

@@ -118,13 +118,40 @@ pub(crate) fn resolved_entries_for(st: &St, entries: &[IndexEntry]) -> Vec<Value
 /// (snapshot design §1.3/§3). Same JSON shape as
 /// `resolved_entries`; only the resolution clock differs.
 pub(crate) fn resolved_entries_at(st: &St, commit: &CommitRec) -> Vec<Value> {
-    resolved_entries_impl_at(st, &commit.entries, commit.created_ms)
+    resolved_entries_impl_at(st, &commit.entries, commit.created_ms, None)
+}
+
+/// The snapshot face's language presentation (user
+/// ruling 2026-12-04 01:01): the as-of rows with each
+/// entry's anchor version presented by its block
+/// counterpart in `target` — same number, else nearest,
+/// else the `top` language's pick (core
+/// `snapshot_lang_counterpart` carries the pick; this
+/// layer only rewrites the row's presented version,
+/// form and language, and flags the row
+/// `lang_presented` (`lang_missing` too when the pick
+/// fell back to the top language). Presentation only:
+/// the commit's
+/// stored entries are never rewritten.
+pub(crate) fn resolved_entries_at_lang(
+    st: &St,
+    commit: &CommitRec,
+    target: &str,
+    top: &str,
+) -> Vec<Value> {
+    resolved_entries_impl_at(
+        st,
+        &commit.entries,
+        commit.created_ms,
+        Some((target, top)),
+    )
 }
 
 pub(crate) fn resolved_entries_impl_at(
     st: &St,
     entries: &[IndexEntry],
     as_of_ms: i64,
+    lang_pick: Option<(&str, &str)>,
 ) -> Vec<Value> {
     let store = st.store.lock().unwrap();
     entries
@@ -132,23 +159,63 @@ pub(crate) fn resolved_entries_impl_at(
         .map(|e| {
             let unit = store.get_unit(&e.unit_id.0).ok();
             let rend = store.get_rendition(&e.rendition_id.0).ok();
-            let resolved = store.resolve_entry_version_at(e, as_of_ms).ok().flatten();
+            let mut resolved = store.resolve_entry_version_at(e, as_of_ms).ok().flatten();
             let locked_id = match &e.policy {
                 EntryPolicy::Locked { version_id } => Some(version_id.0.clone()),
                 _ => None,
             };
-            let substituted = match (&locked_id, &resolved) {
+            let mut substituted = match (&locked_id, &resolved) {
                 (Some(lid), Some(v)) => &v.id != lid,
                 _ => false,
             };
-            json!({
+            let mut form = rend.as_ref().map(|r| r.form.clone());
+            let mut lang = rend.as_ref().map(|r| r.lang.clone());
+            let mut lang_presented = false;
+            let mut lang_missing = false;
+            if let (Some(anchor), Some((target, top))) = (&resolved, lang_pick) {
+                if let Some((v, f, l, fell_back)) =
+                    store.snapshot_lang_counterpart(&anchor.id, target, top)
+                {
+                    if v.id != anchor.id {
+                        form = Some(f);
+                        lang = Some(l);
+                        substituted = false;
+                        resolved = Some(v);
+                    }
+                    if fell_back {
+                        // The block holds nothing in the
+                        // target language: what presents is
+                        // the first-priority language's
+                        // content, and the row says so — the
+                        // face marks it with the standing
+                        // missing-translation chip (user
+                        // correction 2026-12-04 01:09). The
+                        // fallback can land on the anchor
+                        // itself (it already stands in the
+                        // top language); the mark rides
+                        // either way.
+                        lang_missing = true;
+                    }
+                    if fell_back || v.id != anchor.id {
+                        lang_presented = true;
+                    }
+                }
+            }
+            let mut row = json!({
                 "entry": e,
                 "unit_name": unit.map(|u| u.name),
-                "form": rend.as_ref().map(|r| r.form.clone()),
-                "lang": rend.as_ref().map(|r| r.lang.clone()),
+                "form": form,
+                "lang": lang,
                 "resolved": resolved,
                 "substituted": substituted,
-            })
+            });
+            if lang_presented {
+                row["lang_presented"] = Value::Bool(true);
+            }
+            if lang_missing {
+                row["lang_missing"] = Value::Bool(true);
+            }
+            row
         })
         .collect()
 }
@@ -359,6 +426,19 @@ pub(crate) async fn list_commits(
 #[derive(Deserialize)]
 pub(crate) struct SnapshotQuery {
     commit: String,
+    /// Optional language presentation for the snapshot
+    /// face (user ruling 2026-12-04 01:01): when present,
+    /// each entry's as-of anchor version is presented by
+    /// its block counterpart in this language (same
+    /// number, else nearest; the block holding no version
+    /// in it falls back to the `top` language's pick).
+    /// Absent = the historical rows exactly as resolved.
+    #[serde(default)]
+    lang: Option<String>,
+    /// The caller's first-priority language, the
+    /// snapshot presentation's fallback pick.
+    #[serde(default)]
+    top: Option<String>,
 }
 
 /// The historical snapshot of one commit (snapshot design
@@ -387,9 +467,18 @@ pub(crate) async fn index_snapshot(
         }
         commit
     };
+    let rows = match q.lang.as_deref().filter(|l| !l.is_empty()) {
+        Some(lang) => resolved_entries_at_lang(
+            &st,
+            &commit,
+            lang,
+            q.top.as_deref().unwrap_or_default(),
+        ),
+        None => resolved_entries_at(&st, &commit),
+    };
     Ok(Json(json!({
         "commit": commit,
-        "resolved_entries": resolved_entries_at(&st, &commit),
+        "resolved_entries": rows,
     })))
 }
 

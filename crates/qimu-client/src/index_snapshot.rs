@@ -19,6 +19,16 @@ pub(super) struct SnapshotView {
     pub(super) commit_id: String,
     pub(super) label: String,
     pub(super) data: Result<Value, String>,
+    /// The language presentation of this snapshot (user
+    /// ruling 2026-12-04 01:01): the same payload fetched
+    /// with a view language named — each entry's anchor
+    /// version presented by its block counterpart in that
+    /// language — tagged with the language it serves.
+    /// Kept beside the raw payload, never instead of it:
+    /// the wall renders it only while the detail stands
+    /// switched to that language, and clearing the switch
+    /// retires it (`ensure_snapshot_lang`).
+    pub(super) lang_data: Option<(String, Result<Value, String>)>,
 }
 
 /// One open compare face: two commit ids and their snapshot
@@ -323,6 +333,92 @@ impl App {
         )
     }
 
+    /// The snapshot's language presentation (user ruling
+    /// 2026-12-04 01:01): the same snapshot door with the
+    /// view language (and the first-priority language, the
+    /// fallback pick) named — the answering side presents
+    /// each entry's anchor by its block counterpart in
+    /// that language. An answering side that predates the
+    /// parameters ignores them and returns the raw rows,
+    /// which the wall then renders as-is.
+    pub(super) fn fetch_snapshot_lang(
+        &self,
+        index_id: &str,
+        commit_id: &str,
+        lang: &str,
+        top: &str,
+    ) -> Result<Value, String> {
+        self.call_work(
+            "GET",
+            &format!(
+                "/v1/indexes/{index_id}/snapshot?commit={}&lang={}&top={}",
+                query_component(commit_id),
+                query_component(lang),
+                query_component(top)
+            ),
+            None,
+        )
+    }
+
+    /// Keep the open snapshot's language presentation in
+    /// step with the detail's switch state: fetch the
+    /// presentation for the standing view language when
+    /// it is not already held, retire it when the switch
+    /// clears. Called when a snapshot opens, when a
+    /// switch lands and when a switch clears. A failed
+    /// fetch keeps the raw rows and says so once.
+    pub(super) fn ensure_snapshot_lang(&mut self) {
+        let (index_id, commit_id, target) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => match &d.snapshot {
+                Some(sv) => (
+                    d.index_id.clone(),
+                    sv.commit_id.clone(),
+                    d.view_lang.clone(),
+                ),
+                None => return,
+            },
+            _ => return,
+        };
+        let Some(target) = target else {
+            if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                if let Some(sv) = &mut d.snapshot {
+                    sv.lang_data = None;
+                }
+            }
+            return;
+        };
+        let have = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d
+                .snapshot
+                .as_ref()
+                .and_then(|sv| sv.lang_data.as_ref())
+                .map(|(l, _)| l == &target)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if have {
+            return;
+        }
+        let top = self
+            .lang_priority_codes()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let data = self.fetch_snapshot_lang(&index_id, &commit_id, &target, &top);
+        if let Err(e) = &data {
+            self.msg = format!("快照语言呈现读取失败，已按原文显示：{e}");
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            if d.index_id == index_id {
+                if let Some(sv) = &mut d.snapshot {
+                    if sv.commit_id == commit_id {
+                        sv.lang_data = Some((target, data));
+                    }
+                }
+            }
+        }
+    }
+
     /// The snapshot / compare faces: while either is open it
     /// replaces the detail's tabbed faces wholesale (the
     /// prototype's showOldPage hides every other section).
@@ -348,9 +444,24 @@ impl App {
         let Some(snap) = &st.snapshot else { return };
         let label = snap.label.clone();
         let commit_id = snap.commit_id.clone();
+        // The language presentation (user ruling
+        // 2026-12-04 01:01): while the detail stands
+        // switched, the wall renders the snapshot's
+        // language payload — each entry's anchor version
+        // presented by its block counterpart in the view
+        // language — never the raw rows under a
+        // switched-looking face. The raw payload stands
+        // whenever no switch stands, when the
+        // presentation for it has not landed, and when
+        // its fetch failed (the failure was announced at
+        // fetch time).
+        let eff_data = match (&st.view_lang, &snap.lang_data) {
+            (Some(l), Some((tag, Ok(v)))) if tag == l => Ok(v.clone()),
+            _ => snap.data.clone(),
+        };
         // ── old-banner（原型 .old-banner）：琥珀条 + 计数 +
         // 导出当时整稿 / 与当前版对比 / 返回当前版 ──
-        let (total_entries, total_pages) = match &snap.data {
+        let (total_entries, total_pages) = match &eff_data {
             Ok(data) => {
                 let entries = snap_entries(data);
                 (
@@ -456,7 +567,7 @@ impl App {
                     });
             });
         ui.add_space(14.0);
-        let data = match &snap.data {
+        let data = match &eff_data {
             Ok(data) => data.clone(),
             Err(e) => {
                 ui.label(
@@ -540,6 +651,29 @@ impl App {
             .get("substituted")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        // A language-presented row (user ruling
+        // 2026-12-04 01:01): the version on screen is the
+        // anchor's block counterpart in the view
+        // language, so the card's version labels name the
+        // PRESENTED version, not the anchor's number —
+        // the anchor's own labels return with the
+        // unswitched rows.
+        let lang_presented = re
+            .get("lang_presented")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        // A fallback-presented row: the block holds no
+        // version in the view language, so the
+        // first-priority language's content stands in —
+        // and the card marks it with the standing
+        // missing-translation chip, the entry wall's own
+        // mark in the entry wall's own seat (directly
+        // behind the number chip, user correction
+        // 2026-12-04 01:09).
+        let lang_missing = re
+            .get("lang_missing")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         let unit_name = re
             .get("unit_name")
             .and_then(|x| x.as_str())
@@ -615,6 +749,14 @@ impl App {
                                     palette_color(ACCENT_DEEP),
                                     CHIP_BLUE_BG,
                                 );
+                                if lang_missing {
+                                    chip(
+                                        ui,
+                                        tr("缺译"),
+                                        egui::Color32::WHITE,
+                                        CHIP_RED_BG,
+                                    );
+                                }
                                 ui.label(
                                     egui::RichText::new(if unit_name.is_empty() {
                                         "（已删除的模块）".to_string()
@@ -626,12 +768,16 @@ impl App {
                                     .color(palette_color(TEXT_MAIN)),
                                 );
                                 if locked {
-                                    let lock_semver = entry
-                                        .get("locked_semver")
-                                        .and_then(|x| x.as_str())
-                                        .filter(|v| !v.is_empty())
-                                        .map(|v| v.to_string())
-                                        .unwrap_or_else(|| s(&ver, "semver"));
+                                    let lock_semver = if lang_presented && ver.is_object() {
+                                        s(&ver, "semver")
+                                    } else {
+                                        entry
+                                            .get("locked_semver")
+                                            .and_then(|x| x.as_str())
+                                            .filter(|v| !v.is_empty())
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| s(&ver, "semver"))
+                                    };
                                     let lock_label = if lock_semver.is_empty() {
                                         "版本锁定".to_string()
                                     } else {
@@ -697,7 +843,11 @@ impl App {
                                 meta.push(lang.to_string());
                             }
                             if !locked && ver.is_object() {
-                                meta.push(format!("当时最新 v{}", s(&ver, "semver")));
+                                if lang_presented {
+                                    meta.push(format!("呈现版本 v{}", s(&ver, "semver")));
+                                } else {
+                                    meta.push(format!("当时最新 v{}", s(&ver, "semver")));
+                                }
                             }
                             if !meta.is_empty() {
                                 ui.add_space(4.0);
