@@ -282,8 +282,9 @@ impl App {
         // language, when one exists. The candidate set is
         // what replaces the old single-target segctl rail;
         // which candidates reach the rail is the membership
-        // filter below (language priority, user ruling
-        // 2026-12-02: bound languages only).
+        // filter below (user ruling 2026-12-03: bound
+        // languages, and languages the block holds a
+        // published version in).
         // The current page's own language, as a CODE: the
         // derivations above hand back the rendition row's raw
         // `lang` string, which is not guaranteed code-form (it
@@ -354,18 +355,34 @@ impl App {
         // stable partition — group-internal order stays the
         // list order (bound measured by the same predicate
         // the module status line uses).
-        // Rail membership (language priority, user ruling
-        // 2026-12-02): only languages the current page is
-        // actually bound into keep a module — a language the
-        // list names but this page has nothing in (one added
-        // a moment ago included) builds none. It is reached
-        // through the 新增语言 panel instead, whose rows
-        // jump straight into the bind pick; the module
-        // appears once the first binding lands. Bound is the
-        // status line's own measure: a binding between the
-        // stage version and the module's target version, in
-        // either direction while a main-language swap is
-        // live (the stored rows may run stage-ward).
+        // Rail membership (user ruling 2026-12-03,
+        // revising the 2026-12-02 bound-only rule): a
+        // language keeps a module when the current page is
+        // bound into it OR when the block itself holds a
+        // published version in it — under the
+        // block-counterpart model the versions of one block
+        // are counterparts of each other, so a language line
+        // the block holds earns its module without any
+        // binding row (its pages then render as unbound
+        // cards under the module, ready to bind, and the
+        // status line keeps reading 未绑定 until a row
+        // lands). A language with neither — nothing bound,
+        // no published version in the block — builds no
+        // module; it is reached through the 新增语言 panel
+        // instead, whose rows jump straight into the bind
+        // pick. Bound keeps its two other jobs: it orders
+        // the rail (bound modules first, the phase-2
+        // partition above) and drives the module status
+        // line. Bound is the status line's own measure: a
+        // binding between the stage version and the module's
+        // target version, in either direction while a
+        // main-language swap is live (the stored rows may
+        // run stage-ward). The published half of membership
+        // reads the target's status: binding_targets
+        // represents each language group by a published
+        // version whenever the group holds one, so a normal
+        // target stands exactly for "the block holds a
+        // published version in this language".
         {
             let cur_vid = s(&light.version, "id");
             let bound_of = |m: &LangModule| -> bool {
@@ -380,8 +397,13 @@ impl App {
                     })
                 })
             };
+            let holds_published = |m: &LangModule| -> bool {
+                m.target
+                    .as_ref()
+                    .is_some_and(|t| s(&t.version, "status") == "normal")
+            };
             modules.sort_by_key(|m| if bound_of(m) { 0 } else { 1 });
-            modules.retain(|m| bound_of(m));
+            modules.retain(|m| bound_of(m) || holds_published(m));
         }
         // The drag state at render time: an armed press
         // suppresses the cards' click-bind (the release that
@@ -1273,12 +1295,15 @@ impl App {
                                         })
                                         .show(ui, |ui| {
                                             ui.set_width(side_width - 20.0);
-                                            // Listed languages this
-                                            // page has nothing bound
-                                            // in yet (rail membership,
-                                            // user ruling 2026-12-02):
-                                            // they build no module, so
-                                            // this panel is their bind
+                                            // Listed languages with
+                                            // no module on the rail
+                                            // (rail membership, user
+                                            // ruling 2026-12-03):
+                                            // nothing bound in them
+                                            // and no published
+                                            // version of theirs in
+                                            // the block, so this
+                                            // panel is their bind
                                             // door — a row carries the
                                             // module "+" gestures from
                                             // another seat (single
@@ -1287,8 +1312,10 @@ impl App {
                                             // double click into the
                                             // #30 wall pick; user
                                             // ruling 2026-12-03);
-                                            // once the first binding
-                                            // lands the module
+                                            // once a binding lands,
+                                            // or a published version
+                                            // of the language joins
+                                            // the block, the module
                                             // appears.
                                             let unbound_listed: Vec<(String, String)> =
                                                 self.content_language_pairs()

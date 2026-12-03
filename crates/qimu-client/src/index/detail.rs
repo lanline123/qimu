@@ -276,7 +276,7 @@ impl App {
             return;
         }
         let items = Value::Array(items);
-        let mut langs: Vec<(String, Option<usize>)> = Vec::new();
+        let mut langs: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
         let mut failure: Option<String> = None;
         for code in self.lang_priority_codes() {
             let out = match self.call_work(
@@ -292,30 +292,39 @@ impl App {
             };
             if let Some(av) = out.get("available_langs").and_then(|a| a.as_array()) {
                 for c in av.iter().filter_map(|c| c.as_str()) {
-                    if !langs.iter().any(|(x, _)| x.as_str() == c) {
-                        langs.push((c.to_string(), None));
+                    if !langs.iter().any(|(x, _, _)| x.as_str() == c) {
+                        langs.push((c.to_string(), None, None));
                     }
                 }
             }
             // Coverage for THIS language's view: the
             // entries its own call switched (bound) or
-            // already stood in it (kept).
-            let covered = out
+            // already stood in it (kept). Entries whose
+            // source version is absent from the local
+            // library (unavailable) are counted on their
+            // own — never folded into the covered number,
+            // so the menu's coverage wording can name them
+            // instead of letting them pass as kept.
+            let states: Vec<&str> = out
                 .get("entries")
                 .and_then(|e| e.as_array())
                 .map(|es| {
                     es.iter()
-                        .filter(|e| {
-                            matches!(
-                                e.get("state").and_then(|s| s.as_str()),
-                                Some("bound" | "kept")
-                            )
-                        })
-                        .count()
+                        .map(|e| e.get("state").and_then(|s| s.as_str()).unwrap_or(""))
+                        .collect()
                 })
-                .unwrap_or(0);
-            if let Some(slot) = langs.iter_mut().find(|(x, _)| x.as_str() == code.as_str()) {
+                .unwrap_or_default();
+            let covered = states
+                .iter()
+                .filter(|s| matches!(**s, "bound" | "kept"))
+                .count();
+            let unavailable = states.iter().filter(|s| **s == "unavailable").count();
+            if let Some(slot) = langs
+                .iter_mut()
+                .find(|(x, _, _)| x.as_str() == code.as_str())
+            {
                 slot.1 = Some(covered);
+                slot.2 = Some(unavailable);
             }
         }
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
@@ -492,6 +501,18 @@ impl App {
                             .unwrap_or(false),
                         marked,
                     });
+                }
+                "unavailable" => {
+                    // The entry's source version is not in
+                    // the local library, so the resolve
+                    // never reached the counterpart question.
+                    // It gets its own mark: landing here in
+                    // the kept arm (the old shape) left the
+                    // row silently in its own language under
+                    // a fully switched-looking face
+                    // (chipdiag 2026-12-03, cause 1).
+                    rows.push(orig.clone());
+                    marks.push(LangSwitchMark::Unavailable);
                 }
                 _ => {
                     rows.push(orig.clone());
@@ -1451,7 +1472,14 @@ impl App {
                                 // bound state says so (旧版
                                 // 对偶）, so an older
                                 // counterpart never passes
-                                // for the current one.
+                                // for the current one. An
+                                // entry whose source version
+                                // is not in the local library
+                                // says that instead (gray
+                                // 「不在本地库」): no counterpart
+                                // was ever looked for, so it
+                                // must not pass for a kept
+                                // row either.
                                 match switch_mark {
                                     Some(LangSwitchMark::Missing {
                                         scattered: true,
@@ -1467,6 +1495,9 @@ impl App {
                                     }
                                     Some(LangSwitchMark::Bound { backtracked: true }) => {
                                         chip(ui, tr("旧版对偶"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                                    }
+                                    Some(LangSwitchMark::Unavailable) => {
+                                        chip(ui, tr("不在本地库"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
                                     }
                                     _ => {}
                                 }

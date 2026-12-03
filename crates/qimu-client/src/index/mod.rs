@@ -269,10 +269,22 @@ pub(super) enum LangSwitchMark {
     /// missing-translation mark (distinct from never
     /// having been bound, PLAN §二.2 甲）.
     Missing { scattered: bool, marked: bool },
-    /// Already standing in the target language, or the
-    /// entry's source version does not stand in the local
-    /// library: the original row, no chip.
+    /// Already standing in the target language: the
+    /// original row, no chip.
     Kept,
+    /// The entry's source version does not stand in the
+    /// local library, so the resolve never got to look
+    /// for a counterpart: the original row, carrying its
+    /// own chip （不在本地库）. Not a missing translation —
+    /// the entry never reached the counterpart question —
+    /// so the missing-translation treatments (the 缺译
+    /// wording, the orange frame) deliberately exclude
+    /// it. Split out of `Kept` per the chipdiag report
+    /// (2026-12-03, cause 1): the resolve's `unavailable`
+    /// outcome used to land in the kept arm, leaving the
+    /// row silently unswitched under a fully
+    /// switched-looking face.
+    Unavailable,
 }
 
 impl LangSwitchMark {
@@ -413,12 +425,16 @@ pub(super) struct IndexDetailState {
     /// The switch probe for this detail load: the
     /// languages the entries can be viewed in (own ∪
     /// bound, discovery order), each with the number of
-    /// entries that language's view covers (None when the
-    /// language was only discovered as another call's
-    /// far end and never probed as a target itself), or
-    /// the reason the local lang-resolve route could not
-    /// answer. None until the first related load probes.
-    pub(super) switch_probe: Option<Result<Vec<(String, Option<usize>)>, String>>,
+    /// entries that language's view covers and the number
+    /// it cannot reach at all (source version absent from
+    /// the local library — counted separately, never as
+    /// covered; both None when the language was only
+    /// discovered as another call's far end and never
+    /// probed as a target itself), or the reason the
+    /// local lang-resolve route could not answer. None
+    /// until the first related load probes.
+    pub(super) switch_probe:
+        Option<Result<Vec<(String, Option<usize>, Option<usize>)>, String>>,
     /// While switched: the synthetic resolved_entries the
     /// wall renders (aligned with the detail's own rows —
     /// bound rows carry the counterpart home version,

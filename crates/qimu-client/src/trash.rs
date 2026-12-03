@@ -159,6 +159,22 @@ pub(super) enum UndoAction {
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
     },
+    /// Dual-route card merge (user ruling 2026-12-03):
+    /// colliding (and unpublished) source lines were born
+    /// as unnumbered drafts of the target, foreign
+    /// published lines were absorbed as formal versions
+    /// keeping their numbers. The inverse deletes every
+    /// created version, drops the renditions the absorb
+    /// route created (`created_renditions`, each only
+    /// once it stands empty) and resurrects the
+    /// dissolved source unit. `created` is the undo's
+    /// guard image, as in MergeNewDraft.
+    MergeDualRoute {
+        target_id: String,
+        source: UnitSnapshot,
+        created: Vec<VersionRowSnap>,
+        created_renditions: Vec<RenditionRec>,
+    },
     /// Version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same
     /// language): the source version's pages were appended
@@ -416,6 +432,18 @@ pub(super) enum RedoAction {
         target_id: String,
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
+    },
+    /// Dual-route card merge: re-apply — the absorb
+    /// route's renditions are re-created first, the
+    /// created version rows (drafts and formal versions)
+    /// are re-inserted verbatim, and the source unit
+    /// (resurrected by the undo, verified unchanged
+    /// against its snapshot) dissolves again.
+    MergeDualRoute {
+        target_id: String,
+        source: UnitSnapshot,
+        created: Vec<VersionRowSnap>,
+        created_renditions: Vec<RenditionRec>,
     },
     /// Version-card merge: re-apply — the target endpoint
     /// returns to its post-merge row and the source version
@@ -1073,6 +1101,47 @@ impl App {
                         },
                     };
                     match local.undo_merge_new_draft(&source, &created) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == target_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], Some(redo)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            UndoAction::MergeDualRoute {
+                target_id,
+                source,
+                created,
+                created_renditions,
+            } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the undo entry itself
+                    // names the merge's whole product (the
+                    // created version rows, the renditions
+                    // the absorb route created and the
+                    // source snapshot are exactly what
+                    // re-applying needs), so no fresh grab
+                    // is taken — the redo re-applies the
+                    // recorded merge under
+                    // redo_merge_dual_route's own guards.
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::MergeDualRoute {
+                            target_id: target_id.clone(),
+                            source: source.clone(),
+                            created: created.clone(),
+                            created_renditions: created_renditions.clone(),
+                        },
+                    };
+                    match local.undo_merge_dual_route(&source, &created, &created_renditions) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -2028,6 +2097,47 @@ impl App {
                         }
                     });
                     match local.redo_merge_new_draft(&source, &created) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == target_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], counter))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            RedoAction::MergeDualRoute {
+                target_id,
+                source,
+                created,
+                created_renditions,
+            } => match &self.local {
+                Some(local) => {
+                    // Counter-capture: the resurrected
+                    // source's snapshot, re-read so it names
+                    // the state the redo actually found, and
+                    // the entry's own `created` /
+                    // `created_renditions` images — the redo
+                    // re-creates exactly those renditions
+                    // and re-inserts exactly those rows, so
+                    // the entry's images ARE the state the
+                    // redo produces (the MergeNewDraft
+                    // redo's discipline).
+                    let counter = local.undo_snapshot_unit(&source.unit.id).map(|src| {
+                        UndoAction::MergeDualRoute {
+                            target_id: target_id.clone(),
+                            source: src,
+                            created: created.clone(),
+                            created_renditions: created_renditions.clone(),
+                        }
+                    });
+                    match local.redo_merge_dual_route(&source, &created, &created_renditions) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,

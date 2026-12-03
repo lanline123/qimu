@@ -124,7 +124,18 @@ fn deliberate_rebind_stamp_is_read_as_filed() {
     // attribution (#105 rebind): read exactly as filed.
     insert_binding(&root, "b1", "v-zh", 0, "pg_zh1", "v-en", 0, "pg_en1", "ja");
     let store = Store::open(&root).unwrap();
-    assert_eq!(digest_entry(&store, "v-zh"), vec!["ja".to_string()]);
+    // The row's contribution is the stamp as filed
+    // ("ja") — read as unstamped it would have resolved
+    // the far version's "en" instead and "ja" would be
+    // lost. The "en" behind it is the block-level
+    // sibling layer (user ruling 2026-12-03 16:45):
+    // v-en is v-zh's counterpart line inside the block,
+    // so its language stands in the digest without any
+    // row speaking for it.
+    assert_eq!(
+        digest_entry(&store, "v-zh"),
+        vec!["ja".to_string(), "en".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -136,6 +147,20 @@ fn empty_stamp_still_resolves_the_far_language() {
     insert_binding(&root, "b1", "v-zh", 0, "pg_zh1", "v-en", 0, "pg_en1", "");
     let store = Store::open(&root).unwrap();
     assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn sibling_lines_stand_in_the_digest_without_any_rows() {
+    let root = temp_root("sibling");
+    seed_store(&root);
+    let store = Store::open(&root).unwrap();
+    // No binding rows at all: each version wears the
+    // other's language purely as its block sibling
+    // (block-pair line, user ruling 2026-12-03 16:45).
+    assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
+    assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

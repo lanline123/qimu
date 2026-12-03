@@ -284,16 +284,16 @@ impl App {
         // order at the tail). The origin language is
         // always present while switched — it is the way
         // back, even if the probe somehow missed it.
-        let mut switch_langs: Vec<(String, Option<usize>)> = match &switch_probe {
+        let mut switch_langs: Vec<(String, Option<usize>, Option<usize>)> = match &switch_probe {
             Some(Ok(langs)) => langs.clone(),
             _ => Vec::new(),
         };
-        if switch_switched && !switch_langs.iter().any(|(c, _)| *c == switch_origin) {
-            switch_langs.push((switch_origin.clone(), None));
+        if switch_switched && !switch_langs.iter().any(|(c, _, _)| *c == switch_origin) {
+            switch_langs.push((switch_origin.clone(), None, None));
         }
         let prio = self.lang_priority_codes();
         switch_langs
-            .sort_by_key(|(c, _)| prio.iter().position(|p| p == c).unwrap_or(usize::MAX));
+            .sort_by_key(|(c, _, _)| prio.iter().position(|p| p == c).unwrap_or(usize::MAX));
         let switch_total = if editor {
             match self.index.stack.top() {
                 IndexFrame::Detail(d) => d.entry_count(),
@@ -314,7 +314,7 @@ impl App {
                 None => Some("正在读取可切换语言…"),
                 Some(Err(_)) => Some("语言切换只走本地库，当前不可用"),
                 Some(Ok(_))
-                    if !switch_langs.iter().any(|(c, _)| *c != switch_current) =>
+                    if !switch_langs.iter().any(|(c, _, _)| *c != switch_current) =>
                 {
                     Some("条目页尚无其他语言绑定，暂无可切换的语言")
                 }
@@ -496,7 +496,7 @@ impl App {
             if editor && switch_tip.is_none() {
                 egui::Popup::menu(&swap).show(|ui| {
                     ui.set_min_width(156.0);
-                    for (code, covered) in &switch_langs {
+                    for (code, covered, unavailable) in &switch_langs {
                         let name = self.lang_list_name(code);
                         let label = if *code == switch_current {
                             format!("✓ {name}")
@@ -504,11 +504,14 @@ impl App {
                             name.clone()
                         };
                         let resp = ui.button(label);
-                        let resp = match covered {
-                            Some(n) => resp.on_hover_text(format!(
+                        let resp = match (covered, unavailable) {
+                            (Some(n), Some(u)) if *u > 0 => resp.on_hover_text(format!(
+                                "{switch_total} 个条目中 {n} 个可切到{name}版，另 {u} 个不在本地库"
+                            )),
+                            (Some(n), _) => resp.on_hover_text(format!(
                                 "{switch_total} 个条目中 {n} 个可切到{name}版"
                             )),
-                            None => resp,
+                            _ => resp,
                         };
                         if resp.clicked() {
                             if *code != switch_current {

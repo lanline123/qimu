@@ -896,3 +896,4 @@
 	这个版本线在本机副本中没有对应行，操作未执行	This version line has no corresponding line in the local copy; the operation was not performed
 	本地副本的页面与原件不一致，操作未执行	The local copy's pages do not match the original; the operation was not performed
 	这个位置没有可用的版本号，版本卡未移动	No version number is available for this position; the card was not moved
+	已并入《{target}》	Merged into “{target}”

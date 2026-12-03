@@ -467,7 +467,10 @@ fn page_side_hit(
 /// version-id + slot match. Callers re-sort the set by the global
 /// language priority list (sort_langs_by_priority); the
 /// core digest (Store::bound_langs_by_version) applies the
-/// same forward rule and keeps creation order.
+/// same forward rule and keeps creation order. Both reads
+/// also carry the block-level sibling pass (user ruling
+/// 2026-12-03 16:45): the languages of the block's other
+/// versions, appended after the row-derived ones.
 pub(super) fn bound_langs_of(
     bindings: &[Value],
     detail: &Value,
@@ -542,6 +545,48 @@ pub(super) fn bound_langs_of(
             && !out.iter().any(|l| lang_code_of(l) == lang_code_of(&lang))
         {
             out.push(lang);
+        }
+    }
+    // Block-level sibling languages (block-pair line,
+    // user ruling 2026-12-03 16:45), version face only:
+    // under the block-counterpart model the versions of
+    // one block are counterparts of each other, so the
+    // version also wears the languages of the block's
+    // OTHER versions — a language line the block itself
+    // holds needs no binding row to stand on this
+    // version's card. The page face (Some slot) keeps
+    // the exact per-page read: a page wears only the
+    // languages its own entity is bound into. The core
+    // digest (Store::bound_langs_by_version) applies the
+    // same pass, so the two reads keep naming the same
+    // sets. Languages resolve frame-locally off the
+    // detail's rendition rows (working / latest /
+    // numbered), the walk version_lang_of makes.
+    if slot.is_none() {
+        let mut seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        seen.insert(version_id.to_string());
+        for row in rendition_rows(detail) {
+            for v in row
+                .working
+                .iter()
+                .chain(row.latest.iter())
+                .chain(row.versions.iter())
+            {
+                let vid = s(v, "id");
+                if vid.is_empty() || !seen.insert(vid) {
+                    continue;
+                }
+                let lang = version_lang_raw(&row, v);
+                if !lang.is_empty()
+                    && lang_code_of(&lang) != lang_code_of(&own)
+                    && !out
+                        .iter()
+                        .any(|l| lang_code_of(l) == lang_code_of(&lang))
+                {
+                    out.push(lang);
+                }
+            }
         }
     }
     out

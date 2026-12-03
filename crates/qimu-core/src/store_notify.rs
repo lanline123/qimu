@@ -1368,6 +1368,280 @@ impl Store {
         Ok(created)
     }
 
+    /// Merge a whole unit into another unit by the
+    /// DUAL-ROUTE rule (content-wall card drag onto a
+    /// card, user ruling 2026-12-03): every language line
+    /// of the source is judged against the target's
+    /// language set first, then routed. A line whose
+    /// language the target already speaks lands exactly
+    /// the way `merge_unit_into_new_draft` lands it — a
+    /// fresh UNNUMBERED draft in the target's lead
+    /// rendition, stamped with the source line's own
+    /// language — and so does every line that is not
+    /// published yet: unpublished work (a working draft,
+    /// a parked draft heading its line) is never
+    /// formalized by being dragged. A PUBLISHED line
+    /// whose language the target does NOT speak takes
+    /// the absorb route instead: the line's version is
+    /// born whole in the target as a NORMAL version of
+    /// the target's (form, language) rendition, KEEPING
+    /// the source version's number, so the source block's
+    /// language version and the target's stand as
+    /// counterparts at the CONTENT-BLOCK level. The
+    /// counterpart fact is the version's own language
+    /// stamp plus its home block — this route writes NO
+    /// page_bindings rows and never calls the page
+    /// binding entries (user ruling 2026-12-03: the
+    /// pairing of pages is derived from their versions'
+    /// counterpart relation, by position; page-level
+    /// binding rows belong to the #31/#105 hand-binding
+    /// operations alone). The resolution layer reads the
+    /// pairing from the versions themselves (companion
+    /// line qimu-blockpair).
+    /// Both routes run inside the one gesture: source
+    /// resolution, guards and fragment assembly are the
+    /// merge's, verbatim — every candidate is validated
+    /// and assembled before the first birth, the
+    /// publish-pin guard runs up front, and the source
+    /// dissolves last — so the gesture can never
+    /// half-land, and a source speaking only languages
+    /// the target already speaks produces exactly the
+    /// drafts `merge_unit_into_new_draft` produces.
+    /// Returns the created versions (drafts and absorbed
+    /// versions together, in source-line order) and the
+    /// renditions the absorb route had to create (the
+    /// undo needs them: a created rendition is the
+    /// absorbed version's home, and it goes only with
+    /// the undo that empties it).
+    pub fn merge_unit_dual_route(
+        &self,
+        target_id: &str,
+        source_id: &str,
+        author: &str,
+    ) -> SResult<(Vec<VersionRec>, Vec<RenditionRec>)> {
+        if target_id == source_id {
+            return Err("不能把内容块并入它自己".into());
+        }
+        // --- source: EVERY line's candidate — each
+        // rendition's latest version, then its unnumbered
+        // working draft — validated and assembled here,
+        // before any birth, exactly as in
+        // `merge_unit_into_new_draft`. The routing adds
+        // only what it reads: the candidate's own status,
+        // its parsed number and its rendition's form.
+        let src_unit = self.get_unit(source_id)?;
+        let src_rends = self.list_renditions(&src_unit.id)?;
+        // One routing candidate: a source version plus
+        // everything either route's birth needs.
+        struct DualLine {
+            pages: Vec<PageInfo>,
+            texts: Vec<String>,
+            scripts: Vec<String>,
+            frag_bytes: Vec<u8>,
+            lang: String,
+            status: String,
+            semver: Option<SemVer>,
+            form: String,
+            working: bool,
+        }
+        let mut lines: Vec<DualLine> = Vec::new();
+        for rend in &src_rends {
+            for (ver, working) in [
+                self.latest_version(&rend.id)?.map(|v| (v, false)),
+                self.working_version(&rend.id)?.map(|v| (v, true)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if ver.pages.is_empty() {
+                    // A page-less version (an empty
+                    // receiving working draft) has no
+                    // pages to lose; it is not a merge
+                    // candidate.
+                    continue;
+                }
+                if ver.fragment_hash.is_empty() {
+                    return Err("源内容块尚未拆分完成，不能并入".into());
+                }
+                for page in &ver.pages {
+                    if page.id.is_empty() || self.get_page(&page.id)?.is_none() {
+                        return Err("源页面尚未实体化，不能并入".into());
+                    }
+                }
+                // Build the fragment from the source
+                // version's own page packages (the
+                // merge's assembly discipline, the
+                // source's packages alone).
+                let pkgs = self.version_page_packages(&ver)?;
+                if pkgs.len() != ver.pages.len() {
+                    return Err("源内容块的页面组包不完整，不能并入".into());
+                }
+                let mut texts: Vec<String> = Vec::with_capacity(pkgs.len());
+                for pkg in &pkgs {
+                    let slide_refs = crate::pptx::slides(pkg)?;
+                    let first = slide_refs.first().ok_or("页面组包缺少幻灯片")?;
+                    let xml = pkg.get_text(&first.part)?;
+                    texts.push(slide_full_text(&xml));
+                }
+                let frag = crate::assemble::assemble(&pkgs)?;
+                let frag_bytes = frag.to_bytes()?;
+                let mut scripts: Vec<String> = ver.scripts.clone();
+                scripts.resize(ver.pages.len(), String::new());
+                // The line's language: the source
+                // version's own resolved language (the
+                // binding_lang_of precedence — the
+                // version's stamp, its rendition's birth
+                // language behind an empty stamp, Chinese
+                // last).
+                let lang = self.binding_lang_of(&ver.id);
+                lines.push(DualLine {
+                    pages: ver.pages.clone(),
+                    texts,
+                    scripts,
+                    frag_bytes,
+                    lang,
+                    status: ver.status.clone(),
+                    semver: SemVer::parse(&ver.semver).ok(),
+                    form: rend.form.clone(),
+                    working,
+                });
+            }
+        }
+        if lines.is_empty() {
+            return Err("源内容块暂无版本".into());
+        }
+        // Publish-pin guard, up front, verbatim.
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
+                params![source_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        // --- target: the lead rendition (the draft
+        // route's landing, the merge's own resolution) and
+        // the language set the routing judges against —
+        // the effective language of every SURVIVING
+        // target version (normal / draft / working:
+        // recalled and rejected rows are closed business
+        // and do not hold their language against a
+        // newcomer line).
+        let tgt_unit = self.get_unit(target_id)?;
+        let tgt_rends = self.list_renditions(&tgt_unit.id)?;
+        let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
+        let mut tgt_langs: HashSet<String> = HashSet::new();
+        for rend in &tgt_rends {
+            for ver in self.list_versions(&rend.id)? {
+                if matches!(ver.status.as_str(), "normal" | "draft" | "working") {
+                    tgt_langs.insert(self.binding_lang_of(&ver.id));
+                }
+            }
+        }
+        // The renditions the target already owns: the
+        // absorb route reports only the ones IT creates.
+        let mut known_rends: HashSet<String> = tgt_rends.iter().map(|r| r.id.clone()).collect();
+        // --- births, in source-line order, the routes
+        // side by side inside the one gesture.
+        let draft_note = format!("由《{}》拖入新建的草稿", src_unit.name);
+        let absorb_note = format!("由《{}》拖入并入的正式版本", src_unit.name);
+        let mut created: Vec<VersionRec> = Vec::with_capacity(lines.len());
+        let mut created_rends: Vec<RenditionRec> = Vec::new();
+        for line in &lines {
+            // The routing judgment: absorb is for a
+            // PUBLISHED line (status normal, carrying its
+            // number) whose language the target does not
+            // speak. Everything else — a colliding
+            // language, a working draft, a parked draft
+            // heading its line — takes the draft route.
+            let absorb_num =
+                if !line.working && line.status == "normal" && !tgt_langs.contains(&line.lang) {
+                    line.semver
+                } else {
+                    None
+                };
+            let Some(num0) = absorb_num else {
+                // --- draft route: the merge's birth,
+                // verbatim (lead rendition, unnumbered,
+                // the source line's language restamped).
+                let basis_revision = match self.latest_version(&tgt_rend.id)? {
+                    Some(head) => head.basis_revision,
+                    None => tgt_unit.current_revision,
+                };
+                let draft = self.insert_draft_from_pages(
+                    &tgt_rend.id,
+                    basis_revision,
+                    author,
+                    &draft_note,
+                    &line.pages,
+                    &line.texts,
+                    &line.scripts,
+                    &line.frag_bytes,
+                )?;
+                let draft = self.stamp_merged_draft_lang(&draft, &line.lang)?;
+                created.push(draft);
+                continue;
+            };
+            // --- absorb route: the line's version is born
+            // whole as a NORMAL version of the target's
+            // (form, language) rendition, keeping the
+            // source number. The birth stamps the
+            // rendition's birth language; the merge's
+            // restamp then puts the source line's own
+            // language on the row, exactly as the draft
+            // route's rows are restamped.
+            let rend = self.get_or_create_rendition(target_id, &line.form, &line.lang)?;
+            if known_rends.insert(rend.id.clone()) {
+                created_rends.push(rend.clone());
+            }
+            let basis_revision = match self.latest_version(&rend.id)? {
+                Some(head) => head.basis_revision,
+                None => tgt_unit.current_revision,
+            };
+            // The source number, verbatim — with ONE
+            // deviation: a number a row outside the
+            // surviving set already holds in this
+            // rendition (a recalled line's leftover, say)
+            // is skipped along the bump chain until a
+            // free number is found. The version is still
+            // born published with a number of its own,
+            // never demoted to a draft over a numbering
+            // collision.
+            let mut num = num0;
+            let mut guard = 0;
+            while self.check_semver_free(&rend.id, num, None).is_err() {
+                num = num.bumped(crate::semver::Increment::Minor);
+                guard += 1;
+                if guard > 10000 {
+                    return Err("版本号分配失败".into());
+                }
+            }
+            let born = self.insert_version_from_pages(
+                &rend.id,
+                num,
+                basis_revision,
+                author,
+                &absorb_note,
+                "normal",
+                &line.pages,
+                &line.texts,
+                &line.scripts,
+                Some(&line.frag_bytes),
+            )?;
+            let born = self.stamp_merged_draft_lang(&born, &line.lang)?;
+            created.push(born);
+        }
+        // --- dissolve the source (its page entities stay) ---
+        self.delete_unit_permanent(source_id)?;
+        Ok((created, created_rends))
+    }
+
     /// Restamp a just-born merge draft with its source
     /// version's resolved language. The birth itself
     /// stamps the landing rendition's birth language

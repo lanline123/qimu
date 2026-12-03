@@ -205,6 +205,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("PATCH", ["v1", "units", _])
             | ("POST", ["v1", "units", _, "merge-page"])
             | ("POST", ["v1", "units", _, "merge-new-draft"])
+            | ("POST", ["v1", "units", _, "merge-dual-route"])
             | ("POST", ["v1", "pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
@@ -902,6 +903,37 @@ impl LocalStore {
                         &self.owner.display_name,
                     )?;
                     Ok(json!({ "versions": serde_json::to_value(&vers).unwrap_or(Value::Null) }))
+                }
+                ("POST", ["v1", "units", id, "merge-dual-route"]) => {
+                    // Card drag onto a card, dual-route
+                    // form (user ruling 2026-12-03): each
+                    // source language line is judged
+                    // against this unit's languages — a
+                    // colliding (or unpublished) line is
+                    // born as an unnumbered draft exactly
+                    // as in merge-new-draft, a published
+                    // line in a language this unit does not
+                    // speak is absorbed whole as a formal
+                    // version keeping its number, standing
+                    // as this block's counterpart version
+                    // of that language (block-level
+                    // counterpart; no page binding rows are
+                    // written). The source dissolves. The
+                    // response carries the created versions
+                    // plus the renditions the absorb route
+                    // created, for the undo capture.
+                    // Local-dispatch only, like the
+                    // merge-new-draft arm.
+                    let store = self.store.lock().unwrap();
+                    let (vers, rends) = store.merge_unit_dual_route(
+                        id,
+                        &str_field(&body, "source_id").unwrap_or_default(),
+                        &self.owner.display_name,
+                    )?;
+                    Ok(json!({
+                        "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
+                        "renditions": serde_json::to_value(&rends).unwrap_or(Value::Null)
+                    }))
                 }
                 ("POST", ["v1", "pages", "merge-preview"]) => {
                     // Page-entity merge confirmation data

@@ -24,8 +24,8 @@ use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    PageBindingRec, Store, TrashRec, UnitPosition, UnitSnapshot, UserRec, VerTagRec,
-    VersionLineSnap, VersionRowSnap,
+    PageBindingRec, RenditionRec, Store, TrashRec, UnitPosition, UnitSnapshot, UserRec,
+    VerTagRec, VersionLineSnap, VersionRowSnap,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -936,6 +936,41 @@ impl LocalStore {
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         store.redo_merge_new_draft(source, created)
+    }
+
+    /// Dual-route card merge (user ruling 2026-12-03):
+    /// the undo deletes every version the gesture created
+    /// (drafts and absorbed formal versions alike), drops
+    /// the renditions the absorb route created once they
+    /// stand empty, and resurrects the source; the redo
+    /// re-creates the renditions, re-inserts the versions
+    /// verbatim and dissolves the source again.
+    pub fn undo_merge_dual_route(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.undo_merge_dual_route(source, created, created_renditions)
+    }
+
+    pub fn redo_merge_dual_route(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.redo_merge_dual_route(source, created, created_renditions)
+    }
+
+    /// One rendition row by id (the dual-route merge's
+    /// undo capture: the renditions the absorb route
+    /// created, taken right after the merge landed).
+    pub fn undo_snapshot_rendition(&self, rendition_id: &str) -> Option<RenditionRec> {
+        let store = self.store.lock().unwrap();
+        store.get_rendition(rendition_id).ok()
     }
 
     /// Version-card merge (user ruling 2026-12-03): the

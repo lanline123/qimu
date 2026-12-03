@@ -1320,6 +1320,203 @@ impl Store {
         Ok(())
     }
 
+    /// Undo a `merge_unit_dual_route` (the #30 card
+    /// drag's dual-route merge, user ruling 2026-12-03):
+    /// delete EVERY version the gesture created in the
+    /// target — the draft route's unnumbered drafts and
+    /// the absorb route's formal versions alike — drop
+    /// the renditions the absorb route created, and
+    /// resurrect the dissolved source unit from its
+    /// snapshot. Guards mirror `undo_merge_new_draft`'s:
+    /// every created row must still equal its snapshot
+    /// and none may have gained bindings or tags, all
+    /// checked before any row is deleted, inside the one
+    /// transaction — plus the publish-pin re-check the
+    /// composite form needs, since an absorbed version
+    /// is published content that may have been pinned
+    /// live since the merge (deleting a pinned row
+    /// would silently re-resolve the showroom item).
+    /// A created rendition is deleted only once it
+    /// stands empty: one that gained other versions
+    /// since the merge keeps them, and its row — the
+    /// redo finds it again and reuses it.
+    pub fn undo_merge_dual_route(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+    ) -> SResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for row in created {
+            let cur = Self::version_snap_on(&tx, &row.id)?
+                .ok_or("并入生成的版本已不存在，无法撤回并入".to_string())?;
+            if !Self::version_snap_same(&cur, row) {
+                return Err(
+                    "并入生成的版本在并入后又被修改，无法撤回并入；请先处理其后续修改".into(),
+                );
+            }
+            let refs: i64 = tx
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if refs > 0 {
+                return Err("并入生成的版本已被引用（页面绑定或标签），无法撤回并入".into());
+            }
+            let pinned_live: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if pinned_live > 0 {
+                return Err(
+                    "并入生成的版本正被演示厅条目钉为正式版，无法撤回并入；请先更新该条目的演示推送或将其下架"
+                        .into(),
+                );
+            }
+        }
+        for row in created {
+            tx.execute("DELETE FROM versions WHERE id=?1", params![row.id])
+                .map_err(db_err)?;
+        }
+        // The absorb route's renditions go only once
+        // they stand empty — the DELETE's own guard
+        // leaves a rendition that gained other versions
+        // standing, with its versions.
+        for rend in created_renditions {
+            tx.execute(
+                "DELETE FROM renditions WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM versions WHERE rendition_id=?1)",
+                params![rend.id],
+            )
+            .map_err(db_err)?;
+        }
+        // Resurrect the source: every id it owned must still
+        // be free (undo_merge's rule, verbatim).
+        if Self::object_exists_on(&tx, "unit", &source.unit.id)? {
+            return Err("源内容块已重新存在，无法撤回并入".into());
+        }
+        for v in &source.versions {
+            if Self::object_exists_on(&tx, "version", &v.id)? {
+                return Err("源内容块的版本已重新存在，无法撤回并入".into());
+            }
+        }
+        Self::insert_unit_snapshot(&tx, source)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Redo a `merge_unit_dual_route` that
+    /// `undo_merge_dual_route` reversed (Ctrl+Y):
+    /// re-create the absorb route's renditions (one the
+    /// undo left standing because it was not empty is
+    /// found again and must still be the same row),
+    /// re-insert the created version rows verbatim, and
+    /// dissolve the source unit again. Guards mirror
+    /// `redo_merge_new_draft`'s: every created row's id
+    /// must still be free; the resurrected source must
+    /// still match its snapshot (an edit to it after the
+    /// undo refuses — dissolving would destroy it); and
+    /// the publish-pin guard the forward merge carries
+    /// is re-checked, since a version could have been
+    /// pinned while the source lived again.
+    pub fn redo_merge_dual_route(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+    ) -> SResult<()> {
+        for row in created {
+            if Self::version_snap_on(&self.conn, &row.id)?.is_some() {
+                return Err("并入生成的版本已重新存在，无法重做并入".into());
+            }
+        }
+        for rend in created_renditions {
+            if let Ok(existing) = self.get_rendition(&rend.id) {
+                if existing.unit_id != rend.unit_id
+                    || existing.form != rend.form
+                    || existing.lang != rend.lang
+                {
+                    return Err("并入生成的形态已重新存在且不一致，无法重做并入".into());
+                }
+            }
+        }
+        if !Self::object_exists_on(&self.conn, "unit", &source.unit.id)? {
+            return Err("源内容块已不存在，无法重做并入".into());
+        }
+        if !self.unit_snapshot_intact(source)? {
+            return Err("源内容块在撤回并入后已被修改，无法重做并入；重做会丢失这些修改".into());
+        }
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
+                params![source.unit.id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "该内容块的版本正被演示厅条目钉为正式版，不能重做并入；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        // The absorb route's renditions return BEFORE the
+        // version rows that live in them (a rendition the
+        // undo left standing is already there and is
+        // skipped by the insert's own guard).
+        for rend in created_renditions {
+            tx.execute(
+                "INSERT INTO renditions(id, unit_id, form, lang) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM renditions WHERE id=?1)",
+                params![rend.id, rend.unit_id, rend.form, rend.lang],
+            )
+            .map_err(db_err)?;
+        }
+        // The rows return verbatim (redo_merge_new_draft's
+        // re-insert, same column set and the same
+        // published-stamp rule: a draft's stamp is 0, a
+        // formal version's is its birth instant).
+        for row in created {
+            tx.execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                params![
+                    row.id,
+                    row.rendition_id,
+                    row.semver,
+                    row.major,
+                    row.minor,
+                    row.patch,
+                    row.basis_revision,
+                    row.author,
+                    row.note,
+                    row.created_ms,
+                    row.fragment_hash,
+                    row.page_count,
+                    row.pages_json,
+                    row.text_all,
+                    row.status,
+                    row.scripts_json,
+                    if row.status == "normal" || row.status == "recalled" {
+                        row.created_ms
+                    } else {
+                        0
+                    },
+                    // The row's own language stamp, restored
+                    // verbatim from the snapshot.
+                    row.lang.clone()
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        Self::delete_unit_rows(&tx, &source.unit.id)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
     /// The full undo capture of ONE version for the
     /// version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same

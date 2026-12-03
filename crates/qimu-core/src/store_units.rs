@@ -4429,6 +4429,17 @@ impl Store {
     /// language is resolved live; #105's grouping read
     /// (binding_group_lang) is a different read and keeps
     /// trusting the stamp as filed.
+    /// Sibling lines (block-pair line, user ruling
+    /// 2026-12-03 16:45): the digest ALSO names, per
+    /// version, the languages of the unit's other
+    /// standing versions — under the block-counterpart
+    /// model a language line the block itself holds is
+    /// this version's counterpart line and wears a chip
+    /// without any binding row. Those languages follow
+    /// the row-derived ones, in the unit's version
+    /// enumeration order; the client's mirror read
+    /// (bound_langs_of's version face) applies the same
+    /// pass, so both surfaces keep naming the same sets.
     pub fn bound_langs_by_version(
         &self,
         unit_id: &str,
@@ -4443,7 +4454,7 @@ impl Store {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT v.id FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id=?1")
+                .prepare("SELECT v.id FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id=?1 ORDER BY v.created_ms ASC, v.id ASC")
                 .map_err(db_err)?;
             let ids = stmt
                 .query_map(params![unit_id], |r| r.get::<_, String>(0))
@@ -4483,6 +4494,31 @@ impl Store {
         let mut lang_cache: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        // One version's language, cached — the read both
+        // the row pass below and the sibling pass after it
+        // resolve through.
+        let resolve = |cache: &mut std::collections::HashMap<String, Option<String>>,
+                       id: &str|
+         -> Option<String> {
+            if let Some(hit) = cache.get(id) {
+                return hit.clone();
+            }
+            // Per-version language model (user ruling
+            // 2026-12-03): a version's language is its
+            // own row's lang; the rendition's birth
+            // language is only the empty-stamp fallback.
+            let lang = self.get_version(id).ok().and_then(|v| {
+                if v.lang.is_empty() {
+                    self.get_rendition(&v.rendition_id)
+                        .ok()
+                        .map(|r| r.lang)
+                } else {
+                    Some(v.lang)
+                }
+            });
+            cache.insert(id.to_string(), lang.clone());
+            lang
+        };
         for row in &rows {
             if row.kind == "missing" || row.to_slot < 0 {
                 continue;
@@ -4507,28 +4543,6 @@ impl Store {
                 }
             }
             for (near, far, forward) in contributions {
-                let resolve = |cache: &mut std::collections::HashMap<String, Option<String>>,
-                               id: &str|
-                 -> Option<String> {
-                    if let Some(hit) = cache.get(id) {
-                        return hit.clone();
-                    }
-                    // Per-version language model (user ruling
-                    // 2026-12-03): a version's language is its
-                    // own row's lang; the rendition's birth
-                    // language is only the empty-stamp fallback.
-                    let lang = self.get_version(id).ok().and_then(|v| {
-                        if v.lang.is_empty() {
-                            self.get_rendition(&v.rendition_id)
-                                .ok()
-                                .map(|r| r.lang)
-                        } else {
-                            Some(v.lang)
-                        }
-                    });
-                    cache.insert(id.to_string(), lang.clone());
-                    lang
-                };
                 let Some(near_lang) = resolve(&mut lang_cache, near) else {
                     continue;
                 };
@@ -4586,6 +4600,64 @@ impl Store {
                     .any(|l| crate::store::lang_code_of(l) == crate::store::lang_code_of(&far_lang))
                 {
                     entry.1.push(far_lang);
+                }
+            }
+        }
+        // Block-level sibling languages (block-pair line,
+        // user ruling 2026-12-03 16:45): under the
+        // block-counterpart model the versions of one
+        // block are counterparts of each other, so a
+        // version's digest also names the languages of
+        // the unit's OTHER standing versions — a language
+        // line the block itself holds needs no binding
+        // row to stand on this version's card. Appended
+        // after the row-derived languages (which keep
+        // binding-creation order), in the unit's version
+        // enumeration order (creation order, per the id
+        // query above), under the same code-normalized
+        // dedupe and own-language exclusion. Trashed
+        // versions neither contribute nor receive: a
+        // trashed line reads as deleted. A version with
+        // no rows gains its entry from this pass alone;
+        // a single-language block gains nothing.
+        {
+            let trashed = self.trashed_ids("version").unwrap_or_default();
+            for vid in &unit_versions {
+                if trashed.contains(vid) {
+                    continue;
+                }
+                let Some(own_lang) = resolve(&mut lang_cache, vid) else {
+                    continue;
+                };
+                if own_lang.is_empty() {
+                    continue;
+                }
+                for other in &unit_versions {
+                    if other == vid || trashed.contains(other) {
+                        continue;
+                    }
+                    let Some(other_lang) = resolve(&mut lang_cache, other) else {
+                        continue;
+                    };
+                    if other_lang.is_empty()
+                        || crate::store::lang_code_of(&other_lang)
+                            == crate::store::lang_code_of(&own_lang)
+                    {
+                        continue;
+                    }
+                    let entry = match out.iter_mut().find(|(id, _)| id == vid) {
+                        Some(e) => e,
+                        None => {
+                            out.push((vid.clone(), Vec::new()));
+                            out.last_mut().expect("just pushed")
+                        }
+                    };
+                    if !entry.1.iter().any(|l| {
+                        crate::store::lang_code_of(l)
+                            == crate::store::lang_code_of(&other_lang)
+                    }) {
+                        entry.1.push(other_lang);
+                    }
                 }
             }
         }
@@ -5016,13 +5088,128 @@ impl Store {
         None
     }
 
+    /// The versions of one unit as the block-level
+    /// language derivations read them (block-pair line,
+    /// user ruling 2026-12-03 16:45): every standing
+    /// version — the trash overlay excluded, trashed
+    /// reads as deleted — paired with its effective
+    /// language code (`binding_lang_of`), newest number
+    /// first (major / minor / patch / created_ms, the
+    /// version wall's own axis). Best-effort like the
+    /// rest of the resolver: a read failure yields an
+    /// empty list and the derivations riding on it
+    /// simply find nothing.
+    fn block_versions(&self, unit_id: &str) -> Vec<(VersionRec, String)> {
+        if unit_id.is_empty() {
+            return Vec::new();
+        }
+        let trashed = self.trashed_ids("version").unwrap_or_default();
+        let ids: Vec<String> = {
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT v.id FROM versions v \
+                 JOIN renditions r ON r.id = v.rendition_id \
+                 WHERE r.unit_id=?1 \
+                 ORDER BY v.major DESC, v.minor DESC, v.patch DESC, \
+                 v.created_ms DESC, v.id DESC",
+            ) {
+                if let Ok(mapped) =
+                    stmt.query_map(params![unit_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                {
+                    for row in mapped {
+                        if let Ok(id) = row {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            if trashed.contains(&id) {
+                continue;
+            }
+            if let Ok(v) = self.get_version(&id) {
+                let lang = self.binding_lang_of(&id);
+                out.push((v, lang));
+            }
+        }
+        out
+    }
+
+    /// The block-level positional counterpart of one page
+    /// (block-pair line, user ruling 2026-12-03 16:45):
+    /// the page at the source page's own slot in the
+    /// source block's representative version for the
+    /// target language. The representative is a PUBLISHED
+    /// version of the block in that language — the one
+    /// carrying the source version's own number when the
+    /// line has it (bound counterparts share a number,
+    /// the standing caliber), else the line's latest
+    /// published version (`block_versions` arrives
+    /// newest-first). A slot past the representative's
+    /// page count has no counterpart — overflow is a
+    /// miss, never a clamp onto the last page. None when
+    /// the block holds no published version in the
+    /// target language at all.
+    fn block_positional_counterpart(
+        &self,
+        block: &[(VersionRec, String)],
+        src: &VersionRec,
+        pid: &str,
+        target: &str,
+    ) -> Option<String> {
+        let slot = src.pages.iter().position(|p| &p.id == pid)?;
+        let mut first: Option<&VersionRec> = None;
+        let mut same_number: Option<&VersionRec> = None;
+        for (v, lang) in block {
+            if v.status != "normal" || lang != target {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(v);
+            }
+            if v.semver == src.semver {
+                same_number = Some(v);
+                break;
+            }
+        }
+        let chosen = same_number.or(first)?;
+        chosen
+            .pages
+            .get(slot)
+            .map(|p| p.id.clone())
+            .filter(|id| !id.is_empty())
+    }
+
     /// Whole-index / whole-showroom language switching
     /// (langswitch line A, user ruling 2026-12-03): resolve
     /// a batch of entry page sets against one target
-    /// language, through the page bindings — NEVER by
-    /// guessing a rendition's language (the retired
-    /// `derive_english_index` caliber, explicitly cut off
-    /// here). Each item names the version its entry
+    /// language. Counterparts resolve in three layers,
+    /// explicit before derived: (1) the page bindings
+    /// themselves; (2) the version-history backtrack over
+    /// those bindings (line A2); (3) the block-level
+    /// positional derivation (block-pair line, user ruling
+    /// 2026-12-03 16:45) — when the page's own block holds
+    /// a published version in the target language, the
+    /// page pairs with the same slot of that line's
+    /// representative version (see
+    /// `block_positional_counterpart`), because the
+    /// versions of one block are counterparts of each
+    /// other. Layer 3 is NOT the retired
+    /// `derive_english_index` caliber: nothing is guessed
+    /// — the counterpart version is chosen by its OWN
+    /// language stamp (the per-version language model
+    /// makes the stamp the truth) inside the page's own
+    /// block, never by reading a rendition's language
+    /// across blocks. The available-language union names
+    /// the entries' own languages, every language a
+    /// binding row reaches, and every language a source
+    /// block holds a standing version in. Each item names
+    /// the version its entry
     /// currently resolves or is pinned to, plus the
     /// entry's page entity ids when it excerpts a subset.
     /// Per page, the counterpart for the target language
@@ -5045,6 +5232,11 @@ impl Store {
     /// an explicit missing mark for the target language
     /// never backtracks — the mark is the standing
     /// declaration about that page, newer than any history.
+    /// A page no binding layer reaches falls to the
+    /// block-level positional derivation described above;
+    /// the missing mark gates that layer exactly as it
+    /// gates the backtrack, and a positional hit is
+    /// contemporary — it never wears `backtracked`.
     /// An entry switches whole or not at all — its switched
     /// form is one Locked entry on the shared home
     /// version — and a page with no counterpart, or whose
@@ -5067,6 +5259,10 @@ impl Store {
             std::collections::HashMap::new();
         let mut home_cache: std::collections::HashMap<String, Option<PageHome>> =
             std::collections::HashMap::new();
+        let mut block_cache: std::collections::HashMap<
+            String,
+            Vec<(VersionRec, String)>,
+        > = std::collections::HashMap::new();
         for item in items {
             let src = match self.get_version(&item.version_id) {
                 Ok(v) => v,
@@ -5088,6 +5284,19 @@ impl Store {
                 .unwrap_or_default();
             let own_lang = self.binding_lang_of(&src.id);
             note_available(&mut available, &own_lang);
+            // Block-level harvest (block-pair line, user
+            // ruling 2026-12-03 16:45): the union also
+            // names every language the source block holds
+            // a standing version in — a language line of
+            // the block is switchable surface even when no
+            // binding row names it. The block read rides
+            // along for the positional fallback below.
+            let block = block_cache
+                .entry(src_unit.clone())
+                .or_insert_with(|| self.block_versions(&src_unit));
+            for (_, held_lang) in block.iter() {
+                note_available(&mut available, held_lang);
+            }
             let page_ids: Vec<String> = item
                 .pages
                 .clone()
@@ -5196,6 +5405,26 @@ impl Store {
                     {
                         counterpart = Some(q);
                         via = Some(ancestor);
+                    }
+                }
+                if counterpart.is_none() && !marked_missing {
+                    // Block-level positional fallback
+                    // (block-pair line, user ruling
+                    // 2026-12-03 16:45): no binding row —
+                    // direct or historical — speaks for
+                    // this page, but the page's own block
+                    // may hold the target language as a
+                    // version line of its own; the versions
+                    // of one block are counterparts, so the
+                    // page pairs with the same slot of that
+                    // line's representative version. The
+                    // hit is contemporary, not borrowed
+                    // history: `via` stays empty and the
+                    // pair does not read backtracked.
+                    if let Some(q) = self.block_positional_counterpart(
+                        block, &src, pid, &target,
+                    ) {
+                        counterpart = Some(q);
                     }
                 }
                 counterparts.push(counterpart);

@@ -22,6 +22,19 @@
 //! was bound; never-bound stays missing, an explicit
 //! missing mark blocks the walk, and the walk stops at
 //! the nearest bound state without punching through.
+//!
+//! The block-pair section at the end covers the
+//! block-level positional fallback (user ruling
+//! 2026-12-03 16:45): with no binding row at all, a page
+//! pairs with the same slot of its own block's
+//! target-language line — the source version's own
+//! number preferred, else the line's latest published
+//! version — and the available-language union harvests
+//! every language a source block holds a version in.
+//! Two A2-era union assertions changed with that
+//! harvest (the union is no longer the rows' alone);
+//! every resolution outcome of the earlier sections is
+//! unchanged.
 
 use qimu_core::store::{LangSwitchItem, Store};
 use qimu_core::EntryPolicy;
@@ -215,9 +228,20 @@ fn unbound_and_marked_pages_report_missing() {
     assert!(r.pairs[0].marked_missing, "the marked page says so");
     assert!(!r.pairs[1].marked_missing, "the unbound page does not");
     assert!(r.pairs.iter().all(|p| p.to_page_id.is_empty()));
-    // A language a page is merely MARKED missing in has
-    // no counterpart to show: it never enters the union.
-    assert_eq!(out.available_langs, vec!["zh".to_string()]);
+    // The marked page itself contributes nothing and
+    // stays missing — but the union is no longer the
+    // rows' alone (block-pair line, user ruling
+    // 2026-12-03 16:45): the block HOLDS an English
+    // version (v-en3), so English is a language of the
+    // block and enters the union from the block harvest.
+    // (pg_e, unmarked, still lands nowhere: its slot is
+    // past the English version's single page — the
+    // positional fallback's overflow is a miss, not a
+    // clamp.)
+    assert_eq!(
+        out.available_langs,
+        vec!["zh".to_string(), "en".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -321,10 +345,18 @@ fn backtrack_borrows_nearest_bound_state() {
     assert!(r.pairs[0].backtracked, "the hit came from history");
     assert_eq!(r.pairs[0].via_page_id, "pg_a2");
     assert!(!r.pairs[0].marked_missing);
-    // The backtrack does NOT widen the language union:
-    // options still come from the current pages' own
-    // bindings, and pg_a3 is bound into nothing.
-    assert_eq!(out.available_langs, vec!["zh".to_string()]);
+    // The backtrack still does not widen the language
+    // union BY ITSELF — a language reachable only
+    // through history stays out of it. English enters
+    // here on the block harvest's account (block-pair
+    // line, user ruling 2026-12-03 16:45): the block
+    // holds standing English versions (v-e1 / v-e2), so
+    // English is a language of the block whether or not
+    // the current page is bound into it.
+    assert_eq!(
+        out.available_langs,
+        vec!["zh".to_string(), "en".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -488,6 +520,265 @@ fn backtrack_uses_merge_predecessor_binding() {
     assert_eq!(r.pairs[0].to_page_id, "pg_m_en");
     assert!(r.pairs[0].backtracked);
     assert_eq!(r.pairs[0].via_page_id, "pg_mold");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------- block-pair: block-level positional fallback ----------
+
+#[test]
+fn block_positional_pairs_same_slot_without_any_binding() {
+    let root = temp_root("bp-basic");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1", "pg_2"], "zh"),
+            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_1e", "pg_2e"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+
+    // Zero binding rows: both pages pair positionally
+    // with the English line's same slots and the entry
+    // switches whole onto the English version.
+    let out = store.lang_switch_resolve(&[item("v-zh")], "en");
+    assert_eq!(
+        out.available_langs,
+        vec!["zh".to_string(), "en".to_string()]
+    );
+    let r = &out.entries[0];
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
+    let entry = r.entry.as_ref().unwrap();
+    assert!(matches!(
+        &entry.policy,
+        EntryPolicy::Locked { version_id } if version_id.0 == "v-en"
+    ));
+    assert_eq!(
+        entry.excerpt_slots.as_deref(),
+        Some(&["pg_1e".to_string(), "pg_2e".to_string()][..])
+    );
+    assert_eq!(r.pairs.len(), 2);
+    assert_eq!(r.pairs[0].to_page_id, "pg_1e");
+    assert_eq!(r.pairs[0].to_slot, 0);
+    assert_eq!(r.pairs[1].to_page_id, "pg_2e");
+    assert_eq!(r.pairs[1].to_slot, 1);
+    // A positional hit is contemporary, not borrowed
+    // history: no backtrack dressing on either pair.
+    assert!(r.pairs.iter().all(|p| !p.backtracked));
+    assert!(r.pairs.iter().all(|p| p.via_page_id.is_empty()));
+    assert!(r.missing_pages.is_empty());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn block_positional_prefers_the_source_versions_own_number() {
+    let root = temp_root("bp-number");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}
+             {}
+             {}",
+            version_sql("v-zh2", "r-zh", "2.0.0", 1, &["pg_a", "pg_b"], "zh"),
+            version_sql("v-e1", "r-en", "1.0.0", 2, &["pg_a1e", "pg_b1e"], "en"),
+            version_sql("v-e2", "r-en", "2.0.0", 3, &["pg_a2e", "pg_b2e"], "en"),
+            version_sql("v-e3", "r-en", "3.0.0", 4, &["pg_a3e", "pg_b3e"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+
+    let out = store.lang_switch_resolve(&[item("v-zh2")], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "bound");
+    // The line's latest is 3.0.0, but the source stands
+    // at 2.0.0 and bound counterparts share a number:
+    // the pairs land on the 2.0.0 line.
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-e2");
+    assert_eq!(r.pairs[0].to_page_id, "pg_a2e");
+    assert_eq!(r.pairs[1].to_page_id, "pg_b2e");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn block_positional_falls_back_to_the_lines_latest_published() {
+    let root = temp_root("bp-latest");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_a"], "zh"),
+            version_sql("v-e2", "r-en", "2.0.0", 2, &["pg_a2e"], "en"),
+            version_sql("v-e3", "r-en", "3.0.0", 3, &["pg_a3e"], "en"),
+        ),
+    );
+    // The line's newest version is an unpublished
+    // draft: it never represents the line.
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    conn.execute(
+        "UPDATE versions SET status='draft' WHERE id='v-e3'",
+        rusqlite::params![],
+    )
+    .unwrap();
+    drop(conn);
+    let store = Store::open(&root).unwrap();
+
+    // No 1.0.0 on the English line: the latest
+    // PUBLISHED version (2.0.0) is the representative.
+    let out = store.lang_switch_resolve(&[item("v-zh")], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-e2");
+    assert_eq!(r.pairs[0].to_page_id, "pg_a2e");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn block_positional_slot_overflow_stays_missing() {
+    let root = temp_root("bp-overflow");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1", "pg_2", "pg_3"], "zh"),
+            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_1e", "pg_2e"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+
+    // Overflow is a miss, never a clamp onto the last
+    // page: page 3 has no counterpart and the entry
+    // stays in its own language, naming it.
+    let out = store.lang_switch_resolve(&[item("v-zh")], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "missing");
+    assert_eq!(r.missing_pages, vec!["pg_3".to_string()]);
+    assert_eq!(r.pairs[0].to_page_id, "pg_1e");
+    assert_eq!(r.pairs[1].to_page_id, "pg_2e");
+    assert!(r.pairs[2].to_page_id.is_empty());
+    assert!(!r.pairs[2].marked_missing);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn block_positional_explicit_binding_still_wins() {
+    let root = temp_root("bp-explicit");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1", "pg_2"], "zh"),
+            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_1e", "pg_2e"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+    // Page 1 is explicitly bound to the English page at
+    // slot 1 — not its positional partner.
+    store
+        .add_page_binding("u1", "v-zh", 0, "v-en", 1, "manual", "tester")
+        .unwrap();
+
+    let out = store.lang_switch_resolve(&[item("v-zh")], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "bound");
+    assert_eq!(
+        r.pairs[0].to_page_id, "pg_2e",
+        "the row wins over the positional pg_1e"
+    );
+    assert_eq!(
+        r.pairs[1].to_page_id, "pg_2e",
+        "the unbound page pairs positionally"
+    );
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn block_positional_marked_missing_stays_missing() {
+    let root = temp_root("bp-marked");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1"], "zh"),
+            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_1e"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+    // An explicit missing mark is the standing
+    // declaration about this page: the positional
+    // fallback may not override it either.
+    store
+        .add_page_binding("u1", "v-zh", 0, "v-en", -1, "missing", "tester")
+        .unwrap();
+
+    let out = store.lang_switch_resolve(&[item("v-zh")], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "missing");
+    assert_eq!(r.missing_pages, vec!["pg_1".to_string()]);
+    assert!(r.pairs[0].marked_missing);
+    assert!(r.pairs[0].to_page_id.is_empty());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn block_harvest_names_block_languages_on_a_kept_probe() {
+    let root = temp_root("bp-probe");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1"], "zh"),
+            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_1e"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+
+    // The harvest-only probe (no target) still learns
+    // the block's languages from its standing versions:
+    // English is offered for this block although no
+    // binding row names it.
+    let out = store.lang_switch_resolve(&[item("v-zh")], "");
+    assert_eq!(out.entries[0].state, "kept");
+    assert_eq!(
+        out.available_langs,
+        vec!["zh".to_string(), "en".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
