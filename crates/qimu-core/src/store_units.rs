@@ -4992,6 +4992,7 @@ impl Store {
             let entry = crate::model::IndexEntry {
                 unit_id: crate::model::Id(cand.unit_id.clone()),
                 rendition_id: crate::model::Id(cand.rendition_id.clone()),
+                lang: target.clone(),
                 policy: crate::model::EntryPolicy::Locked {
                     version_id: crate::model::Id(cand.version_id.clone()),
                 },
