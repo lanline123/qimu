@@ -90,6 +90,13 @@ pub(super) struct PageEditState {
     pub(super) base_stamp: EditBaseStamp,
     /// Last edit-lock claim / heartbeat.
     pub(super) last_beat: std::time::Instant,
+    /// The one heartbeat beat currently out on its thread
+    /// (perf line P3): the lock key it restamps and the
+    /// receiver its answer lands on. None when no beat is
+    /// in flight — the frame loop spawns the next beat only
+    /// once the previous one has landed, so beats never
+    /// pile threads up.
+    pub(super) beat_in_flight: Option<(String, std::sync::mpsc::Receiver<Result<Value, String>>)>,
     /// The occupation is gone (it expired and another window
     /// took it over, or a heartbeat / the overwrite gate
     /// found another holder): overwrite refuses from here
@@ -821,6 +828,66 @@ impl App {
         });
     }
 
+    /// One edit-lock heartbeat beat on a one-shot thread
+    /// (perf line P3): the frame loop's restamp used to run
+    /// through the synchronous claim_edit_lock, so every
+    /// 30s beat charged its dispatch — and, with the lock
+    /// not held locally, the REST leg behind it — to the UI
+    /// thread. The beat now posts claim_edit_lock's body
+    /// byte for byte over work_call_thread (the same
+    /// documented deviation as release_edit_lock_bg's: this
+    /// thread does not feed the org_unreachable latch) and
+    /// the answer crosses back on the returned receiver;
+    /// the frame loop applies it on a later frame and
+    /// nothing ever waits on this thread. If the editor
+    /// closed while the beat was out, the receiver is gone
+    /// with the session state, the send fails and the
+    /// thread ends — a beat outlives its session by at most
+    /// its own call, and the lock row it may have restamped
+    /// is this process's own, covered by the close paths'
+    /// release and the TTL.
+    fn beat_edit_lock_bg(
+        &self,
+        version_id: &str,
+        lock_key: &str,
+        unit_id: &str,
+        rendition_id: &str,
+        entry_slot: i64,
+        entry_page_id: &str,
+    ) -> std::sync::mpsc::Receiver<Result<Value, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = (
+            self.local.clone(),
+            self.server.clone(),
+            self.token.clone(),
+            version_id.to_string(),
+            lock_key.to_string(),
+            unit_id.to_string(),
+            rendition_id.to_string(),
+            entry_slot,
+            entry_page_id.to_string(),
+        );
+        std::thread::spawn(move || {
+            let (local, server, cred, vid, key, uid, rid, slot, page_id) = ctx;
+            let resp = work_call_thread(
+                &local,
+                &server,
+                cred.as_deref(),
+                "POST",
+                &format!("/v1/versions/{vid}/edit-lock"),
+                Some(json!({
+                    "lock_key": key,
+                    "unit_id": uid,
+                    "rendition_id": rid,
+                    "entry_slot": slot,
+                    "entry_page_id": page_id,
+                })),
+            );
+            let _ = tx.send(resp);
+        });
+        rx
+    }
+
     /// After a save re-bases the session (page edit lock,
     /// phase 1): move the occupation to the key the landed
     /// surface contends for, under the same rule the open
@@ -1310,6 +1377,7 @@ impl App {
             lock_entry_page_id,
             base_stamp: stamp_of_version(v),
             last_beat: std::time::Instant::now(),
+            beat_in_flight: None,
             lock_lost: false,
             readonly,
         }));
@@ -1486,27 +1554,84 @@ impl App {
         // at save time regardless (the double gate). A call
         // failure is not a loss — it is logged and retried
         // next interval.
-        if pe.lock_key.is_some() && !pe.lock_lost && pe.last_beat.elapsed() >= EDIT_LOCK_BEAT {
+        //
+        // The beat itself runs on a one-shot thread (perf
+        // line P3, beat_edit_lock_bg): the synchronous claim
+        // used to charge every beat to the UI thread. The
+        // answer is applied below when it lands, a frame or
+        // a few after the beat fired — no gate moves with
+        // it: the heartbeat was always advisory, and
+        // land_overwrite's own synchronous re-claim at save
+        // time (gate 1) stands exactly as it was, so a save
+        // pressed while a beat is still out — or after the
+        // TTL has passed with no beat back — is checked the
+        // same way it always was. One beat in flight at a
+        // time: a beat that outlasts its interval delays
+        // the next one instead of piling threads up, and
+        // the 120s TTL absorbs the slip (it already
+        // tolerates three lost beats); once the late beat
+        // lands, the next one fires on the next frame.
+        let mut beat_done: Option<(String, Option<Result<Value, String>>)> = None;
+        if let Some((key, rx)) = &pe.beat_in_flight {
+            match rx.try_recv() {
+                Ok(r) => beat_done = Some((key.clone(), Some(r))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    beat_done = Some((key.clone(), None));
+                }
+            }
+        }
+        if let Some((beat_key, result)) = beat_done {
+            pe.beat_in_flight = None;
+            if pe.lock_key.as_deref() != Some(beat_key.as_str()) {
+                // The lock migrated (or degraded away) while
+                // this beat was out: its answer is about a
+                // key the session no longer holds, and the
+                // beat may have restamped that key's row
+                // after the migration released it. Give the
+                // row back in the background — the release
+                // deletes by key + this process's holder
+                // identity, so it can only ever remove our
+                // own row; anything left is the TTL's
+                // (design §6's accepted race class).
+                self.release_edit_lock_bg(&pe.version_id, &beat_key);
+            } else if !pe.lock_lost {
+                match result {
+                    Some(Ok(resp))
+                        if resp.get("claimed").and_then(|x| x.as_bool())
+                            == Some(true) => {}
+                    Some(Ok(_)) => {
+                        pe.lock_lost = true;
+                        self.msg = tr("编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本")
+                            .into();
+                    }
+                    Some(Err(e)) => {
+                        crate::perf_log(&format!("editor lock heartbeat failed: {e}"));
+                    }
+                    None => {
+                        crate::perf_log(
+                            "editor lock heartbeat thread ended without a result",
+                        );
+                    }
+                }
+            }
+        }
+        if pe.lock_key.is_some()
+            && !pe.lock_lost
+            && pe.beat_in_flight.is_none()
+            && pe.last_beat.elapsed() >= EDIT_LOCK_BEAT
+        {
             pe.last_beat = std::time::Instant::now();
             let key = pe.lock_key.clone().unwrap_or_default();
-            match self.claim_edit_lock(
+            let rx = self.beat_edit_lock_bg(
                 &pe.version_id,
                 &key,
                 &pe.unit_id,
                 &pe.rendition_id,
                 pe.lock_entry_slot,
                 &pe.lock_entry_page_id,
-            ) {
-                Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
-                Ok(_) => {
-                    pe.lock_lost = true;
-                    self.msg = tr("编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本")
-                        .into();
-                }
-                Err(e) => {
-                    crate::perf_log(&format!("editor lock heartbeat failed: {e}"));
-                }
-            }
+            );
+            pe.beat_in_flight = Some((key, rx));
         }
         // Guest saves (Ctrl+S / ribbon Save / Save As) arrive
         // through the host-save queue: plain Save lands through
