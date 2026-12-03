@@ -15,6 +15,191 @@ pub(super) enum ThumbState {
     Failed(std::time::Instant),
 }
 
+/// Bounded LRU over the #406 high-resolution stage renders
+/// (perf line P2, 2026-12-03). The stage map used to be wiped
+/// whole the moment it reached 24 entries — every live stage
+/// texture dropped at once and the visible page fell back to
+/// its thumbnail until the re-render landed. The map now
+/// holds up to STAGE_SLIDES_CAP entries and evicts only the
+/// least recently used one(s) on insert; a Ready hit in
+/// stage_slide() touches its key, so the page on screen is
+/// never the eviction candidate. `get` keeps the HashMap
+/// signature the call sites already use; `retain` mirrors
+/// HashMap::retain for the post-save purge in full_editor.
+pub(super) struct StageSlides {
+    map: std::collections::HashMap<String, ThumbState>,
+    /// Insertion/recency order, front = least recently used.
+    order: std::collections::VecDeque<String>,
+}
+
+/// Stage texture cache ceiling (entries, not bytes): twice
+/// the old wipe threshold, so a working set of recently
+/// viewed pages survives while the GPU texture total stays
+/// bounded — one stage render is at most 2560px wide.
+const STAGE_SLIDES_CAP: usize = 48;
+
+impl StageSlides {
+    pub(super) fn new() -> Self {
+        StageSlides {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&ThumbState> {
+        self.map.get(key)
+    }
+
+    /// Mark `key` as most recently used (stage_slide's Ready
+    /// hits: the page being looked at must age out last).
+    pub(super) fn touch(&mut self, key: &str) {
+        if !self.map.contains_key(key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+    }
+
+    pub(super) fn insert(&mut self, key: String, state: ThumbState) {
+        let fresh = !self.map.contains_key(&key);
+        self.map.insert(key.clone(), state);
+        self.touch(&key);
+        if fresh {
+            while self.map.len() > STAGE_SLIDES_CAP {
+                match self.order.pop_front() {
+                    Some(old) => {
+                        self.map.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    pub(super) fn retain(
+        &mut self,
+        mut f: impl FnMut(&String, &mut ThumbState) -> bool,
+    ) {
+        self.map.retain(|k, v| f(k, v));
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+}
+
+/// Decode a rendered thumbnail PNG to raw RGBA on the worker
+/// thread (perf line P2): the decode used to run on the UI
+/// thread when the result landed, so a burst of finished
+/// thumbnails cost one frame a whole batch of PNG decodes.
+/// The thumb channel now carries the same decoded payload
+/// shape the stage channel always had, and the UI side only
+/// uploads the texture. A decode failure reports None, which
+/// the receiver lands as the usual bounded-retry Failed.
+fn decode_png_rgba(bytes: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
+
+/// One bounded worker pool for every thumbnail / stage /
+/// submission-preview render job (perf line P2). The three
+/// request sites used to spawn a fresh OS thread per request
+/// with no concurrency bound, and each render can itself fan
+/// out to up to 8 rayon threads inside qimu-render — a wall
+/// of cards could stack dozens of threads competing for the
+/// same cores. Jobs now queue on one channel drained by
+/// RENDER_WORKERS long-lived threads: at most that many
+/// renders run at once and queued requests wait their turn
+/// instead of each occupying a new thread.
+type RenderJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Concurrent render jobs (worker threads). Four leaves
+/// headroom for the UI thread and the renderer's own inner
+/// parallelism on modest machines while still filling a
+/// wall of thumbnails promptly.
+const RENDER_WORKERS: usize = 4;
+
+fn render_pool() -> &'static std::sync::mpsc::Sender<RenderJob> {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<RenderJob>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<RenderJob>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..RENDER_WORKERS {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let job = {
+                    let guard = match rx.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    guard.recv()
+                };
+                match job {
+                    Ok(job) => job(),
+                    Err(_) => break,
+                }
+            });
+        }
+        tx
+    })
+}
+
+/// Supersede tokens for queued render jobs: each request for
+/// a key registers a fresh token, and a job that reaches the
+/// front of the queue with a token no longer registered for
+/// its key was superseded while it waited (the entry failed
+/// and was re-requested, or its cache row was evicted and
+/// re-requested) — it drops without rendering, so the pool
+/// never spends its bounded slots on results nobody is
+/// waiting for anymore.
+fn render_tokens(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static TOKENS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::OnceLock::new();
+    TOKENS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn render_token_register(key: &str) -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let token = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut m) = render_tokens().lock() {
+        m.insert(key.to_string(), token);
+    }
+    token
+}
+
+fn render_token_live(key: &str, token: u64) -> bool {
+    render_tokens()
+        .lock()
+        .map(|m| m.get(key) == Some(&token))
+        .unwrap_or(false)
+}
+
+fn render_token_clear(key: &str, token: u64) {
+    if let Ok(mut m) = render_tokens().lock() {
+        if m.get(key) == Some(&token) {
+            m.remove(key);
+        }
+    }
+}
+
+/// Enqueue one render job on the shared pool, superseding
+/// any still-queued job for the same key.
+fn spawn_render<F: FnOnce() + Send + 'static>(key: &str, job: F) {
+    let token = render_token_register(key);
+    let key = key.to_string();
+    let _ = render_pool().send(Box::new(move || {
+        if !render_token_live(&key, token) {
+            return;
+        }
+        job();
+        render_token_clear(&key, token);
+    }));
+}
+
 /// One rendered PDF page (PdfCraft / hayro raster), ready to upload as a
 /// texture. `rgba` is unpremultiplied RGBA8 (full pages clear to white, so
 /// hayro's premultiplied output is identical in practice).
@@ -151,7 +336,8 @@ impl App {
                 let local = self.local.clone();
                 let bundle = self.cache_bundle_block(version_id);
                 let version_id = version_id.to_string();
-                std::thread::spawn(move || {
+                let job_key = key.clone();
+                spawn_render(&job_key, move || {
                     // Audit2 E-M2: the whole fetch runs under
                     // catch_unwind — a panic in here (a poisoned
                     // store lock inside the render path, a renderer
@@ -200,7 +386,14 @@ impl App {
                                 .and_then(|s| b64d(&s).ok())
                         },
                     ));
-                    let _ = tx.send((key, work.unwrap_or(None)));
+                    // Perf P2: decode on this worker thread —
+                    // the channel carries decoded RGBA now, so
+                    // the UI thread only uploads the texture.
+                    // A decode failure lands as None, the same
+                    // failure shape the receiver's bounded
+                    // retry already handles.
+                    let decoded = work.unwrap_or(None).and_then(decode_png_rgba);
+                    let _ = tx.send((key, decoded));
                 });
                 None
             }
@@ -222,7 +415,13 @@ impl App {
         let bucket_px = (target_px_w.div_ceil(256) * 256).clamp(1280, 2560);
         let key = format!("stage:{version_id}:{page}:{bucket_px}");
         match self.stage_slides.get(&key) {
-            Some(ThumbState::Ready(t)) => ThumbState::Ready(t.clone()),
+            Some(ThumbState::Ready(t)) => {
+                let t = t.clone();
+                // LRU recency (perf P2): the page on screen
+                // ages out of the stage cache last.
+                self.stage_slides.touch(&key);
+                ThumbState::Ready(t)
+            }
             Some(ThumbState::Loading) => ThumbState::Loading,
             Some(ThumbState::Failed(at)) if at.elapsed() < std::time::Duration::from_secs(30) => {
                 ThumbState::Failed(*at)
@@ -238,7 +437,8 @@ impl App {
                 let bundle = self.cache_bundle_block(version_id);
                 let version_id = version_id.to_string();
                 let ctx = self.egui_ctx.clone();
-                std::thread::spawn(move || {
+                let job_key = key.clone();
+                spawn_render(&job_key, move || {
                     let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Option<(u32, u32, Vec<u8>)> {
                             if let Some(local) = &local {
@@ -431,7 +631,8 @@ impl App {
                 let dir = cache_dir()
                     .join("subprev")
                     .join(hash.chars().take(16).collect::<String>());
-                std::thread::spawn(move || {
+                let job_key = key.clone();
+                spawn_render(&job_key, move || {
                     let mut req = ureq::get(&url);
                     if let Some(t) = &token {
                         req = req.set("Authorization", &format!("Bearer {t}"));
@@ -446,7 +647,11 @@ impl App {
                                 .map(str::to_string)
                         })
                         .and_then(|b64| b64d(&b64).ok())
-                        .and_then(|frag| local_render::cached_thumb(&frag, &dir, page));
+                        .and_then(|frag| local_render::cached_thumb(&frag, &dir, page))
+                        // Perf P2: same decode-on-worker rule
+                        // as `thumb` — the channel carries
+                        // decoded RGBA, never PNG bytes.
+                        .and_then(decode_png_rgba);
                     let _ = tx.send((key, out));
                 });
                 None

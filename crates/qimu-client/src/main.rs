@@ -858,10 +858,10 @@ struct App {
     screenshot_path: Option<String>,
     screenshot_done: bool,
     thumbs: std::collections::HashMap<String, ThumbState>,
-    stage_slides: std::collections::HashMap<String, ThumbState>,
+    stage_slides: StageSlides,
     icon_tex: std::collections::HashMap<&'static str, egui::TextureHandle>,
-    thumb_tx: std::sync::mpsc::Sender<(String, Option<Vec<u8>>)>,
-    thumb_rx: std::sync::mpsc::Receiver<(String, Option<Vec<u8>>)>,
+    thumb_tx: std::sync::mpsc::Sender<(String, Option<(u32, u32, Vec<u8>)>)>,
+    thumb_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
     stage_tx: std::sync::mpsc::Sender<(String, Option<(u32, u32, Vec<u8>)>)>,
     stage_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
     att_cache: std::collections::HashMap<String, Vec<Value>>,
@@ -1374,7 +1374,7 @@ impl App {
             screenshot_path: std::env::var("QIMU_SCREENSHOT").ok(),
             screenshot_done: false,
             thumbs: std::collections::HashMap::new(),
-            stage_slides: std::collections::HashMap::new(),
+            stage_slides: StageSlides::new(),
             icon_tex: std::collections::HashMap::new(),
             thumb_tx,
             thumb_rx,
@@ -2065,15 +2065,25 @@ impl eframe::App for App {
         self.egui_ctx = Some(ctx.clone());
         self.frames += 1;
         // Collect finished thumbnail fetches and upload them as textures.
-        while let Ok((key, bytes)) = self.thumb_rx.try_recv() {
-            let state = bytes
-                .and_then(|b| image::load_from_memory(&b).ok())
-                .map(|img| {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
+        // Perf P2 (2026-12-03): workers deliver decoded RGBA —
+        // the PNG decode moved off this thread into the render
+        // pool — so this side only uploads textures. Each
+        // channel also drains under a per-frame budget: a burst
+        // of finished renders used to land in a single frame's
+        // upload queue; the remainder now stays queued (never
+        // dropped) and the per-item repaint keeps frames coming
+        // until the queue is empty. Budgets: thumb 8 (small
+        // card textures), stage 4 and pdf 4 (full-page textures,
+        // the upload itself is the expensive part there).
+        for _ in 0..8 {
+            let Ok((key, rgba)) = self.thumb_rx.try_recv() else {
+                break;
+            };
+            let state = rgba
+                .map(|(w, h, pixels)| {
                     let ci = egui::ColorImage::from_rgba_unmultiplied(
                         [w as usize, h as usize],
-                        rgba.as_raw(),
+                        &pixels,
                     );
                     ThumbState::Ready(ctx.load_texture(&key, ci, egui::TextureOptions::LINEAR))
                 })
@@ -2082,7 +2092,10 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         // Collect finished #406 high-resolution stage renders.
-        while let Ok((key, rgba)) = self.stage_rx.try_recv() {
+        for _ in 0..4 {
+            let Ok((key, rgba)) = self.stage_rx.try_recv() else {
+                break;
+            };
             let state = rgba
                 .map(|(w, h, pixels)| {
                     let ci = egui::ColorImage::from_rgba_premultiplied(
@@ -2092,14 +2105,17 @@ impl eframe::App for App {
                     ThumbState::Ready(ctx.load_texture(&key, ci, egui::TextureOptions::LINEAR))
                 })
                 .unwrap_or_else(|| ThumbState::Failed(std::time::Instant::now()));
-            if self.stage_slides.len() >= 24 {
-                self.stage_slides.clear();
-            }
+            // StageSlides is a bounded LRU now (perf P2): the
+            // insert evicts the least recently used entry past
+            // the cap instead of wiping the whole map.
             self.stage_slides.insert(key, state);
             ctx.request_repaint();
         }
         // Collect finished PDF page renders for the attachment preview.
-        while let Ok((att_id, seq, page, bytes, res)) = self.pdf_rx.try_recv() {
+        for _ in 0..4 {
+            let Ok((att_id, seq, page, bytes, res)) = self.pdf_rx.try_recv() else {
+                break;
+            };
             if let Some(v) = &mut self.pdf_view {
                 if v.att_id == att_id && v.seq == seq {
                     if bytes.is_some() {
