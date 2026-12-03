@@ -4218,7 +4218,7 @@ impl App {
                 // (form, lang code) -> (label, rep rendition
                 // id, rep is the row's in-use version)
                 let mut acc: Vec<(String, String, String, String, bool)> = Vec::new();
-                for r in &rows {
+                for r in rows {
                     let own_of = |v: &Value| -> String {
                         let own = s(v, "lang");
                         if own.is_empty() {

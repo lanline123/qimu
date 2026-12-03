@@ -1,5 +1,5 @@
 use super::*;
-use crate::content_detail::page_id_at;
+use crate::content_detail::{page_id_at, row_using_version};
 
 // ----------------------------------------------------------------
 // #101 内容块详情 — 历史版本墙簇. Split from content_detail.rs
