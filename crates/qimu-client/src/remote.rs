@@ -953,7 +953,47 @@ impl App {
                 }
                 Err(CallFail::Transport(_)) => {
                     self.org_unreachable.set(true);
-                    self.note_org_transport_failure();
+                    // Coalesced ladder feeding (async backoff
+                    // fix, 2026-12-03): the sync sweep carried a
+                    // circuit breaker — its first transport
+                    // failure stopped the round, so one dead
+                    // round fed the ladder exactly one notch.
+                    // TM flights of a round are all knocked
+                    // before the first of them lands, so feeding
+                    // per landing lets a single dead sweep slam
+                    // the ladder straight to the 300 s cap and
+                    // stretches the revival probe's worst case
+                    // from 60 s to 300 s. The rule here: a
+                    // transport landing feeds the ladder only
+                    // when no cooldown is currently armed — the
+                    // landing that arms a backoff period is that
+                    // period's one notch, and every later landing
+                    // inside the same period is the same episode
+                    // answering late, not a fresh attempt's new
+                    // failure. A landing after the period has
+                    // expired feeds again, so consecutive dead
+                    // episodes still climb the ladder notch by
+                    // notch (60 → 120 → 240 → 300) exactly as
+                    // the sync breaker did; the patrol probe
+                    // keeps its own unconditional feed in
+                    // `poll_org_probe` (it is the one deliberate
+                    // knock per expiry), the latch above is still
+                    // set on every landing, and an answered call
+                    // still clears the ladder outright.
+                    if self.org_cooldown_active() {
+                        perf_log(&format!(
+                            "backoff feed coalesced kind={:?} (cooldown already armed, strikes={})",
+                            ev.kind,
+                            self.org_cooldown_strikes.get()
+                        ));
+                    } else {
+                        self.note_org_transport_failure();
+                        perf_log(&format!(
+                            "backoff feed kind={:?} strikes={}",
+                            ev.kind,
+                            self.org_cooldown_strikes.get()
+                        ));
+                    }
                 }
             }
         }
