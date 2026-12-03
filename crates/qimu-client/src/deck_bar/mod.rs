@@ -257,7 +257,19 @@ impl App {
                 IndexFrame::Detail(d) => {
                     let targets = d.entry_targets();
                     if targets.len() == 1 {
-                        d.detail
+                        // The target resolves against the
+                        // frame's view payload, not its raw
+                        // detail (langviews wiring fix): in a
+                        // switched language view the picked
+                        // entry's counterpart row is what the
+                        // wall shows, so the view opens on the
+                        // counterpart version — the same
+                        // source the whole-object builders
+                        // and the export arm already read.
+                        // Unswitched, the payload is the
+                        // detail itself, byte for byte.
+                        let payload = d.view_payload().0;
+                        payload
                             .get("resolved_entries")
                             .and_then(Value::as_array)
                             .and_then(|entries| entries.get(targets[0]))
@@ -320,12 +332,19 @@ impl App {
                         // detail order — detail_entry_pages
                         // flattens them with excerpts applied,
                         // the #7c share resolution's own list.
-                        let pages = detail_entry_pages(&d.detail, &targets);
+                        // The flattening reads the frame's
+                        // view payload (langviews wiring
+                        // fix): in a switched language view
+                        // the sequence is the counterpart
+                        // pages the wall is showing, not the
+                        // original resolution.
+                        let payload = d.view_payload().0;
+                        let pages = detail_entry_pages(&payload, &targets);
                         if pages.is_empty() {
                             None
                         } else {
                             Some(BarViewTarget::Pages {
-                                title: s(&d.detail["index"], "name"),
+                                title: s(&payload["index"], "name"),
                                 pages,
                             })
                         }

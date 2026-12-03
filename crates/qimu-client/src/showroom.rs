@@ -1887,7 +1887,17 @@ impl App {
             return None;
         }
         let scripts = match self.index.stack.top() {
-            IndexFrame::Detail(d) => version_scripts_map(&d.detail),
+            // The save base follows the frame's view
+            // payload (langviews wiring fix): in a switched
+            // language view the sequence's pages are
+            // counterpart pages, and their notes read and
+            // save against the counterpart versions' own
+            // scripts — the whole-object constructor's
+            // base (finish_index_normal eats the payload
+            // the same way) and the switched deck's
+            // lang_scripts merge already work like this.
+            // Unswitched, the payload is the detail itself.
+            IndexFrame::Detail(d) => version_scripts_map(&d.view_payload().0),
             _ => std::collections::HashMap::new(),
         };
         let selected_page = from.min(pages.len() - 1);
