@@ -5,7 +5,7 @@ use super::*;
 impl App {
     /// Grid-end add card on the content page: blank block, or a block
     /// whose first version is pasted in from PowerPoint or WPS.
-    pub(super) fn content_add_card(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) {
+    pub(crate) fn content_add_card(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
         ui.painter().rect_stroke(
             rect,
@@ -72,7 +72,7 @@ impl App {
         }
     }
 
-    pub(super) fn create_blank_unit(&mut self) {
+    pub(crate) fn create_blank_unit(&mut self) {
         if !self.need_identity_local("新建模块") {
             return;
         }
@@ -113,7 +113,7 @@ impl App {
     /// as its first version. QIMU_PASTE_FRAGMENT points at a prepared
     /// fragment file and stands in for the bridge capture in
     /// headless verification.
-    pub(super) fn create_unit_from_paste(&mut self) {
+    pub(crate) fn create_unit_from_paste(&mut self) {
         if !self.need_identity_local("粘贴新建") {
             return;
         }
@@ -214,7 +214,7 @@ impl App {
     /// as its first version. Shared by 粘贴新建 and every clipboard
     /// paste path. Returns the new unit id; failures land in
     /// `self.msg`.
-    pub(super) fn publish_bytes_as_unit(&mut self, bytes: &[u8], name: &str, note: &str) -> Option<String> {
+    pub(crate) fn publish_bytes_as_unit(&mut self, bytes: &[u8], name: &str, note: &str) -> Option<String> {
         let folder = self
             .content
             .folder_filter
@@ -227,7 +227,7 @@ impl App {
     /// (None = the library root): 解除组合 lands the split
     /// single-page blocks in the original block's own folder,
     /// not in whatever folder the wall happens to target.
-    pub(super) fn publish_bytes_as_unit_to(
+    pub(crate) fn publish_bytes_as_unit_to(
         &mut self,
         bytes: &[u8],
         name: &str,
@@ -301,7 +301,7 @@ impl App {
     // the host leg is best-effort and the status message says
     // honestly whether it happened.
 
-    pub(super) fn unit_name(&self, uid: &str) -> String {
+    pub(crate) fn unit_name(&self, uid: &str) -> String {
         for item in &self.units {
             if let Some(unit) = item.get("unit") {
                 if s(unit, "id") == uid {
@@ -312,7 +312,7 @@ impl App {
         uid.to_string()
     }
 
-    pub(super) fn unit_latest_version(&self, uid: &str) -> Option<Value> {
+    pub(crate) fn unit_latest_version(&self, uid: &str) -> Option<Value> {
         for item in &self.units {
             let Some(unit) = item.get("unit") else {
                 continue;
@@ -330,7 +330,7 @@ impl App {
         None
     }
 
-    pub(super) fn unit_latest_version_id(&self, uid: &str) -> Option<String> {
+    pub(crate) fn unit_latest_version_id(&self, uid: &str) -> Option<String> {
         self.unit_latest_version(uid).map(|v| s(&v, "id"))
     }
 
@@ -338,7 +338,7 @@ impl App {
     /// from the wall list payload (the same `latest.page_count`
     /// the wall cards print). None when the block or its version
     /// is unknown.
-    pub(super) fn unit_latest_page_count(&self, uid: &str) -> Option<i64> {
+    pub(crate) fn unit_latest_page_count(&self, uid: &str) -> Option<i64> {
         for item in &self.units {
             let Some(unit) = item.get("unit") else {
                 continue;
@@ -356,7 +356,7 @@ impl App {
         None
     }
 
-    pub(super) fn unit_lead_rendition(&self, uid: &str) -> Option<String> {
+    pub(crate) fn unit_lead_rendition(&self, uid: &str) -> Option<String> {
         for item in &self.units {
             let Some(unit) = item.get("unit") else {
                 continue;
@@ -374,7 +374,7 @@ impl App {
         None
     }
 
-    pub(super) fn version_fragment_bytes(&mut self, vid: &str) -> Result<Vec<u8>, String> {
+    pub(crate) fn version_fragment_bytes(&mut self, vid: &str) -> Result<Vec<u8>, String> {
         let resp = self
             .call_work("GET", &format!("/v1/versions/{vid}/fragment"), None)
             .map_err(|e| format!("{e}"))?;

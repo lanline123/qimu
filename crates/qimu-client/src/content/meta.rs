@@ -5,7 +5,7 @@ use super::*;
 /// Which header meta field the inline editor is standing in
 /// for (prototype data-dbl-edit on the detail header).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MetaField {
+pub(crate) enum MetaField {
     Name,
     Description,
 }
@@ -26,7 +26,7 @@ pub(super) enum MetaField {
 /// default form (a block's policy defaults to follow — the
 /// segment reads 跟随最新）.
 #[derive(Clone)]
-pub(super) enum EntryPolicyView {
+pub(crate) enum EntryPolicyView {
     FollowLatest,
     Locked { semver: String },
 }
@@ -36,7 +36,7 @@ pub(super) enum EntryPolicyView {
 /// locked display number prefers the entry's captured
 /// `locked_semver`; the resolved version (which for a locked
 /// entry IS the locked version) backs it up.
-pub(super) fn entry_policy_view(entry: &Value, resolved: &Value) -> EntryPolicyView {
+pub(crate) fn entry_policy_view(entry: &Value, resolved: &Value) -> EntryPolicyView {
     if entry.get("policy").and_then(|p| p.get("locked")).is_some() {
         let semver = entry
             .get("locked_semver")
@@ -56,7 +56,7 @@ impl App {
     /// editing. Focus loss commits (the prototype's focusout
     /// save); Esc cancels. Empty or unchanged text saves
     /// nothing, exactly as saveDrillMeta treats it.
-    pub(super) fn meta_edit_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitState, field: MetaField) {
+    pub(crate) fn meta_edit_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitState, field: MetaField) {
         let mut commit = false;
         let mut cancel = false;
         if let Some((f, text)) = &mut st.meta_edit {
@@ -111,7 +111,7 @@ impl App {
         }
     }
 
-    pub(super) fn commit_meta_edit(&mut self, st: &mut UnitState) {
+    pub(crate) fn commit_meta_edit(&mut self, st: &mut UnitState) {
         let Some((field, text)) = st.meta_edit.take() else {
             return;
         };
@@ -165,7 +165,7 @@ impl App {
         self.drive_resolve(job, None);
     }
 
-    pub(super) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+    pub(crate) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             if st.deck_view != UnitDeckView::Detail {
                 // Esc folds a native deck view (缩略 / 备注)

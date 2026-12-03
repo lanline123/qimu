@@ -3,7 +3,7 @@ use super::*;
 // 版本/形态只读模型：detail 载荷的版本行、页访问器与语言助手。
 
 #[derive(Clone)]
-pub(super) struct UnitVersion {
+pub(crate) struct UnitVersion {
     pub rendition_id: String,
     pub form: String,
     pub lang: String,
@@ -26,18 +26,18 @@ impl UnitVersion {
 /// the unnumbered working draft riding its own field, the
 /// user-arranged line order, and the version-use marker.
 #[derive(Clone)]
-pub(super) struct RendRow {
-    pub(super) rendition_id: String,
-    pub(super) form: String,
-    pub(super) lang: String,
-    pub(super) versions: Vec<Value>,
-    pub(super) working: Option<Value>,
-    pub(super) latest: Option<Value>,
-    pub(super) line_order: Vec<String>,
-    pub(super) use_sel: Option<String>,
+pub(crate) struct RendRow {
+    pub(crate) rendition_id: String,
+    pub(crate) form: String,
+    pub(crate) lang: String,
+    pub(crate) versions: Vec<Value>,
+    pub(crate) working: Option<Value>,
+    pub(crate) latest: Option<Value>,
+    pub(crate) line_order: Vec<String>,
+    pub(crate) use_sel: Option<String>,
 }
 
-pub(super) fn rendition_rows(detail: &Value) -> Vec<RendRow> {
+pub(crate) fn rendition_rows(detail: &Value) -> Vec<RendRow> {
     detail
         .get("renditions")
         .and_then(Value::as_array)
@@ -108,7 +108,7 @@ pub(super) fn rendition_rows(detail: &Value) -> Vec<RendRow> {
 /// that is not currently published (a draft, a recalled
 /// version), counts as no marker — the #30 cover's
 /// standing gate, now the one caliber on every face.
-pub(super) fn row_using_version(row: &RendRow, order_codes: &[String]) -> Option<Value> {
+pub(crate) fn row_using_version(row: &RendRow, order_codes: &[String]) -> Option<Value> {
     let eff = |v: &Value| lang_code_of(&version_own_lang(v, &row.lang));
     let rank = |code: &str| {
         order_codes
@@ -140,7 +140,7 @@ pub(super) fn row_using_version(row: &RendRow, order_codes: &[String]) -> Option
 /// as lost — else the in-use version (row_using_version),
 /// else the latest version, the last resort for a line
 /// with nothing published and no draft.
-pub(super) fn row_shown_version(row: &RendRow, order_codes: &[String]) -> Option<Value> {
+pub(crate) fn row_shown_version(row: &RendRow, order_codes: &[String]) -> Option<Value> {
     row.working
         .clone()
         .or_else(|| row_using_version(row, order_codes))
@@ -155,7 +155,7 @@ pub(super) fn row_shown_version(row: &RendRow, order_codes: &[String]) -> Option
 /// governed wall edit must never read as lost applies
 /// within the group being viewed). A pin naming no version
 /// of the row lapses to the plain chain.
-pub(super) fn row_shown_version_pinned(
+pub(crate) fn row_shown_version_pinned(
     row: &RendRow,
     pin: Option<&str>,
     order_codes: &[String],
@@ -198,7 +198,7 @@ pub(super) fn wall_lang_pin_of(st: &UnitState) -> Option<&str> {
 /// rendition's row_shown_version — unit_101_body's
 /// derivation, shared with the paste landing so the two can
 /// never disagree about which sequence a paste enters.
-pub(super) fn unit_wall_shown_version(st: &UnitState, order_codes: &[String]) -> Option<Value> {
+pub(crate) fn unit_wall_shown_version(st: &UnitState, order_codes: &[String]) -> Option<Value> {
     let rows = rendition_rows(&st.detail);
     let row = st
         .selected_rendition
@@ -213,7 +213,7 @@ pub(super) fn unit_wall_shown_version(st: &UnitState, order_codes: &[String]) ->
 /// line_pos), the payload's `line_order` rules as-is. Otherwise
 /// the standing ruling applies: drafts first (stable), then
 /// the payload's semver order.
-pub(super) fn display_versions(row: &RendRow) -> Vec<Value> {
+pub(crate) fn display_versions(row: &RendRow) -> Vec<Value> {
     let arranged = row
         .versions
         .iter()
@@ -247,7 +247,7 @@ pub(super) fn display_versions(row: &RendRow) -> Vec<Value> {
     }
 }
 
-pub(super) fn unit_versions(detail: &Value) -> Vec<UnitVersion> {
+pub(crate) fn unit_versions(detail: &Value) -> Vec<UnitVersion> {
     rendition_rows(detail)
         .into_iter()
         .flat_map(|row| {
@@ -296,7 +296,7 @@ pub(super) fn version_own_lang(version: &Value, row_lang: &str) -> String {
 /// positively-known language, so an unresolved version
 /// falls through to the standing merge path, which speaks
 /// for itself.
-pub(super) fn detail_version_lang(detail: &Value, version_id: &str) -> Option<String> {
+pub(crate) fn detail_version_lang(detail: &Value, version_id: &str) -> Option<String> {
     let rows = rendition_rows(detail);
     for row in &rows {
         let hit = row
@@ -356,7 +356,7 @@ pub(super) fn row_has_lang(row: &RendRow, code: &str) -> bool {
 /// The page entity ids of one version in a unit detail
 /// payload, in sequence order; None when the payload does
 /// not carry the version.
-pub(super) fn detail_version_page_ids(detail: &Value, version_id: &str) -> Option<Vec<String>> {
+pub(crate) fn detail_version_page_ids(detail: &Value, version_id: &str) -> Option<Vec<String>> {
     let rows = rendition_rows(detail);
     for row in &rows {
         if let Some(w) = &row.working {
@@ -379,7 +379,7 @@ pub(super) fn detail_version_page_ids(detail: &Value, version_id: &str) -> Optio
 /// step) — the version displayed at the seat; at the tail
 /// seat, where the birth's base is None, the line's last
 /// displayed version is the seam's neighbour and anchors.
-pub(super) fn seam_anchor_version(
+pub(crate) fn seam_anchor_version(
     detail: &Value,
     rendition_id: &str,
     seat: usize,
@@ -399,7 +399,7 @@ pub(super) fn seam_anchor_version(
 /// (user ruling 2026-12-02): the base version of a pinned
 /// version seam, or one named version (the selected version
 /// card / the shown version of the page landing).
-pub(super) enum CutBindAnchor {
+pub(crate) enum CutBindAnchor {
     Seam { rendition_id: String, seat: usize },
     Version { version_id: String },
 }
@@ -413,7 +413,7 @@ pub(super) enum CutBindAnchor {
 /// be written): the gesture stops there, exactly like a
 /// refused cut split — nothing pastes, and nothing merges
 /// into the page wall in silence either.
-pub(super) struct CopySplitRest {
+pub(crate) struct CopySplitRest {
     same_indices: Vec<usize>,
     note: String,
     halt: bool,
@@ -425,7 +425,7 @@ pub(super) struct CopySplitRest {
 /// - selected numbered card -> that version in the active rendition
 /// - default (wall head) -> `row.working.or(row.latest)`
 /// Returns `(version_obj, show_version_tag_in_title)`.
-pub(super) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, bool)> {
+pub(crate) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, bool)> {
     let rows = rendition_rows(&st.detail);
     let row = st
         .selected_rendition
@@ -478,7 +478,7 @@ pub(super) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, b
 /// resolve_unit_bar_version's pick (a selected history
 /// card when one is picked, else the working head),
 /// with its non-latest flag for the caller's title.
-pub(super) fn resolve_unit_share(
+pub(crate) fn resolve_unit_share(
     st: &UnitState,
     order_codes: &[String],
 ) -> Option<(Value, Option<usize>, bool)> {
@@ -500,7 +500,7 @@ pub(super) fn resolve_unit_share(
 
 /// Resolve the selected history version (or live working draft) as a
 /// delete target for the bottom-bar trash button.
-pub(super) fn selected_version_delete_target(st: &UnitState) -> Option<(String, String)> {
+pub(crate) fn selected_version_delete_target(st: &UnitState) -> Option<(String, String)> {
     let rows = rendition_rows(&st.detail);
     let row = st
         .selected_rendition
@@ -532,7 +532,7 @@ pub(super) fn selected_version_delete_target(st: &UnitState) -> Option<(String, 
 /// The rendition's working head as the payload assembly
 /// resolved it (core latest_version): the first version that
 /// is neither recalled, rejected nor the working draft.
-pub(super) fn latest_version(row: &Value) -> Option<Value> {
+pub(crate) fn latest_version(row: &Value) -> Option<Value> {
     row.get("versions")
         .and_then(Value::as_array)?
         .iter()
@@ -546,7 +546,7 @@ pub(super) fn latest_version(row: &Value) -> Option<Value> {
         .cloned()
 }
 
-pub(super) fn page_title(version: &Value, slot: usize) -> String {
+pub(crate) fn page_title(version: &Value, slot: usize) -> String {
     version
         .get("pages")
         .and_then(Value::as_array)
@@ -561,7 +561,7 @@ pub(super) fn page_title(version: &Value, slot: usize) -> String {
 /// Empty for pages imported before the field existed — callers
 /// present that as the prototype's empty state, never a
 /// stand-in text.
-pub(super) fn page_desc(version: &Value, slot: usize) -> String {
+pub(crate) fn page_desc(version: &Value, slot: usize) -> String {
     version
         .get("pages")
         .and_then(Value::as_array)
@@ -574,7 +574,7 @@ pub(super) fn page_desc(version: &Value, slot: usize) -> String {
 /// pending-cut ghost-wash query is entity-keyed (watchfix
 /// 2026-12-02): slots move on reorder, entity ids do not.
 /// Empty when the slot has no page row.
-pub(super) fn page_id_at(version: &Value, slot: usize) -> String {
+pub(crate) fn page_id_at(version: &Value, slot: usize) -> String {
     version
         .get("pages")
         .and_then(Value::as_array)
@@ -586,7 +586,7 @@ pub(super) fn page_id_at(version: &Value, slot: usize) -> String {
 /// Cap a desc for a single-line painted slot (bind candidate,
 /// #406 badge): the data keeps the full line; only the painted
 /// copy is cut, with an ellipsis marking the cut.
-pub(super) fn desc_line(desc: &str, max_chars: usize) -> String {
+pub(crate) fn desc_line(desc: &str, max_chars: usize) -> String {
     if desc.chars().count() <= max_chars {
         return desc.to_string();
     }
@@ -600,7 +600,7 @@ pub(super) fn desc_line(desc: &str, max_chars: usize) -> String {
 /// below are UI text and go through `tr`; the fallback arm
 /// renders an unrecognized code (custom language names are
 /// their own code) as data, exactly as before.
-pub(super) fn lang_display_name(code: &str) -> String {
+pub(crate) fn lang_display_name(code: &str) -> String {
     match code {
         "en" => tr("英语").to_string(),
         "zh" => tr("中文").to_string(),
@@ -626,7 +626,7 @@ pub(super) fn lang_display_name(code: &str) -> String {
 /// top. None when the owner holds none of the listed
 /// languages: callers then keep their standing default (the
 /// lead rendition / the page's own language).
-pub(super) fn resolve_priority_lang(order_codes: &[String], owned: &[String]) -> Option<String> {
+pub(crate) fn resolve_priority_lang(order_codes: &[String], owned: &[String]) -> Option<String> {
     let owned_codes: Vec<String> = owned.iter().map(|l| lang_code_of(l)).collect();
     order_codes
         .iter()
@@ -634,7 +634,7 @@ pub(super) fn resolve_priority_lang(order_codes: &[String], owned: &[String]) ->
         .cloned()
 }
 
-pub(super) fn lang_code_of(name: &str) -> String {
+pub(crate) fn lang_code_of(name: &str) -> String {
     match name.trim() {
         "中文" | "简体中文" => "zh".to_string(),
         "英语" | "英文" => "en".to_string(),
@@ -651,7 +651,7 @@ pub(super) fn lang_code_of(name: &str) -> String {
     }
 }
 
-pub(super) fn page_note(version: &Value, slot: usize) -> String {
+pub(crate) fn page_note(version: &Value, slot: usize) -> String {
     version
         .get("scripts")
         .and_then(Value::as_array)

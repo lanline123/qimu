@@ -12,7 +12,7 @@ use super::*;
 /// 源独立，版本墙的左缘线因此不因去框漂移。原型侧 main 的
 /// 一条 padding（20px 22px，启幕原型-内容索引页.html:1052）
 /// 同管头部与正文，几何与此一致。
-pub(super) const UNIT_HEADER_SIDE_INSET: f32 = 22.0;
+pub(crate) const UNIT_HEADER_SIDE_INSET: f32 = 22.0;
 
 impl App {
     // ------------------------------------------------------------
@@ -29,7 +29,7 @@ impl App {
     // (audit R1, EntryPolicyView); opened through no entry
     // it renders the prototype's default form, 跟随最新.
     // ------------------------------------------------------------
-    pub(super) fn unit_header_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitState, unit: &Value) {
+    pub(crate) fn unit_header_ui(&mut self, ui: &mut egui::Ui, st: &mut UnitState, unit: &Value) {
         let rows = rendition_rows(&st.detail);
         let active_row = st
             .selected_rendition

@@ -3,7 +3,7 @@ use super::*;
 // #101 正文：缩略图墙、绑定条与嵌入块。
 
 impl App {
-    pub(super) fn unit_101_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+    pub(crate) fn unit_101_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         let rows = rendition_rows(&st.detail);
         let Some(first) = rows.first() else {
             return;

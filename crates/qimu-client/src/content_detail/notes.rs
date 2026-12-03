@@ -7,7 +7,7 @@ use super::*;
 /// seeded for this version at this page count are kept: a
 /// failed commit leaves them in place, and re-entering the
 /// view must show the unsaved text, not the stale array.
-pub(super) fn seed_unit_notes(st: &mut UnitState) {
+pub(crate) fn seed_unit_notes(st: &mut UnitState) {
     let Some((uv, _)) = resolve_unit_bar_version(st) else {
         return;
     };
@@ -33,7 +33,7 @@ pub(super) fn seed_unit_notes(st: &mut UnitState) {
 /// put_scripts_merged) diffs folded-vs-base to learn which
 /// slots this view actually edited, so it can lay only
 /// those over the library's live array.
-pub(super) fn unit_notes_payload(
+pub(crate) fn unit_notes_payload(
     st: &UnitState,
 ) -> Option<(String, Vec<Value>, Vec<Value>)> {
     let vid = st.scripts_for.clone()?;
@@ -70,7 +70,7 @@ pub(super) fn unit_notes_payload(
 /// base; everywhere else the official buffer itself (the
 /// buffers are this view's working state; the stored
 /// array they fold into lives in the detail payload).
-pub(super) fn unit_note_shown(st: &UnitState, slot: usize, org_on: bool) -> String {
+pub(crate) fn unit_note_shown(st: &UnitState, slot: usize, org_on: bool) -> String {
     if org_on {
         if let Some(vid) = st.scripts_for.as_deref() {
             if let Some(t) = st.notes_tracks.get(&(vid.to_string(), slot)) {
@@ -99,7 +99,7 @@ pub(super) fn unit_note_shown(st: &UnitState, slot: usize, org_on: bool) -> Stri
 /// official fold (unit_notes_payload folds scripts_edit
 /// wholesale), so every commit path settles the mine
 /// buffer through here first.
-pub(super) fn settle_unit_mine_edit(st: &mut UnitState, slot: usize) {
+pub(crate) fn settle_unit_mine_edit(st: &mut UnitState, slot: usize) {
     let Some(vid) = st.scripts_for.clone() else {
         return;
     };
@@ -178,7 +178,7 @@ pub(super) fn find_version<'a>(detail: &'a Value, vid: &str) -> Option<&'a Value
 /// of the version in the detail payload, so the detail the
 /// user returns to (and a later notes seeding) reads the
 /// saved text without a reload.
-pub(super) fn set_version_scripts(detail: &mut Value, vid: &str, scripts: &[Value]) {
+pub(crate) fn set_version_scripts(detail: &mut Value, vid: &str, scripts: &[Value]) {
     let Some(rows) = detail.get_mut("renditions").and_then(Value::as_array_mut) else {
         return;
     };
@@ -205,11 +205,11 @@ pub(super) fn set_version_scripts(detail: &mut Value, vid: &str, scripts: &[Valu
 /// (#406 dual-track, user ruling 2026-11-30): personal
 /// notes live ONLY in the local client-settings KV — never
 /// on the server — keyed by (version, slot).
-pub(super) fn my_note_key(version_id: &str, slot: usize) -> String {
+pub(crate) fn my_note_key(version_id: &str, slot: usize) -> String {
     format!("my_note:{version_id}:{slot}")
 }
 
-pub(super) fn load_my_note(version_id: &str, slot: usize) -> Option<String> {
+pub(crate) fn load_my_note(version_id: &str, slot: usize) -> Option<String> {
     client_settings()
         .get(&my_note_key(version_id, slot))
         .and_then(Value::as_str)
@@ -220,7 +220,7 @@ pub(super) fn load_my_note(version_id: &str, slot: usize) -> Option<String> {
 /// Store a personal note; an empty text removes the key
 /// (the save_client_settings patch semantics: null deletes),
 /// which is the ruling's "saving empty deletes the note".
-pub(super) fn store_my_note(version_id: &str, slot: usize, text: &str) {
+pub(crate) fn store_my_note(version_id: &str, slot: usize, text: &str) {
     let mut patch = serde_json::Map::new();
     patch.insert(
         my_note_key(version_id, slot),

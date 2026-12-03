@@ -25,7 +25,7 @@ impl App {
     /// The paste landing in its whole-fragment form (one
     /// birth at a version seam): every pre-form call site
     /// keeps its exact behavior through this wrapper.
-    pub(super) fn paste_into_unit_detail(&mut self, bytes: &[u8]) {
+    pub(crate) fn paste_into_unit_detail(&mut self, bytes: &[u8]) {
         self.paste_into_unit_detail_form(bytes, false);
     }
 
@@ -40,7 +40,7 @@ impl App {
     /// their own form. The page landing below (pages
     /// joining the shown sequence) has no form: a sequence
     /// insert is neither.
-    pub(super) fn paste_into_unit_detail_form(&mut self, bytes: &[u8], per_page: bool) {
+    pub(crate) fn paste_into_unit_detail_form(&mut self, bytes: &[u8], per_page: bool) {
         // Version-seam landing (user ruling 2026-12-02): a
         // pinned VERSION-wall seam outranks the page landing
         // — the paste births a new version at the seam
@@ -285,7 +285,7 @@ impl App {
     /// the last birth's line with the run's summary. A
     /// birth's success is read off its own summary line
     /// (the primitive's failure lines never carry it).
-    pub(super) fn paste_birth_at_seam(
+    pub(crate) fn paste_birth_at_seam(
         &mut self,
         bytes: &[u8],
         unit_id: String,
@@ -345,7 +345,7 @@ impl App {
     /// by reference as a matter of course (a seeded draft
     /// copies the head's pages), so the page wall's
     /// same-sequence refusal has no meaning here.
-    pub(super) fn paste_into_unit_version_seam(
+    pub(crate) fn paste_into_unit_version_seam(
         &mut self,
         bytes: &[u8],
         unit_id: String,

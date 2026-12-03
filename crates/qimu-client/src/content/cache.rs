@@ -12,7 +12,7 @@ impl App {
     /// entry; the client cache has no eviction pass yet, so today
     /// the flag is state (shown in the stats and the row badge),
     /// not yet a behavior difference.
-    pub(super) fn content_cache_body(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn content_cache_body(&mut self, ui: &mut egui::Ui) {
         body_frame().show(ui, |ui| {
             ui.label(
                 egui::RichText::new(tr("本地缓存"))

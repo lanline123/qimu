@@ -4,7 +4,7 @@ use super::*;
 
 /// Card count at which the content wall's folder flow switches
 /// to virtualized rendering (see `App::content_wall`).
-pub(super) const FLOW_VIRTUALIZE_MIN: usize = 200;
+pub(crate) const FLOW_VIRTUALIZE_MIN: usize = 200;
 
 /// A unit row's folder id, borrowed in place: the wall's
 /// grouping comparisons run over the full unit list, so they
@@ -12,7 +12,7 @@ pub(super) const FLOW_VIRTUALIZE_MIN: usize = 200;
 /// `unit` sub-object for every comparison (perf line P1).
 /// Semantics are exactly `s(&row.unit, "folder_id")` — a
 /// missing `unit` or `folder_id` reads as "".
-pub(super) fn unit_folder_of(it: &Value) -> &str {
+pub(crate) fn unit_folder_of(it: &Value) -> &str {
     it.get("unit")
         .and_then(|u| u.get("folder_id"))
         .and_then(|v| v.as_str())
@@ -32,25 +32,25 @@ pub(super) fn unit_folder_of(it: &Value) -> &str {
 /// semantics: `wall_display_order` flattens the same
 /// structure, so the range-select order cannot drift from
 /// the render order.
-pub(super) struct WallDerived {
+pub(crate) struct WallDerived {
     /// Content-scope folders in display order: depth-first
     /// tree walk over the sort-ordered folder list, with
     /// folders the walk cannot reach (orphans) appended in
     /// that same sorted order.
-    pub(super) folders: Vec<Value>,
+    pub(crate) folders: Vec<Value>,
     /// Tree depth of each folder in `folders` (parallel).
-    pub(super) depths: Vec<usize>,
+    pub(crate) depths: Vec<usize>,
     /// Each folder's unit rows, in units-list order
     /// (parallel to `folders`).
-    pub(super) groups: Vec<Vec<Value>>,
+    pub(crate) groups: Vec<Vec<Value>>,
     /// Unit rows whose folder id is empty, names a folder
     /// that no longer exists, or names another board's
     /// folder: the one untitled tail group closing the flow.
-    pub(super) root: Vec<Value>,
+    pub(crate) root: Vec<Value>,
 }
 
 impl WallDerived {
-    pub(super) fn build(folders_in: &[Value], units: &[Value]) -> WallDerived {
+    pub(crate) fn build(folders_in: &[Value], units: &[Value]) -> WallDerived {
         let mut folders: Vec<Value> = folders_in
             .iter()
             .filter(|f| s(f, "scope") == "content")
@@ -124,14 +124,14 @@ impl WallDerived {
 /// builds the real widget (the pre-virtualization path), which
 /// is also what keeps the first frames pixel-identical.
 #[derive(Default)]
-pub(super) struct FlowMetrics {
+pub(crate) struct FlowMetrics {
     /// Total cursor advance of one folder header (name row +
     /// gap + rule, including the layout's trailing item
     /// spacing), by folder id.
-    pub(super) header_by_folder: std::collections::HashMap<String, f32>,
+    pub(crate) header_by_folder: std::collections::HashMap<String, f32>,
     /// The same advance per depth bucket (0 / 1 / 2+), for
     /// folders whose own header has not been measured yet.
-    pub(super) header_by_depth: [Option<f32>; 3],
+    pub(crate) header_by_depth: [Option<f32>; 3],
     /// Effective card height minus the cover height, per
     /// [pick-insert mode][lead rendition has a latest version].
     /// A card's height over its cover does not depend on the
@@ -140,23 +140,23 @@ pub(super) struct FlowMetrics {
     /// card at any width: height = cover height + this (the
     /// stored value already includes the 89pt body floor of
     /// `card_h`, since it is measured off a real card).
-    pub(super) card_body: [[Option<f32>; 2]; 2],
+    pub(crate) card_body: [[Option<f32>; 2]; 2],
 }
 
 impl FlowMetrics {
-    pub(super) fn header_adv_for(&self, folder_id: &str, depth: usize) -> Option<f32> {
+    pub(crate) fn header_adv_for(&self, folder_id: &str, depth: usize) -> Option<f32> {
         self.header_by_folder
             .get(folder_id)
             .copied()
             .or(self.header_by_depth[depth.min(2)])
     }
 
-    pub(super) fn record_header(&mut self, folder_id: &str, depth: usize, adv: f32) {
+    pub(crate) fn record_header(&mut self, folder_id: &str, depth: usize, adv: f32) {
         self.header_by_folder.insert(folder_id.to_string(), adv);
         self.header_by_depth[depth.min(2)] = Some(adv);
     }
 
-    pub(super) fn card_h(&self, insert: bool, has_version: bool, cover_h: f32) -> Option<f32> {
+    pub(crate) fn card_h(&self, insert: bool, has_version: bool, cover_h: f32) -> Option<f32> {
         self.card_body[insert as usize][has_version as usize].map(|body| cover_h + body)
     }
 }
@@ -167,7 +167,7 @@ impl FlowMetrics {
 /// model, user ruling 2026-12-03), or the lead row when no
 /// line has a cover version (a draft-only block). Display
 /// resolution only.
-pub(super) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Value]) -> Option<&'a Value> {
+pub(crate) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Value]) -> Option<&'a Value> {
     wall_cover_row(order_codes, rends)
         .map(|(row, _)| row)
         .or_else(|| rends.first())
@@ -197,7 +197,7 @@ pub(super) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Val
 /// a "draft" latest yields no cover version (that face
 /// cannot run the derivation — its payload carries no
 /// version list to derive over).
-pub(super) fn wall_cover_version(row: &Value, order_codes: &[String]) -> Option<Value> {
+pub(crate) fn wall_cover_version(row: &Value, order_codes: &[String]) -> Option<Value> {
     let versions = row
         .get("versions")
         .and_then(Value::as_array)
@@ -249,7 +249,7 @@ pub(super) fn wall_cover_version(row: &Value, order_codes: &[String]) -> Option<
 /// detail-shaped payload and stands alone on the REST list
 /// (whose `versions` is empty). A version with no id cannot
 /// be deduped and always rides along.
-pub(super) fn wall_item_versions(row: &Value) -> Vec<Value> {
+pub(crate) fn wall_item_versions(row: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut take = |v: &Value, out: &mut Vec<Value>, seen: &mut Vec<String>| {
@@ -305,7 +305,7 @@ fn wall_cover_lang_code(row: &Value, version: &Value) -> String {
 /// version chip and page count stay on one version. None
 /// when no line has a formal version in use (a draft-only
 /// block: the card keeps its empty cover).
-pub(super) fn wall_cover_row<'a>(
+pub(crate) fn wall_cover_row<'a>(
     order_codes: &[String],
     rends: &'a [Value],
 ) -> Option<(&'a Value, Value)> {
@@ -328,7 +328,7 @@ pub(super) fn wall_cover_row<'a>(
 /// agree with the cover-version resolution in
 /// `App::flow_unit_card` (both run the same priority walk,
 /// user rulings 2026-12-02 and 2026-12-03).
-pub(super) fn flow_item_has_version(item: &Value, order_codes: &[String]) -> bool {
+pub(crate) fn flow_item_has_version(item: &Value, order_codes: &[String]) -> bool {
     item.get("renditions")
         .and_then(|r| r.as_array())
         .is_some_and(|a| wall_cover_row(order_codes, a).is_some())
@@ -340,7 +340,7 @@ pub(super) fn flow_item_has_version(item: &Value, order_codes: &[String]) -> boo
 /// standing in while the stamp is empty, an unset language
 /// read as Chinese by the standing default — the per-version
 /// read the #30 marking batch and the menu tick share.
-pub(super) fn unit_version_langs(item: &Value) -> Vec<(String, String)> {
+pub(crate) fn unit_version_langs(item: &Value) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     if let Some(rends) = item.get("renditions").and_then(Value::as_array) {
         for row in rends {
@@ -377,7 +377,7 @@ pub(super) fn unit_version_langs(item: &Value) -> Vec<(String, String)> {
 /// treats `None` as not single-page (the strict side). The
 /// REST list face (versions empty, latest filled) is judged
 /// on the versions it does carry.
-pub(super) fn unit_single_page_entity(item: &Value) -> Option<bool> {
+pub(crate) fn unit_single_page_entity(item: &Value) -> Option<bool> {
     let rends = item.get("renditions")?.as_array()?;
     let mut verified: Vec<String> = Vec::new();
     let mut unverified = 0usize;
@@ -421,7 +421,7 @@ pub(super) fn unit_single_page_entity(item: &Value) -> Option<bool> {
 /// they all agree — the #30 marking menu's tick source.
 /// None when the block has no versions to read or its
 /// versions disagree.
-pub(super) fn unit_uniform_lang(item: &Value) -> Option<String> {
+pub(crate) fn unit_uniform_lang(item: &Value) -> Option<String> {
     let langs = unit_version_langs(item);
     let first = langs.first()?.1.clone();
     if langs.iter().all(|(_, l)| *l == first) {
@@ -448,7 +448,7 @@ pub(super) fn unit_uniform_lang(item: &Value) -> Option<String> {
 /// (bind_block_pages) rebuilds the same set from the
 /// detail payload and contributes nothing when the count
 /// has moved off one since the click.
-pub(super) fn bind_block_version_count(item: &Value) -> usize {
+pub(crate) fn bind_block_version_count(item: &Value) -> usize {
     let rends = item
         .get("renditions")
         .and_then(Value::as_array)

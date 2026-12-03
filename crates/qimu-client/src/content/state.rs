@@ -9,8 +9,8 @@ use super::*;
 /// this struct — live in the frames of `stack` now (drill-down
 /// discipline: a frame owns its identity and its drafts, created
 /// on push, destroyed on pop).
-pub(super) struct ContentState {
-    pub(super) folder_filter: Option<String>,
+pub(crate) struct ContentState {
+    pub(crate) folder_filter: Option<String>,
     /// One-shot scroll intent for the content wall, registered
     /// by exactly one action: a sidebar folder click made while
     /// the wall itself is the visible frame (see ct_nav_body).
@@ -23,11 +23,11 @@ pub(super) struct ContentState {
     /// only and never scroll (user ruling 2026-11-26,
     /// direction B: scrolling is event-driven, never derived
     /// from a selection difference).
-    pub(super) scroll_intent: Option<Option<String>>,
-    pub(super) import_group: String,
+    pub(crate) scroll_intent: Option<Option<String>>,
+    pub(crate) import_group: String,
     /// Content page mode: the local-cache management view
     /// (prototype #6b) replaces the wall while this is set.
-    pub(super) cache_open: bool,
+    pub(crate) cache_open: bool,
     /// Deferred host-frame restore of the bind session
     /// (user ruling 2026-12-03): the wall entry pops the
     /// unit frame the #105 light was floating over, and the
@@ -37,8 +37,8 @@ pub(super) struct ContentState {
     /// reopening then would strand the placeholder as the
     /// wall root. ct_main_body's tail consumes it after the
     /// rendered frame is back in place.
-    pub(super) bind_host_restore: Option<String>,
-    pub(super) stack: NavStack<ContentFrame>,
+    pub(crate) bind_host_restore: Option<String>,
+    pub(crate) stack: NavStack<ContentFrame>,
 }
 
 impl Default for ContentState {
@@ -56,7 +56,7 @@ impl Default for ContentState {
 
 /// Content frames: the maintenance wall (prototype wallView) and
 /// the block drill-down (prototype drillView).
-pub(super) enum ContentFrame {
+pub(crate) enum ContentFrame {
     Wall(WallState),
     Unit(UnitState),
 }
@@ -64,7 +64,7 @@ pub(super) enum ContentFrame {
 /// Which field of a folder-flow block header is being edited in
 /// place (content page folder flow, user ruling 2026-11-24).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FlowField {
+pub(crate) enum FlowField {
     Name,
     Note,
 }
@@ -73,24 +73,24 @@ pub(super) enum FlowField {
 /// the folder name or its note to open it; Enter or focus loss
 /// commits, Esc cancels.
 #[derive(Clone)]
-pub(super) struct FlowEdit {
-    pub(super) folder_id: String,
-    pub(super) field: FlowField,
-    pub(super) text: String,
+pub(crate) struct FlowEdit {
+    pub(crate) folder_id: String,
+    pub(crate) field: FlowField,
+    pub(crate) text: String,
 }
 
 
 #[derive(Default)]
-pub(super) struct WallState {
-    pub(super) search_text: String,
-    pub(super) search_hits: Option<Value>,
+pub(crate) struct WallState {
+    pub(crate) search_text: String,
+    pub(crate) search_hits: Option<Value>,
     /// Single-click selection on the wall (the accent ring). The
     /// drill-down itself is the Unit frame, not this field. This
     /// field is also the range-selection anchor: every card click
     /// (plain or Ctrl/⌘) moves it to the clicked card, and a
     /// Shift+click selects the display-order range between it
     /// and the clicked card without moving it.
-    pub(super) selected: Option<String>,
+    pub(crate) selected: Option<String>,
     /// Ctrl/⌘-click multi-selection (组合 / 剪贴板复制·剪切的前置):
     /// unit ids, in click order. `selected` stays the anchor card.
     /// A Shift+click replaces this set with the anchor-to-target
@@ -99,19 +99,19 @@ pub(super) struct WallState {
     /// single selection — and a click on the wall's blank
     /// background clears it together with the anchor (user
     /// ruling 2026-11-26).
-    pub(super) multi: Vec<String>,
+    pub(crate) multi: Vec<String>,
     /// Folder-flow header edit currently open on a folder block
     /// (name or note), if any.
-    pub(super) flow_edit: Option<FlowEdit>,
+    pub(crate) flow_edit: Option<FlowEdit>,
     /// Focus request for the flow header editor's first frame.
-    pub(super) flow_edit_focus: bool,
+    pub(crate) flow_edit_focus: bool,
     /// Measured layout heights for the folder-flow
     /// virtualization (see FlowMetrics).
-    pub(super) flow_metrics: FlowMetrics,
+    pub(crate) flow_metrics: FlowMetrics,
     /// The pixels-per-point `flow_metrics` was measured at; a
     /// zoom change rescales every font metric and invalidates
     /// the measurements.
-    pub(super) flow_metrics_ppp: f32,
+    pub(crate) flow_metrics_ppp: f32,
     /// Card rects of the current frame's folder flow, in
     /// display order: (unit id, home folder — None for the
     /// folder-less tail group, rect). Rebuilt by every
@@ -120,16 +120,16 @@ pub(super) struct WallState {
     /// folder tree reads its row rects. Only real-built cards
     /// appear — a virtualized spacer row has no rect and cannot
     /// be a drop target.
-    pub(super) card_rects: Vec<(String, Option<String>, egui::Rect)>,
+    pub(crate) card_rects: Vec<(String, Option<String>, egui::Rect)>,
     /// Folder-block regions of the current frame's flow: (home
     /// folder, region from the block's header top to its grid's
     /// end). A drop inside a block but not on a card appends to
     /// that block's folder.
-    pub(super) block_rects: Vec<(Option<String>, egui::Rect)>,
+    pub(crate) block_rects: Vec<(Option<String>, egui::Rect)>,
     /// Empty-folder placeholder rects of the current frame: an
     /// append drop onto an empty folder paints its feedback
     /// frame on the placeholder itself.
-    pub(super) empty_rects: Vec<(Option<String>, egui::Rect)>,
+    pub(crate) empty_rects: Vec<(Option<String>, egui::Rect)>,
     /// The empty folder whose placeholder carries the wall's
     /// selection anchor (user ruling 2026-12-02): a click on a
     /// placeholder (off its buttons) selects it the way a plain
@@ -144,30 +144,30 @@ pub(super) struct WallState {
     /// selection, by a seam pin, and by the folder filling
     /// up or vanishing (validated against each frame's
     /// empty_rects in content_wall).
-    pub(super) empty_selected: Option<String>,
+    pub(crate) empty_selected: Option<String>,
     /// Import-button rects of the current frame's placeholders:
     /// a press on a placeholder's own button belongs to the
     /// button, never to the placeholder-selection press below.
-    pub(super) empty_btn_rects: Vec<egui::Rect>,
+    pub(crate) empty_btn_rects: Vec<egui::Rect>,
     /// A primary press that landed on an empty folder's
     /// placeholder (off its buttons), remembered until the
     /// release (the blank_press pattern): a release within
     /// BLANK_CLICK_TRAVEL, still on the same placeholder,
     /// selects it; any other release consumes it silently.
-    pub(super) empty_press: Option<(egui::Pos2, String)>,
+    pub(crate) empty_press: Option<(egui::Pos2, String)>,
     /// Folder header-row rects of the current frame (name row +
     /// rule, full flow width), real-built headers only — a
     /// virtualized header spacer sits outside the visible band
     /// and can never be pointed at. The blank-click hit test
     /// reads them: a header row is content, never background.
-    pub(super) header_rects: Vec<egui::Rect>,
+    pub(crate) header_rects: Vec<egui::Rect>,
     /// A primary press that landed on the wall's blank
     /// background (inside the viewport but on no card, header
     /// row or placeholder), remembered until the release: a
     /// release near the press point, still on background, is a
     /// blank click and clears the selection (user ruling
     /// 2026-11-26). Any other release consumes it silently.
-    pub(super) blank_press: Option<egui::Pos2>,
+    pub(crate) blank_press: Option<egui::Pos2>,
     /// The pinned insertion seam: a clean click in a card
     /// gap pins the wall's one paste landing — (home folder,
     /// seat-before unit id; a None id seats at the folder
@@ -181,12 +181,12 @@ pub(super) struct WallState {
     /// clears the card selection and the placeholder anchor,
     /// and a card click or a placeholder click retires the
     /// pin — the wall holds one activation at a time.
-    pub(super) pinned_seam: Option<(Option<String>, Option<String>)>,
+    pub(crate) pinned_seam: Option<(Option<String>, Option<String>)>,
     /// A primary press that landed in a seam band, remembered
     /// until the release (the blank_press pattern): a release
     /// within BLANK_CLICK_TRAVEL, still in the same band, pins
     /// the seam; any other release consumes it silently.
-    pub(super) seam_press:
+    pub(crate) seam_press:
         Option<(egui::Pos2, Option<String>, Option<String>)>,
     /// One-shot scroll target left by a button-route wall
     /// paste: the first fresh block's unit id (see
@@ -199,6 +199,6 @@ pub(super) struct WallState {
     /// Event-driven like the sidebar's scroll_intent: a
     /// paste is a gesture on this wall, so it may scroll;
     /// no scroll is ever derived from a selection change.
-    pub(super) scroll_to_unit: Option<String>,
+    pub(crate) scroll_to_unit: Option<String>,
 }
 

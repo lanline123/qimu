@@ -28,7 +28,7 @@ impl App {
     /// app, and the gesture's own undo (bindings removal,
     /// the merge inverse) restores page content while the
     /// version keeps the number it took.
-    pub(super) fn formalize_working_version(
+    pub(crate) fn formalize_working_version(
         &mut self,
         unit_id: &str,
         version_id: &str,
@@ -107,7 +107,7 @@ impl App {
     /// publish failed: the failure toast is already spoken
     /// and the gesture must stop, exactly as with
     /// formalize_working_version.
-    pub(super) fn formalize_bind_version(
+    pub(crate) fn formalize_bind_version(
         &mut self,
         unit_id: &str,
         version_id: &str,
@@ -209,7 +209,7 @@ impl App {
     /// （卷入即转正）; an unresolved language on either
     /// side refuses the whole gesture — a card drop never
     /// half-lands on a guess.
-    pub(super) fn drag_merge_version_card(
+    pub(crate) fn drag_merge_version_card(
         &mut self,
         unit_id: &str,
         source_version_id: &str,
@@ -461,7 +461,7 @@ impl App {
     /// refused up front, one MovedVersionPages undo
     /// entry, the wall's selection shifting with the
     /// commit.
-    pub(super) fn drag_move_page_to_version(
+    pub(crate) fn drag_move_page_to_version(
         &mut self,
         unit_id: &str,
         src_version_id: &str,
@@ -656,7 +656,7 @@ impl App {
     /// before any birth and the same honest degrade (a
     /// failed removal leaves the page in the source and
     /// the born version standing as a copy).
-    pub(super) fn drag_move_page_to_seam(
+    pub(crate) fn drag_move_page_to_seam(
         &mut self,
         unit_id: &str,
         src_version_id: &str,

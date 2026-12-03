@@ -21,7 +21,7 @@ impl App {
     /// cards never do, so every card grid in this client chunks
     /// its rows itself (see also `showroom_cards` and
     /// `index_overview`).
-    pub(super) fn flow_grid_plain(
+    pub(crate) fn flow_grid_plain(
         &mut self,
         ui: &mut egui::Ui,
         w: &mut WallState,
@@ -56,7 +56,7 @@ impl App {
     /// for real, as does every row of the scroll-anchor target
     /// block (`force_real`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn flow_grid_virtual(
+    pub(crate) fn flow_grid_virtual(
         &mut self,
         ui: &mut egui::Ui,
         w: &mut WallState,
@@ -150,7 +150,7 @@ impl App {
     /// beside it, and a solid rule underneath. Both texts edit in
     /// place on double-click (FlowEdit). `scroll_here` positions
     /// this block at the top of the wall (sidebar selection).
-    pub(super) fn flow_folder_header(
+    pub(crate) fn flow_folder_header(
         &mut self,
         ui: &mut egui::Ui,
         w: &mut WallState,
@@ -274,7 +274,7 @@ impl App {
     /// content-measured width, and the bar's 28px row height;
     /// the old fixed 240×26 Body-font box shrank the text it
     /// was editing and clipped anything wider than 240.
-    pub(super) fn idx_edit_field(
+    pub(crate) fn idx_edit_field(
         &mut self,
         ui: &mut egui::Ui,
         st: &mut IndexDetailState,
@@ -328,7 +328,7 @@ impl App {
     /// folder pair). An emptied name is refused; an emptied
     /// note simply clears the note. Returns true when the edit
     /// landed and the detail should reload.
-    pub(super) fn idx_edit_commit(&mut self, st: &mut IndexDetailState) -> bool {
+    pub(crate) fn idx_edit_commit(&mut self, st: &mut IndexDetailState) -> bool {
         let Some((kind, text)) = st.idx_edit.take() else {
             return false;
         };
@@ -375,7 +375,7 @@ impl App {
         }
     }
 
-    pub(super) fn flow_edit_field(&mut self, ui: &mut egui::Ui, w: &mut WallState, font_size: f32) {
+    pub(crate) fn flow_edit_field(&mut self, ui: &mut egui::Ui, w: &mut WallState, font_size: f32) {
         let mut commit = false;
         let mut cancel = false;
         if let Some(edit) = &mut w.flow_edit {
@@ -419,7 +419,7 @@ impl App {
     /// both served by the core store on the local dispatch and
     /// the server alike. An emptied name is refused (folder names
     /// are never blank); an emptied note simply clears the note.
-    pub(super) fn flow_edit_commit(&mut self, w: &mut WallState) {
+    pub(crate) fn flow_edit_commit(&mut self, w: &mut WallState) {
         if !self.need_identity_local("编辑文件夹") {
             return;
         }

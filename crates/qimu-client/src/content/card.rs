@@ -8,7 +8,7 @@ impl App {
     /// click contract, unchanged from the filtered wall — single
     /// click selects, Ctrl/⌘-click toggles the multi-selection,
     /// double-click opens the block's drill-down.
-    pub(super) fn flow_unit_card(
+    pub(crate) fn flow_unit_card(
         &mut self,
         ui: &mut egui::Ui,
         w: &mut WallState,
@@ -686,7 +686,7 @@ impl App {
     /// undo stack as ONE entry (a relabel is its own
     /// inverse), and the outcome is summarized in a single
     /// toast of counts.
-    pub(super) fn mark_wall_units_lang(&mut self, unit_ids: &[String], lang: &str) {
+    pub(crate) fn mark_wall_units_lang(&mut self, unit_ids: &[String], lang: &str) {
         let label = lang_display_name(lang);
         let target = lang_code_of(lang);
         let mut snaps: Vec<VersionLangSnap> = Vec::new();
@@ -770,7 +770,7 @@ impl App {
     /// group. This must match the order `content_wall` renders
     /// in; it is computed on demand (only a Shift+click needs
     /// it), so the render path itself is untouched.
-    pub(super) fn wall_display_order(&self) -> Vec<String> {
+    pub(crate) fn wall_display_order(&self) -> Vec<String> {
         // Flatten the same derived structure the wall renders
         // (WallDerived::build), so this order matches the
         // render order by construction. (The retired hand-rolled
@@ -805,7 +805,7 @@ impl App {
     /// set, or either end is outside the current display
     /// order (a stale anchor after the wall's contents
     /// changed) — and the caller falls back to a plain click.
-    pub(super) fn wall_range_select(&self, w: &mut WallState, target: &str, append: bool) -> bool {
+    pub(crate) fn wall_range_select(&self, w: &mut WallState, target: &str, append: bool) -> bool {
         let Some(anchor) = w.selected.clone() else {
             return false;
         };

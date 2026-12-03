@@ -3,17 +3,17 @@ use super::*;
 // 条目打开与重读：详情栈、远程落地回填、附件与 PDF 打开。
 
 impl App {
-    pub(super) fn open_unit_detail(&mut self, unit_id: &str) {
+    pub(crate) fn open_unit_detail(&mut self, unit_id: &str) {
         self.open_unit_detail_with_stack(unit_id, false);
     }
 
     /// Drill into an embedded child unit without clearing the parent
     /// #101 frame so the bottom bar back button / Esc returns step by step.
-    pub(super) fn push_unit_detail(&mut self, unit_id: &str) {
+    pub(crate) fn push_unit_detail(&mut self, unit_id: &str) {
         self.open_unit_detail_with_stack(unit_id, true);
     }
 
-    pub(super) fn open_unit_detail_with_stack(&mut self, unit_id: &str, push: bool) {
+    pub(crate) fn open_unit_detail_with_stack(&mut self, unit_id: &str, push: bool) {
         // Any fresh drill into a block ends a version-dive
         // session that is not this opening (the dive sets
         // its target only after its own open returns).
@@ -106,7 +106,7 @@ impl App {
     /// been replaced makes both legs no-ops — the synchronous
     /// open had no such window, the checks are what keep the
     /// asynchronous one honest.
-    pub(super) fn on_unit_open_landed(&mut self, ev: RemoteEvent) {
+    pub(crate) fn on_unit_open_landed(&mut self, ev: RemoteEvent) {
         let unit_id = ev.res_key.clone();
         match ev.kind {
             RemoteKind::UnitOpenDetail => match ev.outcome {
@@ -192,7 +192,7 @@ impl App {
         }
     }
 
-    pub(super) fn reload_unit_detail(&mut self, unit_id: &str) {
+    pub(crate) fn reload_unit_detail(&mut self, unit_id: &str) {
         if self.rendering_unit.as_deref() == Some(unit_id) {
             self.pending_unit_reload = Some(unit_id.to_string());
             return;
@@ -257,7 +257,7 @@ impl App {
     /// the synchronous version's own wording and discards
     /// the pair. Legs that arrive after the frame has closed
     /// or changed are dropped.
-    pub(super) fn on_unit_reload_landed(&mut self, ev: RemoteEvent) {
+    pub(crate) fn on_unit_reload_landed(&mut self, ev: RemoteEvent) {
         let unit_id = ev.res_key.clone();
         let is_detail = ev.kind == RemoteKind::UnitReloadDetail;
         // Stage the leg into the accumulator.
@@ -333,7 +333,7 @@ impl App {
     /// refresh their own surface instead (the light re-reads
     /// its bindings directly), so this variant simply stands
     /// down. Frame-open callers see reload_unit_detail verbatim.
-    pub(super) fn reload_unit_detail_if_open(&mut self, unit_id: &str) {
+    pub(crate) fn reload_unit_detail_if_open(&mut self, unit_id: &str) {
         if self.rendering_unit.as_deref() == Some(unit_id) {
             self.pending_unit_reload = Some(unit_id.to_string());
             return;
@@ -348,7 +348,7 @@ impl App {
     /// Close the block drill-down (the former detail = None):
     /// pop the content stack back to the wall and clear the wall
     /// selection, exactly what the old field pair did.
-    pub(super) fn close_unit_detail(&mut self) {
+    pub(crate) fn close_unit_detail(&mut self) {
         self.index_maintenance_return = None;
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         self.content.stack.pop_to(0);
@@ -358,7 +358,7 @@ impl App {
         }
     }
 
-    pub(super) fn return_from_index_maintenance(&mut self) -> bool {
+    pub(crate) fn return_from_index_maintenance(&mut self) -> bool {
         let Some(ret) = self.index_maintenance_return.take() else {
             return false;
         };
@@ -373,7 +373,7 @@ impl App {
         true
     }
 
-    pub(super) fn load_attachments(&mut self, parent_id: &str) {
+    pub(crate) fn load_attachments(&mut self, parent_id: &str) {
         // Async P1-B: a pure cache fill — the synchronous
         // version's failure shape was silence (the cache
         // simply stayed unfilled), so the TM flight is
@@ -388,7 +388,7 @@ impl App {
     }
 
     /// Fill-in for the attachment list read (async P1-B).
-    pub(super) fn on_attachments_landed(&mut self, ev: RemoteEvent) {
+    pub(crate) fn on_attachments_landed(&mut self, ev: RemoteEvent) {
         if let Ok(v) = ev.outcome {
             let arr = v
                 .get("attachments")
@@ -401,7 +401,7 @@ impl App {
 
     /// Open the in-client PDF preview for an attachment: download it on a
     /// worker thread, render page 0 with PdfCraft, keep the bytes for flips.
-    pub(super) fn pdf_open(&mut self, att: &Value) {
+    pub(crate) fn pdf_open(&mut self, att: &Value) {
         let att_id = s(att, "id");
         let filename = s(att, "filename");
         self.pdf_seq += 1;

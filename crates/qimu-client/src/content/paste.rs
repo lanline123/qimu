@@ -12,7 +12,7 @@ impl App {
     /// the current folder filter's end. An end seat needs no
     /// move after creation: a fresh unit's seat already orders
     /// it last inside its home folder's group.
-    pub(super) fn wall_paste_seat(&mut self) -> (Option<String>, Option<String>) {
+    pub(crate) fn wall_paste_seat(&mut self) -> (Option<String>, Option<String>) {
         let ContentFrame::Wall(w) = self.content.stack.top_mut() else {
             return (self.content.folder_filter.clone().filter(|f| !f.is_empty()), None);
         };
@@ -50,7 +50,7 @@ impl App {
     /// button route lands here too (clip_paste's wall divert)
     /// and reads them for its visibility step; the keyboard
     /// caller ignores them.
-    pub(super) fn paste_into_content_wall(&mut self, bytes: &[u8]) -> Vec<String> {
+    pub(crate) fn paste_into_content_wall(&mut self, bytes: &[u8]) -> Vec<String> {
         let (folder, before) = self.wall_paste_seat();
         let (created, total, failed, hits) =
             self.paste_pages_as_blocks(bytes, folder.clone());
@@ -126,7 +126,7 @@ impl App {
     /// which the caller's summary names. Shared by both wall
     /// paste forms so a pasted batch orders exactly like a
     /// dragged one, whichever gesture created it.
-    pub(super) fn seat_created_units(
+    pub(crate) fn seat_created_units(
         &mut self,
         ids: &[String],
         folder: &Option<String>,
@@ -158,7 +158,7 @@ impl App {
     /// extended with the per-page form's move-failure
     /// qualifier. Returns the created unit id (the publish
     /// step itself speaks its failures and yields None).
-    pub(super) fn paste_group_into_content_wall(
+    pub(crate) fn paste_group_into_content_wall(
         &mut self,
         bytes: &[u8],
         name: &str,
@@ -233,7 +233,7 @@ impl App {
     /// instead of announced from the wall's far end. The
     /// keyboard landing does not take this step; its own
     /// caliber is unchanged.
-    pub(super) fn focus_pasted_units(&mut self, created: &[String]) {
+    pub(crate) fn focus_pasted_units(&mut self, created: &[String]) {
         let Some(first) = created.first() else {
             return;
         };

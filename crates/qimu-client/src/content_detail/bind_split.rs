@@ -473,7 +473,7 @@ impl App {
     /// The record is consumed only when the move has
     /// landed; every refusal keeps it and says the source
     /// pages did not move.
-    pub(super) fn move_cut_into_unit_detail(&mut self, cut: PendingCut, per_page: bool) {
+    pub(crate) fn move_cut_into_unit_detail(&mut self, cut: PendingCut, per_page: bool) {
         // Version-seam resolution, the copy path's head
         // hook verbatim (keep in step with
         // paste_into_unit_detail): a pin fires only on the

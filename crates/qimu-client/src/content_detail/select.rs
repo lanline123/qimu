@@ -14,7 +14,7 @@ use super::*;
 /// to the 大图预览 105 since the 31.1 abolition (the unit
 /// view slot itself has been removed).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum UnitDeckView {
+pub(crate) enum UnitDeckView {
     Detail,
     Thumbnails,
     Notes,
@@ -31,7 +31,7 @@ pub(super) enum UnitDeckView {
 /// decides who is lit, so at most one card is framed at
 /// any time.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum UnitVisualSel {
+pub(crate) enum UnitVisualSel {
     /// The unnumbered working card in the version wall.
     WorkingCard,
     /// A numbered version card, by version id.
@@ -52,7 +52,7 @@ pub(super) enum UnitVisualSel {
 /// card it is the card itself; for a seam it is the
 /// numbered card the seam line hugs (the last card at
 /// the tail seat).
-pub(super) enum VhDrop {
+pub(crate) enum VhDrop {
     Card {
         version_id: String,
         rect: egui::Rect,
@@ -64,7 +64,7 @@ pub(super) enum VhDrop {
     },
 }
 
-pub(super) fn vh_drop_at(
+pub(crate) fn vh_drop_at(
     st: &UnitState,
     rows: &[RendRow],
     rendition_id: &str,
@@ -152,7 +152,7 @@ pub(super) fn vh_drop_at(
 /// multi-selection when it holds anything, else the anchor
 /// alone; validated against the version's page count,
 /// sorted and deduplicated.
-pub(super) fn unit_page_targets(st: &UnitState, page_count: usize) -> Vec<usize> {
+pub(crate) fn unit_page_targets(st: &UnitState, page_count: usize) -> Vec<usize> {
     let mut out: Vec<usize> = if st.page_sel.is_empty() {
         st.page_anchor.into_iter().collect()
     } else {
@@ -167,7 +167,7 @@ pub(super) fn unit_page_targets(st: &UnitState, page_count: usize) -> Vec<usize>
 /// Whether a page slot carries the #31 multi-selection on
 /// either face: in the set, or the anchor while the set is
 /// empty (entry_is_selected's shape).
-pub(super) fn unit_page_is_selected(st: &UnitState, slot: usize) -> bool {
+pub(crate) fn unit_page_is_selected(st: &UnitState, slot: usize) -> bool {
     if st.page_sel.is_empty() {
         st.page_anchor == Some(slot)
     } else {
@@ -182,7 +182,7 @@ pub(super) fn unit_page_is_selected(st: &UnitState, slot: usize) -> bool {
 /// set with the anchor-to-slot range (Ctrl+Shift appends
 /// instead), Shift never moves the anchor, and Shift with
 /// no live anchor falls back to a plain click.
-pub(super) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, shift: bool) {
+pub(crate) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, shift: bool) {
     if shift {
         match st.page_anchor {
             Some(anchor) => {
@@ -241,8 +241,8 @@ pub(super) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, 
 /// detail and page-bindings reads land independently and
 /// apply together, or not at all (content.rs
 /// `on_unit_reload_landed`).
-pub(super) struct UnitReloadAcc {
-    pub(super) detail: Option<Value>,
-    pub(super) bindings: Option<Vec<Value>>,
+pub(crate) struct UnitReloadAcc {
+    pub(crate) detail: Option<Value>,
+    pub(crate) bindings: Option<Vec<Value>>,
 }
 

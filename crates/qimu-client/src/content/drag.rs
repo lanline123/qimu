@@ -10,7 +10,7 @@ impl App {
     /// where it already sits, is a quiet no-op — the folder
     /// drag's caliber. Used by the wall's own resolution and by
     /// the sidebar folder tree's card drop.
-    pub(super) fn card_drag_move(
+    pub(crate) fn card_drag_move(
         &mut self,
         ids: Vec<String>,
         folder: Option<String>,
@@ -141,7 +141,7 @@ impl App {
     /// holds is touched: its displayed version keeps
     /// exactly the pages it had, and the dragged pages
     /// arrive as separate version cards in its line.
-    pub(super) fn card_drag_merge(&mut self, source: &str, target: &str, w: &mut WallState) {
+    pub(crate) fn card_drag_merge(&mut self, source: &str, target: &str, w: &mut WallState) {
         if !self.need_identity_local("并入页面") {
             return;
         }

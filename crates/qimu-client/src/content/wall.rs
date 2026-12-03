@@ -3,7 +3,7 @@ use super::*;
 // 模块墙本体：导航/主区、缝几何与 content_wall 渲染、卡片拖拽解析。
 
 impl App {
-    pub(super) fn ct_nav_body(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn ct_nav_body(&mut self, ui: &mut egui::Ui) {
         // 目录 header row with the new-folder button at its right
         // end (user ruling 2026-11-24, correcting the same-day
         // removal): the button moved here from the tree's 全部 row.
@@ -38,7 +38,7 @@ impl App {
         self.content.folder_filter = selected;
     }
 
-    pub(super) fn ct_main_body(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn ct_main_body(&mut self, ui: &mut egui::Ui) {
         // Frame-state take-out: a frame's form state is rendered
         // alongside &mut self, which borrowing the stack would
         // forbid. A placeholder wall frame sits in the taken
@@ -162,7 +162,7 @@ impl App {
     /// between cards, the tail of a card row and the space
     /// below the last block are background; everything the
     /// flow built as content is not.
-    pub(super) fn wall_blank_hit(w: &WallState, viewport: egui::Rect, p: egui::Pos2) -> bool {
+    pub(crate) fn wall_blank_hit(w: &WallState, viewport: egui::Rect, p: egui::Pos2) -> bool {
         viewport.contains(p)
             && !w.card_rects.iter().any(|(_, _, r)| r.contains(p))
             && !w.header_rects.iter().any(|r| r.contains(p))
@@ -182,7 +182,7 @@ impl App {
     /// the only seat an empty folder has. Bands live inside
     /// the gaps only — they never overlap a card rect — and
     /// the blank-click hit test yields them.
-    pub(super) fn wall_seam_bands(
+    pub(crate) fn wall_seam_bands(
         w: &WallState,
     ) -> Vec<(egui::Rect, Option<String>, Option<String>)> {
         let mut bands = Vec::new();
@@ -279,7 +279,7 @@ impl App {
     }
 
     /// The seam band under `p`, as its (folder, before) seat.
-    pub(super) fn wall_seam_at(
+    pub(crate) fn wall_seam_at(
         bands: &[(egui::Rect, Option<String>, Option<String>)],
         p: egui::Pos2,
     ) -> Option<(Option<String>, Option<String>)> {
@@ -295,7 +295,7 @@ impl App {
     /// the folder's last card for an end seat — under the row
     /// when the row is full; the empty placeholder's frame
     /// when the folder holds no cards.
-    pub(super) fn paint_wall_seam(
+    pub(crate) fn paint_wall_seam(
         ui: &mut egui::Ui,
         w: &WallState,
         clip: egui::Rect,
@@ -358,7 +358,7 @@ impl App {
         }
     }
 
-    pub(super) fn content_wall(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
+    pub(crate) fn content_wall(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
         // Card drag long-press gate (user ruling 2026-11-25):
         // the folder tree's gate in the same shape — a press on
         // a card arms only after it has rested
@@ -1292,7 +1292,7 @@ impl App {
     /// payload (None when the unit is unknown or has no latest
     /// version). The card drag reads it for the merge gate:
     /// source and target must each hold at least one page.
-    pub(super) fn unit_page_count(&self, uid: &str) -> Option<i64> {
+    pub(crate) fn unit_page_count(&self, uid: &str) -> Option<i64> {
         let item = self.units.iter().find(|it| {
             it.get("unit").and_then(|u| u.get("id")).and_then(|v| v.as_str())
                 == Some(uid)
@@ -1312,7 +1312,7 @@ impl App {
     /// drops are consumed by the folder tree, which renders
     /// before the wall, so a release over the sidebar never
     /// reaches this code with a live press.
-    pub(super) fn card_drag_resolve(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
+    pub(crate) fn card_drag_resolve(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
         let Some(press) = self.card_press.clone() else {
             return;
         };

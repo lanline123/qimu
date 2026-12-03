@@ -11,19 +11,19 @@ use super::*;
 /// (or lane-queued) leg, keyed by the TM token; an entry
 /// naming a unit IS that unit's Pending state — the
 /// publish/insert controls lock while any entry names it.
-pub(super) struct ContentWriteCtx {
-    pub(super) unit_id: String,
-    pub(super) started: std::time::Instant,
+pub(crate) struct ContentWriteCtx {
+    pub(crate) unit_id: String,
+    pub(crate) started: std::time::Instant,
     /// PublishWorking legs: the publish body and its toast.
-    pub(super) note: String,
-    pub(super) bump: String,
-    pub(super) added: usize,
+    pub(crate) note: String,
+    pub(crate) bump: String,
+    pub(crate) added: usize,
     /// InsertWorkingAt legs: the insert body and its toast.
-    pub(super) base_version_id: String,
-    pub(super) base_semver: String,
+    pub(crate) base_version_id: String,
+    pub(crate) base_semver: String,
     /// InsertDraggedPages leg: the insert's target and seat.
-    pub(super) target_version_id: String,
-    pub(super) at: usize,
+    pub(crate) target_version_id: String,
+    pub(crate) at: usize,
 }
 
 impl ContentWriteCtx {
@@ -66,7 +66,7 @@ impl App {
     /// every timeout the engine carries is stale — its
     /// event can no longer arrive — and stops locking (the
     /// messages slot's overdue rule, same bound).
-    pub(super) fn content_write_pending(&self, unit_id: &str) -> bool {
+    pub(crate) fn content_write_pending(&self, unit_id: &str) -> bool {
         self.content_write_ctx.values().any(|c| {
             c.unit_id == unit_id
                 && c.started.elapsed() < std::time::Duration::from_secs(150)
@@ -209,7 +209,7 @@ impl App {
     /// toasts. Seed landings submit the chain's second leg
     /// on the same lane before returning, so the unit's
     /// Pending lock never flickers between legs.
-    pub(super) fn on_content_write_landed(
+    pub(crate) fn on_content_write_landed(
         &mut self,
         kind: RemoteKind,
         outcome: Result<Value, CallFail>,
