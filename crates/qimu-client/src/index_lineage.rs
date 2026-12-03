@@ -804,7 +804,20 @@ fn lineage_row(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            // This row must go through `ui.horizontal`, NOT a
+            // raw `with_layout(left_to_right(Center))`: the raw
+            // form hands the row this frame's whole max height
+            // (the vernodes frame's available height, i.e. the
+            // face's scroll viewport), and egui's centre
+            // cross-align rule then stretches every widget in
+            // the row — and with it this frame's painted box —
+            // to that full height (the first vernode on the
+            // face filled the whole screen; rows laid out after
+            // it saw no height left, which is why only it
+            // stretched). `ui.horizontal` allocates its row
+            // height up front, so the row — and the box —
+            // stay content-sized, like the treehead row above.
+            ui.horizontal(|ui| {
                 let (dot, _) =
                     ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4.5, dot_color);
