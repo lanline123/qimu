@@ -1,0 +1,335 @@
+use super::*;
+
+impl Store {
+    pub fn get_version(&self, id: &str) -> SResult<VersionRec> {
+        self.conn
+            .query_row(
+                &format!("SELECT {} FROM versions WHERE id=?1", Self::VERSION_COLS),
+                params![id],
+                Self::row_to_version,
+            )
+            .map_err(db_err)
+    }
+
+    /// Claim (or refresh) the page edit lock under
+    /// `lock_key` for one client instance (page edit lock,
+    /// phase 1 — design ~/workspace/qimu-pagelock/DESIGN.md
+    /// §5.2/§5.3; the split lease's `claim_pending_import`
+    /// discipline, moved to a table of its own because the
+    /// lock's metadata outgrows three columns and the
+    /// versions row is too hot to grow lease columns). The
+    /// claim is ONE conditional upsert: it lands only when
+    /// the key is free, when its beat has gone stale
+    /// (`beat_ms <= stale_before_ms`), or when the caller
+    /// already holds it — in which case the same statement
+    /// is the heartbeat, restamping `beat_ms`. `started_ms`
+    /// survives a self-refresh (a session's start never
+    /// drifts) and resets on a takeover. A single statement
+    /// is its own transaction and SQLite serializes writers
+    /// (WAL + busy_timeout), so two instances racing one key
+    /// cannot both observe it free — exactly one holds it
+    /// afterwards. Returns whether the caller holds the
+    /// lock afterwards, plus the holder row when it does
+    /// not (the contention face's evidence).
+    pub fn claim_edit_lock(
+        &self,
+        lock_key: &str,
+        version_id: &str,
+        unit_id: &str,
+        rendition_id: &str,
+        entry_slot: i64,
+        entry_page_id: &str,
+        pid: i64,
+        boot: &str,
+        now_ms: i64,
+        stale_before_ms: i64,
+    ) -> SResult<(bool, Option<EditLockRec>)> {
+        self.conn
+            .execute(
+                "INSERT INTO edit_locks(lock_key, version_id, unit_id, rendition_id, entry_slot, entry_page_id, holder_pid, holder_boot, started_ms, beat_ms) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9) \
+                 ON CONFLICT(lock_key) DO UPDATE SET \
+                   version_id=excluded.version_id, unit_id=excluded.unit_id, rendition_id=excluded.rendition_id, \
+                   entry_slot=excluded.entry_slot, entry_page_id=excluded.entry_page_id, \
+                   holder_pid=excluded.holder_pid, holder_boot=excluded.holder_boot, \
+                   started_ms=CASE WHEN edit_locks.holder_pid=?7 AND edit_locks.holder_boot=?8 THEN edit_locks.started_ms ELSE excluded.started_ms END, \
+                   beat_ms=excluded.beat_ms \
+                 WHERE edit_locks.beat_ms<=?10 OR (edit_locks.holder_pid=?7 AND edit_locks.holder_boot=?8)",
+                params![
+                    lock_key,
+                    version_id,
+                    unit_id,
+                    rendition_id,
+                    entry_slot,
+                    entry_page_id,
+                    pid,
+                    boot,
+                    now_ms,
+                    stale_before_ms
+                ],
+            )
+            .map_err(db_err)?;
+        let holder = self.edit_lock_holder(lock_key)?;
+        let claimed = holder
+            .as_ref()
+            .is_some_and(|h| h.holder_pid == pid && h.holder_boot == boot);
+        Ok((claimed, if claimed { None } else { holder }))
+    }
+
+    /// Release the caller's own edit lock. The identity
+    /// predicate makes the delete structurally unable to
+    /// drop another instance's row.
+    pub fn release_edit_lock(&self, lock_key: &str, pid: i64, boot: &str) -> SResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM edit_locks WHERE lock_key=?1 AND holder_pid=?2 AND holder_boot=?3",
+                params![lock_key, pid, boot],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The current holder row of one edit lock key, if any
+    /// (the contention face and phase 2's write-gate checks
+    /// read through here).
+    pub fn edit_lock_holder(&self, lock_key: &str) -> SResult<Option<EditLockRec>> {
+        let rec = self
+            .conn
+            .query_row(
+                "SELECT lock_key, version_id, unit_id, rendition_id, entry_slot, entry_page_id, holder_pid, holder_boot, started_ms, beat_ms FROM edit_locks WHERE lock_key=?1",
+                params![lock_key],
+                |r| {
+                    Ok(EditLockRec {
+                        lock_key: r.get(0)?,
+                        version_id: r.get(1)?,
+                        unit_id: r.get(2)?,
+                        rendition_id: r.get(3)?,
+                        entry_slot: r.get(4)?,
+                        entry_page_id: r.get(5)?,
+                        holder_pid: r.get(6)?,
+                        holder_boot: r.get(7)?,
+                        started_ms: r.get(8)?,
+                        beat_ms: r.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(rec)
+    }
+
+    /// Every edit lock row in the library (page edit lock,
+    /// phase 2): the #31 version cards' 「编辑中」 badge reads
+    /// the live subset through the dispatcher's list arm,
+    /// which applies the same liveness rule the write gates
+    /// use — this method returns the raw rows.
+    pub fn list_edit_locks(&self) -> SResult<Vec<EditLockRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT lock_key, version_id, unit_id, rendition_id, entry_slot, entry_page_id, holder_pid, holder_boot, started_ms, beat_ms FROM edit_locks ORDER BY started_ms",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(EditLockRec {
+                    lock_key: r.get(0)?,
+                    version_id: r.get(1)?,
+                    unit_id: r.get(2)?,
+                    rendition_id: r.get(3)?,
+                    entry_slot: r.get(4)?,
+                    entry_page_id: r.get(5)?,
+                    holder_pid: r.get(6)?,
+                    holder_boot: r.get(7)?,
+                    started_ms: r.get(8)?,
+                    beat_ms: r.get(9)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Versions of a rendition, newest (highest semver) first.
+    /// One version number per rendition (audit L1): inserting or
+    /// renumbering onto an existing (major, minor, patch) is
+    /// refused, so "the latest" and every resolution over the
+    /// rendition stay deterministic. A best-effort unique index
+    /// (Store::open) backs this on databases that can take it.
+    pub(crate) fn check_semver_free(
+        &self,
+        rendition_id: &str,
+        semver: SemVer,
+        exclude_id: Option<&str>,
+    ) -> SResult<()> {
+        let clash: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id IS NOT ?5)",
+                params![
+                    rendition_id,
+                    semver_part(semver.major),
+                    semver_part(semver.minor),
+                    semver_part(semver.patch),
+                    exclude_id
+                ],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if clash {
+            return Err(format!(
+                "该形态版本已存在版本号 {semver}，不能重复使用"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn list_versions(&self, rendition_id: &str) -> SResult<Vec<VersionRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM versions WHERE rendition_id=?1 ORDER BY major DESC, minor DESC, patch DESC, created_ms DESC, rowid DESC",
+                Self::VERSION_COLS
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![rendition_id], Self::row_to_version)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        // Trashed versions hide exactly like trashed units /
+        // indexes / showroom items hide from their lists (the
+        // trash overlay): every consumer of this list — the
+        // detail history, latest_version, published resolution,
+        // import lookups — sees the version as deleted until the
+        // trash row is restored, and purge makes it permanent.
+        // Direct reads (get_version) are unaffected, which is
+        // what purge / restore / cover resolution rely on.
+        let trashed = self.trashed_ids("version")?;
+        Ok(rows
+            .into_iter()
+            .filter(|v| !trashed.contains(&v.id))
+            .collect())
+    }
+
+    /// The newest surviving version, drafts included: this is
+    /// the working-copy accessor the editing faces use (a draft
+    /// IS the latest work). Published resolution — what an
+    /// index entry, a showroom item or a guest may see — is
+    /// `resolve_entry_version`, whose follow-latest arm only
+    /// ever lands on a formally published (normal) version
+    /// (audit M2). Callers must not serve content to a
+    /// distribution face from this accessor.
+    pub fn latest_version(&self, rendition_id: &str) -> SResult<Option<VersionRec>> {
+        Ok(self.list_versions(rendition_id)?.into_iter().find(|v| {
+            // The unnumbered working draft and a not-passed
+            // version are never the working head: the draft is
+            // reached through `working_version`, and a rejected
+            // version is closed business like a recalled one.
+            v.status != "recalled" && v.status != "working" && v.status != "rejected"
+        }))
+    }
+
+    pub fn set_version_status(&self, id: &str, status: &str) -> SResult<()> {
+        // A first transition into 'normal' is a publish: stamp
+        // published_ms with it (the as-of snapshot resolution
+        // keys on the stamp). First stamp wins — a later
+        // recall/restore cycle must not move the moment the
+        // version first became published content. Every other
+        // transition leaves the stamp untouched.
+        let n = self
+            .conn
+            .execute(
+                "UPDATE versions SET status=?2, published_ms=CASE WHEN ?2='normal' AND published_ms=0 THEN ?3 ELSE published_ms END WHERE id=?1",
+                params![id, status, now_ms()],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn delete_version(&self, id: &str) -> SResult<()> {
+        // Publish-pin guard (pin audit N1): a version a live
+        // showroom item pins as its formal version is not
+        // deletable — deleting it would silently re-resolve the
+        // item onto a substitute. The caller must re-push the
+        // item or take it down first. Pins of non-live items do
+        // not block: their items are not publishing anything.
+        let pinned_live: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if pinned_live > 0 {
+            return Err(
+                "该版本正被演示厅条目钉为正式版，不能删除；请先更新该条目的演示推送或将其下架"
+                    .into(),
+            );
+        }
+        // Cascade (audit L8): the version's tags and the page
+        // bindings addressed at it die with it, instead of
+        // lingering as orphans consumers trip over. (Whether a
+        // version pinned by a live showroom item may be deleted
+        // at all is the pin line's guard, applied separately.)
+        self.conn
+            .execute("DELETE FROM version_tags WHERE version_id=?1", params![id])
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        // Governance rows addressed at the version die with it
+        // too (the renumber ledger is kept — it is an audit
+        // trail, not working state).
+        self.conn
+            .execute(
+                "DELETE FROM version_lang_mounts WHERE version_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM version_use_sel WHERE version_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+        let n = self
+            .conn
+            .execute("DELETE FROM versions WHERE id=?1", params![id])
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn renumber_version(&self, id: &str, semver: SemVer) -> SResult<()> {
+        let cur = self.get_version(id)?;
+        self.check_semver_free(&cur.rendition_id, semver, Some(id))?;
+        let n = self
+            .conn
+            .execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
+                params![
+                    id,
+                    semver.to_string(),
+                    semver_part(semver.major),
+                    semver_part(semver.minor),
+                    semver_part(semver.patch)
+                ],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("版本不存在".into());
+        }
+        Ok(())
+    }
+}
