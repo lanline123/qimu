@@ -189,8 +189,38 @@ impl App {
         // (open, reload, branch change): re-probe the
         // language switch for the fresh resolution — any
         // switched view dies with the reload it rode in
-        // on (langswitch line B).
+        // on (langswitch line B) — unless the reload is
+        // an insert-class commit's (user ruling
+        // 2026-12-04 01:43, 乙): its re-application debt
+        // keeps the switch standing through the refresh,
+        // and the tail below re-applies it.
         self.refresh_lang_switch();
+        // Insert opening (user ruling 2026-12-04 01:43,
+        // 乙): consume a standing re-application debt —
+        // the fresh detail is in hand now, so re-run the
+        // switch application for the language the wall
+        // stands in; the new entries present by the same
+        // switch rules and the wall never leaves its
+        // language. A switch application already in flight
+        // discharges the debt by itself (its landing
+        // rebuilds the rows from this same fresh detail),
+        // and a wall that no longer stands in the debt's
+        // language has nothing to re-apply.
+        let reapply = match self.index.stack.top_mut() {
+            IndexFrame::Detail(d) => match d.lang_reapply.take() {
+                Some(target)
+                    if d.view_lang.as_deref() == Some(target.as_str())
+                        && d.lang_apply_flight.is_none() =>
+                {
+                    Some(target)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(target) = reapply {
+            self.apply_lang_switch(&target);
+        }
     }
 
     /// The lang-resolve items for the open detail's
@@ -236,7 +266,10 @@ impl App {
     /// (re)load funnels through — a reload always lands
     /// back on the entries' own language (the switch is
     /// not remembered) and re-reads what can be switched
-    /// to. The probe is one local lang-resolve call per
+    /// to — with one ruled exception: an insert-class
+    /// commit's reload carries a re-application debt
+    /// (user ruling 2026-12-04 01:43, 乙), under which
+    /// the switch stands and is re-applied instead. The probe is one local lang-resolve call per
     /// language on the global list: a call only walks the
     /// bindings of entries whose own language differs
     /// from its target, so the union of every call's
@@ -250,11 +283,18 @@ impl App {
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
             // Async P3: the refresh clears the switched view,
             // so it also voids any application in flight.
-            d.switch_apply_seq += 1;
-            d.lang_apply_flight = None;
-            d.view_lang = None;
-            d.switched_rows = None;
-            d.switch_marks = Vec::new();
+            // Insert opening (user ruling 2026-12-04 01:43,
+            // 乙): while a re-application debt stands, the
+            // switch is NOT cleared — the standing rows stay
+            // up and load_index_related's tail re-runs the
+            // application against the fresh detail.
+            if d.lang_reapply.is_none() {
+                d.switch_apply_seq += 1;
+                d.lang_apply_flight = None;
+                d.view_lang = None;
+                d.switched_rows = None;
+                d.switch_marks = Vec::new();
+            }
             d.lang_auto_pref = false;
             d.switch_probe = None;
         }
@@ -676,8 +716,12 @@ impl App {
     /// payload itself is untouched, only the view rows
     /// and marks on the frame change. Interaction state
     /// that addressed the original rows (selection, drag,
-    /// insert seams, an armed removal, a name edit) is
-    /// retired with the switch.
+    /// an armed removal, a name edit) is retired with the
+    /// switch; the insert seams are not — they address
+    /// the language-neutral entry sequence itself, whose
+    /// positions the switch never changes, so a pinned
+    /// seam and an armed strip choice stand across
+    /// switches (user ruling 2026-12-04 01:43, 乙).
     pub(crate) fn apply_lang_switch(&mut self, target: &str) {
         // Async P3: the resolve + the bound rows' home-unit
         // GETs run as ONE TM pipeline (the whole batch is the
@@ -886,8 +930,6 @@ impl App {
             d.entry_press = None;
             d.entry_drag = None;
             d.confirm_remove_entry = None;
-            d.insert_choice = None;
-            d.pinned_seam = None;
             d.idx_edit = None;
         }
         // An open snapshot follows the switch that just
@@ -913,8 +955,6 @@ impl App {
             d.entry_press = None;
             d.entry_drag = None;
             d.confirm_remove_entry = None;
-            d.insert_choice = None;
-            d.pinned_seam = None;
         }
         // The open snapshot's language presentation
         // retires with the switch.
@@ -1017,11 +1057,40 @@ impl App {
     }
 
     pub(super) fn commit_entries(&mut self, entries: Vec<Value>, message: &str) {
+        self.commit_entries_gated(entries, message, false);
+    }
+
+    /// Insert-class entry commits (user ruling
+    /// 2026-12-04 01:43, 乙): the one opening in the
+    /// switched view's read-only discipline. Inserting
+    /// addresses the language-neutral entry sequence
+    /// itself — no existing entry is touched — so the
+    /// pick / paste / PPT-insert landings commit while
+    /// switched; on success the frame owes a switch
+    /// re-application (see `lang_reapply`), which the
+    /// triggered reload's tail runs, so the wall stays
+    /// in its language on the new entry set.
+    pub(super) fn commit_entries_insert(
+        &mut self,
+        entries: Vec<Value>,
+        message: &str,
+    ) {
+        self.commit_entries_gated(entries, message, true);
+    }
+
+    fn commit_entries_gated(
+        &mut self,
+        entries: Vec<Value>,
+        message: &str,
+        insert_class: bool,
+    ) {
         // The switched language view is read-only
         // (langswitch line B): every entry commit — from
         // whichever surface produced it — stands down
         // until the user switches back to the original.
-        if self.idx_view_switched() {
+        // The insert class is the single ruled exception
+        // (user ruling 2026-12-04 01:43, 乙).
+        if !insert_class && self.idx_view_switched() {
             self.say("语言切换查看中：请先切回原文再修改");
             return;
         }
@@ -1052,6 +1121,17 @@ impl App {
                 if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                     st.insert_choice = None;
                     st.pinned_seam = None;
+                    // Insert opening (user ruling
+                    // 2026-12-04 01:43, 乙): a commit that
+                    // landed while switched owes the wall a
+                    // switch re-application on the reloaded
+                    // detail (consumed at the tail of
+                    // load_index_related).
+                    if insert_class {
+                        if let Some(target) = st.view_lang.clone() {
+                            st.lang_reapply = Some(target);
+                        }
+                    }
                 }
                 self.load_index_detail();
             }
@@ -1158,9 +1238,13 @@ impl App {
         // Language switch (langswitch line B): while a
         // switched view stands, the wall renders the
         // synthetic rows apply_lang_switch built — the
-        // detail payload itself is never touched. Every
-        // write affordance below keys off `read_only`:
-        // the switched view is for looking, not editing.
+        // detail payload itself is never touched. Write
+        // affordances below key off `read_only`, with one
+        // ruled exception: the insert strips belong to the
+        // language-neutral entry sequence itself, so they
+        // render and work while switched (user ruling
+        // 2026-12-04 01:43, 乙); everything else in the
+        // switched view is for looking, not editing.
         let read_only = st.view_lang.is_some();
         let resolved = if read_only {
             st.switched_rows.clone().unwrap_or_else(|| {
@@ -1498,15 +1582,15 @@ impl App {
             // 计算 columns_width，set_min_width/set_width 直接用
             // card_inner_width。
             let thumb_gap = ui.spacing().item_spacing.x;
-            // Insert strips are write affordances: the
-            // switched view renders none (langswitch
-            // line B read-only discipline).
-            if !read_only {
-                let first_insert =
-                    insert_bar(ui, 0, action, st.insert_choice, st.pinned_seam == Some(0));
-                insert_rects.push((0, first_insert));
-                content_rects.push(first_insert);
-            }
+            // Insert strips render in BOTH views (user
+            // ruling 2026-12-04 01:43, 乙): a seam addresses
+            // the entry sequence itself, which no language
+            // switch changes — positions are 1:1 between
+            // the original and switched views.
+            let first_insert =
+                insert_bar(ui, 0, action, st.insert_choice, st.pinned_seam == Some(0));
+            insert_rects.push((0, first_insert));
+            content_rects.push(first_insert);
             for (pos, re) in resolved.iter().enumerate() {
                 let entry = re.get("entry").cloned().unwrap_or(json!({}));
                 // This row's switch disposition (langswitch
@@ -2196,17 +2280,15 @@ impl App {
                     }
                 }
                 ui.add_space(4.0);
-                if !read_only {
-                    let next_insert = insert_bar(
-                        ui,
-                        pos + 1,
-                        action,
-                        st.insert_choice,
-                        st.pinned_seam == Some(pos + 1),
-                    );
-                    insert_rects.push((pos + 1, next_insert));
-                    content_rects.push(next_insert);
-                }
+                let next_insert = insert_bar(
+                    ui,
+                    pos + 1,
+                    action,
+                    st.insert_choice,
+                    st.pinned_seam == Some(pos + 1),
+                );
+                insert_rects.push((pos + 1, next_insert));
+                content_rects.push(next_insert);
                 ui.add_space(4.0);
             }
             // ── Drag (long-press) + blank-click resolution ──

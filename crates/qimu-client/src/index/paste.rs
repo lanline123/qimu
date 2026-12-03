@@ -196,8 +196,8 @@ impl App {
     /// Paste into the open index detail: publish the clipboard
     /// fragment as content block(s) (clip_paste's own split /
     /// group shapes and page naming), then append entries for
-    /// the new blocks to the current index through
-    /// commit_entries — the landing confirm_insert_pick uses.
+    /// the new blocks to the current index through the insert
+    /// commit — the landing confirm_insert_pick uses.
     /// Like the insert confirm, this records no undo entry:
     /// entry commits carry their own history in the index's
     /// commit graph.
@@ -286,7 +286,7 @@ impl App {
             es.insert(seat, e);
             seat += 1;
         }
-        self.commit_entries(es, "插入 PPT");
+        self.commit_entries_insert(es, "插入 PPT");
     }
 
     /// The file-shaped callers of the insertion above: the
@@ -341,16 +341,16 @@ impl App {
         split_into_blocks: bool,
         at: Option<usize>,
     ) {
-        // Paste publishes blocks before it commits
-        // entries, so the commit gate alone would leave a
-        // half-landed write: the switched view refuses the
-        // paste here, at the funnel every paste route
-        // into the open detail lands through (langswitch
-        // line B read-only discipline).
-        if self.idx_view_switched() {
-            self.say("语言切换查看中：请先切回原文再粘贴");
-            return;
-        }
+        // Insert opening (user ruling 2026-12-04 01:43,
+        // 乙): paste into the open detail is insert-class
+        // and lands through the insert commit below, so
+        // the switched view no longer refuses it here.
+        // (This funnel once refused while switched because
+        // paste publishes blocks before it commits
+        // entries, and the standing commit gate would have
+        // stranded those blocks half-landed; the insert
+        // commit passes while switched, so nothing
+        // strands.)
         let Some(bytes) = self.clip_source_bytes() else {
             return;
         };
@@ -497,7 +497,7 @@ impl App {
             };
             es.insert(seat, entry);
         }
-        self.commit_entries(es, "粘贴条目");
+        self.commit_entries_insert(es, "粘贴条目");
     }
 
     /// #20 detail landing of a deferred cut (stage 3):
@@ -514,13 +514,9 @@ impl App {
     /// the record's OWN pages, never a fresh take.
     pub(crate) fn copy_cut_into_index_detail(&mut self, cut: &PendingCut, split_into_blocks: bool) {
         // The deferred-cut landing into the open detail
-        // writes entries like every other paste route:
-        // the switched view refuses it (langswitch line
-        // B read-only discipline).
-        if self.idx_view_switched() {
-            self.say("语言切换查看中：请先切回原文再粘贴");
-            return;
-        }
+        // writes entries like every other paste route —
+        // insert-class, so it lands while switched too
+        // (user ruling 2026-12-04 01:43, 乙).
         paste_log(
             "clip_paste",
             &format!(

@@ -374,6 +374,16 @@ pub(super) struct IndexDetailState {
     /// switch clear and every probe refresh — a landing
     /// whose captured sequence no longer matches is void.
     pub(super) switch_apply_seq: u64,
+    /// Switch re-application debt (user ruling
+    /// 2026-12-04 01:43, 乙): set by an insert-class entry
+    /// commit that landed while a switched view stands.
+    /// The detail reload the commit triggers consumes it
+    /// at the tail of `load_index_related` and re-runs the
+    /// switch application for this target against the
+    /// fresh detail — the wall stays in its language on
+    /// the new entry set instead of the reload retiring
+    /// the switch.
+    pub(super) lang_reapply: Option<String>,
     pub(super) commits: Option<Value>,
     pub(super) exports: Option<Value>,
     pub(super) lineage: Option<Result<IndexGraph, String>>,
@@ -479,7 +489,9 @@ pub(super) struct IndexDetailState {
     /// detail payload untouched, dies with the frame, and
     /// every detail reload clears it (refresh_lang_switch
     /// runs from load_index_related) — the switch is not
-    /// remembered.
+    /// remembered, except across an insert-class commit's
+    /// reload, which re-applies it (user ruling
+    /// 2026-12-04 01:43, 乙; see `lang_reapply`).
     pub(super) view_lang: Option<String>,
     /// The switch probe for this detail load: the
     /// languages the entries can be viewed in (own ∪
@@ -523,6 +535,7 @@ impl IndexDetailState {
             probe_run: None,
             lang_apply_flight: None,
             switch_apply_seq: 0,
+            lang_reapply: None,
             commits: None,
             exports: None,
             lineage: None,
