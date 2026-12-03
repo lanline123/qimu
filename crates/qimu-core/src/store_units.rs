@@ -4389,6 +4389,633 @@ impl Store {
         self.get_page_binding(unit_id, binding_id)
     }
 
+    /// Resolve the standing home of a page the library
+    /// already holds — the public, semantic-neutral form of
+    /// the resolver the import funnel grew (import index
+    /// pinning + re-check landing, user rulings 2026-12-03;
+    /// generalized for the whole-language switch, user
+    /// ruling 2026-12-03): among the PUBLISHED (normal)
+    /// versions whose page sequence contains the page
+    /// entity — the whole-library walk, in the
+    /// `bound_langs_by_version` page-owners style — the
+    /// first single-page wrapper version wins (a block
+    /// that is just this page is its canonical home);
+    /// otherwise the earliest created containing version
+    /// (the block the page first landed in, insofar as
+    /// creation order tells it: `PageRec` keeps no
+    /// provenance, so earliest-created is the standing
+    /// approximation). Candidates standing in a deleted or
+    /// trashed block, trashed versions themselves, and the
+    /// versions in `exclude` (the caller's own fresh
+    /// products — for an import open, versions born earlier
+    /// in THIS open: a twin slide's fresh wrapper must not
+    /// become its own home) never count. Draft / working /
+    /// recalled / rejected versions never count either: a
+    /// Locked pin resolves to published content, and a pin
+    /// naming a recalled version would silently substitute
+    /// to a different one — the home must be a version the
+    /// pin can hold verbatim. Best-effort: any read failure
+    /// resolves to None and the caller keeps its standing
+    /// fallback behavior.
+    pub fn resolve_page_home(
+        &self,
+        page_id: &str,
+        exclude: &[String],
+    ) -> Option<PageHome> {
+        let trashed_units = self.trashed_ids("unit").ok()?;
+        let trashed_versions = self.trashed_ids("version").ok()?;
+        let like = format!("%{page_id}%");
+        let rows: Vec<(String, String, i64, String, String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT v.id, v.semver, v.page_count, v.pages_json, r.id, r.unit_id \
+                     FROM versions v JOIN renditions r ON r.id = v.rendition_id \
+                     WHERE v.pages_json LIKE ?1 AND v.status = 'normal' \
+                     ORDER BY v.created_ms ASC, v.id ASC",
+                )
+                .ok()?;
+            let mapped = stmt
+                .query_map(rusqlite::params![like], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .ok()?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.ok()?);
+            }
+            out
+        };
+        let mut first: Option<PageHome> = None;
+        for (vid, semver, _page_count, pages_json, rid, uid) in rows {
+            if exclude.iter().any(|e| e == &vid)
+                || trashed_versions.contains(&vid)
+                || trashed_units.contains(&uid)
+            {
+                continue;
+            }
+            let pages = match serde_json::from_str::<Vec<crate::store::PageInfo>>(&pages_json) {
+                Ok(pages) if pages.iter().any(|p| p.id == page_id) => pages,
+                _ => continue,
+            };
+            let home = PageHome {
+                unit_id: uid,
+                rendition_id: rid,
+                version_id: vid,
+                semver,
+                page_count: pages.len() as i64,
+            };
+            if pages.len() == 1 {
+                return Some(home);
+            }
+            if first.is_none() {
+                first = Some(home);
+            }
+        }
+        first
+    }
+
+    /// The page entity one end of a binding row names: the
+    /// stored page id, or — for an end whose row carries
+    /// none (a row the Store::open alignment could not
+    /// resolve) — the page sitting at the row's filed
+    /// (version, slot), the deterministic resolution the
+    /// alignment pass itself uses. Empty when neither
+    /// resolves.
+    fn binding_end_page(&self, row: &PageBindingRec, from: bool) -> String {
+        let (stored, vid, slot) = if from {
+            (&row.from_page_id, &row.from_version_id, row.from_slot)
+        } else {
+            (&row.to_page_id, &row.to_version_id, row.to_slot)
+        };
+        if !stored.is_empty() {
+            return stored.clone();
+        }
+        if slot < 0 {
+            return String::new();
+        }
+        self.get_version(vid)
+            .ok()
+            .and_then(|v| v.pages.get(slot as usize).map(|p| p.id.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The far language of a binding row read FORWARD (the
+    /// anchor page is the row's from end) — the
+    /// `bound_langs_by_version` digest's forward rule,
+    /// shared verbatim: the row's filed attribution counts
+    /// when it names a language other than the anchor
+    /// version's own (a deliberate #105 rebind is read
+    /// exactly as filed); a stamp naming the anchor's own
+    /// language is a frozen backfill value and reads as
+    /// unstamped, so the far version's current language
+    /// resolves live instead. The reverse read never
+    /// consults the stamp: it is the from version's own
+    /// effective language (`binding_lang_of`).
+    fn binding_far_lang_forward(&self, row: &PageBindingRec) -> String {
+        let stamp = crate::store::lang_code_of(&row.lang);
+        let anchor = self.binding_lang_of(&row.from_version_id);
+        if !stamp.is_empty() && stamp != anchor {
+            stamp
+        } else {
+            self.binding_lang_of(&row.to_version_id)
+        }
+    }
+
+    /// The counterpart entity one page's binding rows name
+    /// for a target language, or None: the per-page scan of
+    /// `lang_switch_resolve`'s direct pass, factored out
+    /// for the backtrack. The reading rules are the direct
+    /// pass's own (missing marks are not bindings; forward
+    /// ends read the filed stamp under the
+    /// frozen-backfill rule, reverse ends read the from
+    /// version's own language; the first matching row in
+    /// related order wins). No availability noting happens
+    /// here: the available-language union is the direct
+    /// pass's business alone, so a language reachable only
+    /// through history never enters it (line A2 caliber).
+    fn binding_counterpart_for(
+        &self,
+        rows: &[PageBindingRec],
+        pid: &str,
+        target: &str,
+    ) -> Option<String> {
+        if pid.is_empty() || target.is_empty() {
+            return None;
+        }
+        for row in rows.iter() {
+            if row.kind == "missing" || row.to_slot < 0 {
+                continue;
+            }
+            let from_pid = self.binding_end_page(row, true);
+            let to_pid = self.binding_end_page(row, false);
+            let (far_pid, far_lang) = if from_pid == pid {
+                (to_pid, self.binding_far_lang_forward(row))
+            } else if to_pid == pid {
+                (from_pid, self.binding_lang_of(&row.from_version_id))
+            } else {
+                continue;
+            };
+            if !far_pid.is_empty() && far_lang == target {
+                return Some(far_pid);
+            }
+        }
+        None
+    }
+
+    /// Version-history backtrack for one page with no
+    /// direct counterpart in the target language (line A2,
+    /// user ruling 2026-12-03 14:41): find the nearest
+    /// earlier state of the page that WAS bound into the
+    /// target language and borrow its counterpart. A
+    /// page's earlier states are determined from the
+    /// standing records, in this order:
+    /// (1) slot succession — the page entity sitting at
+    /// this page's slot in an older version of the source
+    /// rendition, versions newest-first (created_ms order,
+    /// the honest recency axis: semver can be renumbered
+    /// by dragging, creation cannot). Only versions OLDER
+    /// than the source version are states; trashed
+    /// versions do not count (trashed reads as deleted
+    /// until restored, the home resolver's caliber), while
+    /// draft / working states do (bindings are routinely
+    /// made against them in #31).
+    /// (2) merge lineage — the page entities merged into
+    /// this page (`page_aliases` losers, most recently
+    /// merged first), the record `merge_pages` keeps; and
+    /// a candidate entity is also read through its own
+    /// merge winner (`page_alias_target`), because rows
+    /// filed after a merge name the winner while rows
+    /// filed before name the loser.
+    /// The first state with a binding into the target
+    /// language lends its counterpart and the walk stops —
+    /// even if that counterpart later proves to have no
+    /// published home, the walk never punches through to
+    /// an older binding. Returns the counterpart page
+    /// entity and the ancestor entity whose binding was
+    /// used. Best-effort like the rest of the resolver:
+    /// any read failure just narrows the walk.
+    fn backtrack_counterpart(
+        &self,
+        rows: &[PageBindingRec],
+        src: &VersionRec,
+        pid: &str,
+        target: &str,
+    ) -> Option<(String, String)> {
+        let mut candidates: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        seen.insert(pid.to_string());
+        // (1) Slot succession over the source rendition's
+        // older versions, newest first.
+        if let Some(slot) = src.pages.iter().position(|p| &p.id == pid) {
+            let trashed = self.trashed_ids("version").unwrap_or_default();
+            let history: Vec<(String, String)> = {
+                let mut out = Vec::new();
+                if let Ok(mut stmt) = self.conn.prepare(
+                    "SELECT id, pages_json FROM versions \
+                     WHERE rendition_id=?1 \
+                     ORDER BY created_ms DESC, id DESC",
+                ) {
+                    if let Ok(mapped) = stmt.query_map(
+                        rusqlite::params![src.rendition_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                            ))
+                        },
+                    ) {
+                        for row in mapped {
+                            if let Ok(pair) = row {
+                                out.push(pair);
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let mut past_src = false;
+            for (vid, pages_json) in &history {
+                if vid == &src.id {
+                    past_src = true;
+                    continue;
+                }
+                if !past_src || trashed.contains(vid) {
+                    continue;
+                }
+                let pages = match serde_json::from_str::<
+                    Vec<crate::store::PageInfo>,
+                >(pages_json)
+                {
+                    Ok(pages) => pages,
+                    Err(_) => continue,
+                };
+                if let Some(info) = pages.get(slot) {
+                    if seen.insert(info.id.clone()) {
+                        candidates.push(info.id.clone());
+                    }
+                }
+            }
+        }
+        // (2) Merge predecessors of this page.
+        {
+            let mut losers: Vec<String> = Vec::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT loser_id FROM page_aliases \
+                 WHERE winner_id=?1 \
+                 ORDER BY created_ms DESC, loser_id ASC",
+            ) {
+                if let Ok(mapped) = stmt.query_map(
+                    rusqlite::params![pid],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    for row in mapped {
+                        if let Ok(loser) = row {
+                            losers.push(loser);
+                        }
+                    }
+                }
+            }
+            for loser in losers {
+                if seen.insert(loser.clone()) {
+                    candidates.push(loser);
+                }
+            }
+        }
+        for cand in &candidates {
+            if let Some(q) =
+                self.binding_counterpart_for(rows, cand, target)
+            {
+                return Some((q, cand.clone()));
+            }
+            if let Ok(Some(winner)) = self.page_alias_target(cand) {
+                if winner != *cand && !winner.is_empty() {
+                    if let Some(q) =
+                        self.binding_counterpart_for(rows, &winner, target)
+                    {
+                        return Some((q, cand.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Whole-index / whole-showroom language switching
+    /// (langswitch line A, user ruling 2026-12-03): resolve
+    /// a batch of entry page sets against one target
+    /// language, through the page bindings — NEVER by
+    /// guessing a rendition's language (the retired
+    /// `derive_english_index` caliber, explicitly cut off
+    /// here). Each item names the version its entry
+    /// currently resolves or is pinned to, plus the
+    /// entry's page entity ids when it excerpts a subset.
+    /// Per page, the counterpart for the target language
+    /// is read off the source unit's RELATED binding rows
+    /// (both directions, page-entity attribution — the
+    /// digest's caliber, so same-unit and cross-unit
+    /// bindings both count, the case #105's single-page
+    /// swap cannot reach); the first matching row in
+    /// related order (binding creation order) wins. The
+    /// counterpart page then lands on its standing home
+    /// (`resolve_page_home`: published versions only, so a
+    /// counterpart that lives only in a historical version
+    /// pins THAT version, never the block's latest). A page
+    /// with NO direct counterpart falls to the
+    /// version-history backtrack (`backtrack_counterpart`,
+    /// line A2): the nearest earlier state of the same
+    /// slot / page lineage that WAS bound into the target
+    /// language lends its counterpart, and the pair says
+    /// so (`backtracked` / `via_page_id`); a page carrying
+    /// an explicit missing mark for the target language
+    /// never backtracks — the mark is the standing
+    /// declaration about that page, newer than any history.
+    /// An entry switches whole or not at all — its switched
+    /// form is one Locked entry on the shared home
+    /// version — and a page with no counterpart, or whose
+    /// counterpart has no published home, keeps the whole
+    /// entry in its own language and is named in
+    /// `missing_pages`; no item ever fails the batch.
+    /// Best-effort throughout, like the home resolver: a
+    /// read failure degrades the affected page or item,
+    /// never the call. See `LangSwitchEntryResult` for the
+    /// state vocabulary the client faces consume.
+    pub fn lang_switch_resolve(
+        &self,
+        items: &[LangSwitchItem],
+        target_lang: &str,
+    ) -> LangSwitchOutcome {
+        let target = crate::store::lang_code_of(target_lang);
+        let mut available: Vec<String> = Vec::new();
+        let mut results: Vec<LangSwitchEntryResult> = Vec::new();
+        let mut rows_cache: std::collections::HashMap<String, Vec<PageBindingRec>> =
+            std::collections::HashMap::new();
+        let mut home_cache: std::collections::HashMap<String, Option<PageHome>> =
+            std::collections::HashMap::new();
+        for item in items {
+            let src = match self.get_version(&item.version_id) {
+                Ok(v) => v,
+                Err(_) => {
+                    results.push(LangSwitchEntryResult {
+                        state: "unavailable".into(),
+                        entry: None,
+                        home: None,
+                        pairs: Vec::new(),
+                        missing_pages: Vec::new(),
+                        scattered: false,
+                    });
+                    continue;
+                }
+            };
+            let src_unit = self
+                .get_rendition(&src.rendition_id)
+                .map(|r| r.unit_id)
+                .unwrap_or_default();
+            let own_lang = self.binding_lang_of(&src.id);
+            note_available(&mut available, &own_lang);
+            let page_ids: Vec<String> = item
+                .pages
+                .clone()
+                .unwrap_or_else(|| src.pages.iter().map(|p| p.id.clone()).collect())
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect();
+            if target.is_empty() || target == own_lang {
+                // Kept: the entry already stands in the
+                // target language (or no target was named —
+                // the harvest-only probe the faces use to
+                // learn `available_langs`). Pairs are the
+                // identity mapping onto the source version.
+                let pairs = page_ids
+                    .iter()
+                    .map(|pid| LangSwitchPair {
+                        from_page_id: pid.clone(),
+                        to_page_id: pid.clone(),
+                        to_slot: src
+                            .pages
+                            .iter()
+                            .position(|p| &p.id == pid)
+                            .map(|n| n as i64)
+                            .unwrap_or(-1),
+                        marked_missing: false,
+                        backtracked: false,
+                        via_page_id: String::new(),
+                    })
+                    .collect();
+                results.push(LangSwitchEntryResult {
+                    state: "kept".into(),
+                    entry: None,
+                    home: Some(PageHome {
+                        unit_id: src_unit,
+                        rendition_id: src.rendition_id.clone(),
+                        version_id: src.id.clone(),
+                        semver: src.semver.clone(),
+                        page_count: src.page_count,
+                    }),
+                    pairs,
+                    missing_pages: Vec::new(),
+                    scattered: false,
+                });
+                continue;
+            }
+            if page_ids.is_empty() {
+                results.push(LangSwitchEntryResult {
+                    state: "missing".into(),
+                    entry: None,
+                    home: None,
+                    pairs: Vec::new(),
+                    missing_pages: Vec::new(),
+                    scattered: false,
+                });
+                continue;
+            }
+            let rows = rows_cache.entry(src_unit.clone()).or_insert_with(|| {
+                self.list_related_page_bindings(&src_unit).unwrap_or_default()
+            });
+            // Per page: the counterpart entity the bindings
+            // name for the target language (first matching
+            // row wins), every bound language noted for the
+            // union, and the explicit missing marks. A page
+            // with no direct counterpart and no missing mark
+            // falls to the version-history backtrack, which
+            // notes the ancestor entity it borrowed from in
+            // `vias` (aligned with the other vectors).
+            let mut counterparts: Vec<Option<String>> = Vec::new();
+            let mut marks: Vec<bool> = Vec::new();
+            let mut vias: Vec<Option<String>> = Vec::new();
+            for pid in &page_ids {
+                let mut counterpart: Option<String> = None;
+                let mut marked_missing = false;
+                for row in rows.iter() {
+                    if row.kind == "missing" || row.to_slot < 0 {
+                        if self.binding_end_page(row, true) == *pid
+                            && crate::store::lang_code_of(
+                                &self.binding_group_lang(row),
+                            ) == target
+                        {
+                            marked_missing = true;
+                        }
+                        continue;
+                    }
+                    let from_pid = self.binding_end_page(row, true);
+                    let to_pid = self.binding_end_page(row, false);
+                    let (far_pid, far_lang) = if from_pid == *pid {
+                        (to_pid, self.binding_far_lang_forward(row))
+                    } else if to_pid == *pid {
+                        (from_pid, self.binding_lang_of(&row.from_version_id))
+                    } else {
+                        continue;
+                    };
+                    if far_pid.is_empty() {
+                        continue;
+                    }
+                    note_available(&mut available, &far_lang);
+                    if far_lang == target && counterpart.is_none() {
+                        counterpart = Some(far_pid);
+                    }
+                }
+                let mut via: Option<String> = None;
+                if counterpart.is_none() && !marked_missing {
+                    if let Some((q, ancestor)) =
+                        self.backtrack_counterpart(rows, &src, pid, &target)
+                    {
+                        counterpart = Some(q);
+                        via = Some(ancestor);
+                    }
+                }
+                counterparts.push(counterpart);
+                marks.push(marked_missing);
+                vias.push(via);
+            }
+            // Land each counterpart on its standing home,
+            // aligned with the counterparts vector.
+            let mut homes: Vec<Option<PageHome>> = Vec::new();
+            for q in &counterparts {
+                let h = match q {
+                    Some(q) => home_cache
+                        .entry(q.clone())
+                        .or_insert_with(|| self.resolve_page_home(q, &[]))
+                        .clone(),
+                    None => None,
+                };
+                homes.push(h);
+            }
+            let mut missing_pages: Vec<String> = Vec::new();
+            let mut pairs: Vec<LangSwitchPair> = Vec::new();
+            for (i, pid) in page_ids.iter().enumerate() {
+                let usable = counterparts[i].is_some() && homes[i].is_some();
+                if !usable {
+                    missing_pages.push(pid.clone());
+                }
+                let (to_pid, to_slot) = match (&counterparts[i], &homes[i]) {
+                    (Some(q), Some(h)) => {
+                        let slot = self
+                            .get_version(&h.version_id)
+                            .ok()
+                            .and_then(|v| {
+                                v.pages.iter().position(|p| &p.id == q)
+                            })
+                            .map(|n| n as i64)
+                            .unwrap_or(-1);
+                        (q.clone(), slot)
+                    }
+                    (Some(q), None) => (q.clone(), -1),
+                    _ => (String::new(), -1),
+                };
+                pairs.push(LangSwitchPair {
+                    from_page_id: pid.clone(),
+                    to_page_id: to_pid,
+                    to_slot,
+                    marked_missing: marks[i],
+                    backtracked: vias[i].is_some(),
+                    via_page_id: vias[i].clone().unwrap_or_default(),
+                });
+            }
+            if !missing_pages.is_empty() {
+                results.push(LangSwitchEntryResult {
+                    state: "missing".into(),
+                    entry: None,
+                    home: None,
+                    pairs,
+                    missing_pages,
+                    scattered: false,
+                });
+                continue;
+            }
+            // Every page has a counterpart with a published
+            // home: the entry switches only when they all
+            // cohabit the first page's home version.
+            let cand = homes[0].clone().unwrap_or(PageHome {
+                unit_id: String::new(),
+                rendition_id: String::new(),
+                version_id: String::new(),
+                semver: String::new(),
+                page_count: 0,
+            });
+            let cand_pages: Vec<String> = self
+                .get_version(&cand.version_id)
+                .map(|v| v.pages.iter().map(|p| p.id.clone()).collect())
+                .unwrap_or_default();
+            let cohabit = !cand.version_id.is_empty()
+                && counterparts.iter().all(|q| {
+                    q.as_ref()
+                        .is_some_and(|q| cand_pages.iter().any(|p| p == q))
+                });
+            if !cohabit {
+                results.push(LangSwitchEntryResult {
+                    state: "missing".into(),
+                    entry: None,
+                    home: None,
+                    pairs,
+                    missing_pages: Vec::new(),
+                    scattered: true,
+                });
+                continue;
+            }
+            for pair in pairs.iter_mut() {
+                if !pair.to_page_id.is_empty() {
+                    pair.to_slot = cand_pages
+                        .iter()
+                        .position(|p| p == &pair.to_page_id)
+                        .map(|n| n as i64)
+                        .unwrap_or(-1);
+                }
+            }
+            let entry = crate::model::IndexEntry {
+                unit_id: crate::model::Id(cand.unit_id.clone()),
+                rendition_id: crate::model::Id(cand.rendition_id.clone()),
+                policy: crate::model::EntryPolicy::Locked {
+                    version_id: crate::model::Id(cand.version_id.clone()),
+                },
+                locked_semver: Some(cand.semver.clone()),
+                excerpt_slots: Some(
+                    counterparts.iter().filter_map(|q| q.clone()).collect(),
+                ),
+            };
+            results.push(LangSwitchEntryResult {
+                state: "bound".into(),
+                entry: Some(entry),
+                home: Some(cand),
+                pairs,
+                missing_pages: Vec::new(),
+                scattered: false,
+            });
+        }
+        LangSwitchOutcome {
+            lang: target,
+            entries: results,
+            available_langs: available,
+        }
+    }
+
     // ---------- search ----------
 
     /// Full-text-ish search over extracted slide text and titles; only units
@@ -4423,6 +5050,15 @@ impl Store {
             out.push((unit, v));
         }
         Ok(out)
+    }
+}
+
+/// Note a language in a switch outcome's available set
+/// (discovery order, each language once; the empty code
+/// never counts).
+fn note_available(available: &mut Vec<String>, code: &str) {
+    if !code.is_empty() && !available.iter().any(|c| c == code) {
+        available.push(code.to_string());
     }
 }
 

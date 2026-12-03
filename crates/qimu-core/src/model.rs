@@ -116,6 +116,20 @@ pub enum EntryPolicy {
 pub struct IndexEntry {
     pub unit_id: Id,
     pub rendition_id: Id,
+    /// The language line this entry belongs to, stamped at
+    /// creation from the language of the version the entry
+    /// was created against (the locked version for a pinned
+    /// entry; the rendition's newest published version for a
+    /// follow-latest entry — see `Store::stamp_entry_lang`).
+    /// Follow-latest resolution anchors on this stamp, so an
+    /// entry created on a non-birth language line keeps
+    /// following its own line instead of being pulled back
+    /// to the rendition's birth line (user ruling
+    /// 2026-12-03, the #20.1.1 anchor fix). Empty on entries
+    /// written before the field existed; those keep the
+    /// birth-language fallback, behavior unchanged.
+    #[serde(default)]
+    pub lang: String,
     pub policy: EntryPolicy,
     /// Display number captured when the entry was locked; used only for
     /// deletion substitution (find the nearest surviving version at or

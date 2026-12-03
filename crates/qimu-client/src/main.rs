@@ -2789,6 +2789,10 @@ impl App {
             .get(entry_pos)
             .map(|e| s(e, "rendition_id"))
             .unwrap_or_default();
+        let entry_lang = entries_now
+            .get(entry_pos)
+            .map(|e| s(e, "lang"))
+            .unwrap_or_default();
         let (versions, cur_id) = match self.index.stack.top() {
             IndexFrame::Detail(d) => {
                 let resolved = d
@@ -2816,6 +2820,7 @@ impl App {
                         .get(&rid)
                         .map(|x| x.as_str())
                         .unwrap_or(""),
+                    &entry_lang,
                 );
                 (versions, cur_id)
             }

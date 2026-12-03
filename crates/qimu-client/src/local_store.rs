@@ -1995,6 +1995,7 @@ mod tests {
             let entry = IndexEntry {
                 unit_id: Id(unit.id.clone()),
                 rendition_id: Id(rendition.id.clone()),
+                lang: String::new(),
                 policy: EntryPolicy::FollowLatest,
                 locked_semver: None,
                 excerpt_slots: None,

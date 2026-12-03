@@ -696,6 +696,9 @@ impl Store {
                 entries.push(IndexEntry {
                     unit_id: crate::model::Id(rend.unit_id.clone()),
                     rendition_id: crate::model::Id(ver.rendition_id.clone()),
+                    // Creation-time language stamp: the
+                    // version this entry pins names its line.
+                    lang: self.binding_lang_of(&ver.id),
                     policy: crate::model::EntryPolicy::Locked {
                         version_id: crate::model::Id(ver.id.clone()),
                     },

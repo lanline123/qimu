@@ -599,94 +599,12 @@ impl Store {
         false
     }
 
-    /// Resolve the standing home of a page the library
-    /// already holds (import index pinning + re-check
-    /// landing, user rulings 2026-12-03): among the
-    /// PUBLISHED (normal) versions whose page sequence
-    /// contains the page entity — the whole-library walk,
-    /// in the `bound_langs_by_version` page-owners style —
-    /// the first single-page wrapper version wins (a block
-    /// that is just this page is its canonical home);
-    /// otherwise the earliest created containing version
-    /// (the block the page first landed in, insofar as
-    /// creation order tells it: `PageRec` keeps no
-    /// provenance, so earliest-created is the standing
-    /// approximation). Candidates standing in a deleted or
-    /// trashed block, trashed versions themselves, and the
-    /// versions in `exclude` (born earlier in THIS open —
-    /// a twin slide's fresh wrapper must not become its
-    /// own home) never count. Draft / working / recalled /
-    /// rejected versions never count either: a Locked pin
-    /// resolves to published content, and a pin naming a
-    /// recalled version would silently substitute to a
-    /// different one — the home must be a version the pin
-    /// can hold verbatim. Best-effort: any read failure
-    /// resolves to None and the caller keeps the standing
-    /// wrapper behavior.
-    fn resolve_page_home(
-        &self,
-        page_id: &str,
-        exclude: &[String],
-    ) -> Option<crate::store::PageHome> {
-        let trashed_units = self.trashed_ids("unit").ok()?;
-        let trashed_versions = self.trashed_ids("version").ok()?;
-        let like = format!("%{page_id}%");
-        let rows: Vec<(String, String, i64, String, String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT v.id, v.semver, v.page_count, v.pages_json, r.id, r.unit_id \
-                     FROM versions v JOIN renditions r ON r.id = v.rendition_id \
-                     WHERE v.pages_json LIKE ?1 AND v.status = 'normal' \
-                     ORDER BY v.created_ms ASC, v.id ASC",
-                )
-                .ok()?;
-            let mapped = stmt
-                .query_map(rusqlite::params![like], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                })
-                .ok()?;
-            let mut out = Vec::new();
-            for row in mapped {
-                out.push(row.ok()?);
-            }
-            out
-        };
-        let mut first: Option<crate::store::PageHome> = None;
-        for (vid, semver, _page_count, pages_json, rid, uid) in rows {
-            if exclude.iter().any(|e| e == &vid)
-                || trashed_versions.contains(&vid)
-                || trashed_units.contains(&uid)
-            {
-                continue;
-            }
-            let pages = match serde_json::from_str::<Vec<crate::store::PageInfo>>(&pages_json) {
-                Ok(pages) if pages.iter().any(|p| p.id == page_id) => pages,
-                _ => continue,
-            };
-            let home = crate::store::PageHome {
-                unit_id: uid,
-                rendition_id: rid,
-                version_id: vid,
-                semver,
-                page_count: pages.len() as i64,
-            };
-            if pages.len() == 1 {
-                return Some(home);
-            }
-            if first.is_none() {
-                first = Some(home);
-            }
-        }
-        first
-    }
+    // The standing-home resolution that used to live
+    // here as a private method is now the public
+    // `Store::resolve_page_home` in store_units.rs (whole-
+    // language-switch line A, user ruling 2026-12-03): one
+    // implementation, the import call sites below call it
+    // unchanged.
 
     /// The language a pending page's own wrapper version
     /// already stands at, when it is a configured
@@ -1283,6 +1201,10 @@ impl Store {
             .map(|u| IndexEntry {
                 unit_id: Id(u.unit_id.clone()),
                 rendition_id: Id(u.rendition_id.clone()),
+                // Creation-time language stamp: the version
+                // this entry pins (the import's resolved home
+                // for its block) names the entry's line.
+                lang: self.binding_lang_of(&u.version_id),
                 policy: EntryPolicy::Locked {
                     version_id: Id(u.version_id.clone()),
                 },
@@ -1306,7 +1228,23 @@ impl Store {
                         .transpose()?
                         .map(|c| c.entries)
                         .unwrap_or_default();
-                    if head_entries == entries {
+                    // The adoption identity ignores the
+                    // language stamp: it is a creation-time
+                    // anchor, not part of what the entry IS —
+                    // a head written before the stamp existed
+                    // and its freshly rebuilt twin are the
+                    // same entry, and re-importing the deck
+                    // must adopt it, not mint a 「（2）」 twin.
+                    let unanchored = |es: &[IndexEntry]| {
+                        es.iter()
+                            .cloned()
+                            .map(|mut e| {
+                                e.lang = String::new();
+                                e
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    if unanchored(&head_entries) == unanchored(&entries) {
                         return Ok(Some(idx.id.clone()));
                     }
                 }
@@ -3128,8 +3066,14 @@ impl Store {
                     }
                     _ => entry.excerpt_slots.clone(),
                 };
+                // The derived entry lives on the TARGET
+                // version's language line: stamp it from the
+                // selected version, never inherit the source
+                // entry's stamp through the `..entry` spread.
+                let derived_lang = self.binding_lang_of(&version.id);
                 entries.push(IndexEntry {
                     rendition_id: Id(version.rendition_id),
+                    lang: derived_lang,
                     policy: EntryPolicy::Locked {
                         version_id: Id(version.id),
                     },

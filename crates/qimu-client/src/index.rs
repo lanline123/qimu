@@ -631,17 +631,28 @@ fn version_line_lang(v: &Value, rendition_birth_lang: &str) -> String {
 /// #20.1.1 history candidates narrowed to the entry's own
 /// language line (user ruling 2026-12-03): the quick strip
 /// and the all-versions window offer only versions speaking
-/// the language of the version the entry currently resolves
-/// to; an entry that resolves to nothing falls back to its
-/// rendition's birth line — the same anchor the core
-/// follow-latest resolution narrows by, so the strip's
-/// first candidate is the version follow-latest lands on.
+/// the entry's line language. The anchor is the entry's own
+/// language stamp when it carries one (entries are stamped
+/// at creation with the language of the version they were
+/// created against); an unstamped entry — everything
+/// written before the stamp existed — anchors on the
+/// language of the version it currently resolves to, and
+/// an entry that resolves to nothing falls back to its
+/// rendition's birth line. This is the core follow-latest
+/// resolution's anchor caliber, so the strip's first
+/// candidate is the version follow-latest lands on.
 pub(super) fn narrow_versions_to_line(
     versions: &[Value],
     resolved: &Value,
     rendition_birth_lang: &str,
+    entry_lang: &str,
 ) -> Vec<Value> {
-    let anchor = version_line_lang(resolved, rendition_birth_lang);
+    let stamped = lang_code_client(entry_lang);
+    let anchor = if stamped.is_empty() {
+        version_line_lang(resolved, rendition_birth_lang)
+    } else {
+        stamped
+    };
     versions
         .iter()
         .filter(|v| version_line_lang(v, rendition_birth_lang) == anchor)
@@ -5225,6 +5236,7 @@ impl App {
                         .get(&rid)
                         .map(|x| x.as_str())
                         .unwrap_or(""),
+                    &s(&entry, "lang"),
                 );
                 let mut blocked_rects: Vec<egui::Rect> = Vec::new();
                 let frame_resp = card_frame_square()
@@ -5994,7 +6006,7 @@ mod line_narrow_tests {
     #[test]
     fn narrows_to_the_resolved_versions_language() {
         let resolved = serde_json::json!({"id": "zh2", "lang": "zh"});
-        let out = narrow_versions_to_line(&versions(), &resolved, "zh");
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh", "");
         // The English version is off the entry's line; the
         // empty-stamped one counts as the birth language.
         assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
@@ -6002,16 +6014,29 @@ mod line_narrow_tests {
 
     #[test]
     fn unresolved_entry_falls_back_to_the_birth_line() {
-        let out = narrow_versions_to_line(&versions(), &Value::Null, "zh");
+        let out = narrow_versions_to_line(&versions(), &Value::Null, "zh", "");
         assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
-        let out_en = narrow_versions_to_line(&versions(), &Value::Null, "en");
+        let out_en = narrow_versions_to_line(&versions(), &Value::Null, "en", "");
         assert_eq!(ids(&out_en), vec!["en3", "bare"]);
     }
 
     #[test]
     fn display_name_stamps_normalize_to_codes() {
         let resolved = serde_json::json!({"id": "x", "lang": "中文"});
-        let out = narrow_versions_to_line(&versions(), &resolved, "zh");
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh", "");
         assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
+    }
+
+    #[test]
+    fn entry_stamp_anchors_over_the_resolved_version() {
+        // The entry was stamped English at creation; even
+        // though the version it currently resolves to speaks
+        // Chinese, its line is the English one — the core
+        // follow-latest anchor caliber. (The empty-stamped
+        // candidate still counts as the birth language, so
+        // it stays off the English line here.)
+        let resolved = serde_json::json!({"id": "zh2", "lang": "zh"});
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh", "en");
+        assert_eq!(ids(&out), vec!["en3"]);
     }
 }

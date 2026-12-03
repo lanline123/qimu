@@ -786,6 +786,12 @@ impl Store {
                     rendition_id: crate::model::Id(
                         rendition_map[e.entry.rendition_id.0.as_str()].clone(),
                     ),
+                    // The landed entry is the same entry in a
+                    // new library: its language-line stamp
+                    // carries over verbatim (the landed
+                    // versions are copies of the reviewed
+                    // ones, languages unchanged).
+                    lang: e.entry.lang.clone(),
                     policy,
                     locked_semver: e.entry.locked_semver.clone(),
                     excerpt_slots: e.entry.excerpt_slots.clone(),

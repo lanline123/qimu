@@ -19,6 +19,7 @@ fn entry(unit_id: &str, rend_id: &str, policy: EntryPolicy, locked_semver: Optio
     IndexEntry {
         unit_id: Id(unit_id.to_string()),
         rendition_id: Id(rend_id.to_string()),
+        lang: String::new(),
         policy,
         locked_semver: locked_semver.map(str::to_string),
         excerpt_slots: None,

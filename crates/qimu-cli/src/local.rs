@@ -1240,6 +1240,7 @@ fn parse_entries(
             out.push(IndexEntry {
                 unit_id: Id(it.next().unwrap_or("").trim().to_string()),
                 rendition_id: Id(it.next().unwrap_or("").trim().to_string()),
+                lang: String::new(),
                 policy: EntryPolicy::FollowLatest,
                 locked_semver: None,
                 excerpt_slots: None,

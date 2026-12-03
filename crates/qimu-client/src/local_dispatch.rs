@@ -263,6 +263,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "indexes", "reorder"])
             | ("POST", ["v1", "indexes", _, "lifecycle"])
             | ("POST", ["v1", "indexes", _, "english"])
+            | ("POST", ["v1", "lang-resolve"])
             | ("POST", ["v1", "attachments"])
             | ("POST", ["v1", "indexes", _, "export"])
             | ("POST", ["v1", "local-messages", "system"])
@@ -2444,6 +2445,39 @@ impl LocalStore {
                         store.derive_english_index(&self.owner, &index, &branch, name)?;
                     Ok(serde_json::to_value(&derived).unwrap_or(Value::Null))
                 }
+                ("POST", ["v1", "lang-resolve"]) => {
+                    // Whole-index / whole-showroom language
+                    // switching (langswitch line A, user
+                    // ruling 2026-12-03): the batch
+                    // counterpart resolution is a pure local
+                    // library read. Indexes never touch the
+                    // server and the server implements no
+                    // such route, so the arm lives here only
+                    // — the switch's landing versions are
+                    // resolved from this library or not at
+                    // all. When NO item's source version
+                    // stands in this library (an organization
+                    // showroom's pages, whose content is not
+                    // local), the call is not ours to answer
+                    // and falls through, honestly unresolvable
+                    // in this phase.
+                    let store = self.store.lock().unwrap();
+                    let lang = str_field(&body, "lang").unwrap_or_default();
+                    let items: Vec<qimu_core::store::LangSwitchItem> =
+                        serde_json::from_value(
+                            body.get("items").cloned().unwrap_or(Value::Null),
+                        )
+                        .unwrap_or_default();
+                    if !items.is_empty()
+                        && !items
+                            .iter()
+                            .any(|it| store.get_version(&it.version_id).is_ok())
+                    {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let outcome = store.lang_switch_resolve(&items, &lang);
+                    Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
+                }
                 // ---- attachments (P4) ----
                 ("POST", ["v1", "attachments"]) => {
                     // Attachments hang off units and indexes — this
@@ -3162,7 +3196,8 @@ fn bool_field(body: &Value, key: &str) -> bool {
 /// fidelity the commits arm's serde read gives: a `policy`
 /// the caller pinned (`{"locked": {"version_id": …}}`) or
 /// set to follow-latest is honored verbatim, together with
-/// `locked_semver` and `excerpt_slots`. An entry that names
+/// `locked_semver`, `excerpt_slots` and a carried `lang`
+/// stamp. An entry that names
 /// no policy (the combine path's bare shape for a block with
 /// no published version yet) keeps the historical default —
 /// follow-latest — and a policy value that does not parse
@@ -3182,6 +3217,7 @@ fn index_entry_from_json(e: &Value) -> qimu_core::model::IndexEntry {
     qimu_core::model::IndexEntry {
         unit_id: qimu_core::model::Id(str_field(e, "unit_id").unwrap_or_default()),
         rendition_id: qimu_core::model::Id(str_field(e, "rendition_id").unwrap_or_default()),
+        lang: str_field(e, "lang").unwrap_or_default(),
         policy,
         locked_semver: str_field(e, "locked_semver"),
         excerpt_slots: e.get("excerpt_slots").and_then(|v| v.as_array()).map(|arr| {
@@ -3437,9 +3473,25 @@ pub(crate) fn unit_pages_entries(
                 })
                 .collect::<Vec<String>>()
         });
+        // The entry's language stamp: the spec version's
+        // own stamp, else its rendition's birth language
+        // (the core `binding_lang_of` precedence). These
+        // export entries are transient and locked, so the
+        // stamp is never read back — it is filled for shape
+        // fidelity, without the name normalization the
+        // core's creation-time stamping applies.
+        let lang = if !version.lang.is_empty() {
+            version.lang.clone()
+        } else {
+            store
+                .get_rendition(&spec.rendition_id)
+                .map(|r| r.lang)
+                .unwrap_or_default()
+        };
         entries.push(qimu_core::model::IndexEntry {
             unit_id: qimu_core::model::Id(spec.unit_id.clone()),
             rendition_id: qimu_core::model::Id(spec.rendition_id.clone()),
+            lang,
             policy: qimu_core::model::EntryPolicy::Locked {
                 version_id: qimu_core::model::Id(spec.version_id.clone()),
             },
@@ -3969,6 +4021,7 @@ mod tests {
                     vec![IndexEntry {
                         unit_id: qimu_core::model::Id(unit.id.clone()),
                         rendition_id: qimu_core::model::Id(rend.id.clone()),
+                        lang: String::new(),
                         policy: EntryPolicy::FollowLatest,
                         locked_semver: None,
                         excerpt_slots: None,

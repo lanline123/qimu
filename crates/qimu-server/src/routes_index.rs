@@ -33,6 +33,13 @@ pub(crate) struct EntryReq {
     locked_semver: Option<String>,
     #[serde(default)]
     excerpt_slots: Option<Vec<String>>,
+    /// The entry's language-line stamp, when the caller
+    /// carries one; absent entries are stamped at ingestion
+    /// from the version they are created against
+    /// (`Store::stamp_entry_lang` via create_index /
+    /// create_commit).
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +60,7 @@ pub(crate) fn entry_req_to_entry(e: &EntryReq) -> IndexEntry {
     IndexEntry {
         unit_id: Id(e.unit_id.clone()),
         rendition_id: Id(e.rendition_id.clone()),
+        lang: e.lang.clone().unwrap_or_default(),
         policy,
         locked_semver: e.locked_semver.clone(),
         excerpt_slots: e.excerpt_slots.clone(),

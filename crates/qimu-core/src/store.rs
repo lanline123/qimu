@@ -543,6 +543,103 @@ pub struct PageHome {
     pub page_count: i64,
 }
 
+/// One item of a whole-index / whole-showroom language
+/// switch resolution (langswitch line A, user ruling
+/// 2026-12-03): an entry's page set, named by the version
+/// the entry currently resolves or is pinned to. `pages`
+/// carries the entry's page entity ids in view order when
+/// the entry excerpts a subset of the version (the caller
+/// resolves excerpt tokens to page ids first, via
+/// `excerpt_positions`); None means the version's full page
+/// list, in version order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LangSwitchItem {
+    pub version_id: String,
+    #[serde(default)]
+    pub pages: Option<Vec<String>>,
+}
+
+/// One source page's fate in a language switch: the
+/// counterpart page entity the page's bindings name for
+/// the target language (empty when the page has none),
+/// the counterpart's slot in the landing version (the
+/// entry's shared home when the entry switched; the
+/// counterpart's own home version in the informative
+/// non-switched states; -1 when it has no published home),
+/// and whether the page carries an explicit
+/// missing-translation mark for the target language (a
+/// kind = "missing" binding row) as opposed to simply
+/// never having been bound. A pair can also be satisfied
+/// by the version-history backtrack (line A2, user ruling
+/// 2026-12-03 14:41): the page itself carries no binding
+/// into the target language, but an earlier state of the
+/// same slot / page lineage was bound, and that state's
+/// counterpart stands in — `backtracked` says so and
+/// `via_page_id` names the ancestor page entity whose
+/// binding was used (both inert on a direct hit). Whether
+/// a face presents a backtracked pair differently (e.g.
+/// as "the counterpart of an older version") is the
+/// face's call; the resolution downstream is identical.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LangSwitchPair {
+    pub from_page_id: String,
+    #[serde(default)]
+    pub to_page_id: String,
+    pub to_slot: i64,
+    pub marked_missing: bool,
+    #[serde(default)]
+    pub backtracked: bool,
+    #[serde(default)]
+    pub via_page_id: String,
+}
+
+/// One item's switch verdict. `state`:
+/// * "bound" — every page resolved and all counterpart
+///   pages cohabit one published home version: `entry`
+///   carries the switched entry (Locked on the home
+///   version, excerpt = the counterpart page ids in
+///   source order) and `home` that version.
+/// * "missing" — the entry cannot switch as a whole: it
+///   stays in its own language, in place (plan A's
+///   standing disposition). `missing_pages` names the
+///   source pages with no usable counterpart (never
+///   bound, or bound to a page with no published home);
+///   `scattered` is true instead when every page HAS a
+///   counterpart but they do not cohabit one version.
+/// * "kept" — the target is the entry's own language (or
+///   no target was named): nothing to switch; `home` is
+///   the source version itself and the pairs are the
+///   identity mapping.
+/// * "unavailable" — the source version is not in this
+///   library at all (an organization showroom's pages):
+///   the local face cannot resolve it, honestly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LangSwitchEntryResult {
+    pub state: String,
+    #[serde(default)]
+    pub entry: Option<crate::model::IndexEntry>,
+    #[serde(default)]
+    pub home: Option<PageHome>,
+    pub pairs: Vec<LangSwitchPair>,
+    pub missing_pages: Vec<String>,
+    pub scattered: bool,
+}
+
+/// The batch outcome of `Store::lang_switch_resolve`:
+/// one result per input item, in input order, plus the
+/// languages this item set can switch between — every
+/// item's own language and every language any of its
+/// pages is actually bound into (a language some page is
+/// merely MARKED missing in does not count: it has no
+/// counterpart to show). Discovery order; the caller
+/// sorts by the global language priority.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LangSwitchOutcome {
+    pub lang: String,
+    pub entries: Vec<LangSwitchEntryResult>,
+    pub available_langs: Vec<String>,
+}
+
 /// One page of a deck whose import is still splitting (lazy
 /// import, user ruling 2026-11-25): the wrapper unit presenting
 /// the page from the moment the deck was opened, and whether the
@@ -2801,6 +2898,19 @@ impl Store {
         message: &str,
         entries: Vec<IndexEntry>,
     ) -> SResult<CommitRec> {
+        // Creation-time language stamps (user ruling
+        // 2026-12-03): entries entering a commit without a
+        // stamp are stamped from the version they are
+        // created against, so follow-latest anchors on the
+        // line the entry was born on. The merge plumbing
+        // (`create_commit_with_merge_parent`) deliberately
+        // does NOT stamp: merged entries keep the stamps
+        // they were written with, and stock entries keep
+        // the birth-language fallback.
+        let mut entries = entries;
+        for entry in &mut entries {
+            self.stamp_entry_lang(entry);
+        }
         self.create_commit_with_merge_parent(index_id, branch, author, message, entries, None)
     }
 
@@ -3632,15 +3742,16 @@ impl Store {
         Ok(out)
     }
 
-    /// The language line a follow-latest entry on this
-    /// rendition belongs to (user ruling 2026-12-03): the
-    /// rendition's birth language, code-normalized, Chinese
-    /// when unset. An entry stores no language of its own —
-    /// before the per-version language model the rendition
-    /// WAS the language line, and its birth language is the
-    /// line identity that model kept: the same value a
-    /// brand-new version is stamped with and the value an
-    /// empty version stamp falls back to.
+    /// The rendition's birth language, code-normalized,
+    /// Chinese when unset: the language-line identity the
+    /// per-version language model kept for a rendition —
+    /// the value a brand-new version is stamped with and
+    /// the value an empty version stamp falls back to. It
+    /// anchors follow-latest resolution for entries that
+    /// carry no language stamp of their own (everything
+    /// written before `IndexEntry.lang` existed); stamped
+    /// entries anchor on their stamp instead
+    /// (`resolve_entry_version`).
     fn entry_line_lang(&self, rendition_id: &str) -> String {
         let code = lang_code_of(
             &self
@@ -3653,6 +3764,41 @@ impl Store {
         } else {
             code
         }
+    }
+
+    /// Fill an entry's language stamp if it does not carry
+    /// one yet (creation-time stamping, user ruling
+    /// 2026-12-03): the stamp records the language of the
+    /// version the entry is created against — for a locked
+    /// entry its pinned version; for a follow-latest entry
+    /// the rendition's newest published version, the version
+    /// follow-latest would show at creation time (falling
+    /// back to the rendition's birth language while nothing
+    /// is published). An entry that already carries a stamp
+    /// keeps it verbatim: re-committing an existing entry
+    /// never re-anchors it. Runs on every non-merge commit
+    /// ingestion (`create_commit`); the merge plumbing
+    /// deliberately bypasses it, so merged history keeps
+    /// the stamps it was written with.
+    pub(crate) fn stamp_entry_lang(&self, entry: &mut IndexEntry) {
+        if !entry.lang.trim().is_empty() {
+            return;
+        }
+        entry.lang = match &entry.policy {
+            crate::model::EntryPolicy::Locked { version_id } => {
+                self.binding_lang_of(&version_id.0)
+            }
+            crate::model::EntryPolicy::FollowLatest => self
+                .list_versions(&entry.rendition_id.0)
+                .ok()
+                .and_then(|versions| {
+                    versions
+                        .into_iter()
+                        .find(|v| v.status == "normal")
+                        .map(|v| self.binding_lang_of(&v.id))
+                })
+                .unwrap_or_else(|| self.entry_line_lang(&entry.rendition_id.0)),
+        };
     }
 
     /// Resolve an index entry to the version it currently points at.
@@ -3685,20 +3831,33 @@ impl Store {
                 // the #20.1.1 two-layer fix): follow-latest
                 // stays on the entry's own language line — the
                 // newest published version whose effective
-                // language matches the rendition's birth
-                // language (`entry_line_lang`). Candidates
-                // compare by effective language, the
-                // `binding_lang_of` caliber: the version's own
-                // stamp, the rendition's birth language while
-                // the stamp is empty, Chinese when unset — so
-                // an empty stamp on stock data never pushes a
-                // version off its own line. When no
-                // same-language published version survives, the
-                // entry resolves to nothing, exactly as a
-                // rendition with no published version at all
-                // does today — never a silent cross-language
-                // landing.
-                let anchor = self.entry_line_lang(&entry.rendition_id.0);
+                // language matches the entry's line anchor.
+                // The anchor is the entry's own language stamp
+                // when it carries one (entries are stamped at
+                // creation with the language of the version
+                // they were created against, so an entry born
+                // on a non-birth line follows THAT line); an
+                // unstamped entry — everything written before
+                // the stamp existed — anchors on the
+                // rendition's birth language
+                // (`entry_line_lang`), the standing fallback.
+                // Candidates compare by effective language,
+                // the `binding_lang_of` caliber: the version's
+                // own stamp, the rendition's birth language
+                // while the stamp is empty, Chinese when
+                // unset — so an empty stamp on stock data
+                // never pushes a version off its own line.
+                // When no same-language published version
+                // survives, the entry resolves to nothing,
+                // exactly as a rendition with no published
+                // version at all does today — never a silent
+                // cross-language landing.
+                let stamped = lang_code_of(&entry.lang);
+                let anchor = if stamped.is_empty() {
+                    self.entry_line_lang(&entry.rendition_id.0)
+                } else {
+                    stamped
+                };
                 Ok(surviving.into_iter().find(|v| {
                     v.status == "normal" && self.binding_lang_of(&v.id) == anchor
                 }))
@@ -3981,10 +4140,49 @@ mod version_management_tests {
             .unwrap();
     }
 
+    fn insert_version_with_lang(
+        store: &Store,
+        id: &str,
+        rendition_id: &str,
+        semver: &str,
+        status: &str,
+        lang: &str,
+    ) {
+        let parts = SemVer::parse(semver)
+            .ok()
+            .map(|parsed| {
+                (
+                    semver_part(parsed.major),
+                    semver_part(parsed.minor),
+                    semver_part(parsed.patch),
+                )
+            })
+            .unwrap_or((-1, 0, 0));
+        store
+            .conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES(?1,?2,?3,?4,?5,?6,1,'tester','original',1,'',0,'[]',?7,?8)",
+                params![id, rendition_id, semver, parts.0, parts.1, parts.2, status, lang],
+            )
+            .unwrap();
+    }
+
     fn follow_latest_entry() -> IndexEntry {
         IndexEntry {
             unit_id: crate::model::Id("u1".to_string()),
             rendition_id: crate::model::Id("r1".to_string()),
+            lang: String::new(),
+            policy: EntryPolicy::FollowLatest,
+            locked_semver: None,
+            excerpt_slots: None,
+        }
+    }
+
+    fn follow_entry(lang: &str) -> IndexEntry {
+        IndexEntry {
+            unit_id: crate::model::Id("u1".to_string()),
+            rendition_id: crate::model::Id("r1".to_string()),
+            lang: lang.to_string(),
             policy: EntryPolicy::FollowLatest,
             locked_semver: None,
             excerpt_slots: None,
@@ -4065,6 +4263,115 @@ mod version_management_tests {
         assert_eq!(resolved.id, "en1");
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The entry language stamp (user ruling 2026-12-03, the
+    // #20.1.1 anchor fix): an entry created on the English
+    // line of a Chinese-born rendition follows the English
+    // line — its newest English version wins even over a
+    // newer Chinese one. (Before the stamp existed this
+    // entry could only anchor on the birth line and was
+    // pulled back to Chinese.)
+    #[test]
+    fn follow_latest_prefers_the_entrys_own_language_line() {
+        let (store, root) = store();
+        insert_version_with_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_with_lang(&store, "en2", "r1", "2.0.0", "normal", "en");
+        insert_version_with_lang(&store, "en3", "r1", "3.0.0", "normal", "en");
+        insert_version_with_lang(&store, "zh4", "r1", "4.0.0", "normal", "zh");
+        let resolved = store
+            .resolve_entry_version(&follow_entry("en"))
+            .unwrap()
+            .expect("the English line has published versions");
+        assert_eq!(resolved.id, "en3");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // An unstamped entry (everything written before the
+    // stamp existed) keeps the standing behavior: it anchors
+    // on the rendition's birth line, here Chinese, even when
+    // a newer English version exists.
+    #[test]
+    fn follow_latest_without_entry_lang_keeps_the_birth_line() {
+        let (store, root) = store();
+        insert_version_with_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_with_lang(&store, "zh2", "r1", "2.0.0", "normal", "zh");
+        insert_version_with_lang(&store, "en3", "r1", "3.0.0", "normal", "en");
+        let resolved = store
+            .resolve_entry_version(&follow_entry(""))
+            .unwrap()
+            .expect("the birth line has published versions");
+        assert_eq!(resolved.id, "zh2");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A stamped entry whose line has no published version
+    // resolves to nothing — never a silent landing on
+    // another language's newest version.
+    #[test]
+    fn follow_latest_stamped_line_without_a_version_resolves_to_nothing() {
+        let (store, root) = store();
+        insert_version_with_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_with_lang(&store, "en1", "r1", "2.0.0", "normal", "en");
+        assert!(store
+            .resolve_entry_version(&follow_entry("ja"))
+            .unwrap()
+            .is_none());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Creation-time stamping at the commit ingestion: a
+    // locked entry is stamped from its pinned version, a
+    // follow-latest entry from the rendition's newest
+    // published version, and an entry that arrives already
+    // stamped keeps its stamp verbatim.
+    #[test]
+    fn create_commit_stamps_unstamped_entries_from_their_versions() {
+        let (store, root) = store();
+        insert_version_with_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_with_lang(&store, "en2", "r1", "2.0.0", "normal", "en");
+        let index = store
+            .create_index("索引", None, "g1", "tester", "company", Vec::new())
+            .unwrap();
+        let locked = IndexEntry {
+            policy: EntryPolicy::Locked {
+                version_id: crate::model::Id("en2".to_string()),
+            },
+            locked_semver: Some("2.0.0".to_string()),
+            ..follow_entry("")
+        };
+        store
+            .create_commit(
+                &index.id,
+                "main",
+                "tester",
+                "盖戳",
+                vec![locked, follow_entry(""), follow_entry("ja")],
+            )
+            .unwrap();
+        let head = store.branch_head(&index.id, "main").unwrap().unwrap();
+        let commit = store.get_commit(&head).unwrap();
+        assert_eq!(commit.entries[0].lang, "en");
+        assert_eq!(commit.entries[1].lang, "en");
+        assert_eq!(commit.entries[2].lang, "ja");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Stock entries written before the field existed carry
+    // no `lang` key at all; they must deserialize as
+    // unstamped (empty) — that emptiness is exactly what
+    // keeps their resolution on the birth-language fallback.
+    #[test]
+    fn index_entry_without_lang_deserializes_as_unstamped() {
+        let entry: IndexEntry = serde_json::from_str(
+            "{\"unit_id\":\"u1\",\"rendition_id\":\"r1\",\"policy\":\"follow_latest\",\"locked_semver\":null,\"excerpt_slots\":null}",
+        )
+        .unwrap();
+        assert_eq!(entry.lang, "");
     }
 }
 
