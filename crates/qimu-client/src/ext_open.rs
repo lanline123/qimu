@@ -432,6 +432,17 @@ impl App {
             .and_then(|v| v.as_str())
             .and_then(|d| b64d(d).ok())
             .unwrap_or_default();
+        // The export gate (PPTX exits audit): this file is
+        // handed straight to PowerPoint / WPS — the strictest
+        // readers there are — and it is also the landing for
+        // bytes the share-acquisition family assembled
+        // without a gate at the write. A deck the ordinary
+        // export refuses is not written here either; the
+        // failure is reported in this dialog's own seat.
+        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
+            self.msg = format!("外部打开失败：{e}");
+            return;
+        }
         let dir = cache_dir();
         let path = dir.join(format!("extopen-{}.pptx", dc_content_stamp64(&bytes)));
         if let Err(e) =

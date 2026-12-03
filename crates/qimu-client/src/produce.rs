@@ -326,8 +326,28 @@ impl App {
                 let label = item.label();
                 let result = match (err, bytes) {
                     (Some(e), _) => Err(e),
-                    (None, Some(bytes)) => std::fs::write(&dest, bytes)
-                        .map_err(|e| format!("保存失败：{e}")),
+                    (None, Some(bytes)) => {
+                        // The landing gate (PPTX exits audit):
+                        // the batch step is the last line for
+                        // every item in the batch — the deck
+                        // road's local assembly carries no gate
+                        // of its own, so a deck the single-item
+                        // export refuses twice was written here
+                        // unverified. PPTX bytes pass the
+                        // export gate before they touch disk;
+                        // PDF bytes are the renderer's product,
+                        // not a package.
+                        let gated = if dest.extension().and_then(|x| x.to_str()) == Some("pptx") {
+                            qimu_core::pptx::check_exportable(&bytes).map(|()| bytes)
+                        } else {
+                            Ok(bytes)
+                        };
+                        match gated {
+                            Ok(bytes) => std::fs::write(&dest, bytes)
+                                .map_err(|e| format!("保存失败：{e}")),
+                            Err(e) => Err(e),
+                        }
+                    }
                     (None, None) => Err(tr("服务端未返回导出数据").to_string()),
                 };
                 self.finish_batch_step(label, result);
@@ -1185,6 +1205,26 @@ async fn share_index_bytes_w(
 /// acquisition semantics must land in BOTH seats in the
 /// same change.
 async fn acquire_subject(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    subject: &crate::prototype_dialogs::ShareSubject,
+    knocked: &mut bool,
+) -> Result<(Vec<u8>, String), String> {
+    let (bytes, title) = acquire_subject_unchecked(client, snap, subject, knocked).await?;
+    // The export gate at the acquisition's single exit
+    // (PPTX exits audit): every subject arm's bytes leave
+    // through here — the share artifact write, the
+    // external-open cache file and the link-share upload
+    // all consume this return, so one gate covers the
+    // whole family and an unexportable deck is neither
+    // written nor uploaded. The sync seat's LAN exit gates
+    // the same way (generate_lan_share).
+    qimu_core::pptx::check_exportable(&bytes)?;
+    Ok((bytes, title))
+}
+
+/// acquire_subject's arms, before the exit gate above.
+async fn acquire_subject_unchecked(
     client: &RemoteClient,
     snap: &RouteSnap,
     subject: &crate::prototype_dialogs::ShareSubject,

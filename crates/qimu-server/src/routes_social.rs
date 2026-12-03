@@ -1694,6 +1694,28 @@ pub(crate) async fn create_link_share(
     if bytes.len() > LINK_SHARE_MAX_BYTES {
         return Err(bad("分享包超过 200 MB 上限"));
     }
+    // The structural second line (PPTX exits audit): the
+    // stored package is consumed by the receiver's import,
+    // which judges it at the Structural scope — so an
+    // upload whose bytes no package reader can open, or
+    // that the structural families refuse, is rejected
+    // here rather than stored for a stranger's import to
+    // discover. (The Export scope stays the producing
+    // client's own gate: its strict families judge Qimu's
+    // assembly conventions, which an uploader's deck is
+    // not required to follow — only readability and the
+    // structural floor are the server's business.)
+    {
+        let pkg = qimu_core::pptx::Package::load(&bytes)
+            .map_err(|e| bad(format!("分享包结构不可读：{e}")))?;
+        let errs = qimu_core::pptx::structural_errors(&pkg);
+        if !errs.is_empty() {
+            return Err(bad(format!(
+                "分享包结构校验未通过：{}",
+                errs.join("；")
+            )));
+        }
+    }
     let store = st.store.lock().unwrap();
     let file_hash = store.file_put(&bytes).map_err(bad)?;
     let token = qimu_core::auth::new_link_token();

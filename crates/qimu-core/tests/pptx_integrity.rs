@@ -758,6 +758,251 @@ fn gate_catches_section_dangling_id() {
 /// must NOT fail the structural (import) scope — the import
 /// safety net stays tolerant of other tools' caches.
 #[test]
+fn gate_catches_unparseable_xml_part() {
+    // A slide part no parser can open. The structural
+    // families skip it by design ("readability is another
+    // layer's verdict"); at the export boundary there is
+    // no other layer, so the gate itself must name it.
+    let mut a = deck_a();
+    a.parts.insert(
+        "ppt/slides/slide1.xml".to_string(),
+        b"<p:sld><p:cSld>".to_vec(),
+    );
+    assert!(
+        structural_errors(&a).is_empty(),
+        "an unreadable slide stays below the structural floor: {:?}",
+        structural_errors(&a)
+    );
+    let issues = family_issues(&a, "xml");
+    assert!(
+        issues.iter().any(|e| e.contains("slide1.xml")),
+        "the xml family must name the unreadable slide: {issues:?}"
+    );
+    assert!(check_exportable(&a.to_bytes().unwrap()).is_err());
+
+    // A .rels in the same state is worse: the relationship
+    // layer reads it as an empty table, so every family
+    // downstream would judge a fiction.
+    let mut b = deck_a();
+    b.parts.insert(
+        "ppt/slides/_rels/slide1.xml.rels".to_string(),
+        b"<Relationships".to_vec(),
+    );
+    let issues = family_issues(&b, "xml");
+    assert!(
+        issues.iter().any(|e| e.contains("slide1.xml.rels")),
+        "the xml family must name the unreadable .rels: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_duplicate_relationship_id() {
+    // rId1 defined twice in one .rels, both targets real:
+    // every referenced id is defined and every target
+    // resolves — only the duplication is wrong. Readers
+    // disagree about which relationship the id means (the
+    // parser reads first-wins), so the gate reports the
+    // duplication itself.
+    let mut a = deck_a();
+    let rels_name = "ppt/slides/_rels/slide1.xml.rels";
+    let rels = a.get_text(rels_name).unwrap();
+    let doctored = rels.replacen(
+        "</Relationships>",
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image1.png\"/></Relationships>",
+        1,
+    );
+    assert_ne!(doctored, rels, "the injection must land");
+    a.parts.insert(rels_name.to_string(), doctored.into_bytes());
+    assert!(
+        structural_errors(&a).is_empty(),
+        "a duplicated id stays below the structural floor: {:?}",
+        structural_errors(&a)
+    );
+    let issues = family_issues(&a, "relationships");
+    assert!(
+        issues.iter().any(|e| e.contains("rId1")),
+        "the relationships family must name the duplicated id: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_duplicate_override() {
+    // The same PartName declared twice in
+    // [Content_Types].xml: the parser reads first-wins, so
+    // the second declaration is invisible to every other
+    // check — the strict family counts declarations.
+    let mut a = deck_a();
+    let ct_name = "[Content_Types].xml";
+    let ct = a.get_text(ct_name).unwrap();
+    let slide1_override = "<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>";
+    assert!(ct.contains(slide1_override), "fixture drift: {ct}");
+    let doctored = ct.replacen("</Types>", &format!("{slide1_override}</Types>"), 1);
+    a.parts.insert(ct_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&a, "content-types-strict");
+    assert!(
+        issues.iter().any(|e| e.contains("slide1.xml")),
+        "the strict family must name the twice-declared part: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_misdirected_chart_relationship() {
+    // A chart relationship retargeted at a slide: the
+    // target exists, so only the typed-chain family can
+    // see that a chart edge no longer lands on a chart.
+    let mut b = deck_b();
+    let rels_name = "ppt/slides/_rels/slide2.xml.rels";
+    let rels = b.get_text(rels_name).unwrap();
+    assert!(rels.contains("../charts/chart1.xml"), "fixture drift: {rels}");
+    let doctored = rels.replace("../charts/chart1.xml", "../slides/slide1.xml");
+    b.parts.insert(rels_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&b, "chain");
+    assert!(
+        issues.iter().any(|e| e.contains("chart")),
+        "the chain family must name the misdirected chart edge: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_misdirected_tags_and_media_relationships() {
+    // A tags relationship landing in the media folder,
+    // and a video relationship landing on an XML part:
+    // both targets exist; both are the wrong kind of home.
+    let mut a = deck_a();
+    let rels_name = "ppt/slides/_rels/slide1.xml.rels";
+    let rels = a.get_text(rels_name).unwrap();
+    let doctored = rels.replacen(
+        "</Relationships>",
+        "<Relationship Id=\"rId8\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/tags\" Target=\"../media/image1.png\"/><Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/video\" Target=\"../slides/slide2.xml\"/></Relationships>",
+        1,
+    );
+    assert_ne!(doctored, rels, "the injection must land");
+    a.parts.insert(rels_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&a, "chain");
+    assert!(
+        issues.iter().any(|e| e.contains("tags")),
+        "the chain family must name the misdirected tags edge: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|e| e.contains("video")),
+        "the chain family must name the video edge on an XML part: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_misdirected_notes_master_theme() {
+    // The notes master's theme edge, retargeted at a
+    // slide. The slide master's theme check never looked
+    // at this master; the notes/handout masters wear a
+    // theme under the same discipline.
+    let mut a = deck_a();
+    let rels_name = "ppt/notesMasters/_rels/notesMaster1.xml.rels";
+    let rels = a.get_text(rels_name).unwrap();
+    assert!(rels.contains("../theme/theme1.xml"), "fixture drift: {rels}");
+    let doctored = rels.replace("../theme/theme1.xml", "../slides/slide1.xml");
+    a.parts.insert(rels_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&a, "chain");
+    assert!(
+        issues.iter().any(|e| e.contains("notesMaster1.xml") && e.contains("theme")),
+        "the chain family must name the notes master's theme edge: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_dangling_rels() {
+    // A .rels whose described part does not exist: the
+    // target family would earnestly validate the orphan
+    // table's (perfectly real) targets and lend the
+    // package a false green.
+    let mut a = deck_a();
+    a.parts.insert(
+        "ppt/slides/_rels/slide99.xml.rels".to_string(),
+        rels_xml(&[("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")]).into_bytes(),
+    );
+    let issues = family_issues(&a, "reachability");
+    assert!(
+        issues.iter().any(|e| e.contains("slide99")),
+        "the reachability family must name the dangling .rels: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_orphan_part_but_not_orphan_media() {
+    // A slide part declared and present but wired to
+    // nothing is residue; an unreferenced media part is
+    // NOT a defect — the exemption is a standing decision
+    // (a hard gate misfires on legitimate exports), and
+    // this test pins it.
+    let mut a = deck_a();
+    let slide = a.get_text("ppt/slides/slide1.xml").unwrap();
+    a.parts.insert("ppt/slides/slide99.xml".to_string(), slide.into_bytes());
+    let ct_name = "[Content_Types].xml";
+    let ct = a.get_text(ct_name).unwrap();
+    let doctored = ct.replacen(
+        "</Types>",
+        "<Override PartName=\"/ppt/slides/slide99.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/></Types>",
+        1,
+    );
+    a.parts.insert(ct_name.to_string(), doctored.into_bytes());
+    a.parts.insert("ppt/media/orphan.png".to_string(), PNG_1PX.to_vec());
+    let issues = family_issues(&a, "reachability");
+    assert!(
+        issues.iter().any(|e| e.contains("slide99.xml")),
+        "the reachability family must name the orphan slide: {issues:?}"
+    );
+    assert!(
+        !issues.iter().any(|e| e.contains("orphan.png")),
+        "orphan media stays exempt by design: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_unlisted_slide_relationship() {
+    // A slide relationship no sldIdLst entry references:
+    // the forward direction (list → relationship) is
+    // wired, the reverse is not — the deck carries a
+    // slide it never presents.
+    let mut a = deck_a();
+    let rels_name = "ppt/_rels/presentation.xml.rels";
+    let rels = a.get_text(rels_name).unwrap();
+    let doctored = rels.replacen(
+        "</Relationships>",
+        "<Relationship Id=\"rId77\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide2.xml\"/></Relationships>",
+        1,
+    );
+    assert_ne!(doctored, rels, "the injection must land");
+    a.parts.insert(rels_name.to_string(), doctored.into_bytes());
+    assert!(
+        structural_errors(&a).is_empty(),
+        "an unlisted slide relationship stays below the structural floor: {:?}",
+        structural_errors(&a)
+    );
+    let issues = family_issues(&a, "chain");
+    assert!(
+        issues.iter().any(|e| e.contains("rId77")),
+        "the chain family must name the unlisted relationship: {issues:?}"
+    );
+}
+
+#[test]
+fn gate_catches_duplicate_slide_id() {
+    // Two sldId entries carrying the same id attribute:
+    // sections and docProps counts key on it, so two
+    // pages become one.
+    let mut a = deck_a();
+    let pres_name = "ppt/presentation.xml";
+    let pres = a.get_text(pres_name).unwrap();
+    assert!(pres.contains("<p:sldId id=\"257\""), "fixture drift: {pres}");
+    let doctored = pres.replace("<p:sldId id=\"257\"", "<p:sldId id=\"256\"");
+    a.parts.insert(pres_name.to_string(), doctored.into_bytes());
+    let issues = family_issues(&a, "chain");
+    assert!(
+        issues.iter().any(|e| e.contains("256")),
+        "the chain family must name the duplicated slide id: {issues:?}"
+    );
+}
+
+#[test]
 fn structural_scope_stays_tolerant_of_metadata_drift() {
     let mut a = deck_a();
     let app = a.get_text("docProps/app.xml").unwrap();

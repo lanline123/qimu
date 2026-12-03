@@ -2503,6 +2503,13 @@ fn finish_export(
     page_count: i64,
     dest: &str,
 ) -> Result<i32, String> {
+    // The export gate (PPTX exits audit): the CLI's
+    // build_deck copy assembles server fragments without
+    // ever passing the gate the client's export sits
+    // behind. The deck is gated before the content-store
+    // write, the ledger insert and the file landing — a
+    // refusal is this command's error, nothing lands.
+    qimu_core::pptx::check_exportable(&deck)?;
     let store = &ctx.store;
     let deck_hash = store.file_put(&deck)?;
     let rec = qimu_core::store::ExportRec {

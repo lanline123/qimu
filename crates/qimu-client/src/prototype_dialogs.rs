@@ -1619,6 +1619,21 @@ Err(error) => {
                 return;
             }
         };
+        // The export gate (PPTX exits audit): the sync
+        // seat's LAN write is a real .pptx landing — the
+        // receiver imports it through the structural
+        // checker, but a deck Qimu itself would refuse to
+        // export must not leave through the share door
+        // either. The async share family gates at its
+        // acquisition exit (acquire_subject); this seat
+        // assembles through the share_*_bytes family
+        // directly, so its gate stands here, before the
+        // cache write, reported in the same seat as an
+        // assembly failure.
+        if let Err(e) = qimu_core::pptx::check_exportable(&bytes) {
+            state.lan_error = format!("分享内容组装失败：{e}");
+            return;
+        }
         let code = qimu_core::auth::new_share_code();
         let (locator, token) = super::lan_share::lan_mint_token();
         let dir = cache_dir().join("share-lan");

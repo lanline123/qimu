@@ -22,13 +22,20 @@
 //!   fail may start rejecting imports.
 //! * [`IntegrityScope::Export`] — everything in Structural,
 //!   plus the strict families a deck Qimu ships must pass:
-//!   content-type declarations that name real parts, the typed
-//!   slide → layout → master → theme reference chains (with
-//!   assembly family isolation, so one fragment's master can
-//!   never end up wearing another fragment's theme), URI-shaped
-//!   targets that are not marked External, docProps counts that
-//!   agree with the deck, a section list that partitions the
-//!   deck, and no empty `*IdLst` bookkeeping shells anywhere.
+//!   content-type declarations that name real parts (and are
+//!   never declared twice), every XML part actually parsing,
+//!   the typed slide → layout → master → theme reference
+//!   chains (with assembly family isolation, so one fragment's
+//!   master can never end up wearing another fragment's
+//!   theme), URI-shaped targets that are not marked External,
+//!   docProps counts that agree with the deck, a section list
+//!   that partitions the deck, no empty `*IdLst` bookkeeping
+//!   shells anywhere, relationship ids unique within each
+//!   .rels, every .rels anchored to a part that exists, and
+//!   every part reachable from the package root (media and
+//!   the convention parts — docProps, the qimu manifest —
+//!   excepted: they are carried by convention, not by
+//!   relationship).
 //!
 //! Every issue names the part and, where applicable, the
 //! relationship it was found on, so a failure can be located
@@ -51,9 +58,9 @@ pub enum IntegrityScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityIssue {
     /// Check family: `content-types`, `relationships`,
-    /// `references`, `content-types-strict`, `chain`,
+    /// `references`, `xml`, `content-types-strict`, `chain`,
     /// `theme-family`, `external`, `docprops`, `sections`,
-    /// `empty-list`.
+    /// `empty-list`, `reachability`.
     pub check: &'static str,
     /// The part the issue is located in (a `.rels` part for
     /// relationship problems, the part itself otherwise).
@@ -81,12 +88,15 @@ pub fn integrity_issues(pkg: &Package, scope: IntegrityScope) -> Vec<IntegrityIs
     check_relationship_targets(pkg, &mut issues);
     check_referenced_ids_defined(pkg, &mut issues);
     if scope == IntegrityScope::Export {
+        check_xml_parseable(pkg, &mut issues);
         check_content_types_strict(pkg, &mut issues);
         check_reference_chains(pkg, &mut issues);
         check_external_targets(pkg, &mut issues);
         check_doc_props(pkg, &mut issues);
         check_section_partition(pkg, &mut issues);
         check_empty_id_lists(pkg, &mut issues);
+        check_relationship_id_uniqueness(pkg, &mut issues);
+        check_reachability(pkg, &mut issues);
     }
     issues
 }
@@ -198,6 +208,35 @@ fn check_referenced_ids_defined(pkg: &Package, issues: &mut Vec<IntegrityIssue>)
 // Export scope.
 // ---------------------------------------------------------------------
 
+/// Every XML part of an export must actually parse. The
+/// structural families deliberately skip parts they cannot
+/// read (their readability is "other layers' verdict"), but
+/// at the export boundary there is no other layer: a slide,
+/// a .rels or the presentation itself that no parser can
+/// open is a file strict readers refuse, and an unreadable
+/// .rels is worse — the relationship layer reads it as an
+/// empty table, so every family downstream would judge a
+/// fiction. (The import scope keeps the tolerance: another
+/// tool's imperfect deck must not start failing imports
+/// because its XML is exotic.)
+fn check_xml_parseable(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
+    for (name, bytes) in &pkg.parts {
+        if !name.ends_with(".xml") && !name.ends_with(".rels") {
+            continue;
+        }
+        let readable = String::from_utf8(bytes.clone())
+            .ok()
+            .and_then(|text| parse_xml(&text, name).ok());
+        if readable.is_none() {
+            issues.push(IntegrityIssue::new(
+                "xml",
+                name,
+                format!("{name} 不是可读的 XML"),
+            ));
+        }
+    }
+}
+
 /// [Content_Types].xml declarations must name reality: an
 /// Override for a part the package does not hold is a stale
 /// declaration strict readers trip over, and one extension
@@ -212,10 +251,12 @@ fn check_content_types_strict(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
         return;
     };
     let mut defaults: BTreeMap<String, String> = BTreeMap::new();
+    let mut overrides: BTreeMap<String, usize> = BTreeMap::new();
     for el in root.elements() {
         if el.is(Local("Override")) {
             if let Some(pn) = el.attr("PartName") {
                 let part_name = pn.strip_prefix('/').unwrap_or(pn);
+                *overrides.entry(part_name.to_string()).or_insert(0) += 1;
                 if !pkg.parts.contains_key(part_name) {
                     issues.push(IntegrityIssue::new(
                         "content-types-strict",
@@ -241,6 +282,20 @@ fn check_content_types_strict(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
                     defaults.insert(key, cty.to_string());
                 }
             }
+        }
+    }
+    // One part, one declaration: a PartName declared twice
+    // (with the same content type or a conflicting one)
+    // leaves the part's type to the reader's tie-breaking —
+    // the parser here reads first-wins, so the second
+    // declaration is invisible to every other check.
+    for (part_name, n) in &overrides {
+        if *n > 1 {
+            issues.push(IntegrityIssue::new(
+                "content-types-strict",
+                CONTENT_TYPES,
+                format!("[Content_Types].xml 对 part {part_name} 重复声明了 {n} 条 Override"),
+            ));
         }
     }
 }
@@ -387,8 +442,16 @@ fn check_reference_chains(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
     if let Ok(pres_text) = pkg.get_text(PRESENTATION) {
         if let Ok(pres_root) = parse_xml(&pres_text, PRESENTATION) {
             let pres_rels = rels_of(pkg, PRESENTATION);
-            let by_id: BTreeMap<&str, &Rel> =
-                pres_rels.iter().map(|r| (r.id.as_str(), r)).collect();
+            // First occurrence wins — craft-opc's reading of a
+            // duplicated id, so the chain verdicts judge the
+            // same relationship a reader will use (the
+            // duplication itself is the uniqueness family's
+            // report, not something to paper over by judging
+            // the second entry instead).
+            let mut by_id: BTreeMap<&str, &Rel> = BTreeMap::new();
+            for r in &pres_rels {
+                by_id.entry(r.id.as_str()).or_insert(r);
+            }
             for (list, entry, suffix, edge, dir) in [
                 ("sldMasterIdLst", "sldMasterId", "/slideMaster", "slideMaster", "ppt/slideMasters/"),
                 ("sldIdLst", "sldId", "/slide", "slide", "ppt/slides/"),
@@ -426,6 +489,79 @@ fn check_reference_chains(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
                             ),
                         ));
                     }
+                }
+            }
+
+            // The reverse direction of the same wiring: a
+            // slide / slideMaster relationship that no
+            // bookkeeping list references is a part the deck
+            // carries but never presents (a deletion that
+            // dropped the list entry but kept the wiring, or
+            // an assembly that wired a slide it never listed).
+            let listed = |list: &str, entry: &str| -> BTreeSet<String> {
+                pres_root
+                    .find(Local(list))
+                    .map(|lst| {
+                        lst.children(Local(entry))
+                            .filter_map(|el| el.attr_local("r:id").map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            for (suffix, edge, list, entry) in [
+                ("/slide", "slide", "sldIdLst", "sldId"),
+                ("/slideMaster", "slideMaster", "sldMasterIdLst", "sldMasterId"),
+            ] {
+                let referenced = listed(list, entry);
+                for rel in rels_of_type(&pres_rels, suffix) {
+                    if !referenced.contains(&rel.id) {
+                        issues.push(IntegrityIssue::new(
+                            "chain",
+                            PRESENTATION,
+                            format!("{PRESENTATION} 的 {edge} 关系 {} 未被 {list} 引用", rel.id),
+                        ));
+                    }
+                }
+            }
+            // Slide ids key the sections and the docProps
+            // counts; a duplicated id makes two pages one.
+            if let Some(lst) = pres_root.find(Local("sldIdLst")) {
+                let mut id_counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for el in lst.children(Local("sldId")) {
+                    if let Some(id) = el.attr("id") {
+                        *id_counts.entry(id).or_insert(0) += 1;
+                    }
+                }
+                for (id, n) in &id_counts {
+                    if *n > 1 {
+                        issues.push(IntegrityIssue::new(
+                            "chain",
+                            PRESENTATION,
+                            format!("{PRESENTATION} 的 sldIdLst 中幻灯片 id {id} 重复出现 {n} 次"),
+                        ));
+                    }
+                }
+            }
+            // Embedded fonts live with the fonts; the comment
+            // authors part is a single fixed part name.
+            for rel in rels_of_type(&pres_rels, "/font") {
+                let target = resolve_target(PRESENTATION, &rel.target);
+                if pkg.parts.contains_key(&target) && !target.starts_with("ppt/fonts/") {
+                    issues.push(IntegrityIssue::new(
+                        "chain",
+                        PRESENTATION,
+                        format!("{PRESENTATION} 的 font 关系指向 {target}，不在 ppt/fonts/ 下"),
+                    ));
+                }
+            }
+            for rel in rels_of_type(&pres_rels, "/commentAuthors") {
+                let target = resolve_target(PRESENTATION, &rel.target);
+                if pkg.parts.contains_key(&target) && target != "ppt/commentAuthors.xml" {
+                    issues.push(IntegrityIssue::new(
+                        "chain",
+                        PRESENTATION,
+                        format!("{PRESENTATION} 的 commentAuthors 关系指向 {target}，不是 ppt/commentAuthors.xml"),
+                    ));
                 }
             }
         }
@@ -472,6 +608,64 @@ fn check_reference_chains(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
                     ));
                 }
             }
+            // The typed satellites: charts, tags, the four
+            // diagram parts, comments and custom XML each
+            // live in their own directory, and audio/video
+            // media must not land on an XML part (the image
+            // rule, extended to the moving kinds).
+            for (suffix, edge, dir) in [
+                ("/chart", "chart", "ppt/charts/"),
+                ("/tags", "tags", "ppt/tags/"),
+                ("/diagramData", "diagramData", "ppt/diagrams/"),
+                ("/diagramLayout", "diagramLayout", "ppt/diagrams/"),
+                ("/diagramQuickStyle", "diagramQuickStyle", "ppt/diagrams/"),
+                ("/diagramColors", "diagramColors", "ppt/diagrams/"),
+                ("/comments", "comments", "ppt/comments/"),
+                ("/customXml", "customXml", "customXml/"),
+            ] {
+                for rel in rels_of_type(&rels, suffix) {
+                    let target = resolve_target(name, &rel.target);
+                    if pkg.parts.contains_key(&target) && !target.starts_with(dir) {
+                        issues.push(IntegrityIssue::new(
+                            "chain",
+                            name,
+                            format!("{name} 的 {edge} 关系指向 {target}，不在 {dir} 下"),
+                        ));
+                    }
+                }
+            }
+            for (suffix, edge) in [("/video", "video"), ("/audio", "audio"), ("/media", "media")] {
+                for rel in rels_of_type(&rels, suffix) {
+                    let target = resolve_target(name, &rel.target);
+                    if pkg.parts.contains_key(&target) && target.ends_with(".xml") {
+                        issues.push(IntegrityIssue::new(
+                            "chain",
+                            name,
+                            format!("{name} 的 {edge} 关系指向了 XML part {target}"),
+                        ));
+                    }
+                }
+            }
+        } else if name.starts_with("ppt/charts/") && name.ends_with(".xml") {
+            // A chart's own satellites: its style and color
+            // style live beside it, its embedded workbook in
+            // the embeddings directory.
+            for (suffix, edge, dir) in [
+                ("/chartStyle", "chartStyle", "ppt/charts/"),
+                ("/chartColorStyle", "chartColorStyle", "ppt/charts/"),
+                ("/package", "embeddedWorkbook", "ppt/embeddings/"),
+            ] {
+                for rel in rels_of_type(&rels, suffix) {
+                    let target = resolve_target(name, &rel.target);
+                    if pkg.parts.contains_key(&target) && !target.starts_with(dir) {
+                        issues.push(IntegrityIssue::new(
+                            "chain",
+                            name,
+                            format!("{name} 的 {edge} 关系指向 {target}，不在 {dir} 下"),
+                        ));
+                    }
+                }
+            }
         } else if name.starts_with("ppt/slideLayouts/") && name.ends_with(".xml") {
             check_unique_edge(
                 issues, pkg, name, &rels, "/slideMaster", "slideMaster", "ppt/slideMasters/", true,
@@ -486,8 +680,12 @@ fn check_reference_chains(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
             if let Ok(text) = pkg.get_text(name) {
                 if let Ok(root) = parse_xml(&text, name) {
                     if let Some(lst) = root.find(Local("sldLayoutIdLst")) {
-                        let by_id: BTreeMap<&str, &Rel> =
-                            rels.iter().map(|r| (r.id.as_str(), r)).collect();
+                        // First occurrence wins, as at the
+                        // presentation (see there).
+                        let mut by_id: BTreeMap<&str, &Rel> = BTreeMap::new();
+                        for r in &rels {
+                            by_id.entry(r.id.as_str()).or_insert(r);
+                        }
                         for el in lst.children(Local("sldLayoutId")) {
                             let Some(rid) = el.attr_local("r:id") else {
                                 continue;
@@ -523,6 +721,17 @@ fn check_reference_chains(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
                     ));
                 }
             }
+        } else if (name.starts_with("ppt/notesMasters/")
+            || name.starts_with("ppt/handoutMasters/"))
+            && name.ends_with(".xml")
+        {
+            // The notes and handout masters wear a theme
+            // exactly like a slide master does (the slide
+            // master's theme edge above never looked at
+            // these two).
+            check_unique_edge(
+                issues, pkg, name, &rels, "/theme", "theme", "ppt/theme/", true,
+            );
         }
     }
 }
@@ -786,6 +995,112 @@ fn check_empty_id_lists(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
                 ),
             ));
         }
+    }
+}
+
+/// Within one .rels, an id names ONE relationship. The
+/// structural families only prove that referenced ids are
+/// *defined*; a table that defines the same id twice passes
+/// them while readers disagree about which relationship the
+/// id means — the parser here reads first-wins, a checker
+/// built on a collect() would have read last-wins, and
+/// neither is the file the author wrote. Existence is not
+/// identity; the export gate reports the duplication itself.
+fn check_relationship_id_uniqueness(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
+    for (name, bytes) in &pkg.parts {
+        if !name.ends_with(".rels") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for rel in parse_rels(&text) {
+            *counts.entry(rel.id).or_insert(0) += 1;
+        }
+        for (id, n) in &counts {
+            if *n > 1 {
+                issues.push(IntegrityIssue::new(
+                    "relationships",
+                    name,
+                    format!("{name} 中关系 id {id} 重复出现 {n} 次"),
+                ));
+            }
+        }
+    }
+}
+
+/// Dead weight, in both directions. A .rels whose described
+/// part no longer exists (a part deletion that left its
+/// relationship table behind) is worse than noise: the
+/// target family earnestly validates the orphan table's
+/// targets, lending a broken package a false green. And a
+/// part no relationship reaches — a slide no presentation
+/// lists, a layout no slide or master uses, a notes slide
+/// left behind by a deleted page — is residue a strict
+/// reader may trip over and every reader pays to carry.
+///
+/// Exempt from the reachability half, by design: media
+/// parts (an unreferenced media part is not a load defect
+/// and a hard gate would misfire on legitimate exports —
+/// the standing decision), docProps (carried by convention,
+/// no relationship ever points at them), the .rels parts
+/// themselves (anchored-ness above is their verdict), and
+/// the qimu manifest (embedded by convention, like
+/// docProps).
+fn check_reachability(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
+    for name in pkg.parts.keys() {
+        if !name.ends_with(".rels") {
+            continue;
+        }
+        let described = described_part(name);
+        if !described.is_empty() && !pkg.parts.contains_key(&described) {
+            issues.push(IntegrityIssue::new(
+                "reachability",
+                name,
+                format!("{name} 描述的 part {described} 不存在"),
+            ));
+        }
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut frontier: Vec<String> = Vec::new();
+    let root_rels = pkg
+        .parts
+        .get("_rels/.rels")
+        .map(|bytes| parse_rels(&String::from_utf8_lossy(bytes)))
+        .unwrap_or_default();
+    for rel in &root_rels {
+        if !rel.external {
+            frontier.push(resolve_target("", &rel.target));
+        }
+    }
+    if pkg.parts.contains_key(PRESENTATION) {
+        frontier.push(PRESENTATION.to_string());
+    }
+    while let Some(part) = frontier.pop() {
+        if !pkg.parts.contains_key(&part) || !reachable.insert(part.clone()) {
+            continue;
+        }
+        for rel in rels_of(pkg, &part) {
+            if !rel.external {
+                frontier.push(resolve_target(&part, &rel.target));
+            }
+        }
+    }
+    for name in pkg.parts.keys() {
+        if reachable.contains(name)
+            || name == CONTENT_TYPES
+            || name.ends_with(".rels")
+            || name.starts_with("ppt/media/")
+            || name.starts_with("docProps/")
+            || name == "qimu/manifest.json"
+        {
+            continue;
+        }
+        issues.push(IntegrityIssue::new(
+            "reachability",
+            name,
+            format!("part {name} 没有任何关系指向它（孤立部件）"),
+        ));
     }
 }
 

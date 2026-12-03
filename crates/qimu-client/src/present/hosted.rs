@@ -38,6 +38,7 @@ impl App {
             },
             None => None,
         };
+        let local_sourced = local_bytes.is_some();
         let (bytes, page_count) = match local_bytes {
             Some(v) => v,
             None => {
@@ -59,6 +60,20 @@ impl App {
                 (b64d(data)?, i(&v, "page_count"))
             }
         };
+        // The export gate, local road only (PPTX exits
+        // audit): the materialized file is what DeckCraft
+        // opens, and the local assembly above never passed
+        // the gate the ordinary export sits behind. The
+        // server road's bytes already passed the server's
+        // own export funnel, so they are not re-judged
+        // here. A refusal is this function's ordinary
+        // Err — present_via_deckcraft reads any export
+        // failure as a refusal and no file is written,
+        // which is exactly this road's established failure
+        // behaviour (no new silent path, no partial file).
+        if local_sourced {
+            qimu_core::pptx::check_exportable(&bytes)?;
+        }
         let dir = qimu_home().join("present");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{item_id}-{}.pptx", dc_content_stamp(&bytes)));
