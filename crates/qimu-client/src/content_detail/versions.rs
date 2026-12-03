@@ -208,6 +208,30 @@ pub(crate) fn unit_wall_shown_version(st: &UnitState, order_codes: &[String]) ->
     row_shown_version_pinned(row, wall_lang_pin_of(st), order_codes)
 }
 
+/// The language the unit detail currently SHOWS
+/// (names-by-language, user ruling 2026-12-04): the shown
+/// version's own language, derived exactly as the body
+/// derives its shown version (unit_wall_shown_version's
+/// chain), the row's birth language standing in while the
+/// version's stamp is empty. Empty when the payload
+/// carries no version at all — callers then resolve and
+/// rename without a language context.
+pub(crate) fn unit_shown_lang(st: &UnitState, order_codes: &[String]) -> String {
+    let rows = rendition_rows(&st.detail);
+    let Some(row) = st
+        .selected_rendition
+        .as_ref()
+        .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
+        .or_else(|| rows.first())
+    else {
+        return String::new();
+    };
+    match row_shown_version_pinned(row, wall_lang_pin_of(st), order_codes) {
+        Some(v) => version_own_lang(&v, &row.lang),
+        None => row.lang.clone(),
+    }
+}
+
 /// The history line's display order for one rendition. When
 /// the user has arranged the line (any version carries a
 /// line_pos), the payload's `line_order` rules as-is. Otherwise

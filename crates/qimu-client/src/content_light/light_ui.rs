@@ -159,10 +159,24 @@ impl App {
             _ => None,
         };
         let (unit_name, cur_lang, version_tag, zh_orig) = if let Some(st) = top_unit {
+                // The eyebrow name resolves in the
+                // light's presenting language
+                // (names-by-language): main_lang first,
+                // else the anchor page's own language.
+                let name_lang = light
+                    .main_lang
+                    .clone()
+                    .or_else(|| {
+                        if light.cur_lang.is_empty() {
+                            None
+                        } else {
+                            Some(light.cur_lang.clone())
+                        }
+                    });
                 let uname = st
                     .detail
                     .get("unit")
-                    .map(|u| s(u, "name"))
+                    .map(|u| self.obj_name(u, "name", name_lang.as_deref()))
                     .unwrap_or_default();
                 let rows = rendition_rows(&st.detail);
                 let cur_row = rows.iter().find(|r| {

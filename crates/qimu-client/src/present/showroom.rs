@@ -49,7 +49,17 @@ impl App {
         // their rename lives on their own pages (#7c's title
         // bar), never a second channel here.
         if st.host == NotesHost::Deck {
-            self.std_title(ui, &mut st.item, |_app, _ui| {});
+            // The deck frame's switched language is this
+            // host's name context (names-by-language), as
+            // on the deck's own faces; no matching frame
+            // means no context.
+            let deck_lang = match self.showroom.stack.top() {
+                SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => {
+                    d.view_lang.clone()
+                }
+                _ => None,
+            };
+            self.std_title(ui, &mut st.item, deck_lang, |_app, _ui| {});
         } else {
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(std_title_text(&st.title)));

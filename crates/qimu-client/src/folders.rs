@@ -47,9 +47,8 @@ impl App {
         self.folders
             .iter()
             .find(|f| f.get("id").and_then(|x| x.as_str()) == Some(id))
-            .and_then(|f| f.get("name").and_then(|x| x.as_str()))
-            .unwrap_or("")
-            .to_string()
+            .map(|f| self.obj_name(f, "name", None))
+            .unwrap_or_default()
     }
 
 }
@@ -314,7 +313,7 @@ impl App {
         let mut row_rects: Vec<(String, String, egui::Rect)> = Vec::new();
         for f in &ordered {
             let fid = s(f, "id");
-            let fname = s(f, "name");
+            let fname = self.obj_name(f, "name", None);
             let fparent = s(f, "parent_id");
             let d = depth_of(&folders, f);
             let editing_this =
@@ -1284,7 +1283,7 @@ impl App {
                 match self.call_work(
                     "POST",
                     &format!("/v1/folders/{id}/rename"),
-                    Some(json!({ "name": name })),
+                    Some(json!({ "name": name, "lang": self.lang_priority_codes().first().cloned() })),
                 ) {
                     Ok(_) => {
                         self.msg = "已重命名".into();
@@ -1669,6 +1668,11 @@ impl App {
         let mut deck_toggles: Vec<(String, bool)> = Vec::new();
         let local_ids: std::collections::HashSet<String> =
             self.folders.iter().map(|f| s(f, "id")).collect();
+        // Names-by-language for the tree rows below,
+        // cloned out with the rest (the window's closures
+        // mutate self fields, so the resolution rides the
+        // free helper on this list, not an App call).
+        let name_priority = self.lang_priority_codes();
         let list = self.folder_sync_list.clone();
         let checked = self.folder_sync_checked.clone();
         let decks = self.folder_sync_decks.clone();
@@ -1755,7 +1759,12 @@ impl App {
                             ui.add_space(2.0);
                             for f in &ordered {
                                 let fid = s(f, "id");
-                                let fname = s(f, "name");
+                                let fname = crate::content_light::obj_name_resolved(
+                                    f,
+                                    "name",
+                                    None,
+                                    &name_priority,
+                                );
                                 let mut depth = 0usize;
                                 let mut cur = s(f, "parent_id");
                                 while !cur.is_empty() && depth < 8 {

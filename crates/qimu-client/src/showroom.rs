@@ -2771,19 +2771,17 @@ impl App {
         // ruling 2026-12-01): the cache cluster below is this
         // page's own right-side element, filled through the
         // component's right closure.
-        // 整份语言切换 (line C): in the switched view the
-        // title's rename editor never opens (the None
-        // channel — the row renders in its standing form),
-        // and the cache buttons grey out: a cache written
-        // now would file the counterpart pages under this
-        // deck's own key.
-        let rename = if st.view_lang.is_some() {
-            StdTitleRename::None
-        } else {
-            StdTitleRename::Deck
-        };
+        // 整份语言切换: the cache buttons grey out in the
+        // switched view (a cache written now would file
+        // the counterpart pages under this deck's own
+        // key), but the title's rename stays open
+        // (names-by-language, user ruling 2026-12-04): a
+        // rename made while switched writes only the
+        // switched language's name slot, carried through
+        // the std_title channel as the edit's lang stamp.
+        let rename = StdTitleRename::Deck;
         let switched = st.view_lang.is_some();
-        self.std_title_chan(ui, &mut st.item, rename, |_app, ui| {
+        self.std_title_chan(ui, &mut st.item, rename, st.view_lang.clone(), |_app, ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_enabled_ui(!switched, |ui| {
                 if in_library && already_cached {
@@ -3143,7 +3141,16 @@ impl App {
         // std_title (cards.rs, user ruling 2026-12-01); this
         // page has no right-side element of its own.
         if st.home == Page::Showroom {
-            self.std_title(ui, &mut st.item, |_app, _ui| {});
+            // The host deck frame's switched language is
+            // this view's name context (names-by-language):
+            // the frame under this slot whose item this is.
+            let deck_lang = match self.showroom.stack.top() {
+                SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => {
+                    d.view_lang.clone()
+                }
+                _ => None,
+            };
+            self.std_title(ui, &mut st.item, deck_lang, |_app, _ui| {});
         } else if st.home == Page::Index && !s(&st.item, "id").is_empty() {
             // Index host (user ruling 2026-12-01 08:46):
             // the same std_title row, its double-click
@@ -3155,10 +3162,20 @@ impl App {
             // build_index_normal stamps the index's id
             // into the item; build_pages_normal stamps an
             // empty id (the sequence case below).
+            // The index host's name context: the index
+            // detail frame's switched language when the
+            // frame on top is this index's own, else none.
+            let idx_lang = match self.index.stack.top() {
+                IndexFrame::Detail(d) if d.index_id == s(&st.item, "id") => {
+                    d.view_lang.clone()
+                }
+                _ => None,
+            };
             self.std_title_chan(
                 ui,
                 &mut st.item,
                 StdTitleRename::Index,
+                idx_lang,
                 |_app, _ui| {},
             );
         } else {
@@ -3172,6 +3189,7 @@ impl App {
                 ui,
                 &mut st.item,
                 StdTitleRename::None,
+                None,
                 |_app, _ui| {},
             );
         }

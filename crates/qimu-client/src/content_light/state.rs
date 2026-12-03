@@ -647,6 +647,21 @@ impl App {
             .collect()
     }
 
+    /// Resolve one object's display name for a language
+    /// context (names-by-language, user ruling 2026-12-04):
+    /// the payload may carry a `names` map (lang code ->
+    /// name, present only for languages that have one);
+    /// resolution walks the context language's slot first,
+    /// then the global preference's slot (the priority
+    /// list's head), and falls back to the scalar base
+    /// field — the object's standing name — when neither
+    /// slot carries a name. `lang` None means the surface
+    /// has no switched context: the preference slot and
+    /// the base field decide, in that order.
+    pub(crate) fn obj_name(&self, item: &Value, base_field: &str, lang: Option<&str>) -> String {
+        obj_name_resolved(item, base_field, lang, &self.lang_priority_codes())
+    }
+
     /// The #105 entry default (language priority, user
     /// ruling 2026-12-02): a freshly opened light's stage
     /// shows the highest-priority language this page has —
@@ -846,4 +861,42 @@ impl App {
             }
         }
     }
+}
+
+/// The shared names-by-language resolution behind
+/// App::obj_name, in free-function form for the seats
+/// that hold a priority list but no App (the folder-path
+/// resolver): context-language slot, then the priority
+/// list's head slot, then the scalar base field. A slot
+/// counts only when it carries a non-empty string.
+pub(crate) fn obj_name_resolved(
+    item: &Value,
+    base_field: &str,
+    lang: Option<&str>,
+    priority: &[String],
+) -> String {
+    let slot = |code: &str| -> Option<String> {
+        item.get("names")
+            .and_then(|n| n.get(code))
+            .and_then(|x| x.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(l) = lang.filter(|l| !l.is_empty()) {
+        if let Some(v) = slot(l) {
+            return v;
+        }
+        let code = lang_code_of(l);
+        if code != l {
+            if let Some(v) = slot(&code) {
+                return v;
+            }
+        }
+    }
+    if let Some(first) = priority.first() {
+        if let Some(v) = slot(first) {
+            return v;
+        }
+    }
+    s(item, base_field)
 }

@@ -27,7 +27,7 @@ impl App {
     }
 
     pub(crate) fn showroom_shared_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
-        let title = s(item, "title");
+        let title = self.obj_name(item, "title", None);
         let id = s(item, "item_id");
         let cover = self.showroom_cover(&id);
         let saved = self.share_in_library(item);

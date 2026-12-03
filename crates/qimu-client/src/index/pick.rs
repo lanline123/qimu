@@ -904,7 +904,7 @@ impl App {
             .folder
             .as_deref()
             .map(|fid| {
-                let p = index_controls::resolve_folder_path(&self.folders, fid);
+                let p = index_controls::resolve_folder_path(&self.folders, fid, &self.lang_priority_codes());
                 if p.is_empty() {
                     tr("未分类").to_string()
                 } else {

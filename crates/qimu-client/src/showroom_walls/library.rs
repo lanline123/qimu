@@ -57,7 +57,7 @@ impl App {
                             let cover_rect = app.showroom_card(
                                 ui,
                                 width,
-                                &s(e, "title"),
+                                &app.obj_name(e, "title", None),
                                 &cover,
                                 selected,
                                 CardVariant::Normal,
@@ -148,7 +148,7 @@ impl App {
                             let cover_rect = app.showroom_card(
                                 ui,
                                 width,
-                                &s(e, "title"),
+                                &app.obj_name(e, "title", None),
                                 &cover,
                                 false,
                                 CardVariant::Normal,
@@ -334,7 +334,7 @@ impl App {
         let cover_rect = self.showroom_card(
             ui,
             width,
-            &s(e, "title"),
+            &self.obj_name(e, "title", None),
             &cover,
             selected,
             self.card_mine(&s(e, "submitted_by")),

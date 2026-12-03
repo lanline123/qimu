@@ -528,7 +528,7 @@ impl App {
                     // The dotted 10.1 deck-detail number
                     // from the morning renumber is
                     // abolished.
-                    let title = s(&st.item, "title");
+                    let title = self.obj_name(&st.item, "title", st.view_lang.as_deref());
                     PageIdentity::new(
                         Some("100"),
                         format!("演示厅 · {title} · 缩略视图"),
@@ -703,13 +703,13 @@ impl App {
                             IndexDetailView::Lineage => ("20.1.5", "派生关系"),
                         }
                     };
-                    let mut iname = s(&st.detail["index"], "name");
+                    let mut iname = self.obj_name(&st.detail["index"], "name", st.view_lang.as_deref());
                     if iname.is_empty() {
                         iname = self
                             .indexes
                             .iter()
                             .find(|x| s(x, "id") == st.index_id)
-                            .map(|x| s(x, "name"))
+                            .map(|x| self.obj_name(x, "name", st.view_lang.as_deref()))
                             .unwrap_or_else(|| st.index_id.clone());
                     }
                     let path = if st.snapshot.is_some() {
@@ -864,7 +864,10 @@ impl App {
     /// payload (the units cache is only the fallback — a deep
     /// jump can open a block the wall list never loaded).
     fn unit_frame_name(&self, st: &UnitState) -> String {
-        let name = s(&st.detail["unit"], "name");
+        // No display language is reachable for a #31
+        // frame from this seat, so the name resolves on
+        // the global preference alone (names-by-language).
+        let name = self.obj_name(&st.detail["unit"], "name", None);
         if !name.is_empty() {
             return name;
         }

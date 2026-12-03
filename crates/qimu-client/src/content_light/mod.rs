@@ -25,3 +25,4 @@ mod stage;
 mod light_ui;
 
 pub(super) use state::{LightPage, LightCtx, light_pages_of, LightState, LangModule, PlusPending, BindCut, BindCardHit};
+pub(crate) use state::obj_name_resolved;

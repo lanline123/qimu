@@ -710,7 +710,11 @@ pub(super) struct MatCtx {
 pub(super) enum MatCont {
     /// cards.rs deck rename: on success the rename itself runs
     /// against the copy (its own standing channel).
-    DeckRename { item_id: String, name: String },
+    DeckRename {
+        item_id: String,
+        name: String,
+        lang: Option<String>,
+    },
     /// showroom.rs 另存为我的演示 (reorder copy): on success the
     /// deck frame's finish runs (it re-maps through
     /// `org_local_version`, which the landed copy now feeds).
@@ -1104,8 +1108,8 @@ impl App {
     /// verdict (Ok = the copy id the sync door returns).
     fn run_mat_cont(&mut self, cont: MatCont, result: Result<String, String>) {
         match cont {
-            MatCont::DeckRename { item_id, name } => {
-                self.finish_deck_rename(&item_id, &name, result);
+            MatCont::DeckRename { item_id, name, lang } => {
+                self.finish_deck_rename(&item_id, &name, lang, result);
             }
             MatCont::ReorderCopy { item_id } => match result {
                 Ok(_) => self.finish_reordered_copy_for(&item_id),

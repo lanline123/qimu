@@ -43,7 +43,7 @@ impl App {
         // keeps the plain priority row and an empty cover.
         let cover_pick = wall_cover_row(&order_codes, &rends);
         let cover_ver = cover_pick.map(|(_, v)| v).unwrap_or(Value::Null);
-        let title = s(&unit, "name");
+        let title = self.obj_name(&unit, "name", None);
         let cover = s(&cover_ver, "id");
         // Lazy import: a wrapper whose page has not split yet is
         // display-only — it renders (its cover comes from the

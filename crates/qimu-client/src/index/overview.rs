@@ -390,7 +390,7 @@ impl App {
             ov.multi.contains(&xid)
         };
         let scope = IndexScope::of(x);
-        let title = s(x, "name");
+        let title = self.obj_name(x, "name", None);
         let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
         let is_history = s(x, "lifecycle") == "history";
         let resp = self.std_card(
@@ -681,6 +681,7 @@ impl App {
             &self.index.overview_controls,
             &ov.hist_open,
             my_name,
+            &self.lang_priority_codes(),
         );
         let order: Vec<String> = sections
             .iter()
@@ -764,6 +765,7 @@ impl App {
             &self.index.overview_controls,
             hist_open,
             &my_name,
+            &self.lang_priority_codes(),
         );
         sections
             .iter()

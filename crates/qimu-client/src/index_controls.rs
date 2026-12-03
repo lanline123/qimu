@@ -959,7 +959,7 @@ impl App {
                                 .filter(|f| s(*f, "scope") == "index")
                             {
                                 let id = s(item, "id");
-                                let label = resolve_folder_path(&self.folders, &id);
+                                let label = resolve_folder_path(&self.folders, &id, &self.lang_priority_codes());
                                 ui.selectable_value(folder, Some(id), label);
                             }
                         });
@@ -1496,7 +1496,11 @@ pub(super) fn main_index_pairs(
 }
 
 /// Resolve the slash-separated display path of a folder from `folders`.
-pub(super) fn resolve_folder_path(folders: &[Value], folder_id: &str) -> String {
+pub(super) fn resolve_folder_path(
+    folders: &[Value],
+    folder_id: &str,
+    priority: &[String],
+) -> String {
     if folder_id.is_empty() {
         return String::new();
     }
@@ -1507,13 +1511,13 @@ pub(super) fn resolve_folder_path(folders: &[Value], folder_id: &str) -> String 
     if !preset.is_empty() {
         return preset;
     }
-    let mut names = vec![s(item, "name")];
+    let mut names = vec![crate::content_light::obj_name_resolved(item, "name", None, priority)];
     let mut parent = item["parent_id"].as_str();
     for _ in 0..folders.len() {
         let Some(next) = parent.and_then(|pid| folders.iter().find(|f| s(f, "id") == pid)) else {
             break;
         };
-        names.push(s(next, "name"));
+        names.push(crate::content_light::obj_name_resolved(next, "name", None, priority));
         parent = next["parent_id"].as_str();
     }
     names.reverse();
@@ -1529,6 +1533,7 @@ pub(super) fn partition_overview_indexes(
     controls: &IndexOverviewControls,
     hist_open: &std::collections::HashSet<String>,
     my_name: &str,
+    priority: &[String],
 ) -> (Vec<IndexFolderSection>, Vec<Value>) {
     let is_my_private = |x: &Value| {
         IndexScope::of(x) == IndexScope::Private
@@ -1562,7 +1567,7 @@ pub(super) fn partition_overview_indexes(
             let label = if folder_id.is_empty() {
                 "根目录".to_string()
             } else {
-                let p = resolve_folder_path(folders, &folder_id);
+                let p = resolve_folder_path(folders, &folder_id, priority);
                 if p.is_empty() {
                     "未分类".to_string()
                 } else {
@@ -1726,7 +1731,7 @@ mod tests {
         ];
         let controls = IndexOverviewControls::default();
         let closed = HashSet::new();
-        let (sections, unpub) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice");
+        let (sections, unpub) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[]);
         assert_eq!(unpub.len(), 1);
         assert_eq!(s(&unpub[0], "id"), "idx5");
         assert_eq!(sections.len(), 2);
@@ -1740,7 +1745,7 @@ mod tests {
 
         let mut open = HashSet::new();
         open.insert("f1".to_string());
-        let (sections_open, _) = partition_overview_indexes(&items, &folders, &controls, &open, "Alice");
+        let (sections_open, _) = partition_overview_indexes(&items, &folders, &controls, &open, "Alice", &[]);
         assert_eq!(sections_open[0].cards.len(), 3);
         assert_eq!(s(&sections_open[0].cards[2], "id"), "idx3");
     }

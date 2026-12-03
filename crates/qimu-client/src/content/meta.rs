@@ -117,15 +117,25 @@ impl App {
         };
         let text = text.trim().to_string();
         let unit = st.detail.get("unit").cloned().unwrap_or(json!({}));
+        // The shown language (names-by-language): the name
+        // this frame displays — and the slot a rename here
+        // writes — is the shown version's own language's.
+        let shown_lang = crate::content_detail::unit_shown_lang(st, &self.lang_priority_codes());
         let current = match field {
-            MetaField::Name => s(&unit, "name"),
+            MetaField::Name => self.obj_name(&unit, "name", Some(&shown_lang)),
             MetaField::Description => s(&unit, "description"),
         };
         if text.is_empty() || text == current {
             return;
         }
         let body = match field {
-            MetaField::Name => json!({ "name": text }),
+            MetaField::Name => {
+                let mut b = json!({ "name": text });
+                if !shown_lang.is_empty() {
+                    b["lang"] = json!(shown_lang);
+                }
+                b
+            }
             MetaField::Description => json!({ "description": text }),
         };
         let uid = st.unit_id.clone();

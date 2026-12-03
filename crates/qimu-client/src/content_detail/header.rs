@@ -133,7 +133,15 @@ impl App {
                                 out
                             };
                         let row_w = ui.available_width();
-                        let name_full = s(unit, "name");
+                        // The header name resolves in the
+                        // language the detail currently
+                        // shows (names-by-language, user
+                        // ruling 2026-12-04): the shown
+                        // version's own language, derived
+                        // by unit_shown_lang on the body's
+                        // own derivation.
+                        let shown_lang = unit_shown_lang(st, &self.lang_priority_codes());
+                        let name_full = self.obj_name(unit, "name", Some(&shown_lang));
                         let intro_full = s(unit, "description");
                         let editing_name = matches!(&st.meta_edit, Some((MetaField::Name, _)));
                         let editing_desc =
@@ -292,7 +300,7 @@ impl App {
                                 )
                                 .on_hover_text("双击重命名");
                                 if title.double_clicked() {
-                                    st.meta_edit = Some((MetaField::Name, s(unit, "name")));
+                                    st.meta_edit = Some((MetaField::Name, name_full.clone()));
                                     st.meta_edit_focus = true;
                                 }
                             }

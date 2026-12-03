@@ -480,6 +480,14 @@ pub(super) struct DeckTitleEdit {
     /// The channel the commit rides — the channel of the
     /// std_title opening that opened the editor.
     pub(super) rename: StdTitleRename,
+    /// The language context stamped by the opening host
+    /// (names-by-language, user ruling 2026-12-04): the
+    /// name being edited is that language's name, and the
+    /// commit carries it so only that language's slot is
+    /// written. None = the host had no switched context;
+    /// the commit then carries no lang and the write
+    /// lands on the standing name caliber.
+    pub(super) lang: Option<String>,
 }
 
 impl App {
@@ -493,9 +501,10 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         item: &mut Value,
+        lang: Option<String>,
         right: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
-        self.std_title_chan(ui, item, StdTitleRename::Deck, right);
+        self.std_title_chan(ui, item, StdTitleRename::Deck, lang, right);
     }
 
     /// The std_title row on a non-deck host: the row
@@ -508,9 +517,15 @@ impl App {
         ui: &mut egui::Ui,
         item: &mut Value,
         rename: StdTitleRename,
+        lang: Option<String>,
         right: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
         let item_id = s(item, "id");
+        // The displayed name resolves through the host's
+        // language context (names-by-language): the
+        // context language's slot, then the global
+        // preference's, then the scalar title.
+        let shown_title = self.obj_name(item, "title", lang.as_deref());
         let editing = self
             .deck_title_edit
             .as_ref()
@@ -561,19 +576,20 @@ impl App {
                 // the same form, but the label carries no
                 // click sense and no editor ever opens —
                 // a double-click is inert.
-                ui.add(egui::Label::new(std_title_text(&s(item, "title"))));
+                ui.add(egui::Label::new(std_title_text(&shown_title)));
             } else {
                 let resp = ui
                     .add(
-                        egui::Label::new(std_title_text(&s(item, "title")))
+                        egui::Label::new(std_title_text(&shown_title))
                             .sense(egui::Sense::click()),
                     )
                     .on_hover_text("双击重命名");
                 if resp.double_clicked() {
                     self.deck_title_edit = Some(DeckTitleEdit {
                         item_id: item_id.clone(),
-                        text: s(item, "title"),
+                        text: shown_title.clone(),
                         rename,
+                        lang: lang.clone(),
                     });
                     self.deck_title_edit_focus = true;
                 }
@@ -590,7 +606,7 @@ impl App {
             let unchanged = self
                 .deck_title_edit
                 .as_ref()
-                .is_some_and(|e| e.text.trim() == s(item, "title"));
+                .is_some_and(|e| e.text.trim() == shown_title);
             if unchanged {
                 self.deck_title_edit = None;
             } else if let Some((id, name)) = self.std_title_edit_commit() {
@@ -614,11 +630,12 @@ impl App {
     /// success returns the (item id, new name) so the
     /// calling surface can write its own item clone back.
     pub(super) fn std_title_edit_commit(&mut self) -> Option<(String, String)> {
-        let (item_id, name, rename) = match self.deck_title_edit.as_ref() {
+        let (item_id, name, rename, edit_lang) = match self.deck_title_edit.as_ref() {
             Some(edit) => (
                 edit.item_id.clone(),
                 edit.text.trim().to_string(),
                 edit.rename,
+                edit.lang.clone(),
             ),
             None => return None,
         };
@@ -657,6 +674,7 @@ impl App {
                             self.finish_deck_rename(
                                 &item_id,
                                 &name,
+                                edit_lang.clone(),
                                 Ok(copy_id),
                             );
                         }
@@ -669,6 +687,7 @@ impl App {
                                 MatCont::DeckRename {
                                     item_id: item_id.clone(),
                                     name: name.clone(),
+                                    lang: edit_lang.clone(),
                                 },
                             ) {
                                 self.msg = format!("重命名失败：{e}");
@@ -678,10 +697,14 @@ impl App {
                     return None;
                 }
                 let rename_id = item_id.clone();
+                let mut body = json!({ "name": name });
+                if let Some(l) = &edit_lang {
+                    body["lang"] = json!(l);
+                }
                 match self.call_work(
                     "POST",
                     &format!("/v1/showroom/{rename_id}/rename"),
-                    Some(json!({ "name": name })),
+                    Some(body),
                 ) {
                     Ok(_) => {
                         self.msg = "已重命名".into();
@@ -694,10 +717,15 @@ impl App {
                     }
                 }
             }
-            StdTitleRename::Index => match self.call_work(
+            StdTitleRename::Index => {
+                let mut body = json!({ "name": name });
+                if let Some(l) = &edit_lang {
+                    body["lang"] = json!(l);
+                }
+                match self.call_work(
                 "POST",
                 &format!("/v1/indexes/{item_id}/rename"),
-                Some(json!({ "name": name })),
+                Some(body),
             ) {
                 Ok(_) => {
                     self.msg = "已重命名".into();
@@ -708,6 +736,7 @@ impl App {
                     self.msg = format!("重命名失败：{e}");
                     None
                 }
+            }
             },
             // No editor ever opens on the None channel, so
             // no commit can arrive from it.
@@ -724,6 +753,7 @@ impl App {
         &mut self,
         item_id: &str,
         name: &str,
+        lang: Option<String>,
         result: Result<String, String>,
     ) {
         let copy_id = match result {
@@ -743,10 +773,14 @@ impl App {
                 .find(|x| s(x, "id") == copy_id)
                 .cloned();
         }
+        let mut body = json!({ "name": name });
+        if let Some(l) = &lang {
+            body["lang"] = json!(l);
+        }
         match self.call_work(
             "POST",
             &format!("/v1/showroom/{rename_id}/rename"),
-            Some(json!({ "name": name })),
+            Some(body),
         ) {
             Ok(_) => {
                 self.msg = "已重命名".into();

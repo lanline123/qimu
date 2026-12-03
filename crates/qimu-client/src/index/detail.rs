@@ -1843,7 +1843,7 @@ impl App {
                                 // text no longer wraps (chip()'s
                                 // no-wrap measure); an over-long name
                                 // overflows instead of growing the bar.
-                                let name = s(&index, "name");
+                                let name = self.obj_name(&index, "name", st.view_lang.as_deref());
                                 let mut job = std::sync::Arc::unwrap_or_clone(
                                     egui::WidgetText::from(
                                         egui::RichText::new(&name)
@@ -1871,7 +1871,18 @@ impl App {
                                     galley,
                                     palette_color(TEXT_MAIN),
                                 );
-                                if resp.double_clicked() && !read_only {
+                                // The rename alone is
+                                // excepted from the switched
+                                // view's read-only rule
+                                // (names-by-language, user
+                                // ruling 2026-12-04): a name
+                                // edited while switched writes
+                                // only that language's slot
+                                // (idx_edit_commit carries
+                                // st.view_lang); every other
+                                // write affordance below keeps
+                                // keying off `read_only`.
+                                if resp.double_clicked() {
                                     st.idx_edit = Some((IdxEditKind::Name, name));
                                     st.idx_edit_focus = true;
                                 }

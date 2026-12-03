@@ -159,7 +159,7 @@ impl App {
         scroll_here: bool,
     ) {
         let fid = s(f, "id");
-        let name = s(f, "name");
+        let name = self.obj_name(f, "name", None);
         let note = s(f, "note");
         let name_size = match depth {
             0 => 15.0,
@@ -343,7 +343,7 @@ impl App {
                 match self.call_work(
                     "POST",
                     &format!("/v1/indexes/{id}/rename"),
-                    Some(json!({ "name": name })),
+                    Some(json!({ "name": name, "lang": st.view_lang })),
                 ) {
                     Ok(_) => {
                         self.msg = "已重命名".into();
@@ -444,7 +444,7 @@ impl App {
                 match self.call_work(
                     "POST",
                     &format!("/v1/folders/{}/rename", edit.folder_id),
-                    Some(json!({ "name": name })),
+                    Some(json!({ "name": name, "lang": self.lang_priority_codes().first().cloned() })),
                 ) {
                     Ok(_) => {
                         self.msg = "已重命名".into();

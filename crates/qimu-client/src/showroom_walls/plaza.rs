@@ -128,7 +128,7 @@ impl App {
 
     pub(crate) fn showroom_plaza_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
         let id = s(item, "id");
-        let title = s(item, "title");
+        let title = self.obj_name(item, "title", None);
         let cover = self.showroom_cover(&id);
         let selected = if self.showroom.multi.is_empty() {
             self.showroom.selected_card.as_deref() == Some(id.as_str())
