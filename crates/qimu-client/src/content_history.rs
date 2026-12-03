@@ -1528,6 +1528,19 @@ impl App {
                         } else {
                             (card_langs, &[])
                         };
+                    // Chip text wears the language's name
+                    // from the global list (user ruling
+                    // 2026-12-03), not its code: resolved
+                    // here, outside the paint closures, off
+                    // the same (code, name) pairs every
+                    // language surface reads. The codes
+                    // themselves keep driving the set, the
+                    // order and the states — only the
+                    // painted text changes.
+                    let shown_names: Vec<String> = shown_langs
+                        .iter()
+                        .map(|l| self.lang_list_name(l))
+                        .collect();
                     let chip_count =
                         shown_langs.len() + usize::from(!folded_langs.is_empty());
                     let show_langs = !is_draft && !card_langs.is_empty();
@@ -1549,7 +1562,7 @@ impl App {
                     if show_langs && !hide_langs {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            for lang in shown_langs {
+                            for (li, lang) in shown_langs.iter().enumerate() {
                                 // The version's OWN language
                                 // (restored 2026-12-03): it is
                                 // not a mount — hist_lang_state
@@ -1665,7 +1678,7 @@ impl App {
                                     egui::FontId::new(11.0, egui::FontFamily::Proportional);
                                 let galley = ui
                                     .painter()
-                                    .layout_no_wrap(lang.to_uppercase(), font, fg);
+                                    .layout_no_wrap(shown_names[li].clone(), font, fg);
                                 let chip_w = galley.size().x + 14.0;
                                 let (rect, resp) = ui.allocate_exact_size(
                                     egui::vec2(chip_w, VH_TAG_H),

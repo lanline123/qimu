@@ -5004,7 +5004,7 @@ impl App {
                                             // beside them.
                                             chip(
                                                 ui,
-                                                &lang_display_name(&shown.lang),
+                                                &self.lang_list_name(&shown.lang),
                                                 palette_color(CHIP_GRAY_FG),
                                                 CHIP_GRAY_BG,
                                             );
@@ -5022,7 +5022,7 @@ impl App {
                                             for lang in bound_here {
                                                 chip(
                                                     ui,
-                                                    &lang_display_name(&lang),
+                                                    &self.lang_list_name(&lang),
                                                     palette_color(CHIP_GRAY_FG),
                                                     CHIP_GRAY_BG,
                                                 );
@@ -5648,7 +5648,7 @@ impl App {
             // the 32px min width stay — they are the
             // button's own affordance, not the chip spec.
             let chip = egui::Button::new(
-                egui::RichText::new(lang.to_uppercase()).size(11.0).strong().color(fg),
+                egui::RichText::new(self.lang_list_name(lang)).size(11.0).strong().color(fg),
             )
             .fill(fill)
             .stroke(stroke)

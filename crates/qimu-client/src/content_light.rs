@@ -629,6 +629,28 @@ impl App {
         }
     }
 
+    /// The name one language wears on a card (user ruling
+    /// 2026-12-03: names, not codes): resolved from the
+    /// global language list itself — the (code, name) pairs
+    /// of content_language_pairs, the one list the #105
+    /// modules and the settings language manager read — so
+    /// a language added to or renamed in the list shows
+    /// under its list name, never a built-in table's. A
+    /// code the list does not carry renders as the code
+    /// itself. Display only: the stored language strings
+    /// and every grouping stay codes.
+    pub(super) fn lang_list_name(&self, lang: &str) -> String {
+        let code = lang_code_of(lang);
+        if code.is_empty() {
+            return lang.to_string();
+        }
+        self.content_language_pairs()
+            .into_iter()
+            .find(|(c, _)| c == &code)
+            .map(|(_, name)| name)
+            .unwrap_or(code)
+    }
+
     /// The global language list's codes in list order —
     /// the priority order every display resolution walks
     /// (language priority, user ruling 2026-12-02): index 0
