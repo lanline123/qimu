@@ -98,7 +98,6 @@ pub(crate) struct UnitState {
     /// wall, remembered until the release (the content wall's
     /// seam_press pattern): (press origin, insertion index).
     pub(crate) seam_press: Option<(egui::Pos2, usize)>,
-    pub(crate) bind_pick: Option<PageBindingPick>,
     /// The #101 bind panel's open state (prototype bindPanel):
     /// which page of the shown version it serves, and the target
     /// language its candidates currently show.
@@ -267,7 +266,6 @@ impl UnitState {
             vh_pinned_seam: None,
             vh_seam_press: None,
             vh_blank_press: None,
-            bind_pick: None,
             bind_panel: None,
             meta_edit: None,
             meta_edit_focus: false,

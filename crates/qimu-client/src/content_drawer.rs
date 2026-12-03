@@ -1501,7 +1501,6 @@ impl App {
                 st.selected_page = None;
                 st.page_anchor = None;
                 st.page_sel.clear();
-                st.bind_pick = None;
                 st.bind_panel = None;
                 st.deck_view = UnitDeckView::Detail;
                 let unit_name = s(
@@ -1550,7 +1549,6 @@ impl App {
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             if st.unit_id == unit_id {
                 landed = true;
-                st.bind_pick = None;
                 st.bind_panel = None;
                 let unit_name = s(
                     &st.detail.get("unit").cloned().unwrap_or(json!({})),

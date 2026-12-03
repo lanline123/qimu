@@ -8,14 +8,6 @@ use super::*;
 // ----------------------------------------------------------------
 
 #[derive(Clone)]
-pub(super) struct PageBindingPick {
-    pub from_version_id: String,
-    pub from_slot: i64,
-    pub to_version_id: String,
-    pub target_lang: String,
-}
-
-#[derive(Clone)]
 pub(super) struct PageBindingRequest {
     pub unit_id: String,
     pub from_version_id: String,
@@ -1520,7 +1512,6 @@ impl App {
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             if st.unit_id == request.unit_id {
                 st.bind_panel = None;
-                st.bind_pick = None;
             }
         }
         // Undo (Ctrl+Z, language module D10): the rows this

@@ -310,7 +310,6 @@ impl App {
             if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                 st.detail = detail.clone();
                 st.bindings = bindings.clone();
-                st.bind_pick = None;
             }
             for overlay in &mut self.overlays {
                 if let Overlay::Light(light) = overlay {

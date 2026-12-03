@@ -187,9 +187,6 @@ impl App {
                 // stack-side close helper must not run here.)
                 self.commit_unit_notes(st);
                 st.deck_view = UnitDeckView::Detail;
-            } else if st.bind_pick.is_some() {
-                st.bind_pick = None;
-                self.msg = "已取消页面挑选".into();
             } else if let Some(PickState::Bind {
                 restore_len,
                 entry_pushed,

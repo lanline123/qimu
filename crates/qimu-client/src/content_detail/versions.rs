@@ -182,16 +182,9 @@ pub(crate) fn row_shown_version_pinned(
 }
 
 /// The frame's language-group pin for the shown
-/// derivation: suppressed while a per-page bind pick is
-/// live on the frame — the pick pins the wall to its own
-/// target line, and the switch stands down for its whole
-/// run (the same dormancy the segctl render gate keeps).
+/// derivation.
 pub(super) fn wall_lang_pin_of(st: &UnitState) -> Option<&str> {
-    if st.bind_pick.is_some() {
-        None
-    } else {
-        st.wall_lang_pin.as_deref()
-    }
+    st.wall_lang_pin.as_deref()
 }
 
 /// The version the #101 page wall shows: the selected

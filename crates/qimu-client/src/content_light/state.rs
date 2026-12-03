@@ -290,7 +290,6 @@ impl App {
         };
         st.selected_page = Some(slot);
         st.visual_sel = Some(UnitVisualSel::Page(slot));
-        st.bind_pick = None;
         let mut light = LightState {
             unit_id,
             version: version.clone(),
@@ -396,7 +395,6 @@ impl App {
                     framed = true;
                     st.selected_page = Some(slot);
                     st.visual_sel = Some(UnitVisualSel::Page(slot));
-                    st.bind_pick = None;
                 }
             }
         }

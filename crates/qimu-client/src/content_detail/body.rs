@@ -150,19 +150,6 @@ impl App {
             // the gain lands above the text (the failed
             // 2026-12-01 line-height attempt).
             ui.label(egui::RichText::new("页面缩略图").strong().size(16.0));
-            if let Some(pick) = &st.bind_pick {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "为第 {} 页挑{}页——单击缩略图完成绑定",
-                        pick.from_slot + 1,
-                        pick.target_lang.to_uppercase()
-                    ))
-                    .color(palette_color(ACCENT_DEEP)),
-                );
-                if ui.small_button("取消挑选").clicked() {
-                    st.bind_pick = None;
-                }
-            }
             if let Some(anchor_slot) = bind_here {
                 ui.label(
                     egui::RichText::new(craft_i18n::fmt(
@@ -327,7 +314,6 @@ impl App {
                         st.visual_sel = None;
                         st.pinned_seam = None;
                         st.seam_press = None;
-                        st.bind_pick = None;
                         st.bind_panel = None;
                         st.thumb_cell_h.clear();
                         st.hist_card_h.clear();
@@ -343,7 +329,7 @@ impl App {
         // below is unchanged; this space rides on top of it
         // via the cursor.
         ui.add_space(10.0);
-        let picking = st.bind_pick.is_some() || bind_here.is_some();
+        let picking = bind_here.is_some();
         // Wall page drag (user ruling 2026-11-25 21:22): EVERY
         // shown version's wall is draggable — drafts and the
         // working draft reorder in place, a published version's
@@ -434,18 +420,13 @@ impl App {
                                 );
                                 thumb_rects.push((slot, response.rect));
                                 if picking {
-                                    if response.clicked() {
-                                        if let Some(pick) = st.bind_pick.clone() {
-                                            acts.push(DetailAct::Bind(PageBindingRequest {
-                                                unit_id: st.unit_id.clone(),
-                                                from_version_id: pick.from_version_id,
-                                                from_slot: pick.from_slot,
-                                                to_version_id: pick.to_version_id,
-                                                to_slot: slot as i64,
-                                            }));
-                                            st.bind_pick = None;
-                                        }
-                                    }
+                                    // Bind-session context: the
+                                    // wall stands down while the
+                                    // session is live on this
+                                    // frame (the in-page bind
+                                    // pick that once consumed
+                                    // this click was retired —
+                                    // user ruling 2026-12-04).
                                 } else {
                                     // While a page drag is armed the
                                     // release belongs to the drop, not

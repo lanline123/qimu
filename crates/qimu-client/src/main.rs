@@ -104,7 +104,7 @@ use content_bind::{
     binding_group_lang, binding_targets, bound_langs_of, exact_binding, is_cross_binding,
     occupied_binding, positional_rep, positional_slots, sort_langs_by_priority,
     page_bind_state, version_owner, BindPanelState, CrossBindingRequest, CrossTarget,
-    PageBindState, PageBindingPick, PageBindingRequest,
+    PageBindState, PageBindingRequest,
 };
 use content_drawer::{
     bind_pick_page_state, BindDrawerState, BindPickPageState, CrossActs, CrossCardHit,

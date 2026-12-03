@@ -1144,7 +1144,6 @@ impl App {
                         // own selection writes.
                         st.selected_working_card = key == "working";
                         st.selected_version = Some(s(&version, "id"));
-                        st.bind_pick = None;
                         st.selected_page = None;
                         // Cross-face single activation (user
                         // ruling 2026-12-02): this selection
@@ -2232,7 +2231,6 @@ impl App {
                     if resp.clicked() && st.vh_drag.is_none() {
                         st.selected_working_card = working_card;
                         st.selected_version = select_version_id.clone();
-                        st.bind_pick = None;
                         if working_card {
                             // The working card's pages carry
                             // the #31 multi-selection (the
@@ -2344,7 +2342,6 @@ impl App {
                         if resp.secondary_clicked() {
                             st.selected_working_card = false;
                             st.selected_version = select_version_id.clone();
-                            st.bind_pick = None;
                             st.selected_page = None;
                             // Cross-face single activation
                             // (user ruling 2026-12-02): the
@@ -2393,7 +2390,6 @@ impl App {
                         if resp.secondary_clicked() && !unit_page_is_selected(st, p) {
                             st.selected_working_card = true;
                             st.selected_version = select_version_id.clone();
-                            st.bind_pick = None;
                             unit_page_note_click(st, p, false, false);
                             st.selected_page = Some(p);
                             st.visual_sel = Some(UnitVisualSel::WorkingCard);
@@ -3303,7 +3299,6 @@ impl App {
                                 st.vh_pinned_seam = None;
                                 st.vh_seam_press = None;
                             }
-                            st.bind_pick = None;
                             st.visual_sel = Some(if key == "working" {
                                 UnitVisualSel::WorkingCard
                             } else {

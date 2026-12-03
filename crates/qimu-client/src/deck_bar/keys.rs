@@ -896,7 +896,6 @@ impl App {
                 || st.hist_add_drag.is_some()
                 || st.vh_press.is_some()
                 || st.vh_drag.is_some()
-                || st.bind_pick.is_some()
                 || st.renum_edit.is_some()
                 || st.meta_edit.is_some()
                 || st.pinned_seam.is_some()
