@@ -3101,7 +3101,7 @@ impl App {
             }
         };
         if base_name.is_empty() {
-            self.msg("拆出失败：读取模块信息失败".to_string());
+            self.msg = "拆出失败：读取模块信息失败".to_string();
             return;
         }
         let new_name = format!("{base_name}·{display_name}");
@@ -3119,16 +3119,16 @@ impl App {
                             format!("拆出模块《{new_name}》"),
                             UndoAction::SplitOutLine { record },
                         );
-                        self.msg(format!("已拆出为独立模块《{new_name}》"));
+                        self.msg = format!("已拆出为独立模块《{new_name}》");
                     }
                     Err(_) => {
                         // The split is committed; only the
                         // undo record failed to decode. Say
                         // so plainly rather than reporting a
                         // failure that did not happen.
-                        self.msg(format!(
+                        self.msg = format!(
                             "已拆出为独立模块《{new_name}》（撤销记录读取失败，本次拆出不可撤销）"
-                        ));
+                        );
                     }
                 }
                 self.refresh_light_bindings(light);
@@ -3142,7 +3142,7 @@ impl App {
                 self.changed(Change::Units);
             }
             Err(e) => {
-                self.msg(format!("拆出失败：{e}"));
+                self.msg = format!("拆出失败：{e}");
             }
         }
     }
