@@ -1098,6 +1098,23 @@ impl App {
             .content
             .stack
             .replace_top(ContentFrame::Wall(WallState::default()));
+        // Snapshot a Bind31 pick that pushed its detail frame at
+        // entry: if that pick settles during this render, the
+        // pushed frame (held in `frame` for the whole render,
+        // with only the placeholder on the stack) must not be
+        // put back at the tail — finish_bind31_pick's own pop
+        // can never see it there, and the leftover frame would
+        // poison the return landing (#105 bind-return fix,
+        // user口径 2026-12-03: the pick returns to #105 either
+        // way, bound or not).
+        let bind31_pushed_unit = match &self.pick {
+            Some(PickState::Bind31 {
+                light,
+                pushed_frame: true,
+                ..
+            }) => Some(light.unit_id.clone()),
+            _ => None,
+        };
         let closed = match &mut frame {
             ContentFrame::Unit(st) => {
                 self.rendering_unit = Some(st.unit_id.clone());
@@ -1181,6 +1198,32 @@ impl App {
             if closed {
                 if !self.return_from_index_maintenance() {
                     self.content.stack.pop();
+                }
+            } else if let Some(unit_id) = &bind31_pushed_unit {
+                // The pushed-frame Bind31 pick settled during
+                // this render and the frame about to go back is
+                // exactly the frame it pushed: drop the frame
+                // and pop the placeholder slot instead (mirrors
+                // the closed branch), so the stack returns to
+                // the light's true host. A pending reload aimed
+                // at that frame dies with it — left alive it
+                // would re-open the detail frame in the tail
+                // below and re-poison the stack; the light's
+                // bindings were already refreshed by the settle
+                // itself, and a later manual open of the block
+                // fetches fresh detail anyway.
+                let settled = self.pick.is_none();
+                let is_pushed = matches!(
+                    &frame,
+                    ContentFrame::Unit(st) if st.unit_id.as_str() == unit_id.as_str()
+                );
+                if settled && is_pushed {
+                    if self.pending_unit_reload.as_deref() == Some(unit_id.as_str()) {
+                        self.pending_unit_reload = None;
+                    }
+                    self.content.stack.pop();
+                } else {
+                    self.content.stack.replace_top(frame);
                 }
             } else {
                 self.content.stack.replace_top(frame);
