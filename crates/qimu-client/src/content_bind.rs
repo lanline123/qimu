@@ -540,13 +540,19 @@ fn page_side_hit(
 /// page entity sits in its page list; the core digest
 /// (Store::bound_langs_by_version) applies the same rule.
 /// The page face (Some(slot)) keeps the exact
-/// version-id + slot match. Callers re-sort the set by the global
+/// version-id + slot match for its row read. Callers re-sort the set by the global
 /// language priority list (sort_langs_by_priority); the
 /// core digest (Store::bound_langs_by_version) applies the
-/// same forward rule and keeps creation order. Both reads
-/// also carry the block-level sibling pass (user ruling
-/// 2026-12-03 16:45): the languages of the block's other
-/// versions, appended after the row-derived ones.
+/// same forward rule and keeps creation order. The version
+/// face also carries the block-level sibling pass (user
+/// ruling 2026-12-03 16:45): the languages of the block's
+/// other versions, appended after the row-derived ones.
+/// The page face carries the block-level positional
+/// derivation instead (the #31 page-tag line, user ruling
+/// 2026-12-03): the languages whose published
+/// representative pairs this page by slot, appended after
+/// the row-derived ones under the resolver's missing-mark
+/// veto — the same union the #105 status line reads.
 pub(super) fn bound_langs_of(
     bindings: &[Value],
     detail: &Value,
@@ -623,6 +629,96 @@ pub(super) fn bound_langs_of(
             out.push(lang);
         }
     }
+    // Block-level positional derivation (page face; the
+    // #31 page-tag line, user ruling 2026-12-03): the row
+    // read above names only the languages a stored row
+    // ties to this exact page, but under the
+    // block-counterpart model a page also stands paired
+    // with the same-slot page of the block's published
+    // representative in each other language the block
+    // holds — the derivation the #105 status line reads
+    // (positional_rep / positional_slots), so a block
+    // joined by the #30 drag routes wears its counterpart
+    // languages on the page cards without anyone first
+    // writing rows in #105. The resolver's missing-mark
+    // veto is mirrored exactly as the status line mirrors
+    // it: a page marked missing toward a language earns
+    // no derived label in it — the switch reads the page
+    // as missing there and the #105 count skips it too,
+    // so the three reads must not disagree. Display only:
+    // no row is written and nothing is stored.
+    if let Some(sl) = slot {
+        let rows = rendition_rows(detail);
+        let stage = rows.iter().find_map(|row| {
+            row.working
+                .iter()
+                .chain(row.latest.iter())
+                .chain(row.versions.iter())
+                .find(|v| s(v, "id") == version_id)
+                .map(|v| (row, v.clone()))
+        });
+        if let Some((stage_row, stage)) = stage {
+            // The exclusion yardstick: the row read's own
+            // language, or — when that resolution came
+            // back empty — the stage's effective language
+            // under the derivation's own caliber (stamp,
+            // else the row's birth language, else Chinese,
+            // the standing default binding_targets and
+            // positional_rep apply).
+            let mut own_code = lang_code_of(&own);
+            if own_code.is_empty() {
+                own_code = version_lang_code(stage_row, &stage);
+                if own_code.is_empty() {
+                    own_code = "zh".to_string();
+                }
+            }
+            // The block's language lines, in first-
+            // appearance order, under the same effective-
+            // language caliber positional_rep matches by.
+            let mut codes: Vec<String> = Vec::new();
+            for row in &rows {
+                for v in row
+                    .working
+                    .iter()
+                    .chain(row.latest.iter())
+                    .chain(row.versions.iter())
+                {
+                    let mut code = version_lang_code(row, v);
+                    if code.is_empty() {
+                        code = "zh".to_string();
+                    }
+                    if code != own_code && !codes.contains(&code) {
+                        codes.push(code);
+                    }
+                }
+            }
+            for code in codes {
+                let Some(rep) = positional_rep(detail, &stage, &code) else {
+                    continue;
+                };
+                if !positional_slots(&stage, &rep).contains(&sl) {
+                    continue;
+                }
+                // The missing-mark veto, mirrored from
+                // the #105 status line: a mark filed from
+                // this version at this slot, attributed to
+                // this language, removes the slot from the
+                // derived set for that language.
+                let vetoed = bindings.iter().any(|b| {
+                    s(b, "kind") == "missing"
+                        && s(b, "from_version_id") == version_id
+                        && i(b, "from_slot") == sl
+                        && lang_code_of(&binding_group_lang(b, "")) == code
+                });
+                if vetoed {
+                    continue;
+                }
+                if !out.iter().any(|l| lang_code_of(l) == code) {
+                    out.push(code);
+                }
+            }
+        }
+    }
     // Block-level sibling languages (block-pair line,
     // user ruling 2026-12-03 16:45), version face only:
     // under the block-counterpart model the versions of
@@ -630,9 +726,11 @@ pub(super) fn bound_langs_of(
     // version also wears the languages of the block's
     // OTHER versions — a language line the block itself
     // holds needs no binding row to stand on this
-    // version's card. The page face (Some slot) keeps
-    // the exact per-page read: a page wears only the
-    // languages its own entity is bound into. The core
+    // version's card. The page face (Some slot) is not
+    // served by this pass: it takes its block-level share
+    // from the positional derivation above, which pairs
+    // pages by slot instead of crediting every language
+    // of the block to every page. The core
     // digest (Store::bound_langs_by_version) applies the
     // same pass, so the two reads keep naming the same
     // sets. Languages resolve frame-locally off the
@@ -1996,5 +2094,131 @@ mod tests {
             "kind": "missing"
         })];
         assert!(occupied_binding(&foreign_mark, &request).is_none());
+    }
+
+    // The #31 page-tag line's fixture: a Chinese block
+    // whose English line arrived by the #30 absorb route —
+    // born into the block as a published version keeping
+    // its source number (2.0.0, not the stage's 1.0.0),
+    // with NO page_bindings row anywhere. A Japanese line
+    // holding only a draft stands by as the no-rep case.
+    fn absorbed_block_detail() -> Value {
+        json!({"renditions": [
+            {"rendition": {"id": "r-zh", "lang": "zh"}, "versions": [
+                {"id": "v-zh", "status": "normal", "semver": "1.0.0", "page_count": 3}
+            ]},
+            {"rendition": {"id": "r-en", "lang": "en"}, "versions": [
+                {"id": "v-en", "status": "normal", "semver": "2.0.0", "page_count": 3}
+            ]},
+            {"rendition": {"id": "r-ja", "lang": "ja"}, "versions": [
+                {"id": "v-ja-draft", "status": "draft", "semver": "", "page_count": 3}
+            ]}
+        ]})
+    }
+
+    #[test]
+    fn page_face_labels_derive_from_the_block_without_any_row() {
+        // No #105 click has happened, so the bindings read
+        // is empty — yet every stage page inside the
+        // representative's reach wears the English label,
+        // because the positional derivation pairs it by
+        // slot. The draft-only Japanese line earns nothing:
+        // it has no published representative.
+        let detail = absorbed_block_detail();
+        for slot in 0..3 {
+            let langs = bound_langs_of(&[], &detail, &[], "v-zh", Some(slot));
+            assert!(
+                langs.iter().any(|l| lang_code_of(l) == "en"),
+                "slot {slot} should wear the derived English label: {langs:?}"
+            );
+            assert!(
+                !langs.iter().any(|l| lang_code_of(l) == "ja"),
+                "slot {slot} must not wear a draft-only line's label: {langs:?}"
+            );
+        }
+        // The version face is untouched by the page-face
+        // derivation: it still reads its sibling pass.
+        let face = bound_langs_of(&[], &detail, &[], "v-zh", None);
+        assert!(face.iter().any(|l| lang_code_of(l) == "en"));
+    }
+
+    #[test]
+    fn page_face_derivation_stops_at_the_representatives_last_page() {
+        // The representative holds fewer pages than the
+        // stage: slots past its page count have no
+        // counterpart and wear no derived label.
+        let detail = json!({"renditions": [
+            {"rendition": {"id": "r-zh", "lang": "zh"}, "versions": [
+                {"id": "v-zh", "status": "normal", "semver": "1.0.0", "page_count": 4}
+            ]},
+            {"rendition": {"id": "r-en", "lang": "en"}, "versions": [
+                {"id": "v-en", "status": "normal", "semver": "1.0.0", "page_count": 2}
+            ]}
+        ]});
+        for slot in 0..2 {
+            let langs = bound_langs_of(&[], &detail, &[], "v-zh", Some(slot));
+            assert!(
+                langs.iter().any(|l| lang_code_of(l) == "en"),
+                "slot {slot} pairs into the representative: {langs:?}"
+            );
+        }
+        for slot in 2..4 {
+            let langs = bound_langs_of(&[], &detail, &[], "v-zh", Some(slot));
+            assert!(
+                !langs.iter().any(|l| lang_code_of(l) == "en"),
+                "slot {slot} is past the representative: {langs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_face_missing_mark_vetoes_the_derived_label() {
+        // Page 2 (slot 1) is marked missing toward English:
+        // the switch reads it as missing there and the #105
+        // count skips it, so the derived label must not
+        // appear on that page either — while the unmarked
+        // pages keep theirs.
+        let detail = absorbed_block_detail();
+        let bindings = vec![json!({
+            "id": "m",
+            "from_version_id": "v-zh",
+            "from_slot": 1,
+            "to_version_id": "v-en",
+            "to_slot": -1,
+            "kind": "missing",
+            "lang": "en"
+        })];
+        let marked = bound_langs_of(&bindings, &detail, &[], "v-zh", Some(1));
+        assert!(
+            !marked.iter().any(|l| lang_code_of(l) == "en"),
+            "the marked page wears no derived label: {marked:?}"
+        );
+        let plain = bound_langs_of(&bindings, &detail, &[], "v-zh", Some(0));
+        assert!(
+            plain.iter().any(|l| lang_code_of(l) == "en"),
+            "the unmarked page keeps its derived label: {plain:?}"
+        );
+    }
+
+    #[test]
+    fn page_face_row_and_derivation_do_not_double_a_label() {
+        // An explicit row (the #105 click) and the
+        // derivation name the same language for the same
+        // page: the label set still holds it exactly once.
+        let detail = absorbed_block_detail();
+        let bindings = vec![json!({
+            "id": "b",
+            "from_version_id": "v-zh",
+            "from_slot": 0,
+            "to_version_id": "v-en",
+            "to_slot": 0,
+            "lang": "en"
+        })];
+        let langs = bound_langs_of(&bindings, &detail, &[], "v-zh", Some(0));
+        assert_eq!(
+            langs.iter().filter(|l| lang_code_of(l) == "en").count(),
+            1,
+            "row + derivation must not double the label: {langs:?}"
+        );
     }
 }
