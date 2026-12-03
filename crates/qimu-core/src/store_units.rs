@@ -4114,7 +4114,14 @@ impl Store {
     /// Rides both unit_json payloads as `bound_langs`, so
     /// surfaces that never fetch per-unit bindings (the #30
     /// wall card) read the same sets the #31 faces compute
-    /// from the rows.
+    /// from the rows. The forward language read matches the
+    /// client's, including the verlabel round 3 stamp rule:
+    /// a row stamp equal to the anchor version's own current
+    /// language counts as unstamped (a frozen batch45
+    /// backfill value) and the far version's current
+    /// language is resolved live; #105's grouping read
+    /// (binding_group_lang) is a different read and keeps
+    /// trusting the stamp as filed.
     pub fn bound_langs_by_version(
         &self,
         unit_id: &str,
@@ -4215,21 +4222,39 @@ impl Store {
                     cache.insert(id.to_string(), lang.clone());
                     lang
                 };
+                let Some(near_lang) = resolve(&mut lang_cache, near) else {
+                    continue;
+                };
                 // Forward (this version is the anchor the
                 // binding is filed from): the row's own
                 // attribution is the filed language when set
                 // — the same rule the client's bound_langs_of
                 // reads; the reverse direction keeps the far
-                // anchor's own version language.
-                let far_resolved = if forward && !row.lang.is_empty() {
+                // anchor's own version language. verlabel
+                // round 3: a forward stamp naming the anchor
+                // version's OWN current language carries no
+                // attribution — the batch45 backfill froze
+                // stock rows at the target rendition's birth
+                // language before per-version marking
+                // existed and never re-checked — so it is
+                // read as unstamped and the far version's
+                // current language is resolved instead. Any
+                // other stamp, including a deliberate #105
+                // rebind attribution, is read exactly as
+                // filed. Such a frozen stamp contributes
+                // nothing today (the own-language exclusion
+                // below drops it), so this can only add
+                // languages to the digest, never remove one.
+                let far_resolved = if forward
+                    && !row.lang.is_empty()
+                    && crate::store::lang_code_of(&row.lang)
+                        != crate::store::lang_code_of(&near_lang)
+                {
                     Some(row.lang.clone())
                 } else {
                     resolve(&mut lang_cache, far)
                 };
-                let (Some(near_lang), Some(far_lang)) = (
-                    resolve(&mut lang_cache, near),
-                    far_resolved,
-                ) else {
+                let Some(far_lang) = far_resolved else {
                     continue;
                 };
                 // Code-normalized comparisons, as in the

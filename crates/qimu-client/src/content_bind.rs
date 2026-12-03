@@ -437,7 +437,12 @@ fn page_side_hit(
 /// attribution (`lang`) when set — a re-bind in #105
 /// re-files the row, and the anchor's labels follow the
 /// filing; while unset it falls back to the bound page's
-/// own (version) language, the pre-attribution read. The
+/// own (version) language, the pre-attribution read. On
+/// the VERSION face a stamp equal to the anchor version's
+/// own current language also counts as unset (verlabel
+/// round 3: the batch45 backfill froze such stamps before
+/// per-version marking existed — see the stamp read in
+/// the body). The
 /// REVERSE direction (this page is the bound-to end) keeps
 /// reading the far anchor's own (version) language — the
 /// attribution is the anchor side's filing, not the far
@@ -493,7 +498,26 @@ pub(super) fn bound_langs_of(
         } else {
             continue;
         };
-        let lang = if !filed.is_empty() {
+        // verlabel round 3 (version face only): a filed
+        // stamp naming the anchor version's OWN current
+        // language carries no attribution — the batch45
+        // backfill stamped stock rows from the target
+        // rendition's birth language before per-version
+        // marking existed and never re-checked, so a row
+        // bound before its far version was marked keeps a
+        // stamp frozen at the anchor's language and reads
+        // as a same-language row forever. Read such a stamp
+        // as unstamped and resolve the far version's
+        // current language live. Stamps naming any other
+        // language — including a deliberate #105 rebind
+        // attribution — are read exactly as filed, and the
+        // page face (Some slot) keeps the plain filed read.
+        // A stamp frozen at the own language contributes
+        // nothing today (the exclusion below drops it), so
+        // this can only add labels, never remove one.
+        let stamp_counts = !filed.is_empty()
+            && !(slot.is_none() && lang_code_of(&filed) == lang_code_of(&own));
+        let lang = if stamp_counts {
             filed
         } else {
             let Some(lang) = version_lang_of(detail, units, &far) else {
@@ -566,7 +590,13 @@ pub(super) fn cross_bound_lang_codes(
         } else {
             continue;
         };
-        let lang = if !filed.is_empty() {
+        // The same verlabel round 3 stamp read as
+        // bound_langs_of's version face (this walk is its
+        // mirror and has no page face): a stamp frozen at
+        // the anchor's own current language counts as
+        // unstamped, so the evidence covers exactly the
+        // versions the label set covers.
+        let lang = if !filed.is_empty() && lang_code_of(&filed) != lang_code_of(&own) {
             filed
         } else {
             let Some(lang) = version_lang_of(detail, units, &far) else {

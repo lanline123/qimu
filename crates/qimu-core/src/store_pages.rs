@@ -1510,12 +1510,30 @@ impl Store {
                 &serde_json::to_string(&failed).unwrap_or_default(),
             );
         }
-        // Page bindings: fill page-id addressing from (version, slot).
-        let bindings: Vec<(String, String, i64, String, i64)> = {
+        // Page bindings: align page-id addressing with the
+        // (version, slot) resolution. This began as a fill
+        // of the empty values the entity-ization ALTER left
+        // behind; verlabel round 3 widens it to stale values
+        // too — a stored id can name a page that has since
+        // left the version at that slot (draft page removal
+        // shifts the slot onto a surviving page while the
+        // row keeps the removed page's id), and the label
+        // reads key on the stored id, so a stale end never
+        // hits again. An end is rewritten only when its
+        // resolution is deterministic (the version loads,
+        // the slot is in bounds, the page there carries an
+        // id) and disagrees with the stored value; an end
+        // that does not resolve — version gone, slot out of
+        // bounds, an un-entitized version in the failed set
+        // above — keeps its stored value untouched, never
+        // blanked, never guessed. Once every resolvable end
+        // agrees with its resolution the pass writes
+        // nothing, so repeated opens are no-ops.
+        let bindings: Vec<(String, String, i64, String, String, i64, String)> = {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, from_version_id, from_slot, to_version_id, to_slot FROM page_bindings WHERE from_page_id='' OR to_page_id=''",
+                    "SELECT id, from_version_id, from_slot, from_page_id, to_version_id, to_slot, to_page_id FROM page_bindings",
                 )
                 .map_err(db_err)?;
             let rows = stmt
@@ -1525,7 +1543,9 @@ impl Store {
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 })
                 .map_err(db_err)?
@@ -1533,19 +1553,20 @@ impl Store {
                 .map_err(db_err)?;
             rows
         };
-        for (binding_id, from_vid, from_slot, to_vid, to_slot) in &bindings {
-            let page_id_at = |vid: &str, slot: i64| -> String {
+        for (binding_id, from_vid, from_slot, from_stored, to_vid, to_slot, to_stored) in &bindings {
+            let page_id_at = |vid: &str, slot: i64| -> Option<String> {
                 if slot < 0 {
-                    return String::new();
+                    return None;
                 }
                 self.get_version(vid)
                     .ok()
                     .and_then(|v| v.pages.get(slot as usize).map(|p| p.id.clone()))
-                    .unwrap_or_default()
+                    .filter(|id| !id.is_empty())
             };
-            let from_pid = page_id_at(from_vid, *from_slot);
-            let to_pid = page_id_at(to_vid, *to_slot);
-            if from_pid.is_empty() && to_pid.is_empty() {
+            let from_pid =
+                page_id_at(from_vid, *from_slot).unwrap_or_else(|| from_stored.clone());
+            let to_pid = page_id_at(to_vid, *to_slot).unwrap_or_else(|| to_stored.clone());
+            if from_pid == *from_stored && to_pid == *to_stored {
                 continue;
             }
             // Best-effort like the rest of this migration: one
