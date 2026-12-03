@@ -820,8 +820,8 @@ async fn main() {
         )
         .route("/v1/units/:id/use-sel", post(set_use_sel))
         .route(
-            "/v1/renditions/:id/language",
-            post(set_rendition_language),
+            "/v1/versions/:id/language",
+            post(set_version_language),
         )
         .route(
             "/v1/units/:id/move-pages-to-language",

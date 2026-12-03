@@ -223,7 +223,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "renditions", _, "seed-working"])
             | ("POST", ["v1", "renditions", _, "insert-version-at"])
             | ("POST", ["v1", "units", _, "use-sel"])
-            | ("POST", ["v1", "renditions", _, "language"])
+            | ("POST", ["v1", "versions", _, "language"])
             | ("POST", ["v1", "units", _, "move-pages-to-language"])
             | ("POST", ["v1", "units", _, "lang-mount"])
             | ("POST", ["v1", "units", _, "line-order"])
@@ -1239,24 +1239,25 @@ impl LocalStore {
                     store.set_use_sel(id, rendition_id, version_id)?;
                     Ok(json!({ "ok": true }))
                 }
-                // Language marking, whole-line form (user
-                // ruling 2026-12-01): relabel a rendition's
-                // language. A rendition this library does not
+                // Language marking, per-version form (user
+                // ruling 2026-12-03, superseding the 2026-12-01
+                // whole-line form): relabel ONE version's
+                // language. A version this library does not
                 // hold falls through to the server face
                 // (UNHANDLED), exactly like seed-working.
-                ("POST", ["v1", "renditions", id, "language"]) => {
+                ("POST", ["v1", "versions", id, "language"]) => {
                     let store = self.store.lock().unwrap();
-                    if store.get_rendition(id).is_err() {
+                    if store.get_version(id).is_err() {
                         return Err(UNHANDLED.to_string());
                     }
                     let lang = body
                         .get("lang")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let rend = store.set_rendition_language(id, lang)?;
+                    let ver = store.set_version_language(id, lang)?;
                     Ok(json!({
                         "ok": true,
-                        "rendition": serde_json::to_value(&rend).unwrap_or(Value::Null),
+                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                     }))
                 }
                 // Language marking, subset form (user ruling

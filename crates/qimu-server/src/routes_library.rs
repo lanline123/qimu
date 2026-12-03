@@ -1217,37 +1217,40 @@ pub(crate) async fn set_lang_mount(
 }
 
 #[derive(Deserialize)]
-pub(crate) struct RenditionLanguageReq {
+pub(crate) struct VersionLanguageReq {
     lang: String,
 }
 
-/// POST /v1/renditions/:id/language — language marking,
-/// whole-line form (user ruling 2026-12-01): relabel the
-/// rendition's language (core `Store::set_rendition_language`).
-/// Every language derivation in the system reads this field,
-/// so the relabel is effective everywhere at once; a target
-/// outside the configured list and a same-form collision
-/// refuse in core. Same capability shape as use-sel.
-pub(crate) async fn set_rendition_language(
+/// POST /v1/versions/:id/language — language marking,
+/// per-version form (user ruling 2026-12-03, superseding
+/// the 2026-12-01 whole-line form): relabel ONE version's
+/// language (core `Store::set_version_language`). Every
+/// language derivation in the system reads the version's
+/// own field, so the relabel moves exactly that version;
+/// a target outside the configured list refuses in core,
+/// and there is no same-form collision refusal anymore.
+/// Same capability shape as use-sel.
+pub(crate) async fn set_version_language(
     State(st): State<St>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<RenditionLanguageReq>,
+    Json(req): Json<VersionLanguageReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let unit = {
         let store = st.store.lock().unwrap();
-        let rend = store.get_rendition(&id).map_err(|_| not_found())?;
+        let ver = store.get_version(&id).map_err(|_| not_found())?;
+        let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
         store.get_unit(&rend.unit_id).map_err(bad)?
     };
     need_cap(&st, &user, &unit.group_id, "publish")?;
     let store = st.store.lock().unwrap();
-    let rend = store
-        .set_rendition_language(&id, &req.lang)
+    let ver = store
+        .set_version_language(&id, &req.lang)
         .map_err(bad)?;
     Ok(Json(json!({
         "ok": true,
-        "rendition": serde_json::to_value(&rend).unwrap_or(Value::Null),
+        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
     })))
 }
 

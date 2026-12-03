@@ -349,6 +349,20 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// The birth language of a brand-new version in this
+    /// rendition (per-version language model, user ruling
+    /// 2026-12-03): the rendition's own lang, which survives
+    /// in the new model as exactly this — the container's
+    /// birth language a version with no source version is
+    /// stamped with. A missing rendition stamps empty; the
+    /// `Store::open` backfill and the read-side fallback
+    /// heal an empty stamp, never a wrong one.
+    fn rendition_birth_lang(&self, rendition_id: &str) -> String {
+        self.get_rendition(rendition_id)
+            .map(|r| r.lang)
+            .unwrap_or_default()
+    }
+
     pub fn list_renditions(&self, unit_id: &str) -> SResult<Vec<RenditionRec>> {
         let mut stmt = self
             .conn
@@ -389,10 +403,11 @@ impl Store {
             pub_reason: r.get(13)?,
             pub_by: r.get(14)?,
             pub_at: r.get(15)?,
+            lang: r.get(16)?,
         })
     }
 
-    const VERSION_COLS: &'static str = "id, rendition_id, semver, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, scripts_json, line_pos, pub_reason, pub_by, pub_at";
+    const VERSION_COLS: &'static str = "id, rendition_id, semver, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, scripts_json, line_pos, pub_reason, pub_by, pub_at, lang";
 
     /// Insert a version from a fragment PPTX: computes per-page fingerprints,
     /// titles and searchable text from the fragment itself.
@@ -501,9 +516,13 @@ impl Store {
         // the same instant as its created_ms; any other birth
         // state leaves the stamp at 0 (never published).
         let at = now_ms();
+        // Birth language stamp (per-version language model,
+        // user ruling 2026-12-03): a brand-new version takes
+        // its rendition's birth language.
+        let birth_lang = self.rendition_birth_lang(rendition_id);
         self.conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
                 params![
                     id,
                     rendition_id,
@@ -522,7 +541,8 @@ impl Store {
                     status,
                     serde_json::to_string(&scripts).unwrap_or_default(),
                     line_pos,
-                    if status == "normal" { at } else { 0 }
+                    if status == "normal" { at } else { 0 },
+                    birth_lang
                 ],
             )
             .map_err(db_err)?;
@@ -678,9 +698,13 @@ impl Store {
         // insert_version_with_scripts: 'normal' at birth is
         // stamped with the birth instant, anything else 0.
         let at = now_ms();
+        // Birth language stamp (per-version language model,
+        // user ruling 2026-12-03): a brand-new version takes
+        // its rendition's birth language.
+        let birth_lang = self.rendition_birth_lang(rendition_id);
         self.conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
                 params![
                     id,
                     rendition_id,
@@ -699,7 +723,8 @@ impl Store {
                     status,
                     serde_json::to_string(&scripts).unwrap_or_default(),
                     line_pos,
-                    if status == "normal" { at } else { 0 }
+                    if status == "normal" { at } else { 0 },
+                    birth_lang
                 ],
             )
             .map_err(db_err)?;
@@ -2164,7 +2189,7 @@ impl Store {
         let id = new_id("ver");
         self.conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, lang) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10,?11)",
                 params![
                     id,
                     rendition_id,
@@ -2175,7 +2200,12 @@ impl Store {
                     src.pages.len() as i64,
                     serde_json::to_string(&src.pages).unwrap_or_default(),
                     text_all,
-                    serde_json::to_string(&src.scripts).unwrap_or_default()
+                    serde_json::to_string(&src.scripts).unwrap_or_default(),
+                    // Birth language stamp: the working draft
+                    // follows the language of the version it
+                    // was seeded from (user ruling 2026-12-03,
+                    // decision point 4).
+                    src.lang.clone()
                 ],
             )
             .map_err(db_err)?;
@@ -2609,6 +2639,11 @@ impl Store {
         }
         let hash = self.file_put(fragment)?;
         let at = now_ms();
+        // Birth language stamp (per-version language model,
+        // user ruling 2026-12-03): the seam-born version is
+        // brand-new in its rendition and takes its birth
+        // language.
+        let birth_lang = self.rendition_birth_lang(rendition_id);
         // Phase 1: park every shifting version on a temporary
         // high number so the unique index never sees two rows
         // holding the same number mid-cascade.
@@ -2653,7 +2688,7 @@ impl Store {
         let id = new_id("ver");
         self.conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
                 params![
                     id,
                     rendition_id,
@@ -2672,7 +2707,8 @@ impl Store {
                     "normal",
                     serde_json::to_string(&scripts).unwrap_or_default(),
                     Option::<i64>::None,
-                    at
+                    at,
+                    birth_lang
                 ],
             )
             .map_err(db_err)?;
@@ -3049,25 +3085,29 @@ impl Store {
         codes
     }
 
-    /// Language marking, whole-line form (user ruling
-    /// 2026-12-01): relabel one rendition's language. The
-    /// rendition row IS the language of every version and page
-    /// under it — #105's language modules, the page-binding
-    /// targets, the #31 language chips and the cross-source
-    /// drawer all derive a page's language from this field at
-    /// read time, so the relabel takes effect everywhere at
-    /// once and nothing else needs rewriting. Refusals: a
-    /// target outside the configured list, and a collision —
-    /// the unit already holding a rendition of the SAME form
-    /// in the target language (two lines of one form ×
-    /// language would make every language derivation
-    /// ambiguous; merging lines is a human decision, never a
-    /// silent side effect of a marking).
-    pub fn set_rendition_language(
+    /// Language marking, per-version form (user ruling
+    /// 2026-12-03, superseding the 2026-12-01 whole-line
+    /// form): relabel ONE version's language. The language
+    /// truth lives on the version row — #105's language
+    /// modules, the page-binding attribution defaults, the
+    /// #31 grouping and the export/cover line choices all
+    /// derive a version's language from its own `lang`, so
+    /// the relabel moves exactly this version and nothing
+    /// else: sibling versions of the same rendition keep
+    /// their languages. There is deliberately NO collision
+    /// refusal (the whole-line form's same-form clash check
+    /// died with it): two versions of one form may carry the
+    /// same language — a "language line" is a read-time
+    /// grouping by (form, lang), not a storage constraint,
+    /// and derivations that need one representative of a
+    /// language take the group's in-use / newest version.
+    /// Refusal: a target outside the configured list (the
+    /// marking caliber's standing rule).
+    pub fn set_version_language(
         &self,
-        rendition_id: &str,
+        version_id: &str,
         new_lang: &str,
-    ) -> SResult<RenditionRec> {
+    ) -> SResult<VersionRec> {
         let target = new_lang.trim().to_string();
         let codes = self.configured_lang_codes();
         if !codes.iter().any(|c| c == &target) {
@@ -3076,28 +3116,17 @@ impl Store {
                 codes.join("、")
             ));
         }
-        let rend = self.get_rendition(rendition_id)?;
-        if rend.lang == target {
-            return Ok(rend);
-        }
-        let clash = self
-            .list_renditions(&rend.unit_id)?
-            .into_iter()
-            .any(|r| r.id != rend.id && r.form == rend.form && r.lang == target);
-        if clash {
-            return Err(format!(
-                "该内容块已有「{} · {}」版本线，未改动",
-                rend.form,
-                crate::store::badge_lang_name(&target)
-            ));
+        let ver = self.get_version(version_id)?;
+        if ver.lang == target {
+            return Ok(ver);
         }
         self.conn
             .execute(
-                "UPDATE renditions SET lang=?2 WHERE id=?1",
-                params![rendition_id, target],
+                "UPDATE versions SET lang=?2 WHERE id=?1",
+                params![version_id, target],
             )
             .map_err(db_err)?;
-        self.get_rendition(rendition_id)
+        self.get_version(version_id)
     }
 
     /// Language marking, subset form (user ruling 2026-12-01,
@@ -3113,13 +3142,25 @@ impl Store {
     ///   language is never born here; without a line, one is
     ///   created with a working draft holding exactly the
     ///   moved pages (seed_working_draft's row shape).
+    /// - Per-version language model (user ruling 2026-12-03):
+    ///   the SOURCE language is the source VERSION's own lang
+    ///   (its rendition's birth language only as the empty-
+    ///   stamp fallback), and the receiving surface must
+    ///   itself speak the target language: a working draft
+    ///   follows the language of the version it was seeded
+    ///   from, so a surface holding ANOTHER language never
+    ///   absorbs the pages — they birth a new NUMBERED draft
+    ///   stamped with the target language in the same line
+    ///   instead (decision point 5), neither mixed into the
+    ///   foreign-language draft nor refused.
     /// - A DRAFT / WORKING source gives its pages up (a move,
     ///   through the governed `remove_draft_pages`, bindings
     ///   remapped by its discipline); a PUBLISHED source keeps
     ///   them (a copy — published history is never rewritten).
-    /// - Taking EVERY page is refused: that is the whole-line
-    ///   relabel's job (`set_rendition_language`), and the
-    ///   remove path's own never-empty guard backs it.
+    /// - Taking EVERY page is refused: that is the version
+    ///   relabel's job (`set_version_language` — mark the
+    ///   version card itself), and the remove path's own
+    ///   never-empty guard backs it.
     /// Everything byte-facing is built BEFORE any row is
     /// touched (the draft-edit discipline): both the moved and
     /// the surviving fragments are reassembled up front, and a
@@ -3146,7 +3187,16 @@ impl Store {
         if src_rend.unit_id != unit_id {
             return Err("版本不属于该内容块".into());
         }
-        if src_rend.lang == target {
+        // The source language is the source VERSION's own
+        // lang (per-version language model, user ruling
+        // 2026-12-03); the rendition's birth language is
+        // only the fallback for an unstamped row.
+        let src_lang = if src.lang.is_empty() {
+            src_rend.lang.clone()
+        } else {
+            src.lang.clone()
+        };
+        if src_lang == target {
             return Err(format!(
                 "所选页已是{}，未改动",
                 crate::store::badge_lang_name(&target)
@@ -3177,7 +3227,7 @@ impl Store {
             return Err("未选择页面".into());
         }
         if picked.len() >= cur.len() {
-            return Err("所选页是该版本的全部页面，请对整条版本线改语言".into());
+            return Err("所选页是该版本的全部页面，请直接对该版本卡标记语言".into());
         }
         picked.sort_unstable();
         let moving = src.status == "draft" || src.status == "working";
@@ -3234,6 +3284,65 @@ impl Store {
             }
             None => None,
         };
+        // Language-conflict plan (per-version language
+        // model, user ruling 2026-12-03, decision point 5):
+        // the resolved surface receives the pages in place
+        // only when it speaks the target language itself — a
+        // working draft follows its seed source's language,
+        // so a surface holding ANOTHER language must not
+        // absorb them. On conflict the pages birth a new
+        // NUMBERED draft in the target line instead; its
+        // number and basis are planned here, still in the
+        // pre-mutation phase, by the merge-born draft's rule
+        // (the next free minor above the line's newest
+        // numbered version; a line without one starts at
+        // 1.0.0 on the unit's current revision). The birth
+        // goes through insert_version_from_pages, whose
+        // birth stamp is the rendition's lang — and this
+        // line's birth language IS the target.
+        let conflict_birth: Option<(SemVer, i64)> =
+            match (&existing, &existing_surface) {
+                (Some(r), Some(w)) => {
+                    let surface_lang = if w.lang.is_empty() {
+                        &r.lang
+                    } else {
+                        &w.lang
+                    };
+                    if surface_lang == &target {
+                        None
+                    } else {
+                        let plan = match self.latest_version(&r.id)? {
+                            Some(head) => {
+                                let base = SemVer::parse(&head.semver)
+                                    .map_err(|_| {
+                                        "目标语言版本线编号无效".to_string()
+                                    })?;
+                                let mut cand =
+                                    base.bumped(crate::semver::Increment::Minor);
+                                let mut guard = 0;
+                                while self
+                                    .check_semver_free(&r.id, cand, None)
+                                    .is_err()
+                                {
+                                    cand = cand
+                                        .bumped(crate::semver::Increment::Minor);
+                                    guard += 1;
+                                    if guard > 10000 {
+                                        return Err("版本号分配失败".into());
+                                    }
+                                }
+                                (cand, head.basis_revision)
+                            }
+                            None => (
+                                SemVer::new(1, 0, 0),
+                                self.get_unit(unit_id)?.current_revision,
+                            ),
+                        };
+                        Some(plan)
+                    }
+                }
+                _ => None,
+            };
         // Mutations, in an order whose every step was
         // pre-validated above: a move takes the pages out of
         // the source first (the remove path re-checks the same
@@ -3245,9 +3354,37 @@ impl Store {
             self.remove_draft_pages(&src.id, &moved_ids)?;
         }
         let landed = match (&existing, &existing_surface) {
-            (Some(r), Some(w)) => self
+            (Some(r), Some(w)) if conflict_birth.is_none() => self
                 .insert_draft_pages(&w.id, w.pages.len(), &frag_bytes)
                 .map(|v| (r.id.clone(), v)),
+            (Some(r), Some(_)) => {
+                let (semver, basis_revision) =
+                    conflict_birth.expect("conflict implies a birth plan");
+                let texts: Vec<String> = moved_pkgs
+                    .iter()
+                    .map(|pkg| -> String {
+                        crate::pptx::slides(pkg)
+                            .ok()
+                            .and_then(|ss| ss.into_iter().next())
+                            .and_then(|s| pkg.get_text(&s.part).ok())
+                            .map(|xml| crate::text::slide_full_text(&xml))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                self.insert_version_from_pages(
+                    &r.id,
+                    semver,
+                    basis_revision,
+                    author,
+                    "标记语言迁入的页（目标线草稿为异语言，另起草稿）",
+                    "draft",
+                    &moved_pages,
+                    &texts,
+                    &moved_scripts,
+                    Some(&frag_bytes),
+                )
+                .map(|v| (r.id.clone(), v))
+            }
             _ => {
                 let r = self.get_or_create_rendition(unit_id, &src_rend.form, &target)?;
                 let texts: Vec<String> = moved_pkgs
@@ -3265,7 +3402,7 @@ impl Store {
                 let id = new_id("ver");
                 self.conn
                     .execute(
-                        "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10)",
+                        "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, lang) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10,?11)",
                         params![
                             id,
                             r.id,
@@ -3276,7 +3413,11 @@ impl Store {
                             moved_pages.len() as i64,
                             serde_json::to_string(&moved_pages).unwrap_or_default(),
                             texts.join("\n"),
-                            serde_json::to_string(&moved_scripts).unwrap_or_default()
+                            serde_json::to_string(&moved_scripts).unwrap_or_default(),
+                            // Birth language stamp: the newborn
+                            // line's working draft speaks the
+                            // target language it was born for.
+                            target.clone()
                         ],
                     )
                     .map_err(db_err)?;
@@ -3921,11 +4062,19 @@ impl Store {
                     if let Some(hit) = cache.get(id) {
                         return hit.clone();
                     }
-                    let lang = self
-                        .get_version(id)
-                        .ok()
-                        .and_then(|v| self.get_rendition(&v.rendition_id).ok())
-                        .map(|r| r.lang);
+                    // Per-version language model (user ruling
+                    // 2026-12-03): a version's language is its
+                    // own row's lang; the rendition's birth
+                    // language is only the empty-stamp fallback.
+                    let lang = self.get_version(id).ok().and_then(|v| {
+                        if v.lang.is_empty() {
+                            self.get_rendition(&v.rendition_id)
+                                .ok()
+                                .map(|r| r.lang)
+                        } else {
+                            Some(v.lang)
+                        }
+                    });
                     cache.insert(id.to_string(), lang.clone());
                     lang
                 };
@@ -3934,7 +4083,7 @@ impl Store {
                 // attribution is the filed language when set
                 // — the same rule the client's bound_langs_of
                 // reads; the reverse direction keeps the far
-                // anchor's rendition language.
+                // anchor's own version language.
                 let far_resolved = if forward && !row.lang.is_empty() {
                     Some(row.lang.clone())
                 } else {

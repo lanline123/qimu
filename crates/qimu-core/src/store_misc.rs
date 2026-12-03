@@ -24,7 +24,7 @@ impl Store {
     // re-created) is refused with a user-readable reason and
     // writes nothing — an undo must never half-land.
 
-    const VERSION_SNAP_COLS: &'static str = "id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json";
+    const VERSION_SNAP_COLS: &'static str = "id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, lang";
 
     fn row_to_version_snap(r: &rusqlite::Row) -> rusqlite::Result<VersionRowSnap> {
         Ok(VersionRowSnap {
@@ -44,6 +44,7 @@ impl Store {
             text_all: r.get(13)?,
             status: r.get(14)?,
             scripts_json: r.get(15)?,
+            lang: r.get(16)?,
         })
     }
 
@@ -367,14 +368,19 @@ impl Store {
         let id = new_id("ver");
         self.conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,0,'[]','','working','[]')",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, lang) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,0,'[]','','working','[]',?7)",
                 params![
                     id,
                     rend.id,
                     unit.current_revision,
                     author,
                     now_ms(),
-                    hash
+                    hash,
+                    // Birth language stamp (per-version
+                    // language model, user ruling 2026-12-03):
+                    // a brand-new receiving draft takes its
+                    // rendition's birth language.
+                    rend.lang.clone()
                 ],
             )
             .map_err(db_err)?;
@@ -490,7 +496,7 @@ impl Store {
         }
         for v in &snap.versions {
             tx.execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     v.id,
                     v.rendition_id,
@@ -516,7 +522,10 @@ impl Store {
                         v.created_ms
                     } else {
                         0
-                    }
+                    },
+                    // The row's own language stamp, restored
+                    // verbatim from the snapshot.
+                    v.lang.clone()
                 ],
             )
             .map_err(db_err)?;
@@ -926,7 +935,7 @@ impl Store {
         )?;
         let v = &created.row;
         tx.execute(
-            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, line_pos, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 v.id,
                 v.rendition_id,
@@ -949,7 +958,10 @@ impl Store {
                     v.created_ms
                 } else {
                     0
-                }
+                },
+                // The row's own language stamp, restored
+                // verbatim from the snapshot.
+                v.lang.clone()
             ],
         )
         .map_err(db_err)?;
@@ -1121,7 +1133,7 @@ impl Store {
             }
         } else {
             tx.execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     post.id,
                     post.rendition_id,
@@ -1146,7 +1158,10 @@ impl Store {
                         post.created_ms
                     } else {
                         0
-                    }
+                    },
+                    // The row's own language stamp, restored
+                    // verbatim from the snapshot.
+                    post.lang.clone()
                 ],
             )
             .map_err(db_err)?;
@@ -1257,7 +1272,7 @@ impl Store {
         // same column set and the same published-stamp rule:
         // a draft's stamp is 0).
         tx.execute(
-            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 created.id,
                 created.rendition_id,
@@ -1279,7 +1294,10 @@ impl Store {
                     created.created_ms
                 } else {
                     0
-                }
+                },
+                // The row's own language stamp, restored
+                // verbatim from the snapshot.
+                created.lang.clone()
             ],
         )
         .map_err(db_err)?;
@@ -3411,20 +3429,21 @@ impl Store {
 
     /// The content languages this library actually holds
     /// content in (language priority, user ruling 2026-12-02):
-    /// the distinct languages of every rendition, plus every
+    /// the distinct languages of every version, plus every
     /// language a version's language-mount row names.
-    /// Page-language marks live ON renditions and #105 page
-    /// bindings point at versions of renditions, so both are
-    /// covered by the rendition leg; the mount leg catches a
-    /// language a version line tracks before any rendition of
-    /// it exists. Raw stored strings — callers normalize with
-    /// their language-code table. The settings language
-    /// manager refuses to delete any language listed here.
+    /// Page-language marks live ON versions (per-version
+    /// language model, user ruling 2026-12-03) and #105 page
+    /// bindings point at versions, so both are covered by
+    /// the version leg; the mount leg catches a language a
+    /// version line tracks before any version carries it.
+    /// Raw stored strings — callers normalize with their
+    /// language-code table. The settings language manager
+    /// refuses to delete any language listed here.
     pub fn languages_in_use(&self) -> SResult<Vec<String>> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT lang FROM renditions \
+                "SELECT lang FROM versions \
                  UNION SELECT lang FROM version_lang_mounts",
             )
             .map_err(db_err)?;

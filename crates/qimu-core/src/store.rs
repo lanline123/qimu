@@ -676,6 +676,18 @@ pub struct VersionRec {
     pub pub_by: String,
     #[serde(default)]
     pub pub_at: i64,
+    /// The version's own language (per-version language
+    /// model, user ruling 2026-12-03): the language truth
+    /// lives on the version row — every derivation reads
+    /// this field. The rendition's `lang` survives only as
+    /// the birth default a brand-new version is stamped
+    /// with and the fallback for an empty stamp. Stamped at
+    /// birth (a derived version inherits its source's lang,
+    /// a brand-new one its rendition's) and backfilled from
+    /// the rendition at `Store::open` for stock rows, so a
+    /// persisted empty value is transient, never semantic.
+    #[serde(default)]
+    pub lang: String,
 }
 
 /// One row of the `edit_locks` table (page edit lock,
@@ -1333,6 +1345,11 @@ pub struct VersionRowSnap {
     pub text_all: String,
     pub status: String,
     pub scripts_json: String,
+    /// The row's own language stamp (per-version language
+    /// model, user ruling 2026-12-03): carried verbatim so a
+    /// resurrection restores the language the row had, which
+    /// may differ from its rendition's birth language.
+    pub lang: String,
 }
 
 /// One version row of a rendition line plus its display
@@ -2023,6 +2040,7 @@ impl Store {
             ("versions", "pub_by", "TEXT NOT NULL DEFAULT ''"),
             ("versions", "pub_at", "INTEGER NOT NULL DEFAULT 0"),
             ("versions", "published_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("versions", "lang", "TEXT NOT NULL DEFAULT ''"),
             ("index_branches", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
             ("index_branches", "seq_page_count", "INTEGER NOT NULL DEFAULT 0"),
             ("index_branches", "created_ms", "INTEGER NOT NULL DEFAULT 0"),
@@ -2067,6 +2085,22 @@ impl Store {
         // stamped rows no longer match, so later opens no-op.
         conn.execute(
             "UPDATE versions SET published_ms = created_ms WHERE published_ms = 0 AND status IN ('normal', 'recalled')",
+            [],
+        )
+        .map_err(db_err)?;
+        // Version-language inheritance (per-version language
+        // model, user ruling 2026-12-03): the language truth
+        // moves from the rendition row to the version row, so
+        // stock versions inherit the language their rendition
+        // currently carries — under the old model that was
+        // the whole line's language, so no visible behavior
+        // changes at the move. The same UPDATE is the birth-
+        // stamp safety net: a version row any insert path
+        // forgot to stamp heals here instead of staying
+        // permanently empty. Idempotent: only empty rows
+        // match, so later opens no-op.
+        conn.execute(
+            "UPDATE versions SET lang = (SELECT lang FROM renditions WHERE renditions.id = versions.rendition_id) WHERE lang = ''",
             [],
         )
         .map_err(db_err)?;
@@ -3755,7 +3789,7 @@ mod version_management_tests {
         store
             .conn
             .execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status) VALUES(?1,?2,?3,?4,?5,?6,1,'tester','original',1,'',0,'[]',?7)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES(?1,?2,?3,?4,?5,?6,1,'tester','original',1,'',0,'[]',?7,'zh')",
                 params![id, rendition_id, semver, parts.0, parts.1, parts.2, status],
             )
             .unwrap();

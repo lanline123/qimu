@@ -1867,6 +1867,7 @@ impl Store {
             scripts_json: String,
             frag_hash: String,
             page_count: i64,
+            lang: String,
         }
         let mut seed_inserts: Vec<SeedInsert> = Vec::new();
         for seed in &plan.seeds {
@@ -1890,6 +1891,26 @@ impl Store {
                     |r| r.get(0),
                 )
                 .map_err(db_err)?;
+            // Birth language stamp (per-version language
+            // model, user ruling 2026-12-03): the seeded
+            // draft follows the language of the source
+            // version it was seeded from — decision point
+            // 4, the same read as seed_working_draft's
+            // src.lang (src above is that source version's
+            // VersionRec). Fallback chain: an empty source
+            // lang falls back to the rendition's birth
+            // language (read directly here; the
+            // store_units helper is module-private); if
+            // that is empty too the stamp stays empty and
+            // the Store::open backfill heals it — never a
+            // wrong language.
+            let birth_lang = if src.lang.is_empty() {
+                self.get_rendition(&seed.rendition_id)
+                    .map(|r| r.lang)
+                    .unwrap_or_default()
+            } else {
+                src.lang.clone()
+            };
             seed_inserts.push(SeedInsert {
                 rendition_id: seed.rendition_id.clone(),
                 basis_revision: src.basis_revision,
@@ -1898,6 +1919,7 @@ impl Store {
                 scripts_json: serde_json::to_string(&src.scripts).unwrap_or_default(),
                 frag_hash,
                 page_count: new_pages.len() as i64,
+                lang: birth_lang,
             });
         }
 
@@ -1981,7 +2003,7 @@ impl Store {
         }
         for s in &seed_inserts {
             tx.execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10)",
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, lang) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10,?11)",
                 params![
                     new_id("ver"),
                     s.rendition_id,
@@ -1992,7 +2014,8 @@ impl Store {
                     s.page_count,
                     s.pages_json,
                     s.text_all,
-                    s.scripts_json
+                    s.scripts_json,
+                    s.lang
                 ],
             )
             .map_err(db_err)?;
