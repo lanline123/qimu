@@ -1341,6 +1341,29 @@ impl App {
             SrFrame::Deck(d) => s(&d.item, "id"),
             _ => return,
         };
+        // Published-face mode (user model 2026-12-04
+        // 01:01/01:04): a LIVE showroom item is a
+        // publication — its switch re-presents the publish
+        // set through the target language's own line
+        // (anchor number, else closest, else the
+        // priority-first language as a marked substitute).
+        // A local row that is not live (a submission still
+        // in review, a rejected one) is a working object
+        // and keeps the standing working resolution with
+        // its binding-driven counterparts, untouched. The
+        // priority language is the global list's first
+        // code — the same list the toolbar's pick promotes
+        // into — read fresh at every switch.
+        let (published, priority_lang) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (
+                s(&d.item, "state") == "live",
+                self.lang_priority_codes()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default(),
+            ),
+            _ => (false, String::new()),
+        };
         // This deck's open notes opening retires first: its
         // pages are the pre-switch sequence and its script
         // saves belong to it. The close folds its saved
@@ -1401,6 +1424,8 @@ impl App {
             CallReq::LangApply {
                 target: target.clone(),
                 items: Value::Array(items),
+                published,
+                priority_lang,
             },
         ) {
             SubmitResult::Flight(token) => {
@@ -1573,7 +1598,21 @@ impl App {
                         );
                     }
                 }
-                kept.push(false);
+                // A bound entry whose landed version wears
+                // a language OTHER than the target is the
+                // published face's substitute presentation
+                // (user ruling 2026-12-04 01:09): the
+                // published resolution fell back to the
+                // priority-first language because the block
+                // holds no published version in the target
+                // language, and the substitute is marked
+                // 缺译 exactly like a kept entry — the pages
+                // still rebuild onto the landed version
+                // above, only the mark differs. Working-face
+                // bound results always wear the target
+                // language itself, so nothing changes there.
+                let landed_lang = s(&res["entry"], "lang");
+                kept.push(!landed_lang.is_empty() && landed_lang != target);
                 scattered.push(false);
                 unavail.push(false);
             } else {

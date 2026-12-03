@@ -702,6 +702,8 @@ impl App {
             CallReq::LangApply {
                 target: target.to_string(),
                 items: Value::Array(items),
+                published: false,
+                priority_lang: String::new(),
             },
         ) {
             SubmitResult::Flight(token) => {

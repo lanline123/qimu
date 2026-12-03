@@ -111,6 +111,18 @@ pub(super) enum CallReq {
     LangApply {
         target: String,
         items: Value,
+        /// Published-face mode (showroom line, user model
+        /// 2026-12-04 01:01/01:04): a LIVE showroom deck's
+        /// submission asks the lang-resolve route for the
+        /// published selection (anchor number, else closest,
+        /// else the priority-first language as a marked
+        /// substitute) and names that priority language for
+        /// the fallback step. The index submission and
+        /// working-face decks leave both at their defaults
+        /// and the route answers with the standing working
+        /// resolution, byte for byte.
+        published: bool,
+        priority_lang: String,
     },
     /// The materialization pipeline (async P3): the
     /// org-copy chain's remote legs (fetch + import/open +
@@ -824,13 +836,23 @@ async fn exec_on_worker(
             }
             (knocked, Ok(json!({ "steps": done })))
         }
-        CallReq::LangApply { target, items } => {
+        CallReq::LangApply {
+            target,
+            items,
+            published,
+            priority_lang,
+        } => {
+            let mut body = json!({ "lang": target, "items": items });
+            if *published {
+                body["mode"] = json!("published");
+                body["priority_lang"] = json!(priority_lang);
+            }
             let (mut knocked, r) = exec_work_once(
                 &client,
                 &snap,
                 "POST",
                 "/v1/lang-resolve",
-                Some(&json!({ "lang": target, "items": items })),
+                Some(&body),
             )
             .await;
             let resolve = match r {

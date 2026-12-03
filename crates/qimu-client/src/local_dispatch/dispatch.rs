@@ -2388,7 +2388,25 @@ impl LocalStore {
                     {
                         return Err(UNHANDLED.to_string());
                     }
-                    let outcome = store.lang_switch_resolve(&items, &lang);
+                    let outcome = if body.get("mode").and_then(|v| v.as_str())
+                        == Some("published")
+                    {
+                        // Published-face resolution (user
+                        // model 2026-12-04): a LIVE showroom
+                        // deck re-presents its publish set
+                        // through the target language's own
+                        // line — anchor number, else closest,
+                        // else the priority-first language as
+                        // a marked substitute. Only deck
+                        // submissions of live items ask for
+                        // it; every other caller keeps the
+                        // standing working resolution below.
+                        let priority =
+                            str_field(&body, "priority_lang").unwrap_or_default();
+                        store.lang_switch_resolve_published(&items, &lang, &priority)
+                    } else {
+                        store.lang_switch_resolve(&items, &lang)
+                    };
                     Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
                 }
                 // ---- attachments (P4) ----
