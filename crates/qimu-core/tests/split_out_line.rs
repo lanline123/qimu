@@ -342,6 +342,7 @@ fn locked(
         },
         locked_semver: Some(version.semver.clone()),
         excerpt_slots: None,
+        provisional: None,
     }
 }
 
@@ -353,6 +354,7 @@ fn follow(unit_id: &str, rendition_id: &str, lang: &str) -> IndexEntry {
         policy: EntryPolicy::FollowLatest,
         locked_semver: None,
         excerpt_slots: None,
+        provisional: None,
     }
 }
 

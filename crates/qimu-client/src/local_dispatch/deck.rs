@@ -224,6 +224,7 @@ pub(crate) fn unit_pages_entries(
             },
             locked_semver: None,
             excerpt_slots,
+            provisional: None,
         });
     }
     Ok(entries)
@@ -344,6 +345,7 @@ pub(crate) fn entry_set_entries(
                 },
                 locked_semver: None,
                 excerpt_slots: Some(tokens),
+                provisional: None,
             });
         }
         Ok(())

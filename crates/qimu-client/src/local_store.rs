@@ -755,9 +755,10 @@ impl LocalStore {
         source: &UnitSnapshot,
         pre: &VersionRowSnap,
         post: &VersionRowSnap,
+        rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.undo_merge(source, pre, post)
+        store.undo_merge(source, pre, post, rebinds)
     }
 
     /// 缝位新建版本 (user ruling 2026-12-02): the whole
@@ -909,9 +910,10 @@ impl LocalStore {
         source: &UnitSnapshot,
         pre: &VersionRowSnap,
         post: &VersionRowSnap,
+        rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.redo_merge(source, pre, post)
+        store.redo_merge(source, pre, post, rebinds)
     }
 
     /// Whole-card merge into new drafts (user ruling
@@ -924,18 +926,20 @@ impl LocalStore {
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
+        rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.undo_merge_new_draft(source, created)
+        store.undo_merge_new_draft(source, created, rebinds)
     }
 
     pub fn redo_merge_new_draft(
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
+        rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.redo_merge_new_draft(source, created)
+        store.redo_merge_new_draft(source, created, rebinds)
     }
 
     /// Dual-route card merge (user ruling 2026-12-03):
@@ -2102,6 +2106,7 @@ mod tests {
                 policy: EntryPolicy::FollowLatest,
                 locked_semver: None,
                 excerpt_slots: None,
+                provisional: None,
             };
             let index = store
                 .create_index(

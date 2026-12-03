@@ -1210,6 +1210,7 @@ impl Store {
                 },
                 locked_semver: Some(u.semver.clone()),
                 excerpt_slots: None,
+                provisional: None,
             })
             .collect();
         let existing = self.list_indexes(None)?;

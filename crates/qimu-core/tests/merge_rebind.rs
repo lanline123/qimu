@@ -298,6 +298,7 @@ fn entry(
         policy,
         locked_semver: locked_semver.map(str::to_string),
         excerpt_slots: None,
+        provisional: None,
     }
 }
 

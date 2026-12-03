@@ -704,6 +704,7 @@ impl Store {
                     },
                     locked_semver: Some(ver.semver.clone()),
                     excerpt_slots: Some(vec![token]),
+                    provisional: None,
                 });
                 pins.push(ver.id.clone());
             }

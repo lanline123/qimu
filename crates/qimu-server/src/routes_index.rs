@@ -64,6 +64,7 @@ pub(crate) fn entry_req_to_entry(e: &EntryReq) -> IndexEntry {
         policy,
         locked_semver: e.locked_semver.clone(),
         excerpt_slots: e.excerpt_slots.clone(),
+        provisional: None,
     }
 }
 

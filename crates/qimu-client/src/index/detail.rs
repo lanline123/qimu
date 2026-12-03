@@ -1459,6 +1459,27 @@ impl App {
                                 if re.get("substituted").and_then(|x| x.as_bool()) == Some(true) {
                                     chip(ui, tr("原版已删 · 已替代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
                                 }
+                                // Provisional wait (user ruling
+                                // 2026-12-03): the entry's module
+                                // was merged into a draft of the
+                                // module it now follows, so for
+                                // now it follows that module's
+                                // newest published version — NOT
+                                // the content it was pinned to —
+                                // and the mark says so, in the
+                                // open. The chip disappears when
+                                // the waited draft formalizes
+                                // (the entry is re-pinned to it)
+                                // or is deleted (the entry keeps
+                                // following, nothing left to
+                                // wait for).
+                                if entry
+                                    .get("provisional")
+                                    .map(|p| !p.is_null())
+                                    .unwrap_or(false)
+                                {
+                                    chip(ui, tr("暂代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                }
                                 // Language-switch marks
                                 // (langswitch line B): an
                                 // unswitched row says why it

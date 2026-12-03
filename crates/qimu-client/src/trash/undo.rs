@@ -243,6 +243,7 @@ impl App {
                 source,
                 pre,
                 post,
+                rebinds,
             } => match &self.local {
                 Some(local) => {
                     // Redo capture: the undo entry itself names
@@ -258,9 +259,10 @@ impl App {
                             source: source.clone(),
                             pre: pre.clone(),
                             post: post.clone(),
+                            rebinds: rebinds.clone(),
                         },
                     };
-                    match local.undo_merge(&source, &pre, &post) {
+                    match local.undo_merge(&source, &pre, &post, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -280,6 +282,7 @@ impl App {
                 target_id,
                 source,
                 created,
+                rebinds,
             } => match &self.local {
                 Some(local) => {
                     // Redo capture: the undo entry itself names
@@ -295,9 +298,10 @@ impl App {
                             target_id: target_id.clone(),
                             source: source.clone(),
                             created: created.clone(),
+                            rebinds: rebinds.clone(),
                         },
                     };
-                    match local.undo_merge_new_draft(&source, &created) {
+                    match local.undo_merge_new_draft(&source, &created, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -1275,6 +1279,7 @@ impl App {
                 source,
                 pre,
                 post,
+                rebinds,
             } => match &self.local {
                 Some(local) => {
                     // Counter-capture: the resurrected source's
@@ -1291,9 +1296,10 @@ impl App {
                                 source: src,
                                 pre: pre_now,
                                 post: post.clone(),
+                                rebinds: rebinds.clone(),
                             })
                     });
-                    match local.redo_merge(&source, &pre, &post) {
+                    match local.redo_merge(&source, &pre, &post, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -1313,6 +1319,7 @@ impl App {
                 target_id,
                 source,
                 created,
+                rebinds,
             } => match &self.local {
                 Some(local) => {
                     // Counter-capture: the resurrected source's
@@ -1327,9 +1334,10 @@ impl App {
                             target_id: target_id.clone(),
                             source: src,
                             created: created.clone(),
+                            rebinds: rebinds.clone(),
                         }
                     });
-                    match local.redo_merge_new_draft(&source, &created) {
+                    match local.redo_merge_new_draft(&source, &created, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,

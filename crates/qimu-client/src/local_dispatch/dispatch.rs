@@ -647,12 +647,20 @@ impl LocalStore {
                     // unit's draft and dissolve the source. The
                     // store runs every guard before any write.
                     let store = self.store.lock().unwrap();
-                    let ver = store.merge_unit_page_into(
+                    let (ver, rebinds) = store.merge_unit_page_into(
                         id,
                         &str_field(&body, "source_id").unwrap_or_default(),
                         &self.owner.display_name,
                     )?;
-                    Ok(json!({ "version": serde_json::to_value(&ver).unwrap_or(Value::Null) }))
+                    Ok(json!({
+                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
+                        // The draft-route reference
+                        // re-anchors (entries that stood on
+                        // the source now follow this unit,
+                        // marked with the landing draft), for
+                        // the undo capture.
+                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
+                    }))
                 }
                 ("POST", ["v1", "units", id, "merge-new-draft"]) => {
                     // Card drag onto a card (user ruling
@@ -669,12 +677,20 @@ impl LocalStore {
                     // gated on a local identity, so no server
                     // route carries it.
                     let store = self.store.lock().unwrap();
-                    let vers = store.merge_unit_into_new_draft(
+                    let (vers, rebinds) = store.merge_unit_into_new_draft(
                         id,
                         &str_field(&body, "source_id").unwrap_or_default(),
                         &self.owner.display_name,
                     )?;
-                    Ok(json!({ "versions": serde_json::to_value(&vers).unwrap_or(Value::Null) }))
+                    Ok(json!({
+                        "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
+                        // The draft-route reference
+                        // re-anchors (entries that stood on
+                        // the source now follow this unit,
+                        // marked with the drafts they wait
+                        // for), for the undo capture.
+                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
+                    }))
                 }
                 ("POST", ["v1", "units", id, "merge-dual-route"]) => {
                     // Card drag onto a card, dual-route

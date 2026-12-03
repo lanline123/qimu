@@ -289,7 +289,14 @@ impl Store {
                 ],
             )
             .map_err(db_err)?;
-        self.get_version(version_id)
+        let published = self.get_version(version_id)?;
+        // Provisional settle (user ruling 2026-12-03):
+        // entries a draft-route merge left waiting for this
+        // draft are re-pinned to the version it just became.
+        // Best-effort — the publish has landed; a settle
+        // failure never unpublishes it.
+        let _ = self.settle_provisional_on_formalize(&published, author);
+        Ok(published)
     }
 
     /// Publish a draft. Drafts carry no number (user ruling
@@ -345,7 +352,14 @@ impl Store {
                 ],
             )
             .map_err(db_err)?;
-        self.get_version(version_id)
+        let published = self.get_version(version_id)?;
+        // Provisional settle (user ruling 2026-12-03):
+        // entries a draft-route merge left waiting for this
+        // draft are re-pinned to the version it just became.
+        // Best-effort — the publish has landed; a settle
+        // failure never unpublishes it.
+        let _ = self.settle_provisional_on_formalize(&published, _author);
+        Ok(published)
     }
 
     /// The numbering anchor for a seam insertion whose named
@@ -516,8 +530,15 @@ impl Store {
             ids.insert(k, version_id.to_string());
             self.set_version_line_order(&rend_id, &ids)?;
         }
+        let converted = self.get_version(version_id)?;
+        // Provisional settle (user ruling 2026-12-03): entries
+        // a draft-route merge left waiting for this draft are
+        // re-pinned to the version it just became. Best-effort
+        // — the formalization has landed; a settle failure
+        // never unpublishes it.
+        let _ = self.settle_provisional_on_formalize(&converted, author);
         Ok((
-            self.get_version(version_id)?,
+            converted,
             plan.iter()
                 .map(|(_, f, t)| (f.to_string(), t.to_string()))
                 .collect(),
@@ -1011,6 +1032,18 @@ impl Store {
         if ver.status != "rejected" {
             return Err("只有未通过版本可以恢复".into());
         }
+        // Whether the restore is this row's FIRST publish (a
+        // draft that was marked not-passed before it ever
+        // published): only then is it a formalization the
+        // provisional settle belongs to.
+        let published_ms: i64 = self
+            .conn
+            .query_row(
+                "SELECT published_ms FROM versions WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
         // A version published before its rejection keeps its
         // original publish stamp; one that was never published
         // is stamped now — the restore IS its publish.
@@ -1020,6 +1053,13 @@ impl Store {
                 params![id, now_ms()],
             )
             .map_err(db_err)?;
+        if published_ms == 0 {
+            // Provisional settle (user ruling 2026-12-03),
+            // best-effort like the publish paths'.
+            if let Ok(published) = self.get_version(id) {
+                let _ = self.settle_provisional_on_formalize(&published, "系统");
+            }
+        }
         Ok(())
     }
 }

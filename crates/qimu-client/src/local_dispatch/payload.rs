@@ -228,6 +228,14 @@ pub(super) fn index_entry_from_json(e: &Value) -> qimu_core::model::IndexEntry {
                 .filter_map(|x| x.as_str().map(str::to_string))
                 .collect()
         }),
+        // The provisional-wait mark rides the entry JSON:
+        // an entry a draft-route merge re-anchored keeps its
+        // mark through every client-side commit that rebuilds
+        // the entry from its payload, so the formalize settle
+        // still finds it (user ruling 2026-12-03).
+        provisional: e.get("provisional").and_then(|p| {
+            serde_json::from_value::<qimu_core::model::ProvisionalWait>(p.clone()).ok()
+        }),
     }
 }
 

@@ -23,6 +23,7 @@ fn entry(unit_id: &str, rend_id: &str, policy: EntryPolicy, locked_semver: Optio
         policy,
         locked_semver: locked_semver.map(str::to_string),
         excerpt_slots: None,
+        provisional: None,
     }
 }
 

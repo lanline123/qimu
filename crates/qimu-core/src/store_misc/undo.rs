@@ -609,6 +609,7 @@ impl Store {
         source: &UnitSnapshot,
         pre: &VersionRowSnap,
         post: &VersionRowSnap,
+        rebinds: &MergeRebinds,
     ) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         let cur_post = Self::version_snap_on(&tx, &post.id)?.ok_or(
@@ -686,7 +687,16 @@ impl Store {
             }
         }
         Self::insert_unit_snapshot(&tx, source)?;
+        // The merge's reference re-anchors roll back inside
+        // the same transaction (the dual-route discipline):
+        // each provisionally re-anchored entry returns to the
+        // source version it named, mark and all, under the
+        // guard that nothing has touched it since the merge.
+        let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, false)?;
         tx.commit().map_err(db_err)?;
+        for (index_id, branch) in &rebind_branches {
+            let _ = self.refresh_branch_seq(index_id, branch);
+        }
         Ok(())
     }
 
@@ -1054,6 +1064,7 @@ impl Store {
         source: &UnitSnapshot,
         pre: &VersionRowSnap,
         post: &VersionRowSnap,
+        rebinds: &MergeRebinds,
     ) -> SResult<()> {
         if pre.id == post.id {
             let cur = Self::version_snap_on(&self.conn, &pre.id)?
@@ -1162,8 +1173,16 @@ impl Store {
             )
             .map_err(db_err)?;
         }
+        // The reference re-anchors re-apply while the
+        // landing draft stands restored and before the
+        // source dissolves again (their guards run inside
+        // this transaction).
+        let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, true)?;
         Self::delete_unit_rows(&tx, &source.unit.id)?;
         tx.commit().map_err(db_err)?;
+        for (index_id, branch) in &rebind_branches {
+            let _ = self.refresh_branch_seq(index_id, branch);
+        }
         Ok(())
     }
 
@@ -1187,6 +1206,7 @@ impl Store {
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
+        rebinds: &MergeRebinds,
     ) -> SResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for row in created {
@@ -1212,6 +1232,12 @@ impl Store {
                 );
             }
         }
+        // The merge's reference re-anchors roll back before
+        // the created drafts go (the dual-route discipline):
+        // each provisionally re-anchored entry returns to
+        // the source version it named, mark and all, under
+        // the guard that nothing has touched it since.
+        let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, false)?;
         for row in created {
             tx.execute("DELETE FROM versions WHERE id=?1", params![row.id])
                 .map_err(db_err)?;
@@ -1228,6 +1254,9 @@ impl Store {
         }
         Self::insert_unit_snapshot(&tx, source)?;
         tx.commit().map_err(db_err)?;
+        for (index_id, branch) in &rebind_branches {
+            let _ = self.refresh_branch_seq(index_id, branch);
+        }
         Ok(())
     }
 
@@ -1246,6 +1275,7 @@ impl Store {
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
+        rebinds: &MergeRebinds,
     ) -> SResult<()> {
         for row in created {
             if Self::version_snap_on(&self.conn, &row.id)?.is_some() {
@@ -1311,8 +1341,16 @@ impl Store {
             )
             .map_err(db_err)?;
         }
+        // The reference re-anchors re-apply while the born
+        // drafts stand restored and before the source
+        // dissolves again (their guards run inside this
+        // transaction).
+        let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, true)?;
         Self::delete_unit_rows(&tx, &source.unit.id)?;
         tx.commit().map_err(db_err)?;
+        for (index_id, branch) in &rebind_branches {
+            let _ = self.refresh_branch_seq(index_id, branch);
+        }
         Ok(())
     }
 

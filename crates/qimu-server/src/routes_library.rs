@@ -199,10 +199,10 @@ pub(crate) async fn merge_unit_page(
     };
     need_cap(&st, &user, &unit.group_id, "publish")?;
     let store = st.store.lock().unwrap();
-    let ver = store
+    let (ver, rebinds) = store
         .merge_unit_page_into(&id, &req.source_id, &user.display_name)
         .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
+    Ok(Json(json!({ "version": ver, "rebinds": rebinds })))
 }
 
 #[derive(Deserialize)]

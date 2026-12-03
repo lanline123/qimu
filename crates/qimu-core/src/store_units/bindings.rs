@@ -1472,6 +1472,7 @@ impl Store {
                 excerpt_slots: Some(
                     counterparts.iter().filter_map(|q| q.clone()).collect(),
                 ),
+                provisional: None,
             };
             results.push(LangSwitchEntryResult {
                 state: "bound".into(),

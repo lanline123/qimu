@@ -3973,7 +3973,7 @@ impl Store {
     /// written before `IndexEntry.lang` existed); stamped
     /// entries anchor on their stamp instead
     /// (`resolve_entry_version`).
-    fn entry_line_lang(&self, rendition_id: &str) -> String {
+    pub(crate) fn entry_line_lang(&self, rendition_id: &str) -> String {
         let code = lang_code_of(
             &self
                 .get_rendition(rendition_id)
@@ -4506,6 +4506,7 @@ mod version_management_tests {
             policy: EntryPolicy::FollowLatest,
             locked_semver: None,
             excerpt_slots: None,
+            provisional: None,
         }
     }
 
@@ -4517,6 +4518,7 @@ mod version_management_tests {
             policy: EntryPolicy::FollowLatest,
             locked_semver: None,
             excerpt_slots: None,
+            provisional: None,
         }
     }
 

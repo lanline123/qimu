@@ -282,7 +282,7 @@ fn merge_births_two_unnumbered_drafts_that_coexist() {
     let target_head = store.get_version(&tgt_ver_id).unwrap();
     assert_eq!(target_head.semver, "1.0.0");
 
-    let created = store
+    let (created, _rebinds) = store
         .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2, "one draft per source line");
@@ -317,7 +317,7 @@ fn merge_born_drafts_take_numbers_only_at_publish() {
     let (src_id, src_rend, _src_ver_id) =
         import_one_unit(&store, &group.id, "src.pptx", &["Source one"]);
     store.seed_working_draft(&src_rend, "tester").unwrap();
-    let created = store
+    let (created, _rebinds) = store
         .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2);

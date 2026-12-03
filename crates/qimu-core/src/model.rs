@@ -112,6 +112,33 @@ pub enum EntryPolicy {
     Locked { version_id: Id },
 }
 
+/// The provisional-wait mark a draft-route merge leaves on
+/// an entry it re-anchored (user ruling 2026-12-03): the
+/// entry's module dissolved into a DRAFT of the surviving
+/// module, and a draft carries no number an entry could be
+/// re-pinned to, so the entry follows the surviving module's
+/// newest published version of its language line for now —
+/// and this mark remembers WHICH draft it is waiting for.
+/// When that draft formalizes, the entry is re-pinned to the
+/// formalized version (locked, the formalized number) and
+/// the mark comes off; when the draft is deleted instead,
+/// the mark comes off and the entry simply keeps following.
+/// The mark rides the entry itself, so it persists in every
+/// commit that carries the entry and in the merge's undo
+/// image alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionalWait {
+    /// The surviving module the entry now follows (the
+    /// entry's own `unit_id` after the merge; recorded
+    /// explicitly so the formalize settle can verify the
+    /// entry still belongs to the module the draft lives in
+    /// before re-pinning it).
+    pub unit_id: Id,
+    /// The draft version row whose formalization settles
+    /// this entry.
+    pub draft_id: Id,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexEntry {
     pub unit_id: Id,
@@ -139,6 +166,15 @@ pub struct IndexEntry {
     /// Excerpted-page bindings: when only a subset of a multi-page
     /// version's pages is used, the picked slot IDs are recorded here.
     pub excerpt_slots: Option<Vec<String>>,
+    /// Provisional-wait mark (user ruling 2026-12-03): set by a
+    /// draft-route merge on every entry it re-anchored to follow
+    /// the surviving module — the entry is waiting for the named
+    /// draft to formalize, at which point it is re-pinned to the
+    /// formalized version and the mark is removed. Absent on
+    /// every entry no draft-route merge has touched; entries
+    /// written before the field existed deserialize it as None.
+    #[serde(default)]
+    pub provisional: Option<ProvisionalWait>,
 }
 
 impl VersionRec {

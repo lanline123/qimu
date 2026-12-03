@@ -238,6 +238,17 @@ impl Store {
         // recall/restore cycle must not move the moment the
         // version first became published content. Every other
         // transition leaves the stamp untouched.
+        // The pre-transition status, for the provisional
+        // settle below: only a DRAFT's arrival at normal is a
+        // formalization (a published row's recall / restore
+        // cycle settles nothing).
+        let pre_status: Option<String> = self
+            .conn
+            .query_row("SELECT status FROM versions WHERE id=?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_err)?;
         let n = self
             .conn
             .execute(
@@ -247,6 +258,15 @@ impl Store {
             .map_err(db_err)?;
         if n == 0 {
             return Err("版本不存在".into());
+        }
+        if status == "normal"
+            && matches!(pre_status.as_deref(), Some("draft") | Some("working"))
+        {
+            // Provisional settle (user ruling 2026-12-03),
+            // best-effort like the publish paths'.
+            if let Ok(published) = self.get_version(id) {
+                let _ = self.settle_provisional_on_formalize(&published, "系统");
+            }
         }
         Ok(())
     }
@@ -308,6 +328,12 @@ impl Store {
         if n == 0 {
             return Err("版本不存在".into());
         }
+        // Provisional unmark (user ruling 2026-12-03): if the
+        // deleted row was a draft entries were waiting for,
+        // their marks come off — they keep following the
+        // surviving module, with nothing left to wait for.
+        // Best-effort: the deletion has landed.
+        let _ = self.unmark_provisional_on_draft_gone(id, "系统");
         Ok(())
     }
 

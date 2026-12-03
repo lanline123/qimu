@@ -99,6 +99,7 @@ mod tests {
                         policy: EntryPolicy::FollowLatest,
                         locked_semver: None,
                         excerpt_slots: None,
+                        provisional: None,
                     }],
                 )
                 .unwrap();

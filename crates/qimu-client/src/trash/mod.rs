@@ -155,6 +155,12 @@ pub(super) enum UndoAction {
         source: UnitSnapshot,
         pre: VersionRowSnap,
         post: VersionRowSnap,
+        /// The merge's draft-route reference re-anchors
+        /// (user ruling 2026-12-03): entries that stood on
+        /// the source now follow the target, marked with
+        /// the landing draft — the undo rolls them back
+        /// with the merge, the redo re-applies them.
+        rebinds: MergeRebinds,
     },
     /// Whole-card merge into NEW numbered drafts (user
     /// ruling 2026-12-02; one draft per source language
@@ -168,6 +174,9 @@ pub(super) enum UndoAction {
         target_id: String,
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
+        /// The merge's draft-route reference re-anchors
+        /// (user ruling 2026-12-03), as on MergePage.
+        rebinds: MergeRebinds,
     },
     /// Dual-route card merge (user ruling 2026-12-03):
     /// colliding (and unpublished) source lines were born
@@ -449,6 +458,7 @@ pub(super) enum RedoAction {
         source: UnitSnapshot,
         pre: VersionRowSnap,
         post: VersionRowSnap,
+        rebinds: MergeRebinds,
     },
     /// Whole-card merge into new drafts: re-apply — the
     /// created draft rows are re-inserted verbatim and the
@@ -458,6 +468,7 @@ pub(super) enum RedoAction {
         target_id: String,
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
+        rebinds: MergeRebinds,
     },
     /// Dual-route card merge: re-apply — the absorb
     /// route's renditions are re-created first, the

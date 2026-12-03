@@ -1236,6 +1236,7 @@ fn parse_entries(
                 policy: EntryPolicy::FollowLatest,
                 locked_semver: None,
                 excerpt_slots: None,
+                provisional: None,
             });
         }
     }
@@ -1724,7 +1725,7 @@ fn units_cmd(ctx: &LibCtx, out: &Out, cmd: UnitsCmd) -> Result<i32, String> {
             yes,
         } => {
             require_yes(yes, "单页并入（源内容块随即溶解）")?;
-            let v = store.merge_unit_page_into(&target, &source, ctx.author())?;
+            let (v, _rebinds) = store.merge_unit_page_into(&target, &source, ctx.author())?;
             out.data(
                 &val(&v),
                 format!(

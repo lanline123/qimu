@@ -298,7 +298,7 @@ fn single_line_source_draft_keeps_source_language() {
     let (tgt_id, tgt_rend_id, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
 
-    let created = store
+    let (created, rebinds) = store
         .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1, "a single-line source births one draft");
@@ -356,7 +356,7 @@ fn multi_line_source_births_one_draft_per_line_and_loses_no_page() {
 
     // The undo pre-image, taken the way the client takes it.
     let snap = store.snapshot_unit(&src_id).unwrap();
-    let created = store
+    let (created, rebinds) = store
         .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2, "one draft per language line");
@@ -387,7 +387,7 @@ fn multi_line_source_births_one_draft_per_line_and_loses_no_page() {
         .iter()
         .map(|d| store.snapshot_version_row(&d.id).unwrap())
         .collect();
-    store.undo_merge_new_draft(&snap, &created_snaps).unwrap();
+    store.undo_merge_new_draft(&snap, &created_snaps, &rebinds).unwrap();
     assert!(store.get_unit(&src_id).is_ok());
     let en_back = store.get_version(&en_ver.id).unwrap();
     assert_eq!(en_back.lang, "en");
@@ -397,7 +397,7 @@ fn multi_line_source_births_one_draft_per_line_and_loses_no_page() {
 
     // Redo: the merge re-applies — drafts back with their
     // languages, source dissolved again.
-    store.redo_merge_new_draft(&snap, &created_snaps).unwrap();
+    store.redo_merge_new_draft(&snap, &created_snaps, &rebinds).unwrap();
     assert!(store.get_unit(&src_id).is_err());
     let redone_langs: BTreeSet<String> = created_snaps
         .iter()
@@ -431,7 +431,7 @@ fn working_draft_merges_as_its_own_draft_with_seed_language() {
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
 
     let snap = store.snapshot_unit(&src_id).unwrap();
-    let created = store
+    let (created, rebinds) = store
         .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(
@@ -448,7 +448,7 @@ fn working_draft_merges_as_its_own_draft_with_seed_language() {
         .iter()
         .map(|d| store.snapshot_version_row(&d.id).unwrap())
         .collect();
-    store.undo_merge_new_draft(&snap, &created_snaps).unwrap();
+    store.undo_merge_new_draft(&snap, &created_snaps, &rebinds).unwrap();
     let back = store.working_version(&src_rend_id).unwrap();
     assert_eq!(back.map(|w| w.id), Some(working.id.clone()));
 }
