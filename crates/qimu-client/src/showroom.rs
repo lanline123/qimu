@@ -3915,7 +3915,7 @@ impl App {
             MatGate::Needed(it) => {
                 match self.org_mat_submit(
                     &it,
-                    MatCont::ReorderCopy { item_id: it },
+                    MatCont::ReorderCopy { item_id: it.clone() },
                 ) {
                     Ok(()) => return,
                     Err((_, e)) => {
@@ -3984,7 +3984,7 @@ impl App {
         // &mut self throughout, so the frame is re-found for
         // its success mutations after the save (the same
         // body finish_reordered_copy runs for a held frame).
-        let found = self.showroom.stack.iter().rev().find_map(|f| match f {
+        let found = self.showroom.stack.iter_mut().rev().find_map(|f| match f {
             SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
                 d.reorder.clone().map(|order| (d.item.clone(), order))
             }
