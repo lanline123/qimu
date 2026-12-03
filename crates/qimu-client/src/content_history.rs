@@ -821,7 +821,7 @@ impl App {
                 if s(v, "status") != "normal" {
                     continue;
                 }
-                let Some(num) =
+                let Ok(num) =
                     qimu_core::semver::SemVer::parse(&s(v, "semver"))
                 else {
                     continue;
