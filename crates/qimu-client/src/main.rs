@@ -3860,6 +3860,7 @@ mod insert_order_tests {
             unit_id: unit_id.into(),
             rendition_id: format!("rendition-{unit_id}"),
             version_id: format!("version-{unit_id}"),
+            semver: "1.0.0".into(),
         }
     }
 
