@@ -1567,7 +1567,6 @@ body.page-open.dlg-light .pagehost-bar{display:none}
         <button type="button" class="dbar-ic" id="publishBtn" title="打 tag 发布新版本" aria-label="打 tag 发布新版本"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg></button>
         <button type="button" class="dbar-ic" id="idxMergeBtnTop" title="发起合并" aria-label="发起合并"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="6" cy="5" r="2.6"/><circle cx="18" cy="19" r="2.6"/><path d="M6 7.6V13a6 6 0 0 0 6 6h3.4"/></svg></button>
         <details class="more-menu" style="display:inline"><summary class="dbar-ic" title="更多操作" aria-label="更多操作"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg></summary><div class="more-panel">
-            <button class="btn" id="makeEnBtn">制作英文版</button>
             <button class="btn" id="idxMoveBtn">移动到其他文件夹</button>
             <button class="btn" id="idxLifeBtn">生命周期：转为历史</button>
             <button class="btn" id="idxDelBtn">删除索引</button>
@@ -2294,10 +2293,10 @@ var ENTRIES=[
  {id:'biz',title:'核心业务',sub:'三大业务线与收入结构',pages:1,ver:'5.1.0',policy:'follow',status:[['ok','最新版']],tags:['通用','详细业务介绍'],kind:'blue',k:'BUSINESS',foot:'柱状图 · 占比',multi:false,en:{src:'ai',label:'AI 译 · 已校对',ver:'EN 5.0.0',sync:'synced',syncLabel:'已同步 · 已校对',enTitle:'Core Business',based:'基于 R20 · AI 翻译后已人工校对'}},
  {id:'tech',title:'技术能力',sub:'平台架构与专利',pages:2,ver:'2.4.0',policy:'follow',status:[['warn','内容过期 · 英文版待更新']],tags:['技术组可见'],kind:'blue',k:'TECHNOLOGY',foot:'架构图 · 2 页',multi:true,renditions:[['std','标准版 · 2 页','2.4.0 · 基于内容修订 R9'],['brief','精简版 · 1 页','1.3.0 · 基于内容修订 R7 · 历史']],en:{src:'ai',label:'AI 译 · 待更新',ver:'EN 2.2.0',sync:'stale',syncLabel:'译文待更新',enTitle:'Technology',based:'英文基于 R7 · 中文已到 R9 · 已入增量重译队列'}},
  {id:'partner',title:'合作伙伴介绍',sub:'精简版 1 页 / 详细版 3 页',pages:1,ver:'2.5.0',policy:'follow',status:[['ok','最新版'],['info','优选']],tags:['通用'],kind:'light',k:'PARTNERS',foot:'Logo 墙',multi:true,renditions:[['compact','精简版 · 1 页','2.5.0 · 基于内容修订 R15'],['detail','详细版 · 3 页','2.4.0 · 基于内容修订 R14 · 待同步']],en:{src:'manual',label:'人工制作',ver:'EN 2.4.0',sync:'stale',syncLabel:'待同步',enTitle:'Partners',based:'精简版已同步 · 详细版基于 R14'}},
- {id:'case-s',title:'客户案例 · 制造业',sub:'含客户专属内容',pages:1,ver:'1.4.0',policy:'pin',status:[['bad','客户专属'],['','已锁定 1.4.0']],tags:['专属 · 制造业客户','详细业务介绍'],kind:'warm',k:'CASE STUDY',foot:'案例数据 · 慎外发',multi:false,pin:true,en:{missing:true,label:'缺译',sync:'missing',syncLabel:'缺译 · 暂无英文版',enTitle:'',based:'尚未制作英文版 · 在缺译清单中'}},
+ {id:'case-s',title:'客户案例 · 制造业',sub:'含客户专属内容',pages:1,ver:'1.4.0',policy:'pin',status:[['bad','客户专属'],['','已锁定 1.4.0']],tags:['专属 · 制造业客户','详细业务介绍'],kind:'warm',k:'CASE STUDY',foot:'案例数据 · 慎外发',multi:false,pin:true,en:{missing:true,label:'缺译',sync:'missing',syncLabel:'缺译 · 暂无英文版',enTitle:'',based:'尚无英文版 · 在缺译清单中'}},
  {id:'global',title:'全球布局（中英双语）',sub:'双语形态 · 中+英同页',pages:1,ver:'2.0.3',policy:'follow',status:[['warn','双语待同步']],tags:['双语','通用'],kind:'dark',k:'GLOBAL · EN / 中文',foot:'双语对照页',multi:false,bi:true,en:{src:'manual',label:'人工制作 · 双语页',ver:'EN 2.0.3',sync:'stale',syncLabel:'双语待同步',enTitle:'Global Presence',based:'中或英任一侧更新即标待同步'}},
  {id:'service',title:'服务与交付',sub:'交付流程与 SLA',pages:1,ver:'3.0.1',policy:'follow',status:[['ok','最新版']],tags:['通用','售后场合'],kind:'light',k:'DELIVERY',foot:'流程图',multi:false,en:{src:'ai',label:'AI 译 · 已校对',ver:'EN 3.0.1',sync:'synced',syncLabel:'已同步 · 已校对',enTitle:'Service & Delivery',based:'基于 R11 · AI 翻译后已人工校对'}},
- {id:'team',title:'团队与文化',sub:'核心团队介绍',pages:1,ver:'1.2.0',policy:'pin',status:[['','已锁定 1.2.0']],tags:['内部汇报'],kind:'warm',k:'TEAM',foot:'照片墙',multi:false,pin:true,en:{missing:true,label:'缺译',sync:'missing',syncLabel:'缺译 · 暂无英文版',enTitle:'',based:'尚未制作英文版 · 在缺译清单中'}},
+ {id:'team',title:'团队与文化',sub:'核心团队介绍',pages:1,ver:'1.2.0',policy:'pin',status:[['','已锁定 1.2.0']],tags:['内部汇报'],kind:'warm',k:'TEAM',foot:'照片墙',multi:false,pin:true,en:{missing:true,label:'缺译',sync:'missing',syncLabel:'缺译 · 暂无英文版',enTitle:'',based:'尚无英文版 · 在缺译清单中'}},
  {id:'closing',title:'尾页 · 联系我们',sub:'联系方式与二维码绑定',pages:1,ver:'3.2.0',policy:'follow',status:[['ok','最新版']],tags:['通用','正式场合'],kind:'dark',k:'THANK YOU',foot:'导出时填入本人信息',multi:false,en:{src:'manual',label:'人工制作',ver:'EN 3.1.0',sync:'synced',syncLabel:'已同步',enTitle:'Thank You · Contact Us',based:'基于 R16'}},
  {id:'draft1',title:'新品发布页',sub:'新品发布 · 占位页',pages:1,ver:'0.9.0',policy:'follow',status:[['warn','草稿']],tags:[],kind:'warm',k:'NEW PRODUCT',foot:'占位页 · 内容制作中',multi:false,draft:true,draftVer:'0.9.0'}
 ];
@@ -4642,9 +4641,9 @@ function renderIdxCoord(){
  renderIdxLineage()}
 function renderIdxLineage(){
  var lb=document.getElementById('idxLineageBar');if(!lb)return;
- lb.innerHTML='<b>归属与谱系</b><span>分支：'+IDX_BRANCHES.filter(function(b){return b[0]===idxBranch})[0][1]+' · '+IDX_FORKPOINT[idxBranch]+'</span><span>直接分支：</span>'+IDX_BRANCHES.slice(1).map(function(b){return '<button type="button" class="chip" data-lin-branch="'+b[0]+'">'+b[1]+'</button>'}).join('')+'<span style="flex:1"></span><span>语言对应：<b>EN-IDX-014 · EN V1.4.0</b> · 结构基于中文 V2.0.0 · 落后 1 条</span><button type="button" class="btn" id="idxMakeEnBtn" style="min-height:34px;font-size:12.5px">制作英文版</button>';
+ lb.innerHTML='<b>归属与谱系</b><span>分支：'+IDX_BRANCHES.filter(function(b){return b[0]===idxBranch})[0][1]+' · '+IDX_FORKPOINT[idxBranch]+'</span><span>直接分支：</span>'+IDX_BRANCHES.slice(1).map(function(b){return '<button type="button" class="chip" data-lin-branch="'+b[0]+'">'+b[1]+'</button>'}).join('')+'<span style="flex:1"></span><span>语言对应：<b>EN-IDX-014 · EN V1.4.0</b> · 结构基于中文 V2.0.0 · 落后 1 条</span>';
  lb.querySelectorAll('[data-lin-branch]').forEach(function(b){b.addEventListener('click',function(){idxBranch=b.dataset.linBranch;renderIdxCoord();toast('已切到直接分支「'+b.textContent+'」（分叉点见坐标栏）。')})});
- var me=document.getElementById('idxMakeEnBtn');if(me)me.addEventListener('click',function(){toast('已生成 EN V1.4.0。')})}
+}
 function renderIdxWall(){
  ensureIdxEntries();var w=document.getElementById('idxWall');if(!w)return;parkReplacePanel();
  var ec=document.getElementById('idxEntryCount');if(ec)ec.textContent=idxEntriesState.length;

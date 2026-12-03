@@ -697,42 +697,6 @@ pub(crate) async fn move_index_to_folder(
     Ok(Json(json!({ "ok": true })))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct EnglishIndexReq {
-    branch: String,
-    name: String,
-}
-
-pub(crate) async fn create_english_index(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<EnglishIndexReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let index = st
-        .store
-        .lock()
-        .unwrap()
-        .get_index(&id)
-        .map_err(|_| not_found())?;
-    need_cap(&st, &user, &index.group_id, "publish")?;
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(bad("请输入英文版索引名称"));
-    }
-    // The derivation lives in core (Store::derive_english_index)
-    // since local-first P1: the desktop client's in-process local
-    // library runs the identical English-version selection, so it
-    // exists exactly once. This handler keeps the auth, capability
-    // and name validation it always had.
-    let store = st.store.lock().unwrap();
-    let derived = store
-        .derive_english_index(&user, &index, &req.branch, name)
-        .map_err(bad)?;
-    Ok(Json(json!(derived)))
-}
-
 // ---------------- export engine ----------------
 
 /// Resolve entries to pages and assemble a deck with an embedded

@@ -5199,9 +5199,10 @@ impl Store {
     /// representative version (see
     /// `block_positional_counterpart`), because the
     /// versions of one block are counterparts of each
-    /// other. Layer 3 is NOT the retired
-    /// `derive_english_index` caliber: nothing is guessed
-    /// — the counterpart version is chosen by its OWN
+    /// other. Layer 3 does NOT guess a companion the way
+    /// the removed derive-a-companion-index feature did:
+    /// nothing is guessed — the counterpart version is
+    /// chosen by its OWN
     /// language stamp (the per-version language model
     /// makes the stamp the truth) inside the page's own
     /// block, never by reading a rendition's language

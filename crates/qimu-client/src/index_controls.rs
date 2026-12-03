@@ -179,7 +179,6 @@ impl IndexOverviewControls {
 }
 
 pub(super) enum IndexMoreAction {
-    English(String),
     Move(Option<String>),
     History,
     Delete,
@@ -335,11 +334,11 @@ impl App {
             if editor && !switch_switched {
                 egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(156.0);
-                    for (index, label) in ["制作英文版", "移动到其他文件夹", "转为历史", "删除索引"]
+                    for (index, label) in ["移动到其他文件夹", "转为历史", "删除索引"]
                         .iter()
                         .enumerate()
                     {
-                        let enabled = index != 2
+                        let enabled = index != 1
                             || matches!(self.index.stack.top(), IndexFrame::Detail(st)
                             if st.detail["index"]["lifecycle"] == "active");
                         if ui
@@ -425,9 +424,8 @@ impl App {
                 if let Some(selected) = selected {
                     let index = &st.detail["index"];
                     st.more_action = Some(match selected {
-                        0 => IndexMoreAction::English(format!("{} · EN", s(index, "name"))),
-                        1 => IndexMoreAction::Move(index["folder_id"].as_str().map(str::to_owned)),
-                        2 => IndexMoreAction::History,
+                        0 => IndexMoreAction::Move(index["folder_id"].as_str().map(str::to_owned)),
+                        1 => IndexMoreAction::History,
                         _ => IndexMoreAction::Delete,
                     });
                 }
@@ -679,7 +677,6 @@ impl App {
             return;
         };
         let title = match pending {
-            IndexMoreAction::English(_) => "制作英文版",
             IndexMoreAction::Move(_) => "移动到其他文件夹",
             IndexMoreAction::History => "转为历史",
             IndexMoreAction::Delete => "删除索引",
@@ -692,11 +689,6 @@ impl App {
             ui.heading(tr(title));
             ui.set_min_width(330.0);
             let can_submit = match &mut pending {
-                IndexMoreAction::English(name) => {
-                    ui.label(tr("使用各模块已发布的英文版本创建独立索引。"));
-                    ui.text_edit_singleline(name);
-                    !name.trim().is_empty()
-                }
                 IndexMoreAction::Move(folder) => {
                     let mut selected = folder
                         .as_deref()
@@ -823,11 +815,6 @@ impl App {
             _ => None,
         };
         let response = match &pending {
-            IndexMoreAction::English(name) => self.call_work(
-                "POST",
-                &format!("/v1/indexes/{id}/english"),
-                Some(json!({ "branch": if st.branch.is_empty() { "main" } else { &st.branch }, "name": name.trim() })),
-            ),
             IndexMoreAction::Move(folder) => self.call_work(
                 "POST",
                 &format!("/v1/indexes/{id}/folder"),
@@ -882,7 +869,7 @@ impl App {
             }
         };
         match response {
-            Ok(result) => {
+            Ok(_) => {
                 self.refresh_all();
                 if let Some(prev) = &move_filed_prev {
                     self.push_undo(
@@ -893,15 +880,7 @@ impl App {
                     );
                 }
                 self.msg = format!("{} · {}", tr(title), tr("已完成"));
-                if matches!(pending, IndexMoreAction::English(_)) {
-                    *action = Some(IndexDetailAction::OpenGraphTarget {
-                        index: s(&result, "id"),
-                        branch: "main".into(),
-                        commit: None,
-                    });
-                } else {
-                    *action = Some(IndexDetailAction::Reload);
-                }
+                *action = Some(IndexDetailAction::Reload);
             }
             Err(error) => {
                 self.msg = error;

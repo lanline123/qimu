@@ -871,7 +871,6 @@ async fn main() {
         .route("/v1/indexes/:id/rename", post(rename_index))
         .route("/v1/indexes/:id/note", post(set_index_note))
         .route("/v1/indexes/:id/folder", post(move_index_to_folder))
-        .route("/v1/indexes/:id/english", post(create_english_index))
         .route("/v1/indexes/:id", get(get_index))
         .route("/v1/indexes/:id/push-preview", get(index_push_preview))
         .route(

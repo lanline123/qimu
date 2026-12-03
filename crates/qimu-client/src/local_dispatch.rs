@@ -265,7 +265,6 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "indexes", _, "folder"])
             | ("POST", ["v1", "indexes", "reorder"])
             | ("POST", ["v1", "indexes", _, "lifecycle"])
-            | ("POST", ["v1", "indexes", _, "english"])
             | ("POST", ["v1", "lang-resolve"])
             | ("POST", ["v1", "attachments"])
             | ("POST", ["v1", "indexes", _, "export"])
@@ -2508,20 +2507,6 @@ impl LocalStore {
                         &str_field(&body, "lifecycle").unwrap_or_default(),
                     )?;
                     Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "indexes", id, "english"]) => {
-                    let store = self.store.lock().unwrap();
-                    let index = store.get_index(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let name = str_field(&body, "name").unwrap_or_default();
-                    let name = name.trim();
-                    if name.is_empty() {
-                        return Err("请输入英文版索引名称".to_string());
-                    }
-                    let branch =
-                        str_field(&body, "branch").unwrap_or_else(|| "main".to_string());
-                    let derived =
-                        store.derive_english_index(&self.owner, &index, &branch, name)?;
-                    Ok(serde_json::to_value(&derived).unwrap_or(Value::Null))
                 }
                 ("POST", ["v1", "lang-resolve"]) => {
                     // Whole-index / whole-showroom language

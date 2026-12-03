@@ -876,14 +876,6 @@ pub enum IndexesCmd {
         #[arg(long = "resolve")]
         resolve: Vec<String>,
     },
-    /// 派生英文索引（条目各形态须有英文版）。
-    English {
-        id: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        branch: Option<String>,
-    },
 }
 
 #[derive(Subcommand)]
@@ -2192,19 +2184,6 @@ fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> 
                 &resolutions,
             )?;
             out.data(&val(&c), format!("已合并为提交 {}", c.id));
-        }
-        IndexesCmd::English { id, name, branch } => {
-            let src = store.get_index(&id)?;
-            let idx = store.derive_english_index(
-                &ctx.owner,
-                &src,
-                branch.as_deref().unwrap_or("main"),
-                &name,
-            )?;
-            out.data(
-                &val(&idx),
-                format!("已派生英文索引 {} · {}", idx.id, idx.name),
-            );
         }
     }
     Ok(0)
