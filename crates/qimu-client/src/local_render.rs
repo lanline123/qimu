@@ -31,7 +31,7 @@
 
 pub use qimu_render::{
     cached_thumb, export_pdf, page_phash, render_edit_preview, render_frag_thumbs,
-    render_stage_image, PdfFail,
+    render_stage_image, thumb_and_phash, PdfFail,
 };
 use qimu_render::{epoch_dir, read_cached_png, render_deck_page};
 
@@ -94,7 +94,11 @@ pub fn local_thumb(
         return Some(bytes);
     }
     let frag = local.version_fragment(version_id)?;
-    cached_thumb(&frag, &cache_dir, page)
+    let out = cached_thumb(&frag, &cache_dir, page);
+    // A render may have just published into the disk cache:
+    // give it its (throttled) chance to stay in budget.
+    local.sweep_thumb_disk_cache(version_id);
+    out
 }
 
 /// Resolve one page entity's thumbnail. The entity is a
@@ -134,5 +138,9 @@ pub fn page_thumb(
         }
     };
     render_frag_thumbs(&bytes, &cache_dir).ok()?;
-    read_cached_png(&cache_file)
+    let out = read_cached_png(&cache_file);
+    // A publish just landed in the disk cache: give the
+    // cache its (throttled) chance to stay in budget.
+    local.sweep_thumb_disk_cache(page_id);
+    out
 }

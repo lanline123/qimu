@@ -11,6 +11,27 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Only the version's fragment content hash, without
+    /// parsing the full row: the client's stage cache keys
+    /// its renders on this (render-fix 2026-12-03) and asks
+    /// once per stage request, where get_version's pages
+    /// parse would be pure waste. The hash is the stored
+    /// fragment's CAS key, so it changes exactly when the
+    /// version's content changes — an overwrite save keeps
+    /// the version id but lands a new fragment under a new
+    /// hash. None when the version does not exist.
+    pub fn version_fragment_hash(&self, id: &str) -> SResult<Option<String>> {
+        match self.conn.query_row(
+            "SELECT fragment_hash FROM versions WHERE id=?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(h) => Ok(Some(h)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
     /// Claim (or refresh) the page edit lock under
     /// `lock_key` for one client instance (page edit lock,
     /// phase 1 — design ~/workspace/qimu-pagelock/DESIGN.md

@@ -303,7 +303,6 @@ pub(super) fn staged_import_thread(
             .collect();
         std::thread::spawn(move || {
             for pid in &page_ids {
-                let _ = local_render::page_thumb(&local_arc, pid);
                 // The thumbnail perceptual hash (fingerprint
                 // dedup, suspected duplicates): these pages
                 // are being rendered for their thumbnails
@@ -311,10 +310,31 @@ pub(super) fn staged_import_thread(
                 // report it — the store keeps the first hash
                 // it sees, and the hash later lets text-less
                 // pages pair.
-                if let Some(bytes) = local_arc.page_package_bytes(pid) {
-                    if let Some(ph) = local_render::page_phash(&bytes) {
-                        let body = json!({ "page_id": pid, "phash": ph });
-                        let _ = local_arc.dispatch("POST", "/v1/pages/thumb-phash", Some(&body));
+                match local_arc.page_package_bytes(pid) {
+                    Some(bytes) => {
+                        // One open serves both warm-up
+                        // products (render-fix 2026-12-03):
+                        // the thumbnail publish and the hash
+                        // used to each parse the page's
+                        // package — a full PPTX import apiece.
+                        let cache_dir = local_arc.thumb_cache_dir(pid);
+                        if let Some(ph) =
+                            local_render::thumb_and_phash(&bytes, &cache_dir)
+                        {
+                            let body = json!({ "page_id": pid, "phash": ph });
+                            let _ = local_arc.dispatch(
+                                "POST",
+                                "/v1/pages/thumb-phash",
+                                Some(&body),
+                            );
+                        }
+                    }
+                    None => {
+                        // Lazy import: the page has no entity
+                        // package yet, so there is nothing to
+                        // hash — warm the thumbnail from the
+                        // deck backing alone, as before.
+                        let _ = local_render::page_thumb(&local_arc, pid);
                     }
                 }
             }

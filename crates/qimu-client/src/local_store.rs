@@ -236,6 +236,21 @@ pub enum PageHome {
 /// specific error reach the user first.
 const ASSEMBLE_LOCK_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Disk budget for the rendered-thumbnail cache under
+/// `<root>/thumbs/deckcraft-v2` (render-fix 2026-12-03):
+/// 512 MB — the same order as the temporary deck cache's
+/// budget (temp_cache), spent on the same kind of
+/// re-derivable render output. The cache is content-keyed,
+/// so nothing under it is precious: an evicted page simply
+/// re-renders on its next view.
+const THUMB_DISK_CAP_BYTES: u64 = 512 << 20;
+
+/// Minimum interval between thumbnail-cache sweeps (see
+/// `sweep_thumb_disk_cache`): the walk stats every cached
+/// file, so it runs at most this often per process no
+/// matter how many renders ask.
+const THUMB_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
 impl LocalStore {
     /// Open the local library (P4: unconditional — the local face
     /// is the client's own capability, not a gray rollout). The
@@ -1816,6 +1831,94 @@ impl LocalStore {
         self.root.join("thumbs").join("deckcraft-v2").join(key)
     }
 
+    /// Bound the thumbnail disk cache to THUMB_DISK_CAP_BYTES,
+    /// evicting whole key directories (one page entity, or
+    /// one legacy version) least-recently-rendered first —
+    /// the temp_cache discipline (fill/hit-triggered,
+    /// whole-entry, best-effort) adapted to a cache with no
+    /// manifest: a key's recency is the newest file mtime
+    /// under it, i.e. when it last rendered. Hits do not
+    /// refresh recency (a stat+touch per card view would
+    /// cost more than the occasional re-render of a hot but
+    /// old page). Called from the thumbnail render paths
+    /// (worker threads, never the UI thread) after a publish;
+    /// `except_key` — the key whose render just landed — is
+    /// never evicted by its own sweep, and neither is any
+    /// key touched within the last minute (a render may be
+    /// publishing into it from another thread right now).
+    /// A file that will not delete is left for the next
+    /// sweep; an evicted page re-renders on next view.
+    pub fn sweep_thumb_disk_cache(&self, except_key: &str) {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap();
+            if let Some(t) = *last {
+                if t.elapsed() < THUMB_SWEEP_INTERVAL {
+                    return;
+                }
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let root = self.root.join("thumbs").join("deckcraft-v2");
+        // (dir, key, total bytes, newest file mtime)
+        let mut dirs: Vec<(PathBuf, String, u64, std::time::SystemTime)> = Vec::new();
+        let mut total: u64 = 0;
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for e in rd.flatten() {
+                let dir = e.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let key = e.file_name().to_string_lossy().into_owned();
+                let (mut bytes, mut newest) = (0u64, std::time::SystemTime::UNIX_EPOCH);
+                // Two levels: <key>/<epoch>/<page>.png (plus
+                // any temp files a live render has in flight).
+                if let Ok(rd2) = std::fs::read_dir(&dir) {
+                    for e2 in rd2.flatten() {
+                        let p2 = e2.path();
+                        if p2.is_dir() {
+                            if let Ok(rd3) = std::fs::read_dir(&p2) {
+                                for e3 in rd3.flatten() {
+                                    if let Ok(md) = e3.metadata() {
+                                        bytes += md.len();
+                                        if let Ok(m) = md.modified() {
+                                            newest = newest.max(m);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Ok(md) = e2.metadata() {
+                            bytes += md.len();
+                            if let Ok(m) = md.modified() {
+                                newest = newest.max(m);
+                            }
+                        }
+                    }
+                }
+                total += bytes;
+                dirs.push((dir, key, bytes, newest));
+            }
+        }
+        if total <= THUMB_DISK_CAP_BYTES {
+            return;
+        }
+        dirs.sort_by_key(|(_, _, _, newest)| *newest);
+        for (dir, key, bytes, newest) in dirs {
+            if total <= THUMB_DISK_CAP_BYTES {
+                break;
+            }
+            if key == except_key {
+                continue;
+            }
+            if newest.elapsed().map(|d| d.as_secs() < 60).unwrap_or(false) {
+                continue;
+            }
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                total = total.saturating_sub(bytes);
+            }
+        }
+    }
+
     /// The page entity id of one page of a version in this
     /// library, or None when the version is not local or the page
     /// carries no entity id (a legacy version the migration could
@@ -1829,6 +1932,19 @@ impl LocalStore {
         } else {
             Some(info.id.clone())
         }
+    }
+
+    /// The version's fragment content hash (the stored
+    /// fragment's CAS key): the content-version segment of
+    /// the stage render cache key (render-fix 2026-12-03).
+    /// It changes exactly when the version's content
+    /// changes — an overwrite save keeps the version id but
+    /// lands a new fragment under a new hash — so a stage
+    /// key carrying it can never hit pre-change pixels.
+    /// None when the version is not in this library.
+    pub fn version_fragment_hash(&self, version_id: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        store.version_fragment_hash(version_id).ok().flatten()
     }
 
     /// The stored single-page package bytes of a page entity.

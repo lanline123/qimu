@@ -92,6 +92,15 @@ pub fn read_cached_png(path: &Path) -> Option<Vec<u8>> {
 /// rename), never written in place.
 pub fn render_frag_thumbs(frag: &[u8], cache_dir: &Path) -> Result<(), String> {
     let doc = open(frag)?;
+    render_frag_thumbs_doc(&doc, cache_dir)
+}
+
+/// `render_frag_thumbs` over an already-opened document (the
+/// warm-up merge below opens a package once for two products).
+fn render_frag_thumbs_doc(
+    doc: &deckcraft_model::Presentation,
+    cache_dir: &Path,
+) -> Result<(), String> {
     let dir = epoch_dir(cache_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let pages = doc.slides.len();
@@ -104,7 +113,7 @@ pub fn render_frag_thumbs(frag: &[u8], cache_dir: &Path) -> Result<(), String> {
             continue;
         }
         let (png, _, _) =
-            deckcraft_engine::cmd::file::render_png_with(&doc, page, 0.75, false, false);
+            deckcraft_engine::cmd::file::render_png_with(doc, page, 0.75, false, false);
         if !valid_png(&png) {
             return Err("DeckCraft 渲染产出无效图像".into());
         }
@@ -157,8 +166,17 @@ pub fn render_stage_image(
     let w_px = target_px_w.clamp(1280, 2560);
     let h_px = ((w_px as f64 * sh / sw).round() as u32).max(1);
     let scale = w_px as f64 / sw;
+    // Thread cap 4, aligned with the client render pool's
+    // four long-lived workers (render-fix 2026-12-03): the
+    // pool bounds concurrent renders to four, so a per-render
+    // fan-out of 8 stacked up to fourfold oversubscription
+    // on an 8-core machine whenever stage renders (current
+    // page + prefetches) ran together. The cap is a
+    // scheduling parameter only — vello_cpu's output pixels
+    // do not depend on it (the old cap already varied by
+    // machine core count).
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8) as u16)
+        .map(|n| n.get().min(4) as u16)
         .unwrap_or(4);
     let opts = deckcraft_render::RenderOpts {
         scale,
@@ -191,6 +209,13 @@ pub fn render_stage_image(
 /// package does not open or render.
 pub fn page_phash(pkg_bytes: &[u8]) -> Option<String> {
     let doc = open(pkg_bytes).ok()?;
+    phash_of_doc(&doc)
+}
+
+/// `page_phash` over an already-opened document (the
+/// warm-up merge below opens a package once for two
+/// products).
+fn phash_of_doc(doc: &deckcraft_model::Presentation) -> Option<String> {
     if doc.slides.is_empty() {
         return None;
     }
@@ -199,8 +224,11 @@ pub fn page_phash(pkg_bytes: &[u8]) -> Option<String> {
     let w_px: u32 = 96;
     let h_px: u32 = (((w_px as f64) * sh / sw).round() as u32).clamp(16, 256);
     let scale = w_px as f64 / sw;
+    // Same pool-aligned thread cap as render_stage_image
+    // (render-fix 2026-12-03): 4, not 8 — scheduling only,
+    // the hash reads the same pixels either way.
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8) as u16)
+        .map(|n| n.get().min(4) as u16)
         .unwrap_or(4);
     let opts = deckcraft_render::RenderOpts {
         scale,
@@ -208,7 +236,7 @@ pub fn page_phash(pkg_bytes: &[u8]) -> Option<String> {
         threads,
         ..Default::default()
     };
-    let img = deckcraft_render::render_slide(&doc, 0, &opts);
+    let img = deckcraft_render::render_slide(doc, 0, &opts);
     let (w, h) = (img.width as usize, img.height as usize);
     if w == 0 || h == 0 || img.pixels.len() != w * h * 4 {
         return None;
@@ -253,6 +281,32 @@ pub fn page_phash(pkg_bytes: &[u8]) -> Option<String> {
         }
     }
     Some(format!("{hash:016x}"))
+}
+
+/// The import warm-up's two products from ONE open of a
+/// page package (render-fix 2026-12-03): publish the page's
+/// thumbnail into `cache_dir` under exactly
+/// `render_frag_thumbs`' discipline, and compute the
+/// perceptual hash from the same parsed document. The
+/// warm-up used to open the package twice — once per
+/// product — and a PPTX open is a full import, not a cheap
+/// unzip. The products are unchanged: the thumbnail files
+/// are the same function's output, and the hash runs the
+/// same algorithm over the same document. The two products
+/// stay independent, as they were when they came from two
+/// opens: a thumbnail already in the cache skips the render
+/// (the hash still pays its own open — the pre-merge
+/// warm-up paid exactly that), and a thumbnail render
+/// failure does not withhold the hash. Returns the hash,
+/// or None when the package does not open or render.
+pub fn thumb_and_phash(pkg_bytes: &[u8], cache_dir: &Path) -> Option<String> {
+    let cache_file = epoch_dir(cache_dir).join("0.png");
+    if read_cached_png(&cache_file).is_some() {
+        return page_phash(pkg_bytes);
+    }
+    let doc = open(pkg_bytes).ok()?;
+    let _ = render_frag_thumbs_doc(&doc, cache_dir);
+    phash_of_doc(&doc)
 }
 
 /// Render ONE page of a whole deck in memory (thumbnail scale,

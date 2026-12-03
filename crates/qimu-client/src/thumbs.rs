@@ -96,6 +96,142 @@ impl StageSlides {
     }
 }
 
+/// Bounded LRU over the in-memory thumbnail textures
+/// (`App.thumbs`, render-fix 2026-12-03). The map used to
+/// grow without bound for the whole session — every card
+/// ever viewed kept its decoded texture resident — and was
+/// only emptied wholesale on sign-out / library close. It
+/// now budgets DECODED BYTES (a Ready texture's w × h × 4)
+/// plus a hard entry ceiling, evicting least recently used
+/// first on insert, with two protections ranked above
+/// strict LRU (the fix's terms: reference safety first):
+/// Loading entries — a render job in flight for the key —
+/// are never evicted, and a Ready hit touches its key, so
+/// a texture on screen (re-asked every frame it is drawn)
+/// ages out last. A handle the UI already cloned for the
+/// current frame stays valid regardless: egui textures are
+/// reference-counted, so an eviction can cost a re-decode,
+/// never a broken frame. `get` / `insert` / `retain` /
+/// `clear` keep the HashMap signatures the call sites
+/// already use.
+pub(super) struct ThumbCache {
+    map: std::collections::HashMap<String, ThumbState>,
+    /// Insertion/recency order, front = least recently used.
+    order: std::collections::VecDeque<String>,
+    /// Sum of decoded bytes over the Ready entries.
+    bytes: usize,
+}
+
+/// Resident decoded-texture budget for the thumbnail
+/// cache: 256 MB. A 0.75-scale thumbnail texture is about
+/// 2 MB, so the budget holds a hundred-plus recent pages —
+/// several wall screens' worth — while a long session of
+/// flipping through thousands of cards can no longer pin
+/// every texture it ever decoded.
+const THUMB_CACHE_CAP_BYTES: usize = 256 << 20;
+
+/// Entry ceiling alongside the byte budget: Loading and
+/// Failed entries carry no texture bytes, so without it a
+/// session could still accumulate one map row per key it
+/// ever asked about. Far above any plausible in-flight +
+/// recently-failed working set.
+const THUMB_CACHE_CAP_ENTRIES: usize = 2048;
+
+fn thumb_state_bytes(state: &ThumbState) -> usize {
+    match state {
+        ThumbState::Ready(t) => {
+            let [w, h] = t.size();
+            w.saturating_mul(h).saturating_mul(4)
+        }
+        _ => 0,
+    }
+}
+
+impl ThumbCache {
+    pub(super) fn new() -> Self {
+        ThumbCache {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&ThumbState> {
+        self.map.get(key)
+    }
+
+    /// Mark `key` as most recently used (Ready hits in
+    /// thumb() / sub_thumb(): the card being looked at must
+    /// age out last).
+    pub(super) fn touch(&mut self, key: &str) {
+        if !self.map.contains_key(key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+    }
+
+    pub(super) fn insert(&mut self, key: String, state: ThumbState) {
+        let new_bytes = thumb_state_bytes(&state);
+        if let Some(old) = self.map.insert(key.clone(), state) {
+            self.bytes -= thumb_state_bytes(&old);
+        }
+        self.bytes += new_bytes;
+        self.touch(&key);
+        // Evict LRU-first until both budgets hold. The
+        // just-inserted key and every Loading (in-flight)
+        // entry are exempt; if everything resident is
+        // exempt, the cache overflows softly rather than
+        // dropping a render someone is waiting for.
+        while self.bytes > THUMB_CACHE_CAP_BYTES
+            || self.map.len() > THUMB_CACHE_CAP_ENTRIES
+        {
+            let victim = self
+                .order
+                .iter()
+                .find(|k| {
+                    k.as_str() != key.as_str()
+                        && !matches!(
+                            self.map.get(k.as_str()),
+                            Some(ThumbState::Loading)
+                        )
+                })
+                .cloned();
+            match victim {
+                Some(v) => {
+                    if let Some(old) = self.map.remove(&v) {
+                        self.bytes -= thumb_state_bytes(&old);
+                    }
+                    if let Some(pos) = self.order.iter().position(|k| k == &v) {
+                        self.order.remove(pos);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub(super) fn retain(
+        &mut self,
+        mut f: impl FnMut(&String, &mut ThumbState) -> bool,
+    ) {
+        self.map.retain(|k, v| f(k, v));
+        self.order.retain(|k| self.map.contains_key(k));
+        self.bytes = self.map.values().map(thumb_state_bytes).sum();
+    }
+
+    /// Session-reset wipe (sign-out / library close clears
+    /// every cache): the deliberate empty-everything call,
+    /// distinct from the per-insert LRU eviction above.
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
 /// Decode a rendered thumbnail PNG to raw RGBA on the worker
 /// thread (perf line P2): the decode used to run on the UI
 /// thread when the result landed, so a burst of finished
@@ -323,7 +459,14 @@ impl App {
         }
         let key = format!("{version_id}:{page}");
         match self.thumbs.get(&key) {
-            Some(ThumbState::Ready(t)) => Some(t.clone()),
+            Some(ThumbState::Ready(t)) => {
+                let t = t.clone();
+                // LRU recency (render-fix 2026-12-03): a card
+                // on screen re-asks every frame, so touching
+                // keeps the visible set resident longest.
+                self.thumbs.touch(&key);
+                Some(t)
+            }
             Some(ThumbState::Loading) => None,
             Some(ThumbState::Failed(at))
                 if at.elapsed() < std::time::Duration::from_secs(30) =>
@@ -422,7 +565,32 @@ impl App {
             return ThumbState::Failed(std::time::Instant::now());
         }
         let bucket_px = (target_px_w.div_ceil(256) * 256).clamp(1280, 2560);
-        let key = format!("stage:{version_id}:{page}:{bucket_px}");
+        // Content-version segment (render-fix 2026-12-03):
+        // for a version in the local library the key carries
+        // its fragment content hash, so a lookup can only
+        // ever hit pixels of the exact content it asked for.
+        // An overwrite save keeps the version id but lands a
+        // new fragment under a new hash — post-save lookups
+        // compute keys no pre-save render can collide with,
+        // landed or still in flight, which also closes the
+        // old residual window: a pre-save render still in
+        // flight at save time used to land after the
+        // post-save purge and refill its slot with stale
+        // pixels; it now lands under the old content's key,
+        // a slot no lookup will ever compute again (the LRU
+        // ages it out). The purge in full_editor stays — its
+        // `stage:{vid}:` prefix still matches — as a second
+        // belt. Versions not in the local library keep the
+        // bare key, exactly as before.
+        let key = match self
+            .local
+            .as_ref()
+            .and_then(|l| l.version_fragment_hash(version_id))
+            .filter(|h| !h.is_empty())
+        {
+            Some(h) => format!("stage:{version_id}:{h}:{page}:{bucket_px}"),
+            None => format!("stage:{version_id}:{page}:{bucket_px}"),
+        };
         match self.stage_slides.get(&key) {
             Some(ThumbState::Ready(t)) => {
                 let t = t.clone();
@@ -627,7 +795,12 @@ impl App {
         }
         let key = format!("sub:{hash}:{page}");
         match self.thumbs.get(&key) {
-            Some(ThumbState::Ready(t)) => Some(t.clone()),
+            Some(ThumbState::Ready(t)) => {
+                let t = t.clone();
+                // LRU recency, same rule as thumb().
+                self.thumbs.touch(&key);
+                Some(t)
+            }
             Some(_) => None,
             None => {
                 self.thumbs.insert(key.clone(), ThumbState::Loading);
