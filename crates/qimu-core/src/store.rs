@@ -518,6 +518,31 @@ pub struct SuspectedPair {
     pub b: PageBrief,
 }
 
+/// The standing home of a page the library already held
+/// when an import arrived (import index pinning, user
+/// rulings 2026-12-03): the version — in the block the page
+/// already lives in — that contains this page, resolved at
+/// open time against the pre-import library (single-page
+/// wrapper versions first, then the earliest created
+/// containing version; blocks deleted or in the trash do
+/// not count). The import's auto-built index pins THIS
+/// version for the page instead of the import's own fresh
+/// wrapper, so the entry survives the wrapper later being
+/// deleted or merged away as a duplicate; a language
+/// re-check upgrade lands on this version too, so the
+/// index and the page wall never read the same page at two
+/// languages. Resolved once and carried on the open's page
+/// records: re-deriving it after the fact could name a
+/// version this very import created.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PageHome {
+    pub unit_id: String,
+    pub rendition_id: String,
+    pub version_id: String,
+    pub semver: String,
+    pub page_count: i64,
+}
+
 /// One page of a deck whose import is still splitting (lazy
 /// import, user ruling 2026-11-25): the wrapper unit presenting
 /// the page from the moment the deck was opened, and whether the
@@ -545,14 +570,35 @@ pub struct PendingPage {
     pub gone: bool,
     /// The page entity was NEWLY registered by this record's
     /// open (import language auto-detection, user ruling
-    /// 2026-12-02): only a fresh page may take a detected
-    /// language — a page the library already held keeps the
-    /// standing resolution, its existing marks untouched.
-    /// Serde-defaulted so pending rows written before this
-    /// field existed still parse (fresh reads false: no
-    /// detection, the standing behavior).
+    /// 2026-12-02). Serde-defaulted so pending rows written
+    /// before this field existed still parse (fresh reads
+    /// false: no detection, the standing behavior).
     #[serde(default)]
     pub fresh: bool,
+    /// The language mark THIS record's open applied to the
+    /// page, when it applied one (import language
+    /// auto-detection, user rulings 2026-12-02 + 2026-12-03):
+    /// a fresh page's detection verdict, or a known page's
+    /// re-check upgrade — the page still stood at the
+    /// default language and detection confidently named a
+    /// configured foreign one. Stored on the record rather
+    /// than re-derived at fold time: an upgrade is not
+    /// re-derivable after the fact, because landing it
+    /// restamps the very wrapper whose standing the
+    /// re-check gate read. Serde-defaulted: rows written
+    /// before this field existed read None, and the fold
+    /// falls back to the fresh-page re-derivation.
+    #[serde(default)]
+    pub detected_lang: Option<String>,
+    /// The page's standing home, resolved at open when the
+    /// library already held the page (see `PageHome`): the
+    /// auto-built index pins it for this page, and a
+    /// re-check upgrade restamps it alongside the wrapper.
+    /// Serde-defaulted: rows written before this field
+    /// existed read None and pin the wrapper, the standing
+    /// behavior before this ruling.
+    #[serde(default)]
+    pub home: Option<PageHome>,
 }
 
 /// A deck that has been opened but not fully split (lazy import):

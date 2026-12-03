@@ -111,6 +111,15 @@ pub struct OpenedPage {
     /// never disagree.
     #[serde(default)]
     pub detected_lang: Option<String>,
+    /// The page's standing home, resolved at open when the
+    /// library already held the page (see
+    /// `crate::store::PageHome`): index builders pin it for
+    /// this page instead of the wrapper this open lands,
+    /// and a re-check upgrade restamps it alongside the
+    /// wrapper. Serde-defaulted for symmetry with the
+    /// persisted carriers.
+    #[serde(default)]
+    pub home: Option<crate::store::PageHome>,
 }
 
 /// The result of import stage 1 ("open"): every page registered
@@ -464,7 +473,10 @@ impl Store {
     /// Every gate must pass:
     /// - the page is NEW to the library — a fingerprint-known
     ///   page's existing marks are never re-decided by an
-    ///   import (the ruling's stock boundary);
+    ///   import (the ruling's stock boundary; the known-page
+    ///   re-check of the 2026-12-03 ruling lives in
+    ///   `recheck_lang_for`, gated on the page still standing
+    ///   at the default);
     /// - no explicit language governs the page — a plan
     ///   spec's language or the deck's 导入为{语言} choice;
     ///   a human choice always outranks the detector;
@@ -492,6 +504,214 @@ impl Store {
             return None;
         }
         Some(code.to_string())
+    }
+
+    /// Import language re-detection for a page the library
+    /// ALREADY holds (user ruling 2026-12-03, extending the
+    /// 2026-12-02 fresh-only gate above): re-importing runs
+    /// detection over known pages too, but the only change
+    /// it may make is an UPGRADE — the page's standing
+    /// language is still the default (Chinese) and detection
+    /// now confidently names a configured foreign language.
+    /// Every other gate matches `auto_lang_for`'s: an
+    /// explicit language outranks the detector, an
+    /// unconfident or Chinese verdict earns nothing, and an
+    /// unlisted verdict (Korean under the default list)
+    /// leaves the default in place. The extra gate is the
+    /// standing one: a page carrying ANY non-default mark —
+    /// detected on an earlier import, or set by hand — is
+    /// never re-decided by an import.
+    fn recheck_lang_for(&self, text: &str, page_id: &str, explicit: bool) -> Option<String> {
+        if explicit {
+            return None;
+        }
+        let code = crate::langdetect::detect_page_language(text)?;
+        if code == "zh" {
+            return None;
+        }
+        if !self.configured_lang_codes().iter().any(|c| c == code) {
+            return None;
+        }
+        if self.page_has_nondefault_lang(page_id) {
+            return None;
+        }
+        Some(code.to_string())
+    }
+
+    /// Whether the page entity already carries a language
+    /// mark beyond the standing default: some version whose
+    /// page sequence contains it resolves to a non-Chinese
+    /// language (the version's own stamp, or its rendition's
+    /// birth language behind an empty stamp — the same
+    /// resolution every language read makes). The data
+    /// model keeps NO provenance for a version's language —
+    /// a detection-born mark, a marking-menu relabel and
+    /// the never-marked default are one column — so
+    /// "carries a mark" can only be read as "stands
+    /// somewhere non-default"; a page standing only at
+    /// Chinese reads as unmarked whether a hand put it
+    /// there or the default did (the disclosed edge of the
+    /// 2026-12-03 ruling). Deliberately conservative: an
+    /// unreadable row protects the standing marks (reads
+    /// as marked) rather than opening the gate.
+    fn page_has_nondefault_lang(&self, page_id: &str) -> bool {
+        let like = format!("%{page_id}%");
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = match self.conn.prepare(
+                "SELECT v.lang, r.lang, v.pages_json FROM versions v \
+                 JOIN renditions r ON r.id = v.rendition_id \
+                 WHERE v.pages_json LIKE ?1",
+            ) {
+                Ok(s) => s,
+                Err(_) => return true,
+            };
+            let mapped = match stmt.query_map(rusqlite::params![like], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                Ok(m) => m,
+                Err(_) => return true,
+            };
+            let mut out = Vec::new();
+            for row in mapped {
+                match row {
+                    Ok(t) => out.push(t),
+                    Err(_) => return true,
+                }
+            }
+            out
+        };
+        for (vlang, rlang, pages_json) in rows {
+            let member = serde_json::from_str::<Vec<crate::store::PageInfo>>(&pages_json)
+                .map(|pages| pages.iter().any(|p| p.id == page_id))
+                .unwrap_or(false);
+            if !member {
+                continue;
+            }
+            let effective = if vlang.is_empty() { rlang } else { vlang };
+            if effective != "zh" {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolve the standing home of a page the library
+    /// already holds (import index pinning + re-check
+    /// landing, user rulings 2026-12-03): among the
+    /// PUBLISHED (normal) versions whose page sequence
+    /// contains the page entity — the whole-library walk,
+    /// in the `bound_langs_by_version` page-owners style —
+    /// the first single-page wrapper version wins (a block
+    /// that is just this page is its canonical home);
+    /// otherwise the earliest created containing version
+    /// (the block the page first landed in, insofar as
+    /// creation order tells it: `PageRec` keeps no
+    /// provenance, so earliest-created is the standing
+    /// approximation). Candidates standing in a deleted or
+    /// trashed block, trashed versions themselves, and the
+    /// versions in `exclude` (born earlier in THIS open —
+    /// a twin slide's fresh wrapper must not become its
+    /// own home) never count. Draft / working / recalled /
+    /// rejected versions never count either: a Locked pin
+    /// resolves to published content, and a pin naming a
+    /// recalled version would silently substitute to a
+    /// different one — the home must be a version the pin
+    /// can hold verbatim. Best-effort: any read failure
+    /// resolves to None and the caller keeps the standing
+    /// wrapper behavior.
+    fn resolve_page_home(
+        &self,
+        page_id: &str,
+        exclude: &[String],
+    ) -> Option<crate::store::PageHome> {
+        let trashed_units = self.trashed_ids("unit").ok()?;
+        let trashed_versions = self.trashed_ids("version").ok()?;
+        let like = format!("%{page_id}%");
+        let rows: Vec<(String, String, i64, String, String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT v.id, v.semver, v.page_count, v.pages_json, r.id, r.unit_id \
+                     FROM versions v JOIN renditions r ON r.id = v.rendition_id \
+                     WHERE v.pages_json LIKE ?1 AND v.status = 'normal' \
+                     ORDER BY v.created_ms ASC, v.id ASC",
+                )
+                .ok()?;
+            let mapped = stmt
+                .query_map(rusqlite::params![like], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .ok()?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.ok()?);
+            }
+            out
+        };
+        let mut first: Option<crate::store::PageHome> = None;
+        for (vid, semver, _page_count, pages_json, rid, uid) in rows {
+            if exclude.iter().any(|e| e == &vid)
+                || trashed_versions.contains(&vid)
+                || trashed_units.contains(&uid)
+            {
+                continue;
+            }
+            let pages = match serde_json::from_str::<Vec<crate::store::PageInfo>>(&pages_json) {
+                Ok(pages) if pages.iter().any(|p| p.id == page_id) => pages,
+                _ => continue,
+            };
+            let home = crate::store::PageHome {
+                unit_id: uid,
+                rendition_id: rid,
+                version_id: vid,
+                semver,
+                page_count: pages.len() as i64,
+            };
+            if pages.len() == 1 {
+                return Some(home);
+            }
+            if first.is_none() {
+                first = Some(home);
+            }
+        }
+        first
+    }
+
+    /// The language a pending page's own wrapper version
+    /// already stands at, when it is a configured
+    /// non-default language: an earlier open landed the
+    /// page there (an upgrade whose record write never
+    /// landed, an audit-N4 adoption healing), so the fold
+    /// groups the page with the line it already lives on
+    /// instead of dragging it back to the default. This is
+    /// a landing read only — NOT a mark this import
+    /// applies, and the completion count (`lazy_lang_marks`)
+    /// never reads it.
+    fn wrapper_standing_lang(&self, version_id: &str) -> Option<String> {
+        let ver = self.get_version(version_id).ok()?;
+        let lang = if ver.lang.is_empty() {
+            self.get_rendition(&ver.rendition_id).ok()?.lang
+        } else {
+            ver.lang
+        };
+        if lang.is_empty() || lang == "zh" {
+            return None;
+        }
+        if !self.configured_lang_codes().iter().any(|c| c == &lang) {
+            return None;
+        }
+        Some(lang)
     }
 
     /// Partition one block spec's pages by landing language
@@ -825,6 +1045,11 @@ impl Store {
         let mut created_units: Vec<String> = Vec::new();
         let mut attempt = || -> Result<Vec<OpenedPage>, String> {
             let mut pages = Vec::with_capacity(slide_refs.len());
+            // Versions born earlier in THIS open: a twin
+            // slide's home resolution must not name the
+            // wrapper its earlier twin just landed (see
+            // `resolve_page_home`).
+            let mut born: Vec<String> = Vec::new();
             for (i, s) in slide_refs.iter().enumerate() {
             let page_spec = blocks.and_then(|bs| bs.iter().find(|b| b.pages.contains(&i)));
             let (name, form, lang) = match page_spec {
@@ -842,13 +1067,48 @@ impl Store {
             // rides the OpenedPage so the group stage
             // partitions by the very same mark. Detection is
             // a pure function of the text read in this pass;
-            // nothing is re-parsed.
-            let detected_lang = self.auto_lang_for(
-                &texts[i],
-                known[i].is_none(),
-                page_spec.and_then(|s| s.lang.as_ref()).is_some() || deck_lang.is_some(),
-            );
+            // nothing is re-parsed. A page the library
+            // already holds goes through the re-check instead
+            // (user ruling 2026-12-03): detection runs again,
+            // but it may only upgrade a page still standing
+            // at the default language.
+            let page_id = crate::store::page_id_for_fp(&s.fingerprint);
+            let explicit = page_spec.and_then(|s| s.lang.as_ref()).is_some()
+                || deck_lang.is_some();
+            let detected_lang = if known[i].is_none() {
+                self.auto_lang_for(&texts[i], true, explicit)
+            } else {
+                self.recheck_lang_for(&texts[i], &page_id, explicit)
+            };
             let lang = detected_lang.as_deref().unwrap_or(base_lang);
+            // The page's standing home, resolved before this
+            // open lands anything for it (import index
+            // pinning, user ruling 2026-12-03): the version
+            // in the block the page already lives in that
+            // the auto-built index pins for this page, and
+            // the second landing surface of a re-check
+            // upgrade — the upgrade restamps it with the
+            // same verdict, so the version the index holds
+            // and the page wall never read this page at two
+            // languages. A fresh page has no home; a page
+            // whose containing versions are all unpublished
+            // or trashed resolves to none and keeps the
+            // wrapper pin. Like the adopted-wrapper restamp
+            // below, a home restamp is not rolled back when
+            // a later page fails the open — it is a language
+            // correction on a pre-existing version, not part
+            // of this import's own products.
+            let home = if known[i].is_some() {
+                self.resolve_page_home(&page_id, &born)
+            } else {
+                None
+            };
+            if let (Some(code), Some(h)) = (&detected_lang, &home) {
+                let hv = self.get_version(&h.version_id)?;
+                if hv.lang != *code {
+                    self.set_version_language(&h.version_id, code)?;
+                }
+            }
             // Adopt a wrapper an earlier open of this deck
             // already landed for this page (audit N4). The
             // per-page plan (paste / drop gesture, user ruling
@@ -863,7 +1123,6 @@ impl Store {
             // language (a wrapper an older or explicit import
             // of this deck landed keeps its own mark — the
             // stock boundary — and is adopted as it stands).
-            let page_id = crate::store::page_id_for_fp(&s.fingerprint);
             let adopted = if per_page {
                 None
             } else {
@@ -884,6 +1143,19 @@ impl Store {
                     })
             };
             if let Some((uid, rid, vid, semver)) = adopted {
+                // A re-check upgrade (user ruling 2026-12-03)
+                // restamps the adopted wrapper's version: it
+                // still stood at the default language, and the
+                // wrapper IS this page's birth version — the
+                // one surface an import may correct. A wrapper
+                // adopted with no verdict keeps its own mark,
+                // exactly as before.
+                if let Some(code) = &detected_lang {
+                    let ver = self.get_version(&vid)?;
+                    if ver.lang != *code {
+                        self.set_version_language(&vid, code)?;
+                    }
+                }
                 pages.push(OpenedPage {
                     index: i,
                     page_id,
@@ -897,7 +1169,8 @@ impl Store {
                     version_id: vid,
                     semver,
                     fresh: false,
-                    detected_lang: None,
+                    detected_lang: detected_lang.clone(),
+                    home,
                 });
                 continue;
             }
@@ -933,6 +1206,7 @@ impl Store {
                 &scripts[i..i + 1],
                 Some(&frag_bytes),
             )?;
+            born.push(ver.id.clone());
             pages.push(OpenedPage {
                 index: i,
                 page_id: rec.id,
@@ -947,6 +1221,7 @@ impl Store {
                 semver: ver.semver,
                 fresh: known[i].is_none(),
                 detected_lang: detected_lang.clone(),
+                home,
             });
             }
             Ok(pages)
@@ -1084,6 +1359,32 @@ impl Store {
         index_folder_id: Option<&str>,
         per_page: bool,
     ) -> Result<ImportOutcome, String> {
+        // The unit an index entry names for one opened
+        // page: its standing home when the open resolved
+        // one (the pin follows the block the page actually
+        // lives in, user ruling 2026-12-03), else the
+        // wrapper this import landed. The outcome's own
+        // unit list keeps naming the wrappers and blocks
+        // this import produced — only the index's pins
+        // move.
+        let index_unit_of = |p: &OpenedPage| -> ImportedUnit {
+            match &p.home {
+                Some(h) => ImportedUnit {
+                    unit_id: h.unit_id.clone(),
+                    rendition_id: h.rendition_id.clone(),
+                    version_id: h.version_id.clone(),
+                    semver: h.semver.clone(),
+                    pages: h.page_count,
+                },
+                None => ImportedUnit {
+                    unit_id: p.unit_id.clone(),
+                    rendition_id: p.rendition_id.clone(),
+                    version_id: p.version_id.clone(),
+                    semver: p.semver.clone(),
+                    pages: 1,
+                },
+            }
+        };
         // The per-page plan (paste / drop gesture, user ruling
         // 2026-12-02) folds nothing: neither a supplied plan
         // nor the deck's sections produce specs, so the match
@@ -1117,6 +1418,12 @@ impl Store {
                             pages: 1,
                         })
                         .collect();
+                    // The index pins each stock page's
+                    // standing home, not the wrapper this
+                    // import landed for it (user ruling
+                    // 2026-12-03).
+                    let index_units: Vec<ImportedUnit> =
+                        opened.pages.iter().map(index_unit_of).collect();
                     // Grouping-completion transition
                     // (fingerprint dedup phase 1): the
                     // sectionless grouping is a no-op, but it
@@ -1129,7 +1436,7 @@ impl Store {
                             &opened.stem,
                             group_id,
                             author,
-                            &units,
+                            &index_units,
                             index_folder_id,
                         )
                         .ok()
@@ -1194,6 +1501,12 @@ impl Store {
         // idempotent: a block an earlier call created for the
         // same page sequence is adopted, not duplicated.
         let mut created: Vec<ImportedUnit> = Vec::new();
+        // The index-facing twin of `created`: identical,
+        // except a one-page spec's wrapper entry names the
+        // page's standing home when the open resolved one
+        // (the pin follows the page's real block; folded
+        // blocks and adopted blocks pin as built / found).
+        let mut created_index: Vec<ImportedUnit> = Vec::new();
         let mut made_units: Vec<String> = Vec::new();
         let mut renames: Vec<(String, String)> = Vec::new();
         let mut phase1 = || -> Result<(), String> {
@@ -1230,6 +1543,7 @@ impl Store {
                                 semver: p.semver.clone(),
                                 pages: 1,
                             });
+                            created_index.push(index_unit_of(p));
                         }
                         Err(_) => {
                             let found = self.find_block_unit(
@@ -1242,13 +1556,15 @@ impl Store {
                             );
                             match found {
                                 Some((uid, rid, vid, semver, count)) => {
-                                    created.push(ImportedUnit {
+                                    let iu = ImportedUnit {
                                         unit_id: uid,
                                         rendition_id: rid,
                                         version_id: vid,
                                         semver,
                                         pages: count,
-                                    });
+                                    };
+                                    created_index.push(iu.clone());
+                                    created.push(iu);
                                 }
                                 None => return Err("页实体包装块不存在".into()),
                             }
@@ -1275,6 +1591,7 @@ impl Store {
                     if let Some(uid) = made {
                         made_units.push(uid);
                     }
+                    created_index.append(&mut units.clone());
                     created.append(&mut units);
                     continue;
                 }
@@ -1294,13 +1611,15 @@ impl Store {
                     lang,
                     &want_ids,
                 ) {
-                    created.push(ImportedUnit {
+                    let iu = ImportedUnit {
                         unit_id: uid,
                         rendition_id: rid,
                         version_id: vid,
                         semver,
                         pages: count,
-                    });
+                    };
+                    created_index.push(iu.clone());
+                    created.push(iu);
                     continue;
                 }
                 let frag_pkgs: Vec<Package> = spec
@@ -1359,13 +1678,15 @@ impl Store {
                     &scripts,
                     Some(&frag_bytes),
                 )?;
-                created.push(ImportedUnit {
+                let iu = ImportedUnit {
                     unit_id: unit.id,
                     rendition_id: rend.id,
                     version_id: ver.id,
                     semver: ver.semver,
                     pages: ver.page_count,
-                });
+                };
+                created_index.push(iu.clone());
+                created.push(iu);
             }
             Ok(())
         };
@@ -1411,7 +1732,7 @@ impl Store {
                 &opened.stem,
                 group_id,
                 author,
-                &created,
+                &created_index,
                 index_folder_id,
             )
             .ok()
@@ -1795,6 +2116,11 @@ impl Store {
         let mut created_units: Vec<String> = Vec::new();
         let mut attempt = || -> Result<Vec<PendingPage>, String> {
             let mut pages = Vec::with_capacity(slide_refs.len());
+            // Versions born earlier in THIS open: a twin
+            // slide's home resolution must not name the
+            // wrapper its earlier twin just landed (see
+            // `resolve_page_home`).
+            let mut born: Vec<String> = Vec::new();
             for (i, s) in slide_refs.iter().enumerate() {
                 let page_spec =
                     blocks.and_then(|bs| bs.iter().find(|b| b.pages.contains(&i)));
@@ -1818,21 +2144,57 @@ impl Store {
                 // 2026-12-02), the staged open's twin: a fresh
                 // page under no explicit language choice takes
                 // its detected language for its wrapper, and
-                // the record's `fresh` flag lets the fold stage
-                // re-derive the same mark from the persisted
-                // text (detection is a pure function of it).
+                // the verdict is stored on the record's page
+                // so the fold stage and the completion count
+                // reproduce it exactly. A page the library
+                // already holds goes through the re-check
+                // instead (user ruling 2026-12-03): detection
+                // runs again, but it may only upgrade a page
+                // still standing at the default language.
                 // The wrapper lookups below key on language:
                 // the effective language first (where a
                 // previous detecting open landed), then the
                 // base (where an older or explicit import
-                // landed — adopted as it stands).
-                let detected_lang = self.auto_lang_for(
-                    &texts[i],
-                    known.is_none(),
-                    page_spec.and_then(|s| s.lang.as_ref()).is_some()
-                        || deck_lang.is_some(),
-                );
+                // landed — adopted as it stands, unless the
+                // re-check restamps it below).
+                let explicit = page_spec.and_then(|s| s.lang.as_ref()).is_some()
+                    || deck_lang.is_some();
+                let detected_lang = if known.is_none() {
+                    self.auto_lang_for(&texts[i], true, explicit)
+                } else {
+                    self.recheck_lang_for(&texts[i], &page_id, explicit)
+                };
                 let lang = detected_lang.as_deref().unwrap_or(base_lang);
+                // The page's standing home, resolved before
+                // this open lands anything for it (import
+                // index pinning, user ruling 2026-12-03):
+                // the version in the block the page already
+                // lives in that the auto-built index pins
+                // for this page, and the second landing
+                // surface of a re-check upgrade — the
+                // upgrade restamps it with the same verdict,
+                // so the version the index holds and the
+                // page wall never read this page at two
+                // languages. A fresh page has no home; a
+                // page whose containing versions are all
+                // unpublished or trashed resolves to none
+                // and keeps the wrapper pin. The resolution
+                // rides the pending record (see `PageHome`):
+                // the split may finish in a later process,
+                // long after this open's wrappers exist, and
+                // re-deriving it then could name one of
+                // them.
+                let home = if known.is_some() {
+                    self.resolve_page_home(&page_id, &born)
+                } else {
+                    None
+                };
+                if let (Some(code), Some(h)) = (&detected_lang, &home) {
+                    let hv = self.get_version(&h.version_id)?;
+                    if hv.lang != *code {
+                        self.set_version_language(&h.version_id, code)?;
+                    }
+                }
                 // Adopt a wrapper an earlier open of this deck
                 // already landed for this page (audit N4): a
                 // completed wrapper (its version carries the
@@ -1867,6 +2229,18 @@ impl Store {
                 };
                 if let Some((uid, rid, vid, semver)) = adopted {
                     let ver = self.get_version(&vid)?;
+                    // A re-check upgrade (user ruling
+                    // 2026-12-03) restamps the adopted
+                    // wrapper's version, the staged open's
+                    // twin: it still stood at the default
+                    // language, and the wrapper IS this
+                    // page's birth version. No verdict, no
+                    // touch — the standing mark stands.
+                    if let Some(code) = &detected_lang {
+                        if ver.lang != *code {
+                            self.set_version_language(&vid, code)?;
+                        }
+                    }
                     pages.push(PendingPage {
                         index: i,
                         fp: s.fingerprint.clone(),
@@ -1881,6 +2255,8 @@ impl Store {
                         split: !ver.fragment_hash.is_empty(),
                         gone: false,
                         fresh: false,
+                        detected_lang: detected_lang.clone(),
+                        home,
                     });
                     continue;
                 }
@@ -1963,6 +2339,22 @@ impl Store {
                         (ver, false)
                     }
                 };
+                // A version born on a rendition of another
+                // language — the versionless-residue adoption
+                // above reuses a default-language shell — takes
+                // its birth stamp from that rendition; when
+                // this open carries a mark (a fresh verdict or
+                // a re-check upgrade), the birth version is
+                // restamped to it, so the mark and the version
+                // the page was born in never disagree. On the
+                // ordinary path the rendition already speaks
+                // the mark's language and this is a no-op.
+                if let Some(code) = &detected_lang {
+                    if ver.lang != *code {
+                        self.set_version_language(&ver.id, code)?;
+                    }
+                }
+                born.push(ver.id.clone());
                 pages.push(PendingPage {
                     index: i,
                     fp: s.fingerprint.clone(),
@@ -1977,6 +2369,8 @@ impl Store {
                     split,
                     gone: false,
                     fresh: known.is_none(),
+                    detected_lang: detected_lang.clone(),
+                    home,
                 });
             }
             Ok(pages)
@@ -2097,10 +2491,14 @@ impl Store {
     /// state, so grouping reuses the staged import's fold
     /// verbatim (`fold_block` reads page info / texts / scripts
     /// and the wrapper ids from it). The auto-detection marks
-    /// are re-derived here from each page's persisted text and
-    /// `fresh` flag — detection is a pure function of the
-    /// text, so the fold partitions by exactly the marks the
-    /// open stage landed, with no second stored copy to drift.
+    /// are the ones the open stage recorded on each page —
+    /// a re-check upgrade is not re-derivable after the fact
+    /// (landing it restamped the wrapper whose standing the
+    /// gate read). Records written before the mark was
+    /// stored fall back to the fresh-page re-derivation
+    /// (detection is a pure function of the persisted text),
+    /// and a known page whose wrapper already stands at a
+    /// non-default language groups with that line.
     fn lazy_opened_view(&self, rec: &PendingImportRec) -> ImportOpened {
         ImportOpened {
             slide_count: rec.slide_count,
@@ -2130,7 +2528,16 @@ impl Store {
                         version_id: p.version_id.clone(),
                         semver: p.semver.clone(),
                         fresh: p.fresh,
-                        detected_lang: self.auto_lang_for(&p.text, p.fresh, explicit),
+                        home: p.home.clone(),
+                        detected_lang: p.detected_lang.clone().or_else(|| {
+                            if p.fresh {
+                                self.auto_lang_for(&p.text, true, explicit)
+                            } else if explicit {
+                                None
+                            } else {
+                                self.wrapper_standing_lang(&p.version_id)
+                            }
+                        }),
                     }
                 })
                 .collect(),
@@ -2261,7 +2668,37 @@ impl Store {
     /// rebuilt); a spec left unfolded by a vanished page
     /// contributes its surviving pages' wrappers; a
     /// sectionless deck's wrappers ARE its blocks.
+    ///
+    /// Per-page entries for a page the library already held
+    /// pin its standing home instead of its wrapper (user
+    /// ruling 2026-12-03): the wrapper is a duplicate block
+    /// on the wall, and the day it is deleted or merged
+    /// away the entry must still resolve — to the version
+    /// in the block the page actually lives in. Folded
+    /// blocks are this import's own products and keep
+    /// their pins.
     fn lazy_final_units(&self, rec: &PendingImportRec) -> Result<Vec<ImportedUnit>, String> {
+        // The unit a per-page entry names: the page's
+        // standing home when the open resolved one, else
+        // its wrapper.
+        let unit_of = |p: &crate::store::PendingPage| -> ImportedUnit {
+            match &p.home {
+                Some(h) => ImportedUnit {
+                    unit_id: h.unit_id.clone(),
+                    rendition_id: h.rendition_id.clone(),
+                    version_id: h.version_id.clone(),
+                    semver: h.semver.clone(),
+                    pages: h.page_count,
+                },
+                None => ImportedUnit {
+                    unit_id: p.unit_id.clone(),
+                    rendition_id: p.rendition_id.clone(),
+                    version_id: p.version_id.clone(),
+                    semver: p.semver.clone(),
+                    pages: 1,
+                },
+            }
+        };
         let mut units = Vec::new();
         match Self::lazy_specs(rec) {
             None => {
@@ -2270,13 +2707,7 @@ impl Store {
                         continue;
                     }
                     if self.get_unit(&p.unit_id).is_ok() {
-                        units.push(ImportedUnit {
-                            unit_id: p.unit_id.clone(),
-                            rendition_id: p.rendition_id.clone(),
-                            version_id: p.version_id.clone(),
-                            semver: p.semver.clone(),
-                            pages: 1,
-                        });
+                        units.push(unit_of(p));
                     }
                 }
             }
@@ -2294,19 +2725,28 @@ impl Store {
                             &rec.group_id,
                             &rec.author,
                         ) {
+                            // A one-page spec's folded unit is
+                            // the page's own wrapper (or a
+                            // block the fold adopted for it):
+                            // the index pins the page's
+                            // standing home when the open
+                            // resolved one, exactly as the
+                            // ungrouped arm below does.
+                            if spec.pages.len() == 1 && found.len() == 1 {
+                                if let Some(p) = rec.pages.get(spec.pages[0]) {
+                                    if p.home.is_some() {
+                                        units.push(unit_of(p));
+                                        continue;
+                                    }
+                                }
+                            }
                             units.extend(found);
                         }
                     } else {
                         for i in &spec.pages {
                             if let Some(p) = rec.pages.get(*i) {
                                 if p.split && !p.gone && self.get_unit(&p.unit_id).is_ok() {
-                                    units.push(ImportedUnit {
-                                        unit_id: p.unit_id.clone(),
-                                        rendition_id: p.rendition_id.clone(),
-                                        version_id: p.version_id.clone(),
-                                        semver: p.semver.clone(),
-                                        pages: 1,
-                                    });
+                                    units.push(unit_of(p));
                                 }
                             }
                         }
@@ -2318,23 +2758,26 @@ impl Store {
     }
 
     /// The auto-detection marks a finished lazy import
-    /// applied, recomputed from its record at completion:
-    /// detection is a pure function of each fresh page's
-    /// persisted text, so the counts the completion summary
-    /// reports are the marks the open and fold stages
-    /// landed. An explicit deck language (rec.lang) empties
-    /// the whole deck's marks; a plan spec's own language
-    /// gates its pages — `auto_lang_for`'s gates, restated
-    /// per page. Pages whose wrapper was deleted before
-    /// their split (gone) landed nowhere and are not
-    /// counted.
+    /// applied, read from its record at completion: the
+    /// marks the open stage recorded per page — fresh
+    /// pages' verdicts and known pages' re-check upgrades
+    /// alike (user ruling 2026-12-03), so the completion
+    /// summary's「自动标注」counts report a re-import's
+    /// corrections too. Records written before the mark
+    /// was stored re-derive fresh pages' marks from the
+    /// persisted text (detection is a pure function of it).
+    /// An explicit deck language (rec.lang) empties the
+    /// whole deck's marks; a plan spec's own language gates
+    /// its pages — the open gates, restated per page. Pages
+    /// whose wrapper was deleted before their split (gone)
+    /// landed nowhere and are not counted.
     fn lazy_lang_marks(&self, rec: &PendingImportRec) -> Vec<(String, usize)> {
         if rec.lang.is_some() {
             return Vec::new();
         }
         let mut codes: Vec<String> = Vec::new();
         for p in &rec.pages {
-            if !p.fresh || p.gone {
+            if p.gone {
                 continue;
             }
             let explicit = rec.blocks.as_ref().is_some_and(|bs| {
@@ -2344,7 +2787,14 @@ impl Store {
             if explicit {
                 continue;
             }
-            if let Some(code) = self.auto_lang_for(&p.text, true, false) {
+            let mark = p.detected_lang.clone().or_else(|| {
+                if p.fresh {
+                    self.auto_lang_for(&p.text, true, false)
+                } else {
+                    None
+                }
+            });
+            if let Some(code) = mark {
                 codes.push(code);
             }
         }
