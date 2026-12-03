@@ -1025,10 +1025,23 @@ impl Store {
             Ok((index_id, item_id))
         };
         match attempt() {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT").map_err(db_err)?;
-                Ok(v)
-            }
+            Ok(v) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(v),
+                Err(e) => {
+                    // A failed COMMIT leaves the manual
+                    // transaction open on this connection
+                    // (data-consistency audit F8, 2026-12-04):
+                    // later is_autocommit paths would silently
+                    // join the dangling transaction, and
+                    // unchecked_transaction paths would fail
+                    // in a chain ("cannot start a transaction
+                    // within a transaction") until restart.
+                    // Close it out best-effort, exactly like
+                    // the Err arm below.
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(db_err(e))
+                }
+            },
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(e)
@@ -2529,8 +2542,153 @@ impl Store {
     /// branch head; assemblies are rewritten in place.
     /// Best-effort by design: the formalize itself has
     /// already landed when this runs, so a failure here is
-    /// reported but never unpublishes the version.
+    /// reported but never unpublishes the version. Since
+    /// audit F4 (2026-12-04) a failure is also never just
+    /// swallowed: the formalize call sites go through
+    /// `settle_provisional_best_effort`, which parks the
+    /// version id in the settings todo below, and this
+    /// entry first retries whatever the todo still holds —
+    /// the scan is idempotent, so a retry can only finish
+    /// what an earlier failure left half-done.
     pub(crate) fn settle_provisional_on_formalize(
+        &self,
+        formalized: &VersionRec,
+        author: &str,
+    ) -> SResult<()> {
+        let _ = self.drain_pending_provisional_settles(author, Some(&formalized.id));
+        self.settle_provisional_scan(formalized, author)
+    }
+
+    /// The formalize call sites' settle seat (audit F4):
+    /// run the settle, and on failure leave a trace —
+    /// a log line plus the version id parked in the
+    /// settings todo (`provisional_settle_pending`) for
+    /// the retry drains (the next formalize, Store::open,
+    /// or an explicit `retry_pending_provisional_settles`
+    /// call). Never fails the caller: the formalize has
+    /// landed, and unpublishing over a settle is not on
+    /// the table (user ruling 2026-12-03's best-effort
+    /// posture, now with a memory).
+    pub(crate) fn settle_provisional_best_effort(
+        &self,
+        formalized: &VersionRec,
+        author: &str,
+    ) {
+        if let Err(e) = self.settle_provisional_on_formalize(formalized, author) {
+            eprintln!(
+                "provisional settle failed for version {} (parked for retry): {e}",
+                formalized.id
+            );
+            let _ = self.note_pending_provisional_settle(&formalized.id);
+        }
+    }
+
+    /// The explicit retry entry for parked settles (audit
+    /// F4): settle every todo id whose version now stands
+    /// published; ids that cannot be settled yet stay
+    /// parked (a version read error is indistinguishable
+    /// from a transient failure, so nothing is silently
+    /// forgotten). Returns how many settles completed.
+    /// Store::open calls this best-effort; any caller may
+    /// call it any time (the scan is idempotent).
+    pub fn retry_pending_provisional_settles(&self, author: &str) -> SResult<usize> {
+        self.drain_pending_provisional_settles(author, None)
+    }
+
+    /// One drain pass over the parked settle todo: settle
+    /// each parked version that currently stands normal,
+    /// keep the rest parked (a recalled version may
+    /// formalize again; an unreadable one is retried on a
+    /// later pass). `except` skips one id — the version a
+    /// caller is about to settle itself, so it is not
+    /// scanned twice in one call.
+    fn drain_pending_provisional_settles(
+        &self,
+        author: &str,
+        except: Option<&str>,
+    ) -> SResult<usize> {
+        let ids = self.pending_provisional_settle_ids()?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut settled = 0usize;
+        let mut remaining: Vec<String> = Vec::new();
+        for id in &ids {
+            if except == Some(id.as_str()) {
+                remaining.push(id.clone());
+                continue;
+            }
+            match self.get_version(id) {
+                Ok(v) if v.status == "normal" => {
+                    match self.settle_provisional_scan(&v, author) {
+                        Ok(()) => settled += 1,
+                        Err(_) => remaining.push(id.clone()),
+                    }
+                }
+                _ => remaining.push(id.clone()),
+            }
+        }
+        if remaining.len() != ids.len() {
+            self.store_pending_provisional_settle_ids(&remaining)?;
+        }
+        Ok(settled)
+    }
+
+    /// Park one version id in the settle todo (deduped).
+    fn note_pending_provisional_settle(&self, version_id: &str) -> SResult<()> {
+        let mut ids = self.pending_provisional_settle_ids()?;
+        if ids.iter().any(|i| i == version_id) {
+            return Ok(());
+        }
+        ids.push(version_id.to_string());
+        self.store_pending_provisional_settle_ids(&ids)
+    }
+
+    /// The parked settle todo: version ids whose
+    /// formalize-time settle failed and awaits a retry.
+    /// Stored as a JSON list under one settings key; a
+    /// corrupt value reads as an empty todo (the marks it
+    /// named stay visible on the entries themselves, and
+    /// the next failed settle re-parks its id).
+    fn pending_provisional_settle_ids(&self) -> SResult<Vec<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='provisional_settle_pending'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    fn store_pending_provisional_settle_ids(&self, ids: &[String]) -> SResult<()> {
+        if ids.is_empty() {
+            self.conn
+                .execute(
+                    "DELETE FROM settings WHERE key='provisional_settle_pending'",
+                    [],
+                )
+                .map_err(db_err)?;
+        } else {
+            self.conn
+                .execute(
+                    "INSERT INTO settings(key, value) VALUES('provisional_settle_pending', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![serde_json::to_string(ids).unwrap_or_default()],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// The settle scan itself (see
+    /// `settle_provisional_on_formalize` for the caliber):
+    /// re-pin every entry waiting for `formalized` to it.
+    fn settle_provisional_scan(
         &self,
         formalized: &VersionRec,
         author: &str,

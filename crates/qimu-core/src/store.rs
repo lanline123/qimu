@@ -2537,6 +2537,17 @@ impl Store {
         if let Err(e) = store.backfill_page_loose_signals() {
             eprintln!("page loose-signal backfill skipped: {e}");
         }
+        // Provisional settle retry (data-consistency audit
+        // F4, 2026-12-04): a settle that failed at formalize
+        // time parked its version id in a settings todo
+        // instead of vanishing into a `let _ =`; opening is
+        // a natural re-scan point and the settle scan is
+        // idempotent. The same best-effort posture — a
+        // library whose parked settle still cannot run must
+        // still open.
+        if let Err(e) = store.retry_pending_provisional_settles("系统") {
+            eprintln!("provisional settle retry skipped: {e}");
+        }
         Ok(store)
     }
 

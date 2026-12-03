@@ -294,8 +294,9 @@ impl Store {
         // entries a draft-route merge left waiting for this
         // draft are re-pinned to the version it just became.
         // Best-effort — the publish has landed; a settle
-        // failure never unpublishes it.
-        let _ = self.settle_provisional_on_formalize(&published, author);
+        // failure never unpublishes it, but is parked in the
+        // settings todo and retried (audit F4).
+        self.settle_provisional_best_effort(&published, author);
         Ok(published)
     }
 
@@ -357,8 +358,9 @@ impl Store {
         // entries a draft-route merge left waiting for this
         // draft are re-pinned to the version it just became.
         // Best-effort — the publish has landed; a settle
-        // failure never unpublishes it.
-        let _ = self.settle_provisional_on_formalize(&published, _author);
+        // failure never unpublishes it, but is parked in the
+        // settings todo and retried (audit F4).
+        self.settle_provisional_best_effort(&published, _author);
         Ok(published)
     }
 
@@ -535,8 +537,9 @@ impl Store {
         // a draft-route merge left waiting for this draft are
         // re-pinned to the version it just became. Best-effort
         // — the formalization has landed; a settle failure
-        // never unpublishes it.
-        let _ = self.settle_provisional_on_formalize(&converted, author);
+        // never unpublishes it, but is parked in the settings
+        // todo and retried (audit F4).
+        self.settle_provisional_best_effort(&converted, author);
         Ok((
             converted,
             plan.iter()
@@ -692,13 +695,21 @@ impl Store {
             _ => entity_failures = pages.len(),
         }
         if entity_failures > 0 {
-            eprintln!(
-                "insert_version_at_seam: {entity_failures}/{} pages failed entity registration (rendition {rendition_id})",
+            // A published row must never carry an empty-id
+            // page (data-consistency audit F6, 2026-12-04):
+            // ANY registration failure refuses the whole
+            // order. Nothing below this point — the fragment
+            // store, the renumber cascade, the birth INSERT —
+            // has run yet, so refusing here IS the rollback;
+            // the version is never born half-registered. (The
+            // page entities that did register are shared
+            // content-addressed rows: harmless, reusable, and
+            // exactly what the all-fail path always left
+            // behind.)
+            return Err(format!(
+                "页面实体登记失败（{entity_failures}/{} 页），新建版本未写入",
                 pages.len()
-            );
-            if entity_failures == pages.len() {
-                return Err("页面实体登记全部失败，新建版本未写入".into());
-            }
+            ));
         }
         let hash = self.file_put(fragment)?;
         let at = now_ms();
@@ -1055,9 +1066,11 @@ impl Store {
             .map_err(db_err)?;
         if published_ms == 0 {
             // Provisional settle (user ruling 2026-12-03),
-            // best-effort like the publish paths'.
+            // best-effort like the publish paths': a failure
+            // is parked in the settings todo and retried, not
+            // swallowed (audit F4).
             if let Ok(published) = self.get_version(id) {
-                let _ = self.settle_provisional_on_formalize(&published, "系统");
+                self.settle_provisional_best_effort(&published, "系统");
             }
         }
         Ok(())

@@ -284,15 +284,46 @@ impl Store {
             && matches!(pre_status.as_deref(), Some("draft") | Some("working"))
         {
             // Provisional settle (user ruling 2026-12-03),
-            // best-effort like the publish paths'.
+            // best-effort like the publish paths': a failure
+            // is parked in the settings todo and retried, not
+            // swallowed (audit F4).
             if let Ok(published) = self.get_version(id) {
-                let _ = self.settle_provisional_on_formalize(&published, "系统");
+                self.settle_provisional_best_effort(&published, "系统");
             }
         }
         Ok(())
     }
 
     pub fn delete_version(&self, id: &str) -> SResult<()> {
+        // The cascade below is ONE transaction (data-
+        // consistency audit F3, 2026-12-04): it used to run
+        // as six bare DELETEs, so a failure at the version
+        // row itself (a busy lock, an IO error) left the
+        // version alive with its bindings, mounts and
+        // use-selection already silently deleted — the
+        // mirror image of the orphan pathology the cascade
+        // exists to prevent. The guard follows
+        // `split_out_language_line`'s pattern: join an
+        // ambient transaction when there is one, own one
+        // otherwise; an Err drops the guard and rolls the
+        // whole cascade back.
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = self.delete_version_inner(id);
+        match (outcome, tx) {
+            (Ok(()), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                Ok(())
+            }
+            (Ok(()), None) => Ok(()),
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    fn delete_version_inner(&self, id: &str) -> SResult<()> {
         // Publish-pin guard (pin audit N1): a version a live
         // showroom item pins as its formal version is not
         // deletable — deleting it would silently re-resolve the
