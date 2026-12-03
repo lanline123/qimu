@@ -4801,28 +4801,28 @@ mod version_management_tests {
     // an unnumbered counterpart cannot lend a number.
     #[test]
     fn matched_publish_refuses_third_party_holders_and_unnumbered_partners() {
+        let (store1, root1) = store();
+        insert_version_lang(&store1, "holder", "r1", "2.0.0", "normal", "zh");
+        insert_version_lang(&store1, "partner", "r1", "2.0.0", "normal", "en");
+        insert_version(&store1, "working", "r1", "", "working");
+        assert!(
+            store1
+                .publish_working_draft("working", "", "tester", None, Some("partner"))
+                .is_err()
+        );
+        drop(store1);
+        std::fs::remove_dir_all(root1).unwrap();
+
         let (store, root) = store();
-        insert_version_lang(&store, "holder", "r1", "2.0.0", "normal", "zh");
-        insert_version_lang(&store, "partner", "r1", "2.0.0", "normal", "en");
         insert_version(&store, "working", "r1", "", "working");
+        insert_version(&store, "partnerw", "r1", "", "working");
         assert!(
             store
-                .publish_working_draft("working", "", "tester", None, Some("partner"))
+                .publish_working_draft("working", "", "tester", None, Some("partnerw"))
                 .is_err()
         );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
-
-        let (store2, root2) = store();
-        insert_version(&store2, "working", "r1", "", "working");
-        insert_version(&store2, "partnerw", "r1", "", "working");
-        assert!(
-            store2
-                .publish_working_draft("working", "", "tester", None, Some("partnerw"))
-                .is_err()
-        );
-        drop(store2);
-        std::fs::remove_dir_all(root2).unwrap();
     }
 }
 
