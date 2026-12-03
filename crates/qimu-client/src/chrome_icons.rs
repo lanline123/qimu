@@ -363,7 +363,7 @@ impl ChromeIcons {
         selected: bool,
         editor: bool,
     ) -> egui::Response {
-        self.tool_tinted(ui, icon, label, enabled, selected, editor, None, None)
+        self.tool_tinted(ui, icon, label, enabled, selected, editor, None, None, 14.0)
     }
 
     /// `tool` with the icon in the theme accent — used ONLY by
@@ -385,7 +385,7 @@ impl ChromeIcons {
         selected: bool,
         editor: bool,
     ) -> egui::Response {
-        self.tool_tinted(ui, icon, label, enabled, selected, editor, Some(ACCENT), None)
+        self.tool_tinted(ui, icon, label, enabled, selected, editor, Some(ACCENT), None, 14.0)
     }
 
     /// `tool` with a hover text longer than the button's
@@ -404,7 +404,35 @@ impl ChromeIcons {
         selected: bool,
         editor: bool,
     ) -> egui::Response {
-        self.tool_tinted(ui, icon, label, enabled, selected, editor, None, Some(tip))
+        self.tool_tinted(ui, icon, label, enabled, selected, editor, None, Some(tip), 14.0)
+    }
+
+    /// `tool` with a compensated glyph paint size, for one
+    /// named seat: the #105 language rail's header pair
+    /// (user ruling 2026-12-03). The box stays the shared
+    /// 24x24 and only the glyph paint grows (14.0 -> the
+    /// caller's size), because the header glyphs' artwork
+    /// carries more internal padding than the language
+    /// rows' icons: measured ink extents in the 48-grid
+    /// are plus 32x32 and chevron-right 20x36, against
+    /// the rows' split 42x41 and swap 36x38 — at the
+    /// shared 14.0 paint the header pair's visible ink
+    /// (plus ~9.3px, chevron ~5.8px wide) reads a full
+    /// size smaller than the rows' (~10.5-12.3px). The
+    /// caller paints at 16.0, landing the header ink at
+    /// plus ~10.7px / chevron ~12.0px tall, inside the
+    /// rows' band. Every other seat keeps the 14.0 form.
+    pub(super) fn tool_glyph(
+        self,
+        ui: &mut egui::Ui,
+        icon: ChromeIcon,
+        label: &str,
+        enabled: bool,
+        selected: bool,
+        editor: bool,
+        glyph: f32,
+    ) -> egui::Response {
+        self.tool_tinted(ui, icon, label, enabled, selected, editor, None, None, glyph)
     }
 
     fn tool_tinted(
@@ -420,6 +448,7 @@ impl ChromeIcons {
         _editor: bool,
         icon_tint: Option<egui::Color32>,
         tip: Option<&str>,
+        glyph: f32,
     ) -> egui::Response {
         use craft_ui::buttons::IconButton;
         let style = bar_button_style(enabled, icon_tint);
@@ -434,11 +463,13 @@ impl ChromeIcons {
             // the menu row's language pills got. Follow-up the
             // same evening: height alone left the box a
             // rectangle (28 wide here, 30 in the editor form) —
-            // the box is a 24x24 square in both bars now.)
+            // the box is a 24x24 square in both bars now.
+            // The glyph paint is 14.0 at every seat except
+            // the one compensated seat `tool_glyph` names.)
             IconButton::new(label, egui::vec2(24.0, 24.0), &style)
                 .selected(enabled && selected)
                 .show(ui, |ui, rect, tint| {
-                    self.paint(ui, icon, rect.center(), 14.0, tint)
+                    self.paint(ui, icon, rect.center(), glyph, tint)
                 })
         })
         .inner

@@ -388,8 +388,8 @@ impl App {
         // line's published representative, the same
         // counterpart fact the language switch resolves by
         // (see positional_rep). The cards' own bound marks
-        // stay row-only (the × unbind and the click-bind are
-        // the manual valve on stored rows); only the status
+        // stay row-only (the drag unbind and the click-bind
+        // are the manual valves on stored rows); only the status
         // line, its count, and the rail order read the
         // union. The published half of membership reads the
         // target's status: binding_targets represents each
@@ -1322,11 +1322,29 @@ impl App {
                                     return;
                                 }
                                 // ---- Rail header: 多语言 + 新增语言 ----
+                                // Icon caliber (user ruling
+                                // 2026-12-03): the header pair
+                                // matches the language rows
+                                // below — same 24x24 box on the
+                                // same right edge of the 300px
+                                // rail, same 6px group spacing,
+                                // and a compensated glyph paint
+                                // (tool_glyph at 16.0) that
+                                // lands the pair's visible ink
+                                // in the rows' band: the plus
+                                // and chevron artwork carries
+                                // more internal padding than
+                                // the rows' split/swap art, so
+                                // at the shared 14.0 paint the
+                                // pair read a size smaller on
+                                // the real device even though
+                                // the boxes already agreed.
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("多语言").strong().size(14.5));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             // Rail fold button
                                             // (user ruling
                                             // 2026-12-03): sits
@@ -1349,26 +1367,28 @@ impl App {
                                             // 新增语言 sits to its
                                             // left.
                                             if ChromeIcons
-                                                .tool(
+                                                .tool_glyph(
                                                     ui,
                                                     ChromeIcon::ChevronRight,
                                                     "折叠多语言栏",
                                                     true,
                                                     false,
                                                     true,
+                                                    16.0,
                                                 )
                                                 .clicked()
                                             {
                                                 rail_toggle = Some(true);
                                             }
                                             if ChromeIcons
-                                                .tool(
+                                                .tool_glyph(
                                                     ui,
                                                     ChromeIcon::Plus,
                                                     "新增语言",
                                                     true,
                                                     light.lang_menu_open,
                                                     true,
+                                                    16.0,
                                                 )
                                                 .clicked()
                                             {
@@ -1874,8 +1894,6 @@ impl App {
                                                         );
                                                     }
                                                 }
-                                                let mut cover_rect = egui::Rect::NOTHING;
-                                                let mut unbind_rect = egui::Rect::NOTHING;
                                                 // The standard card itself
                                                 // (user ruling 2026-12-03):
                                                 // the rail's module cards
@@ -1897,8 +1915,12 @@ impl App {
                                                 // it silently). Bound-ness
                                                 // no longer reads from
                                                 // the stroke: it shows in
-                                                // the corner × button and
-                                                // the chips.
+                                                // the chips (the corner
+                                                // unbind button is gone,
+                                                // user ruling 2026-12-03
+                                                // — unbinding is the
+                                                // rail-foot drag zone
+                                                // only).
                                                 let card_title =
                                                     page_title(&target.version, slot);
                                                 let card_selected = light
@@ -1960,67 +1982,19 @@ impl App {
                                                         }
                                                     },
                                                 );
-                                                cover_rect = card_resp.inner;
                                                 let card_rect = card_resp.response.rect;
-                                                // Top-right corner × button on bound cards (.cache-corner > .cache-ic).
-                                                if exact.is_some() && cover_rect.is_positive() {
-                                                    let btn_rect = egui::Rect::from_min_size(
-                                                        egui::pos2(
-                                                            cover_rect.max.x - 6.0 - 26.0,
-                                                            cover_rect.min.y + 6.0,
-                                                        ),
-                                                        egui::vec2(26.0, 26.0),
-                                                    );
-                                                    unbind_rect = btn_rect;
-                                                    let u_resp = ui.interact(
-                                                        btn_rect,
-                                                        ui.scope_id().with((
-                                                            "lb_unbind",
-                                                            &target_id,
-                                                            slot,
-                                                        )),
-                                                        egui::Sense::click(),
-                                                    );
-                                                    let bg = if u_resp.hovered() {
-                                                        egui::Color32::from_rgba_unmultiplied(
-                                                            8, 10, 9, 210,
-                                                        )
-                                                    } else {
-                                                        egui::Color32::from_rgba_unmultiplied(
-                                                            8, 10, 9, 150,
-                                                        )
-                                                    };
-                                                    ui.painter().rect(
-                                                        btn_rect,
-                                                        6.0,
-                                                        bg,
-                                                        egui::Stroke::new(
-                                                            1.0,
-                                                            egui::Color32::from_rgba_unmultiplied(
-                                                                255, 255, 255, 80,
-                                                            ),
-                                                        ),
-                                                        egui::StrokeKind::Inside,
-                                                    );
-                                                    ui.painter().text(
-                                                        btn_rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        "×",
-                                                        egui::FontId::proportional(14.0),
-                                                        egui::Color32::WHITE,
-                                                    );
-                                                    if u_resp.clicked() {
-                                                        unbind = exact.clone();
-                                                    }
-                                                    let _ = u_resp
-                                                        .on_hover_text("解除绑定")
-                                                        .on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        );
-                                                }
+                                                // No corner unbind button
+                                                // (user ruling 2026-12-03):
+                                                // the × that used to ride
+                                                // a bound card's cover is
+                                                // retired — unbinding a
+                                                // module card is the
+                                                // long-press drag to the
+                                                // rail-foot zone only,
+                                                // the same `unbind` local
+                                                // the resolve pass feeds.
                                                 // Whole-card click selects the card
-                                                // and, on an unbound card, binds
-                                                // (unless the click landed on ×).
+                                                // and, on an unbound card, binds.
                                                 // While a drag press is armed the release
                                                 // belongs to the resolve pass, not to this
                                                 // click (drag-bind design §三).
@@ -2033,9 +2007,7 @@ impl App {
                                                     if let Some(pos) =
                                                         ui.input(|inp| inp.pointer.interact_pos())
                                                     {
-                                                        if card_rect.contains(pos)
-                                                            && !unbind_rect.contains(pos)
-                                                        {
+                                                        if card_rect.contains(pos) {
                                                             // Every card click
                                                             // lands on the
                                                             // module's card
@@ -2071,8 +2043,8 @@ impl App {
                                                 // primary press starting
                                                 // anywhere on the card — its
                                                 // thumbnail or its body —
-                                                // (not on the ×) becomes a
-                                                // candidate RailPress; the
+                                                // becomes a candidate
+                                                // RailPress; the
                                                 // shared long-press gate arms
                                                 // it after 0.25s, and the
                                                 // resolve pass after the
@@ -2090,9 +2062,7 @@ impl App {
                                                     if let Some(origin) =
                                                         ui.input(|inp| inp.pointer.press_origin())
                                                     {
-                                                        if card_rect.contains(origin)
-                                                            && !unbind_rect.contains(origin)
-                                                        {
+                                                        if card_rect.contains(origin) {
                                                             let now = ui.input(|inp| inp.time);
                                                             light.rail_press = Some(RailPress {
                                                                 drag: RailDrag::Bind {

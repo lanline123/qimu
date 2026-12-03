@@ -424,9 +424,11 @@ impl App {
     /// bound page's mark alone: a re-bind moves a row
     /// between these groups by rewriting the attribution.
     /// Live cards wear the candidate cards' own form plus a
-    /// source chip and the corner × (unbind, through the
-    /// caller's `unbind` local — the delete route is the
-    /// source unit's, cross rows included). Live cards take
+    /// source chip. Unbinding rides the caller's `unbind`
+    /// local through the body press's drag to the rail-foot
+    /// zone only (the corner × button is retired, user
+    /// ruling 2026-12-03) — the delete route is the source
+    /// unit's, cross rows included. Live cards take
     /// the language-module cards' whole gesture set: a
     /// whole-card click records the light's module
     /// selection (named by the card's displayed target, so
@@ -508,14 +510,6 @@ impl App {
                 langs.push(lang);
             }
         }
-        // While any rail drag is armed, the release belongs
-        // to its resolve pass — the cards' own click targets
-        // (the corner ×) stand down, the module cards'
-        // discipline.
-        let drag_armed = light
-            .rail_press
-            .as_ref()
-            .is_some_and(|p| p.gate.armed);
         // A pending binding cut anchored at THIS page turns
         // every group header into its paste target.
         let cut_anchor_here = light.bind_cut.as_ref().is_some_and(|cut| {
@@ -633,55 +627,20 @@ impl App {
                         );
                         cover_rect = card_resp.inner;
                         let card_rect = card_resp.response.rect;
-                        let mut unbind_rect = egui::Rect::NOTHING;
                         let is_cut = light.bind_cut.as_ref().is_some_and(|cut| {
                             cut.binding_id == s(binding, "id")
                         });
                         if cover_rect.is_positive() {
-                            let btn_rect = egui::Rect::from_min_size(
-                                egui::pos2(
-                                    cover_rect.max.x - 6.0 - 26.0,
-                                    cover_rect.min.y + 6.0,
-                                ),
-                                egui::vec2(26.0, 26.0),
-                            );
-                            unbind_rect = btn_rect;
-                            let u_resp = ui.interact(
-                                btn_rect,
-                                ui.scope_id().with(("lb_x_unbind", s(binding, "id"))),
-                                egui::Sense::click(),
-                            );
-                            let bg = if u_resp.hovered() {
-                                egui::Color32::from_rgba_unmultiplied(8, 10, 9, 210)
-                            } else {
-                                egui::Color32::from_rgba_unmultiplied(8, 10, 9, 150)
-                            };
-                            ui.painter().rect(
-                                btn_rect,
-                                6.0,
-                                bg,
-                                egui::Stroke::new(
-                                    1.0,
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 80),
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
-                            ui.painter().text(
-                                btn_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "×",
-                                egui::FontId::proportional(14.0),
-                                egui::Color32::WHITE,
-                            );
-                            if u_resp.clicked() && !drag_armed {
-                                *unbind = Some(binding.clone());
-                            }
-                            let _ = u_resp
-                                .on_hover_text(tr("解除绑定"))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            // No corner unbind button
+                            // (user ruling 2026-12-03): the
+                            // × that used to ride the cover
+                            // is retired, like the module
+                            // cards' — unbinding a cross
+                            // card is the body press's drag
+                            // to the rail-foot zone only.
                             // Maintenance press (user ruling
                             // 2026-12-02): a primary press on
-                            // the cover (not on the ×) becomes
+                            // the cover becomes
                             // a candidate RailPress carrying
                             // the row's cross drag; the shared
                             // long-press gate arms it into the
@@ -696,9 +655,7 @@ impl App {
                                 if let Some(origin) =
                                     ui.input(|inp| inp.pointer.press_origin())
                                 {
-                                    if cover_rect.contains(origin)
-                                        && !btn_rect.contains(origin)
-                                    {
+                                    if cover_rect.contains(origin) {
                                         let now = ui.input(|inp| inp.time);
                                         light.rail_press = Some(RailPress {
                                             drag: RailDrag::Cross {
@@ -747,8 +704,8 @@ impl App {
                         // Whole-card click records the light's
                         // module selection, exactly as on a
                         // module card (the card is bound, so no
-                        // bind rides along); the × is excluded,
-                        // and an armed drag's release belongs to
+                        // bind rides along); an armed drag's
+                        // release belongs to
                         // the resolve pass, not to this click.
                         // The selection names the card's
                         // displayed target, so a later
@@ -761,9 +718,7 @@ impl App {
                             if let Some(pos) =
                                 ui.input(|inp| inp.pointer.interact_pos())
                             {
-                                if card_rect.contains(pos)
-                                    && !unbind_rect.contains(pos)
-                                {
+                                if card_rect.contains(pos) {
                                     *select_card =
                                         Some((version_id.clone(), *slot as i64));
                                 }
@@ -791,7 +746,6 @@ impl App {
                             {
                                 if card_rect.contains(origin)
                                     && !cover_rect.contains(origin)
-                                    && !unbind_rect.contains(origin)
                                 {
                                     let now = ui.input(|inp| inp.time);
                                     light.rail_press = Some(RailPress {
