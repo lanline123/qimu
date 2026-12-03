@@ -773,7 +773,7 @@ impl App {
     /// in-use version and published head, the per-version
     /// bound languages in the card chips' own order, the
     /// edit-lock badges' raw material.
-    fn hist_line_ctx(&self, st: &UnitState, row: &RendRow) -> HistCtx {
+    fn hist_line_ctx(&mut self, st: &UnitState, row: &RendRow) -> HistCtx {
         let head_normal = row
             .versions
             .iter()
