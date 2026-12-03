@@ -569,7 +569,7 @@ fn mixed_rendition_split_creates_twin_and_judges_the_working_draft() {
     assert_eq!(store.get_version(&working.id).unwrap().status, "working");
     // The Chinese version never moved.
     assert_eq!(store.get_version(&vz.id).unwrap().rendition_id, rz);
-    assert_eq!(store.working_version(&rz).unwrap(), None);
+    assert!(store.working_version(&rz).unwrap().is_none());
     assert_eq!(
         store
             .working_version(&twin.id)
