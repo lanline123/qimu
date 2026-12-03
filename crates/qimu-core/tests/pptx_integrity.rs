@@ -766,7 +766,7 @@ fn gate_catches_unparseable_xml_part() {
     let mut a = deck_a();
     a.parts.insert(
         "ppt/slides/slide1.xml".to_string(),
-        b"<p:sld><p:cSld>".to_vec(),
+        b"\xff\xfe\x00not xml at all".to_vec(),
     );
     assert!(
         structural_errors(&a).is_empty(),
@@ -786,7 +786,7 @@ fn gate_catches_unparseable_xml_part() {
     let mut b = deck_a();
     b.parts.insert(
         "ppt/slides/_rels/slide1.xml.rels".to_string(),
-        b"<Relationships".to_vec(),
+        b"\xff\xfe\x00not xml at all".to_vec(),
     );
     let issues = family_issues(&b, "xml");
     assert!(

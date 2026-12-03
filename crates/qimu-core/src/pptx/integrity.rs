@@ -32,10 +32,10 @@
 //!   that partitions the deck, no empty `*IdLst` bookkeeping
 //!   shells anywhere, relationship ids unique within each
 //!   .rels, every .rels anchored to a part that exists, and
-//!   every part reachable from the package root (media and
-//!   the convention parts — docProps, the qimu manifest —
-//!   excepted: they are carried by convention, not by
-//!   relationship).
+//!   every part reachable from the package root (media,
+//!   themes and the convention parts — docProps, the qimu
+//!   manifest — excepted: shared resources and parts
+//!   carried by convention, not by relationship).
 //!
 //! Every issue names the part and, where applicable, the
 //! relationship it was found on, so a failure can be located
@@ -1041,11 +1041,16 @@ fn check_relationship_id_uniqueness(pkg: &Package, issues: &mut Vec<IntegrityIss
 /// Exempt from the reachability half, by design: media
 /// parts (an unreferenced media part is not a load defect
 /// and a hard gate would misfire on legitimate exports —
-/// the standing decision), docProps (carried by convention,
-/// no relationship ever points at them), the .rels parts
-/// themselves (anchored-ness above is their verdict), and
-/// the qimu manifest (embedded by convention, like
-/// docProps).
+/// the standing decision), theme parts (a shared resource
+/// like media: split–remerge deduplicates masters and
+/// legitimately leaves a dropped master's theme behind —
+/// merge_split_remerge_roundtrip is the calibration — and
+/// every surviving master's theme edge is still verified
+/// by the chain and theme-family families), docProps
+/// (carried by convention, no relationship ever points at
+/// them), the .rels parts themselves (anchored-ness above
+/// is their verdict), and the qimu manifest (embedded by
+/// convention, like docProps).
 fn check_reachability(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
     for name in pkg.parts.keys() {
         if !name.ends_with(".rels") {
@@ -1091,6 +1096,7 @@ fn check_reachability(pkg: &Package, issues: &mut Vec<IntegrityIssue>) {
             || name == CONTENT_TYPES
             || name.ends_with(".rels")
             || name.starts_with("ppt/media/")
+            || name.starts_with("ppt/theme/")
             || name.starts_with("docProps/")
             || name == "qimu/manifest.json"
         {
