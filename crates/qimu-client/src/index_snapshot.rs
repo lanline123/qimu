@@ -627,9 +627,26 @@ impl App {
             });
     }
 
-    /// One read-only snapshot entry card: the entry wall's
-    /// card vocabulary （序号 chip + 名称 + 页瓦片 + 策略
-    /// 徽章） with every editing affordance removed.
+    /// One read-only snapshot entry card: the SAME card
+    /// as the #20.1.1 entry wall's (user supplement
+    /// 2026-12-04 01:23 — no separate presentation):
+    /// `card_frame_square` with the wall's margins, the
+    /// wall's min height, the left cover column in the
+    /// wall's tile geometry, and the right column's
+    /// title row in the wall's exact composition —
+    /// number chip, the missing-translation chip
+    /// directly behind it (e00fc842 form), the
+    /// truncated title box, the lock / follow chip and
+    /// the page-count chip in the wall's seats. What the
+    /// snapshot card does NOT carry is the wall's
+    /// editing affordances (the right-side action
+    /// buttons, the version quick strip): a historical
+    /// record is never edited in place (user ruling
+    /// 2026-12-04 01:24), so those seats stay empty
+    /// rather than rendering disabled. Snapshot-only
+    /// disclosures (the as-of meta line, the
+    /// substitution explanation) ride below the shared
+    /// rows, unchanged.
     #[allow(clippy::too_many_arguments)]
     fn snapshot_entry_card(
         &mut self,
@@ -688,6 +705,7 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.set_min_width(card_inner_width);
+                ui.set_min_height(220.0);
                 ui.vertical(|ui| {
                     ui.set_width(card_inner_width);
                     ui.horizontal(|ui| {
@@ -757,15 +775,32 @@ impl App {
                                         CHIP_RED_BG,
                                     );
                                 }
-                                ui.label(
-                                    egui::RichText::new(if unit_name.is_empty() {
-                                        "（已删除的模块）".to_string()
-                                    } else {
-                                        unit_name.clone()
-                                    })
-                                    .strong()
-                                    .size(13.5)
-                                    .color(palette_color(TEXT_MAIN)),
+                                // The wall's title seat: a
+                                // fixed-width left-aligned
+                                // box, truncated — not a bare
+                                // label (01:23 alignment).
+                                let title_w =
+                                    (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                                let title_text: &str = if unit_name.is_empty() {
+                                    "（已删除的模块）"
+                                } else {
+                                    &unit_name
+                                };
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(title_text)
+                                                    .strong()
+                                                    .size(13.5)
+                                                    .color(palette_color(TEXT_MAIN)),
+                                            )
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                        );
+                                    },
                                 );
                                 if locked {
                                     let lock_semver = if lang_presented && ver.is_object() {
@@ -797,22 +832,11 @@ impl App {
                                         CHIP_GREEN_BG,
                                     );
                                 }
-                                if substituted {
-                                    chip(
-                                        ui,
-                                        &format!("原版已删 · 以 v{} 替代", s(&ver, "semver")),
-                                        palette_color(CHIP_ORANGE_FG),
-                                        CHIP_ORANGE_BG,
-                                    );
-                                }
-                                if ver.is_object() && s(&ver, "status") == "recalled" {
-                                    chip(
-                                        ui,
-                                        "已撤回",
-                                        palette_color(ROSE),
-                                        ROSE_SOFT_BG,
-                                    );
-                                }
+                                // The page-count chip rides
+                                // the TITLE row, directly
+                                // behind the lock / follow
+                                // chip — the wall's seat
+                                // (01:23 alignment).
                                 let eff = if ver.is_object() {
                                     snap_page_positions(&entry, &ver).len()
                                 } else {
@@ -824,6 +848,30 @@ impl App {
                                         &format!("{eff} 页"),
                                         palette_color(CHIP_GRAY_FG),
                                         CHIP_GRAY_BG,
+                                    );
+                                }
+                            });
+                            // The status chips get their
+                            // own wrapped row below the
+                            // title row — the wall's
+                            // structure (its second row
+                            // carries the substitution
+                            // chip the same way).
+                            ui.horizontal_wrapped(|ui| {
+                                if substituted {
+                                    chip(
+                                        ui,
+                                        tr("原版已删 · 已替代"),
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                                if ver.is_object() && s(&ver, "status") == "recalled" {
+                                    chip(
+                                        ui,
+                                        "已撤回",
+                                        palette_color(ROSE),
+                                        ROSE_SOFT_BG,
                                     );
                                 }
                             });
