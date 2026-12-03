@@ -136,6 +136,55 @@ impl DirtySet {
         self.local_consistent = false;
     }
 }
+// ---------- Async P1-A: sweep flight bookkeeping ----------
+//
+// The refresh sweep's TM submissions (DESIGN §2.3's slot
+// discipline, generalized from the messages pull's single
+// slot): each sweep resource key has at most one flight
+// outstanding in this bookkeeping. A re-request that arrives
+// while its slice is in flight does NOT attach to the
+// in-flight GET (the TM's dedup would answer it with the
+// pre-change snapshot — a write that landed mid-flight would
+// be painted over by the older read); it is filed under
+// `again` and re-submitted when the flight lands, so the
+// last word on every slice is always a read issued after
+// the last change that asked for it. Flights whose events
+// were voided by a session-generation change never land
+// here — `clear_account_state` (the generation funnel)
+// clears this bookkeeping with the rest of the TM slots,
+// and a flight older than every bound the engine carries
+// (150 s, the messages slot's overdue bound) is treated as
+// abandoned and re-submitted over.
+
+/// Chain-step flags a sweep request can carry: follow-up
+/// steps the synchronous body ran inline after its read,
+/// executed when the read lands (on either outcome — the
+/// synchronous body ran them after failed reads too, over
+/// whatever data was current).
+pub(super) const SWEEP_CHAIN_INDEX_META: u8 = 1 << 0;
+pub(super) const SWEEP_CHAIN_PRUNE_UNITS: u8 = 1 << 1;
+
+#[derive(Clone)]
+pub(super) struct SweepReq {
+    kind: RemoteKind,
+    path: String,
+    chain: u8,
+}
+
+#[derive(Default)]
+pub(super) struct SweepFlights {
+    inflight:
+        std::collections::HashMap<String, (SweepReq, std::time::Instant)>,
+    again: std::collections::HashMap<String, SweepReq>,
+}
+
+impl SweepFlights {
+    pub(super) fn clear(&mut self) {
+        self.inflight.clear();
+        self.again.clear();
+    }
+}
+
 impl App {
     /// After an import settles, drop wall selection ids whose
     /// units no longer exist (grouping absorbed the one-page
@@ -293,68 +342,51 @@ impl App {
                 }
             }
         } else {
+            // Async P1-A (DESIGN §5-P1): the REST branch submits
+            // through the TM instead of knocking inline; the
+            // fill-ins (`on_sweep_event`) apply each list with
+            // the same side effects the synchronous body ran,
+            // the per-index detail pass chains off the indexes
+            // landing (it iterates the landed list, as the
+            // synchronous loop iterated the just-read one), and
+            // the wall-selection prune below chains off the
+            // units landing.
             if folders {
-                if let Ok(v) = self.call("GET", "/v1/folders", None) {
-                    self.folders = v
-                        .get("folders")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    self.folders_gen += 1;
-                }
+                self.submit_sweep_get(
+                    RemoteKind::SweepFolders,
+                    "sweep:folders",
+                    "/v1/folders".to_string(),
+                    0,
+                );
             }
             if units {
-                if let Ok(v) = self.call("GET", "/v1/units", None) {
-                    self.units = v
-                        .get("units")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    self.units_gen += 1;
-                }
+                self.submit_sweep_get(
+                    RemoteKind::SweepUnits,
+                    "sweep:units",
+                    "/v1/units".to_string(),
+                    0,
+                );
             }
             if indexes {
-                if let Ok(v) = self.call("GET", "/v1/indexes", None) {
-                    if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                        overview.graphs = None;
-                    }
-                    self.indexes = v
-                        .get("indexes")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    self.indexes_gen += 1;
-                }
-                for x in self.indexes.clone() {
-                    let xid = s(&x, "id");
-                    if xid.is_empty() || self.index_search_tags.contains_key(&xid) {
-                        continue;
-                    }
-                    if let Ok(d) = self.call("GET", &format!("/v1/indexes/{xid}"), None) {
-                        if self
-                            .index_covers
-                            .get(&xid)
-                            .map(|c| c.is_empty())
-                            .unwrap_or(true)
-                        {
-                            if let Some(vid) = d
-                                .get("resolved_entries")
-                                .and_then(|r| r.as_array())
-                                .and_then(|a| a.first())
-                                .and_then(|e| e.get("resolved"))
-                                .and_then(|r| r.get("id"))
-                                .and_then(|v| v.as_str())
-                            {
-                                self.index_covers.insert(xid.clone(), vid.to_string());
-                            }
-                        }
-                        self.remember_index_tags(&xid, &d);
-                    }
-                }
+                self.submit_sweep_get(
+                    RemoteKind::SweepIndexes,
+                    "sweep:indexes",
+                    "/v1/indexes".to_string(),
+                    0,
+                );
+                self.sweep_chain("sweep:indexes", SWEEP_CHAIN_INDEX_META);
             }
         }
         if units {
-            self.prune_wall_selection();
+            if self.local.is_some() {
+                self.prune_wall_selection();
+            } else {
+                // REST mode: prune against the units list once
+                // it lands, not against the stale one still on
+                // screen (the synchronous body pruned after its
+                // read; the chain is its landing-time form).
+                self.sweep_chain("sweep:units", SWEEP_CHAIN_PRUNE_UNITS);
+            }
         }
     }
 
@@ -600,46 +632,49 @@ impl App {
         self.reread_profile_tail();
     }
 
+    // Async P1-A (DESIGN §5-P1): every `reread_*` slice below
+    // now SUBMITS its GET through the TaskManager instead of
+    // knocking inline; the application of each payload — the
+    // code that used to sit after the synchronous call — lives
+    // in `on_sweep_event` and runs when the result lands. The
+    // slice order, the submission guards and the failure
+    // semantics (a failed GET keeps the old value) are
+    // unchanged; only the waiting moved off the frame thread.
+
     /// The O1 slice: the organization tree.
     pub(super) fn reread_org_tree(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/org", None) {
-            self.org = v;
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepOrgTree,
+            "sweep:org",
+            "/v1/org".to_string(),
+            0,
+        );
     }
 
     /// The O2 slice: the public showroom wall, with its three
     /// §1.2 side effects (cache staleness reconciliation, empty
     /// cover eviction + cover resolution) and the offline cache
-    /// backfill when the fetch itself fails.
+    /// backfill when the fetch itself fails — all of which run
+    /// in the fill-in when the fetch lands (the cover
+    /// resolution itself submits one TM GET per unresolved
+    /// item; see `submit_showroom_covers`).
     pub(super) fn reread_showroom_live(&mut self) {
-        let live_fetched = if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
-            self.showroom_live = self.org_unshadowed(
-                v.get("items")
-                    .and_then(|f| f.as_array())
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            self.reconcile_cache_staleness();
-            self.index_covers.retain(|_, v| !v.is_empty());
-            self.resolve_showroom_covers();
-            true
-        } else {
-            false
-        };
-        if !live_fetched {
-            self.backfill_showroom_from_cache();
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepShowroomLive,
+            "sweep:showroom-live",
+            "/v1/showroom?state=live".to_string(),
+            0,
+        );
     }
 
     /// The O3 slice: the pending-review showroom wall.
     pub(super) fn reread_showroom_pending(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/showroom?state=pending", None) {
-            self.showroom_pending = v
-                .get("items")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepShowroomPending,
+            "sweep:showroom-pending",
+            "/v1/showroom?state=pending".to_string(),
+            0,
+        );
     }
 
     /// The O4 slice: the submission approval queue (super only).
@@ -648,91 +683,96 @@ impl App {
         // also counts real-byte submissions, and the signed-in
         // user's own submissions feed the 「我的提交」 face.
         if self.role() == "super" {
-            if let Ok(v) = self.call("GET", "/v1/submissions?state=pending", None) {
-                self.submissions_pending = v.get("items").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-            }
+            self.submit_sweep_get(
+                RemoteKind::SweepReviewQueue,
+                "sweep:review-queue",
+                "/v1/submissions?state=pending".to_string(),
+                0,
+            );
         }
     }
 
     /// The O5 slice: the signed-in user's own submissions.
     pub(super) fn reread_my_submissions(&mut self) {
         if self.user.is_some() {
-            if let Ok(v) = self.call("GET", "/v1/submissions?mine=1", None) {
-                self.my_submissions = v.get("items").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-            }
+            self.submit_sweep_get(
+                RemoteKind::SweepMySubmissions,
+                "sweep:my-submissions",
+                "/v1/submissions?mine=1".to_string(),
+                0,
+            );
         }
     }
 
     /// The O6 slice: my assemblies.
     pub(super) fn reread_assemblies(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/assemblies", None) {
-            self.my_assemblies = v
-                .get("assemblies")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepAssemblies,
+            "sweep:assemblies",
+            "/v1/assemblies".to_string(),
+            0,
+        );
     }
 
     /// O11 part 1: the cache policy.
     pub(super) fn reread_cache_policy(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/settings/cache-policy", None) {
-            self.cache_policy = v;
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepCachePolicy,
+            "sweep:cache-policy",
+            "/v1/settings/cache-policy".to_string(),
+            0,
+        );
     }
 
-    /// 企业订阅信号（企业一期，DESIGN §2.3）：读失败按全关处理（fail-closed）。
+    /// 企业订阅信号（企业一期，DESIGN §2.3）：读失败按全关处理（fail-closed）——
+    /// 失败形态在回填里落地（见 `on_sweep_event` 的 SweepEnterpriseStatus 臂）。
     pub(super) fn reread_enterprise_status(&mut self) {
-        match self.call("GET", "/v1/enterprise/status", None) {
-            Ok(v) => self.enterprise_status = v,
-            Err(_) => {
-                self.enterprise_status = json!({ "subscribed": false, "features": {} });
-            }
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepEnterpriseStatus,
+            "sweep:enterprise-status",
+            "/v1/enterprise/status".to_string(),
+            0,
+        );
     }
 
     /// The O7 slice: the share inbox.
     pub(super) fn reread_inbox(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/shares/inbox", None) {
-            self.inbox = v
-                .get("shares")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepInbox,
+            "sweep:inbox",
+            "/v1/shares/inbox".to_string(),
+            0,
+        );
     }
 
     /// The O8 slice: group spaces.
     pub(super) fn reread_group_spaces(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/group-space", None) {
-            self.group_spaces = v
-                .get("spaces")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepGroupSpaces,
+            "sweep:group-spaces",
+            "/v1/group-space".to_string(),
+            0,
+        );
     }
 
     /// The O9 slice: my custom groups.
     pub(super) fn reread_my_teams(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/custom-groups", None) {
-            self.my_teams = v
-                .get("groups")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepMyTeams,
+            "sweep:my-teams",
+            "/v1/custom-groups".to_string(),
+            0,
+        );
     }
 
     /// The O10 slice: my library references.
     pub(super) fn reread_library(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/library", None) {
-            self.library_refs = v
-                .get("entries")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepLibrary,
+            "sweep:library",
+            "/v1/library".to_string(),
+            0,
+        );
     }
 
     /// The C1 slice: the on-disk cache-bundle index. (The
@@ -774,13 +814,16 @@ impl App {
     /// language modules are built from, through the local
     /// dispatcher's languages route).
     pub(super) fn load_content_languages(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/settings/languages", None) {
-            self.apply_languages_payload(&v);
-        } else if self.token.is_none() {
-            if let Ok(v) = self.call_work("GET", "/v1/settings/languages", None) {
-                self.apply_languages_payload(&v);
-            }
-        }
+        // Async P1-A: the REST leg submits through the TM; the
+        // no-token local fallback leg (the synchronous body's
+        // `else if` arm) runs in the fill-in — see the
+        // SweepLanguages arm of `on_sweep_event`.
+        self.submit_sweep_get(
+            RemoteKind::SweepLanguages,
+            "sweep:languages",
+            "/v1/settings/languages".to_string(),
+            0,
+        );
     }
 
     /// Fold one languages payload ({languages: [names],
@@ -823,29 +866,30 @@ impl App {
     }
 
     pub(super) fn reread_profile_tail(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/me", None) {
-            if let Some(u) = v.get("user") {
-                self.my_id = s(u, "id");
-            }
-            if let Some(p) = v.get("profile").and_then(|p| p.as_object()) {
-                self.settings.profile = p
-                    .iter()
-                    .map(|(k, val)| (k.clone(), val.as_str().unwrap_or("").to_string()))
-                    .collect();
-            }
-        }
-        if let Ok(v) = self.call("GET", "/v1/company-profile", None) {
-            if let Some(p) = v.get("fields").and_then(|p| p.as_object()) {
-                self.settings.company = p
-                    .iter()
-                    .map(|(k, val)| (k.clone(), val.as_str().unwrap_or("").to_string()))
-                    .collect();
-            }
-        }
+        // Async P1-A: the tail's four GETs are independent of
+        // one another (each fills its own field), so they
+        // submit concurrently; their applications live in the
+        // fill-ins. Their relative order in the synchronous
+        // body carried no dependency.
+        self.submit_sweep_get(
+            RemoteKind::SweepProfileMe,
+            "sweep:me",
+            "/v1/me".to_string(),
+            0,
+        );
+        self.submit_sweep_get(
+            RemoteKind::SweepCompanyProfile,
+            "sweep:company-profile",
+            "/v1/company-profile".to_string(),
+            0,
+        );
         self.load_content_languages();
-        if let Ok(v) = self.call("GET", "/v1/ai/status", None) {
-            self.ai_status = Some(v);
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepAiStatus,
+            "sweep:ai-status",
+            "/v1/ai/status".to_string(),
+            0,
+        );
     }
 
     pub(super) fn refresh_all_rest(&mut self) {
@@ -857,159 +901,70 @@ impl App {
     /// working lists fed over REST when no local library is
     /// open. `apply_dirty` upgrades L-slice dirt to exactly this
     /// segment — never the org sweep below.
+    ///
+    /// Async P1-A: the four GETs submit through the TM (they
+    /// are independent of one another); the fill-ins apply
+    /// them with the same generation bumps and overview-graph
+    /// invalidation the synchronous body ran inline.
     pub(super) fn refresh_tables_rest(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/folders", None) {
-            self.folders = v
-                .get("folders")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-            self.folders_gen += 1;
-        }
-        if let Ok(v) = self.call("GET", "/v1/groups", None) {
-            self.groups = v
-                .get("groups")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
-        if let Ok(v) = self.call("GET", "/v1/units", None) {
-            self.units = v
-                .get("units")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-            self.units_gen += 1;
-        }
-        if let Ok(v) = self.call("GET", "/v1/indexes", None) {
-            if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                overview.graphs = None;
-            }
-            self.indexes = v
-                .get("indexes")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-            self.indexes_gen += 1;
-        }
+        self.submit_sweep_get(
+            RemoteKind::SweepFolders,
+            "sweep:folders",
+            "/v1/folders".to_string(),
+            0,
+        );
+        self.submit_sweep_get(
+            RemoteKind::SweepGroups,
+            "sweep:groups",
+            "/v1/groups".to_string(),
+            0,
+        );
+        self.submit_sweep_get(
+            RemoteKind::SweepUnits,
+            "sweep:units",
+            "/v1/units".to_string(),
+            0,
+        );
+        self.submit_sweep_get(
+            RemoteKind::SweepIndexes,
+            "sweep:indexes",
+            "/v1/indexes".to_string(),
+            0,
+        );
     }
 
     /// Everything in the all-REST refresh past the four tables:
-    /// the org sweep in its REST form (verbatim blocks).
+    /// the org sweep in its REST form.
+    ///
+    /// Async P1-A: the tail's blocks were verbatim copies of
+    /// the `reread_*` slices, so the tail now simply submits
+    /// the same slices (in the tail's original order) and lets
+    /// the shared fill-ins apply them. Two positions differ
+    /// from a plain slice sweep, as they did synchronously:
+    /// the per-index meta pass sat here, right after the
+    /// tables — it now chains off the indexes landing (see
+    /// `sweep_chain`), so it still runs over the just-read
+    /// list; and the cache-index read is a local disk read,
+    /// which stays inline. The import-group default at the
+    /// tail also stays inline (it reads the local state the
+    /// groups fill-in maintains; the fill-in re-runs it once
+    /// the fresh groups land).
     pub(super) fn refresh_org_rest_tail(&mut self) {
-        if let Ok(v) = self.call("GET", "/v1/org", None) {
-            self.org = v;
-        }
-        let live_fetched = if let Ok(v) = self.call("GET", "/v1/showroom?state=live", None) {
-            self.showroom_live = self.org_unshadowed(
-                v.get("items")
-                    .and_then(|f| f.as_array())
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            self.reconcile_cache_staleness();
-            // A guest pass earlier in this session may have parked
-            // empty placeholders for covers it could not resolve;
-            // a named session re-resolves instead of inheriting
-            // the blanks.
-            self.index_covers.retain(|_, v| !v.is_empty());
-            self.resolve_showroom_covers();
-            true
-        } else {
-            false
-        };
-        if !live_fetched {
-            self.backfill_showroom_from_cache();
-        }
-        self.reread_index_meta_rest();
-        if let Ok(v) = self.call("GET", "/v1/showroom?state=pending", None) {
-            self.showroom_pending = v
-                .get("items")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
-        if self.role() == "super" {
-            if let Ok(v) = self.call("GET", "/v1/submissions?state=pending", None) {
-                self.submissions_pending = v.get("items").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-            }
-        }
-        if self.user.is_some() {
-            if let Ok(v) = self.call("GET", "/v1/submissions?mine=1", None) {
-                self.my_submissions = v.get("items").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-            }
-        }
-        if let Ok(v) = self.call("GET", "/v1/assemblies", None) {
-            self.my_assemblies = v
-                .get("assemblies")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
-        if let Ok(v) = self.call("GET", "/v1/settings/cache-policy", None) {
-            self.cache_policy = v;
-        }
-        if let Ok(v) = self.call("GET", "/v1/shares/inbox", None) {
-            self.inbox = v
-                .get("shares")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
-        if let Ok(v) = self.call("GET", "/v1/group-space", None) {
-            self.group_spaces = v
-                .get("spaces")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
-        if let Ok(v) = self.call("GET", "/v1/custom-groups", None) {
-            self.my_teams = v
-                .get("groups")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
-        if let Ok(v) = self.call("GET", "/v1/library", None) {
-            self.library_refs = v
-                .get("entries")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-        }
-        self.cache_entries = load_cache_index();
-        if let Ok(v) = self.call("GET", "/v1/me", None) {
-            if let Some(u) = v.get("user") {
-                self.my_id = s(u, "id");
-            }
-            if let Some(p) = v.get("profile").and_then(|p| p.as_object()) {
-                self.settings.profile = p
-                    .iter()
-                    .map(|(k, val)| (k.clone(), val.as_str().unwrap_or("").to_string()))
-                    .collect();
-            }
-        }
-        if let Ok(v) = self.call("GET", "/v1/company-profile", None) {
-            if let Some(p) = v.get("fields").and_then(|p| p.as_object()) {
-                self.settings.company = p
-                    .iter()
-                    .map(|(k, val)| (k.clone(), val.as_str().unwrap_or("").to_string()))
-                    .collect();
-            }
-        }
-        self.load_content_languages();
-        if let Ok(v) = self.call("GET", "/v1/ai/status", None) {
-            self.ai_status = Some(v);
-        }
-        if self.content.import_group.is_empty() {
-            if let Some(g) = self.groups.first() {
-                self.content.import_group = g
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-            }
-        }
+        self.reread_org_tree();
+        self.reread_showroom_live();
+        self.sweep_chain("sweep:indexes", SWEEP_CHAIN_INDEX_META);
+        self.reread_showroom_pending();
+        self.reread_review_queue();
+        self.reread_my_submissions();
+        self.reread_assemblies();
+        self.reread_cache_policy();
+        self.reread_inbox();
+        self.reread_group_spaces();
+        self.reread_my_teams();
+        self.reread_library();
+        self.reread_cache_index();
+        self.reread_profile_tail();
+        self.default_import_group();
     }
 
     /// The L5 slice in REST-fallback mode: per-index cover + tag
@@ -1017,32 +972,430 @@ impl App {
     /// twin of `reread_index_meta_local`, full form only — the
     /// fallback's per-index GET loop is the unit the legacy code
     /// already had).
+    ///
+    /// Async P1-A: the pass submits one TM GET per
+    /// not-yet-remembered index; each fill-in applies that
+    /// index's cover + tags. The pass is chained off the
+    /// indexes landing by its callers (the synchronous body
+    /// always ran it over the just-read list), and runs
+    /// directly only when no indexes flight is outstanding.
     pub(super) fn reread_index_meta_rest(&mut self) {
         for x in self.indexes.clone() {
             let xid = s(&x, "id");
             if xid.is_empty() || self.index_search_tags.contains_key(&xid) {
                 continue;
             }
-            if let Ok(d) = self.call("GET", &format!("/v1/indexes/{xid}"), None) {
-                if self
-                    .index_covers
-                    .get(&xid)
-                    .map(|c| c.is_empty())
-                    .unwrap_or(true)
-                {
-                    if let Some(vid) = d
-                        .get("resolved_entries")
-                        .and_then(|r| r.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|e| e.get("resolved"))
-                        .and_then(|r| r.get("id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        self.index_covers.insert(xid.clone(), vid.to_string());
+            self.submit_sweep_get(
+                RemoteKind::SweepIndexMeta,
+                &format!("index-meta:{xid}"),
+                format!("/v1/indexes/{xid}"),
+                0,
+            );
+        }
+    }
+
+    // ---------- Async P1-A: TM submission & fill-in ----------
+    // (DESIGN §2/§5-P1: the sweep's reads ride the TaskManager.
+    // `remote.rs` routes every landed sweep event to
+    // `on_sweep_event` below; the submission discipline —
+    // one flight per slice, re-requests re-submitted on
+    // landing, chain steps for the follow-ups the synchronous
+    // body ran inline — lives in this block.)
+
+    /// Submit one sweep GET through the TM. The submission
+    /// point keeps the standing gates: `remote_submit_get`
+    /// itself refuses with no active connection (the
+    /// zero-access guard) and answers gated reads from the
+    /// backoff gate without knocking — in both cases no flight
+    /// is filed and the slice keeps its current value, exactly
+    /// as the synchronous gated failure left it.
+    pub(super) fn submit_sweep_get(
+        &mut self,
+        kind: RemoteKind,
+        res_key: &str,
+        path: String,
+        chain: u8,
+    ) {
+        let req = SweepReq { kind, path, chain };
+        let in_flight_fresh = self
+            .sweep_flights
+            .inflight
+            .get(res_key)
+            .map(|(_, started)| {
+                started.elapsed() < std::time::Duration::from_secs(150)
+            })
+            .unwrap_or(false);
+        if in_flight_fresh {
+            // Already out: file the re-request; the landing
+            // re-submits it (see SweepFlights). A re-request
+            // filed over an earlier one merges its chain
+            // steps in rather than overwriting — the earlier
+            // filer's follow-ups (a chained meta pass, a
+            // prune) are owed by whichever landing comes last.
+            match self.sweep_flights.again.get_mut(res_key) {
+                Some(existing) => existing.chain |= chain,
+                None => {
+                    self.sweep_flights
+                        .again
+                        .insert(res_key.to_string(), req);
+                }
+            }
+            return;
+        }
+        // Not in flight — or in flight past every bound the
+        // engine carries (150 s, the messages slot's overdue
+        // bound): its event was lost with the context that
+        // submitted it, so fall through and submit fresh; a
+        // late event for the abandoned flight still lands
+        // through the fill-in and applies idempotently.
+        // A fresh submission satisfies any filed re-request.
+        self.sweep_flights.again.remove(res_key);
+        match self.remote_submit_get(kind, res_key, req.path.clone()) {
+            SubmitResult::Flight(_) => {
+                self.sweep_flights.inflight.insert(
+                    res_key.to_string(),
+                    (req, std::time::Instant::now()),
+                );
+            }
+            SubmitResult::Gated(_) | SubmitResult::Refused(_) => {}
+        }
+    }
+
+    /// Attach a chain step to a sweep request that is already
+    /// outstanding (the re-request if one is filed, else the
+    /// flight). When the request is not outstanding at all —
+    /// already landed, or answered at its submission point —
+    /// the step runs on the current data at once: the
+    /// synchronous body's behavior when its read had already
+    /// failed or finished before the follow-up's turn came.
+    pub(super) fn sweep_chain(&mut self, res_key: &str, chain: u8) {
+        if let Some(req) = self.sweep_flights.again.get_mut(res_key) {
+            req.chain |= chain;
+            return;
+        }
+        if let Some((req, _)) = self.sweep_flights.inflight.get_mut(res_key) {
+            req.chain |= chain;
+            return;
+        }
+        self.run_sweep_chain(chain);
+    }
+
+    /// The follow-up steps themselves, shared by the landing
+    /// path and `sweep_chain`'s not-outstanding path.
+    fn run_sweep_chain(&mut self, chain: u8) {
+        if chain & SWEEP_CHAIN_INDEX_META != 0 {
+            self.reread_index_meta_rest();
+        }
+        if chain & SWEEP_CHAIN_PRUNE_UNITS != 0 {
+            self.prune_wall_selection();
+        }
+    }
+
+    /// The O2 slice's cover-resolution pass, in TM form: one
+    /// GET per live item whose source index has no cover yet.
+    /// (The synchronous body knocked them inline through
+    /// `resolve_showroom_covers`; that function remains in
+    /// session.rs for the guest refresh, a different path.)
+    /// The empty placeholder is parked before the submit,
+    /// exactly as the synchronous pass parked it before its
+    /// knock, so a failed cover is not retried within the
+    /// same pass — the next live landing's empty-cover
+    /// eviction re-arms it.
+    fn submit_showroom_covers(&mut self) {
+        for item in self.showroom_live.clone() {
+            let src = s(&item, "source_index_id");
+            if src.is_empty() || self.index_covers.contains_key(&src) {
+                continue;
+            }
+            self.index_covers.insert(src.clone(), String::new());
+            self.submit_sweep_get(
+                RemoteKind::SweepIndexCover,
+                &format!("index-cover:{src}"),
+                format!("/v1/indexes/{src}"),
+                0,
+            );
+        }
+    }
+
+    /// The sweep fill-in dispatcher: `remote.rs` routes every
+    /// landed sweep event here (generation already validated,
+    /// reachability latch already fed — both are the hub's
+    /// seat, exactly as for the messages kinds). Each arm is
+    /// the code that used to sit after the slice's synchronous
+    /// call, verbatim in effect; a failed GET keeps the old
+    /// value, as the synchronous `if let Ok` shape did.
+    pub(super) fn on_sweep_event(
+        &mut self,
+        kind: RemoteKind,
+        res_key: String,
+        outcome: Result<Value, CallFail>,
+    ) {
+        // Close the flight's bookkeeping first: the landed
+        // request's chain steps run after its own application,
+        // and a re-request filed while it was out re-submits
+        // last, so the freshest read is the one still flying
+        // when this handler returns.
+        let mut chain = 0u8;
+        let mut again: Option<SweepReq> = None;
+        if let Some((req, _)) = self.sweep_flights.inflight.remove(&res_key) {
+            chain = req.chain;
+            again = self.sweep_flights.again.remove(&res_key);
+        }
+        match kind {
+            RemoteKind::SweepFolders => {
+                if let Ok(v) = outcome {
+                    self.folders = v
+                        .get("folders")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    self.folders_gen += 1;
+                }
+            }
+            RemoteKind::SweepGroups => {
+                if let Ok(v) = outcome {
+                    self.groups = v
+                        .get("groups")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    // The REST tail's import-group default read
+                    // the just-read groups list; its
+                    // landing-time form runs here (a no-op once
+                    // a group was ever chosen).
+                    self.default_import_group();
+                }
+            }
+            RemoteKind::SweepUnits => {
+                if let Ok(v) = outcome {
+                    self.units = v
+                        .get("units")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    self.units_gen += 1;
+                }
+            }
+            RemoteKind::SweepIndexes => {
+                if let Ok(v) = outcome {
+                    if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
+                        overview.graphs = None;
+                    }
+                    self.indexes = v
+                        .get("indexes")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    self.indexes_gen += 1;
+                }
+            }
+            RemoteKind::SweepOrgTree => {
+                if let Ok(v) = outcome {
+                    self.org = v;
+                }
+            }
+            RemoteKind::SweepShowroomLive => match outcome {
+                Ok(v) => {
+                    self.showroom_live = self.org_unshadowed(
+                        v.get("items")
+                            .and_then(|f| f.as_array())
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                    self.reconcile_cache_staleness();
+                    // A guest pass earlier in this session may
+                    // have parked empty placeholders for covers
+                    // it could not resolve; a named session
+                    // re-resolves instead of inheriting the
+                    // blanks.
+                    self.index_covers.retain(|_, v| !v.is_empty());
+                    self.submit_showroom_covers();
+                }
+                Err(_) => {
+                    self.backfill_showroom_from_cache();
+                }
+            },
+            RemoteKind::SweepShowroomPending => {
+                if let Ok(v) = outcome {
+                    self.showroom_pending = v
+                        .get("items")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepReviewQueue => {
+                if let Ok(v) = outcome {
+                    self.submissions_pending = v
+                        .get("items")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepMySubmissions => {
+                if let Ok(v) = outcome {
+                    self.my_submissions = v
+                        .get("items")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepAssemblies => {
+                if let Ok(v) = outcome {
+                    self.my_assemblies = v
+                        .get("assemblies")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepCachePolicy => {
+                if let Ok(v) = outcome {
+                    self.cache_policy = v;
+                }
+            }
+            RemoteKind::SweepEnterpriseStatus => match outcome {
+                Ok(v) => self.enterprise_status = v,
+                Err(_) => {
+                    self.enterprise_status =
+                        json!({ "subscribed": false, "features": {} });
+                }
+            },
+            RemoteKind::SweepInbox => {
+                if let Ok(v) = outcome {
+                    self.inbox = v
+                        .get("shares")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepGroupSpaces => {
+                if let Ok(v) = outcome {
+                    self.group_spaces = v
+                        .get("spaces")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepMyTeams => {
+                if let Ok(v) = outcome {
+                    self.my_teams = v
+                        .get("groups")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepLibrary => {
+                if let Ok(v) = outcome {
+                    self.library_refs = v
+                        .get("entries")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            RemoteKind::SweepProfileMe => {
+                if let Ok(v) = outcome {
+                    if let Some(u) = v.get("user") {
+                        self.my_id = s(u, "id");
+                    }
+                    if let Some(p) = v.get("profile").and_then(|p| p.as_object()) {
+                        self.settings.profile = p
+                            .iter()
+                            .map(|(k, val)| {
+                                (k.clone(), val.as_str().unwrap_or("").to_string())
+                            })
+                            .collect();
                     }
                 }
-                self.remember_index_tags(&xid, &d);
             }
+            RemoteKind::SweepCompanyProfile => {
+                if let Ok(v) = outcome {
+                    if let Some(p) = v.get("fields").and_then(|p| p.as_object()) {
+                        self.settings.company = p
+                            .iter()
+                            .map(|(k, val)| {
+                                (k.clone(), val.as_str().unwrap_or("").to_string())
+                            })
+                            .collect();
+                    }
+                }
+            }
+            RemoteKind::SweepLanguages => match outcome {
+                Ok(v) => self.apply_languages_payload(&v),
+                Err(_) => {
+                    // The synchronous body's fallback leg: with
+                    // no session token, the local library's own
+                    // copy of the list serves (its dispatcher
+                    // claims the route in-process — never a
+                    // network probe).
+                    if self.token.is_none() {
+                        self.load_content_languages_local();
+                    }
+                }
+            },
+            RemoteKind::SweepAiStatus => {
+                if let Ok(v) = outcome {
+                    self.ai_status = Some(v);
+                }
+            }
+            RemoteKind::SweepIndexMeta => {
+                if let Ok(d) = outcome {
+                    if let Some(xid) = res_key.strip_prefix("index-meta:") {
+                        let xid = xid.to_string();
+                        if self
+                            .index_covers
+                            .get(&xid)
+                            .map(|c| c.is_empty())
+                            .unwrap_or(true)
+                        {
+                            if let Some(vid) = d
+                                .get("resolved_entries")
+                                .and_then(|r| r.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|e| e.get("resolved"))
+                                .and_then(|r| r.get("id"))
+                                .and_then(|v| v.as_str())
+                            {
+                                self.index_covers.insert(xid.clone(), vid.to_string());
+                            }
+                        }
+                        self.remember_index_tags(&xid, &d);
+                    }
+                }
+            }
+            RemoteKind::SweepIndexCover => {
+                if let Ok(d) = outcome {
+                    if let Some(src) = res_key.strip_prefix("index-cover:") {
+                        if let Some(vid) = d
+                            .get("resolved_entries")
+                            .and_then(|r| r.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|e| e.get("resolved"))
+                            .and_then(|r| r.get("id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            self.index_covers
+                                .insert(src.to_string(), vid.to_string());
+                        }
+                    }
+                }
+            }
+            // Only sweep kinds are routed here (see remote.rs);
+            // the messages kinds keep their own arms there.
+            _ => {}
+        }
+        if chain != 0 {
+            self.run_sweep_chain(chain);
+        }
+        if let Some(req) = again {
+            let SweepReq { kind, path, chain } = req;
+            self.submit_sweep_get(kind, &res_key, path, chain);
         }
     }
 
@@ -1133,7 +1486,11 @@ impl App {
                 let t = std::time::Instant::now();
                 self.refresh_tables_rest();
                 if meta_dirty {
-                    self.reread_index_meta_rest();
+                    // Async P1-A: the meta pass chains off the
+                    // indexes landing the tables submission just
+                    // filed (the synchronous body ran it inline
+                    // over the just-read list).
+                    self.sweep_chain("sweep:indexes", SWEEP_CHAIN_INDEX_META);
                 }
                 self.dirty.bits &= !(D_LOCAL_BITS | D_INDEX_META);
                 self.dirty.index_ids.clear();

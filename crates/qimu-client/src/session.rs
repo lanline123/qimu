@@ -1067,6 +1067,11 @@ impl App {
         // will be dropped by the generation check).
         self.session_gen = self.session_gen.wrapping_add(1);
         self.msg_pull_state = CallState::Idle;
+        // Async P1-A: the sweep's flight bookkeeping resets
+        // with the same funnel — the old context's sweep
+        // flights are voided by the generation bump above,
+        // so no fill-in will ever close their entries.
+        self.sweep_flights.clear();
         // Async P2-A: content-write fill-in contexts belong
         // to the old identity too. Queued writes of the old
         // generation are dropped unexecuted by the lane pump

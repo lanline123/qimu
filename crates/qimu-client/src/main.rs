@@ -652,6 +652,14 @@ struct App {
     /// `pull_notifications` every cycle, and the in-flight pull
     /// serves those beats instead of stacking a second one.
     msg_pull_state: CallState<()>,
+    /// The refresh sweep's TM flight bookkeeping (async
+    /// P1-A): one outstanding flight per sweep slice, with
+    /// re-requests filed for re-submission on landing (see
+    /// refresh.rs's SweepFlights). Reset with the account
+    /// context in `clear_account_state` — its flights'
+    /// events are voided by the session-generation bump, so
+    /// their fill-ins never run to close the entries.
+    sweep_flights: SweepFlights,
     /// In-flight TM content writes (async P2-A): TM token →
     /// fill-in context for the #31 publish/insert chains'
     /// remote landings. An entry naming a unit IS that unit's
@@ -1327,6 +1335,7 @@ impl App {
             msg_filter: None,
             msg_pull_since: 0,
             msg_pull_state: CallState::Idle,
+            sweep_flights: SweepFlights::default(),
             content_write_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,

@@ -93,6 +93,33 @@ pub(super) enum RemoteKind {
     MessagesPull,
     /// messages 拉取 second leg: the local mirror merge write.
     MessagesMerge,
+    // ---- Refresh sweep slices (async P1-A, DESIGN §5-P1):
+    // one kind per `reread_*` / table slice of refresh.rs;
+    // their fill-ins all live in `App::on_sweep_event`. The
+    // per-index kinds carry the index id in their res_key
+    // (`index-meta:{id}` / `index-cover:{id}`).
+    SweepFolders,
+    SweepGroups,
+    SweepUnits,
+    SweepIndexes,
+    SweepOrgTree,
+    SweepShowroomLive,
+    SweepShowroomPending,
+    SweepReviewQueue,
+    SweepMySubmissions,
+    SweepAssemblies,
+    SweepCachePolicy,
+    SweepEnterpriseStatus,
+    SweepInbox,
+    SweepGroupSpaces,
+    SweepMyTeams,
+    SweepLibrary,
+    SweepProfileMe,
+    SweepCompanyProfile,
+    SweepLanguages,
+    SweepAiStatus,
+    SweepIndexMeta,
+    SweepIndexCover,
     /// Content writes (async P2-A): the #31 publish/insert
     /// chains' legs, one kind per landing shape. Only the
     /// genuinely remote landing rides here — a server-owned
@@ -715,6 +742,32 @@ impl App {
         match ev.kind {
             RemoteKind::MessagesPull => self.on_notifications_pulled(ev.outcome),
             RemoteKind::MessagesMerge => self.on_notifications_merged(ev.outcome),
+            // The refresh sweep's kinds share one fill-in
+            // dispatcher in refresh.rs (async P1-A).
+            RemoteKind::SweepFolders
+            | RemoteKind::SweepGroups
+            | RemoteKind::SweepUnits
+            | RemoteKind::SweepIndexes
+            | RemoteKind::SweepOrgTree
+            | RemoteKind::SweepShowroomLive
+            | RemoteKind::SweepShowroomPending
+            | RemoteKind::SweepReviewQueue
+            | RemoteKind::SweepMySubmissions
+            | RemoteKind::SweepAssemblies
+            | RemoteKind::SweepCachePolicy
+            | RemoteKind::SweepEnterpriseStatus
+            | RemoteKind::SweepInbox
+            | RemoteKind::SweepGroupSpaces
+            | RemoteKind::SweepMyTeams
+            | RemoteKind::SweepLibrary
+            | RemoteKind::SweepProfileMe
+            | RemoteKind::SweepCompanyProfile
+            | RemoteKind::SweepLanguages
+            | RemoteKind::SweepAiStatus
+            | RemoteKind::SweepIndexMeta
+            | RemoteKind::SweepIndexCover => {
+                self.on_sweep_event(ev.kind, ev.res_key, ev.outcome)
+            }
             RemoteKind::ContentSeedPublish
             | RemoteKind::ContentPublishWorking
             | RemoteKind::ContentPublishDraftHead
@@ -722,6 +775,7 @@ impl App {
             | RemoteKind::ContentInsertAt
             | RemoteKind::ContentInsertDragged => {
                 self.on_content_write_landed(ev.kind, ev.outcome, content_ctx)
+
             }
         }
     }
