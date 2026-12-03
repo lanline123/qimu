@@ -61,6 +61,8 @@ pub(crate) async fn create_folder(
 #[derive(Deserialize)]
 pub(crate) struct RenameReq {
     name: String,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 pub(crate) async fn rename_folder(
@@ -71,7 +73,9 @@ pub(crate) async fn rename_folder(
 ) -> Api<Value> {
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    store.rename_folder(&id, &req.name).map_err(bad)?;
+    store
+        .rename_folder(&id, &req.name, req.lang.as_deref())
+        .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -88,7 +92,9 @@ pub(crate) async fn rename_index(
 ) -> Api<Value> {
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    store.rename_index(&id, &req.name).map_err(bad)?;
+    store
+        .rename_index(&id, &req.name, req.lang.as_deref())
+        .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -104,7 +110,9 @@ pub(crate) async fn rename_showroom(
 ) -> Api<Value> {
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    store.rename_showroom(&id, &req.name).map_err(bad)?;
+    store
+        .rename_showroom(&id, &req.name, req.lang.as_deref())
+        .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -698,6 +706,8 @@ pub(crate) struct PatchUnitReq {
     folder_id: Option<Option<String>>,
     maintainer: Option<String>,
     description: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 pub(crate) async fn patch_unit(
@@ -720,6 +730,7 @@ pub(crate) async fn patch_unit(
             req.folder_id.as_ref().map(|o| o.as_deref()),
             req.maintainer.as_deref(),
             req.description.as_deref(),
+            req.lang.as_deref(),
         )
         .map_err(bad)?;
     Ok(Json(json!(u)))

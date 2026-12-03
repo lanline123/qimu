@@ -637,6 +637,7 @@ impl LocalStore {
                         folder_id,
                         str_field(&body, "maintainer").as_deref(),
                         str_field(&body, "description").as_deref(),
+                        str_field(&body, "lang").as_deref(),
                     )?;
                     Ok(serde_json::to_value(&u).unwrap_or(Value::Null))
                 }
@@ -1850,7 +1851,11 @@ impl LocalStore {
                 }
                 ("POST", ["v1", "folders", id, "rename"]) => {
                     let store = self.store.lock().unwrap();
-                    store.rename_folder(id, &str_field(&body, "name").unwrap_or_default())?;
+                    store.rename_folder(
+                        id,
+                        &str_field(&body, "name").unwrap_or_default(),
+                        str_field(&body, "lang").as_deref(),
+                    )?;
                     Ok(json!({ "ok": true }))
                 }
                 ("POST", ["v1", "folders", id, "note"]) => {
@@ -2121,7 +2126,11 @@ impl LocalStore {
                 }
                 ("POST", ["v1", "indexes", id, "rename"]) => {
                     let store = self.store.lock().unwrap();
-                    store.rename_index(id, &str_field(&body, "name").unwrap_or_default())?;
+                    store.rename_index(
+                        id,
+                        &str_field(&body, "name").unwrap_or_default(),
+                        str_field(&body, "lang").as_deref(),
+                    )?;
                     Ok(json!({ "ok": true }))
                 }
                 // ---- showroom ----
@@ -2143,6 +2152,7 @@ impl LocalStore {
                             store.rename_showroom(
                                 id,
                                 &str_field(&body, "name").unwrap_or_default(),
+                                str_field(&body, "lang").as_deref(),
                             )?;
                             Ok(json!({ "ok": true }))
                         }

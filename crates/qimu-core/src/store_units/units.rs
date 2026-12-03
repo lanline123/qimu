@@ -82,6 +82,9 @@ impl Store {
                 params![id, name, folder_id, group_id, maintainer, lead_lang, description, now_ms(), sort],
             )
             .map_err(db_err)?;
+        if !lead_lang.is_empty() {
+            self.upsert_object_name_slot("unit", &id, lead_lang, name)?;
+        }
         self.get_unit(&id)
     }
 
@@ -129,10 +132,12 @@ impl Store {
         folder_id: Option<Option<&str>>,
         maintainer: Option<&str>,
         description: Option<&str>,
+        name_lang: Option<&str>,
     ) -> SResult<UnitRec> {
         let mut u = self.get_unit(id)?;
         if let Some(n) = name {
-            u.name = n.into();
+            self.set_object_name("unit", id, n, name_lang)?;
+            u = self.get_unit(id)?;
         }
         if let Some(f) = folder_id {
             // Moving a unit is a home change like creating one

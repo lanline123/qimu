@@ -2262,6 +2262,7 @@ CREATE INDEX IF NOT EXISTS idx_media_inplace_new ON media_inplace_log(new_hash);
 CREATE TABLE IF NOT EXISTS client_installs(install_id TEXT PRIMARY KEY, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, last_ip TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '', last_username TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_client_installs_last_seen ON client_installs(last_seen_ms);
 CREATE TABLE IF NOT EXISTS client_install_ips(install_id TEXT NOT NULL, ip TEXT NOT NULL, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (install_id, ip));
+CREATE TABLE IF NOT EXISTS object_names(kind TEXT NOT NULL, object_id TEXT NOT NULL, lang TEXT NOT NULL, name TEXT NOT NULL, updated_ms INTEGER NOT NULL, PRIMARY KEY(kind, object_id, lang));
 ";
 
 pub struct Store {
@@ -2696,15 +2697,11 @@ impl Store {
     const INDEX_COLS: &'static str =
         "id, name, folder_id, group_id, maintainer, lifecycle, scope, created_ms, note, seat";
 
-    pub fn rename_index(&self, id: &str, name: &str) -> SResult<()> {
-        let n = self
-            .conn
-            .execute("UPDATE indexes_tbl SET name=?2 WHERE id=?1", params![id, name])
-            .map_err(db_err)?;
-        if n == 0 {
+    pub fn rename_index(&self, id: &str, name: &str, lang: Option<&str>) -> SResult<()> {
+        if self.object_base_name("index", id)?.is_none() {
             return Err("索引不存在".into());
         }
-        Ok(())
+        self.set_object_name("index", id, name, lang)
     }
 
     /// Set (or clear, with an empty string) the index's note

@@ -1624,6 +1624,7 @@ fn units_cmd(ctx: &LibCtx, out: &Out, cmd: UnitsCmd) -> Result<i32, String> {
                 folder_arg,
                 maintainer.as_deref(),
                 description.as_deref(),
+                None,
             )?;
             out.data(&val(&unit), format!("已更新内容块 {}", unit.id));
         }
@@ -1973,7 +1974,7 @@ fn folders_cmd(ctx: &LibCtx, out: &Out, cmd: FoldersCmd) -> Result<i32, String> 
             out.data(&val(&rec), format!("已建文件夹 {} · {}", rec.id, rec.name));
         }
         FoldersCmd::Rename { id, name } => {
-            store.rename_folder(&id, &name)?;
+            store.rename_folder(&id, &name, None)?;
             let rec = store
                 .list_folders()?
                 .into_iter()
@@ -2133,7 +2134,7 @@ fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> 
             );
         }
         IndexesCmd::Rename { id, name } => {
-            store.rename_index(&id, &name)?;
+            store.rename_index(&id, &name, None)?;
             out.ok("已改名");
         }
         IndexesCmd::Note { id, note } => {

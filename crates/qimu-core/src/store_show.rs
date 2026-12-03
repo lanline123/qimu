@@ -524,15 +524,11 @@ impl Store {
     /// re-submission, update_showroom_commit); a rename is the
     /// owner's explicit retitle of the standing row. Mirrors
     /// rename_index's shape.
-    pub fn rename_showroom(&self, id: &str, title: &str) -> SResult<()> {
-        let n = self
-            .conn
-            .execute("UPDATE showroom SET title=?2 WHERE id=?1", params![id, title])
-            .map_err(db_err)?;
-        if n == 0 {
+    pub fn rename_showroom(&self, id: &str, title: &str, lang: Option<&str>) -> SResult<()> {
+        if self.object_base_name("showroom", id)?.is_none() {
             return Err("演示条目不存在".into());
         }
-        Ok(())
+        self.set_object_name("showroom", id, title, lang)
     }
 
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {

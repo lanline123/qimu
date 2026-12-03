@@ -767,15 +767,11 @@ impl Store {
         Ok(inserted)
     }
 
-    pub fn rename_folder(&self, id: &str, name: &str) -> SResult<()> {
-        let n = self
-            .conn
-            .execute("UPDATE folders SET name=?2 WHERE id=?1", params![id, name])
-            .map_err(db_err)?;
-        if n == 0 {
+    pub fn rename_folder(&self, id: &str, name: &str, lang: Option<&str>) -> SResult<()> {
+        if self.object_base_name("folder", id)?.is_none() {
             return Err("文件夹不存在".into());
         }
-        Ok(())
+        self.set_object_name("folder", id, name, lang)
     }
 
     /// Set (or clear, with an empty string) the folder's note

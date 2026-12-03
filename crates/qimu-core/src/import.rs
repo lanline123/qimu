@@ -1472,6 +1472,7 @@ impl Store {
                                     None,
                                     None,
                                     None,
+                                    None,
                                 )?;
                                 renames.push((p.unit_id.clone(), unit.name.clone()));
                             }
@@ -1634,7 +1635,7 @@ impl Store {
                 let _ = self.delete_unit_permanent(uid);
             }
             for (uid, old_name) in &renames {
-                let _ = self.update_unit(uid, Some(old_name), None, None, None);
+                let _ = self.update_unit(uid, Some(old_name), None, None, None, None);
             }
             return Err(e);
         }
@@ -1747,7 +1748,7 @@ impl Store {
             match self.get_unit(&p.unit_id) {
                 Ok(unit) => {
                     if unit.name != spec.name {
-                        self.update_unit(&p.unit_id, Some(&spec.name), None, None, None)?;
+                        self.update_unit(&p.unit_id, Some(&spec.name), None, None, None, None)?;
                     }
                     return Ok(vec![ImportedUnit {
                         unit_id: p.unit_id.clone(),
