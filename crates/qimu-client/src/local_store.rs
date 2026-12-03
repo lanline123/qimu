@@ -40,9 +40,9 @@ pub use crate::library_discovery::{
     PendingRelocate, RescueOffer,
 };
 use crate::local_dispatch::{
-    build_deck_local, entries_deck_spec, entry_set_entries, resolved_entries,
-    resolved_entries_pinned, spec_pages_for, unit_json, unit_pages_entries,
-    EntrySetPage, UnitPagesSpec,
+    build_deck_local, entries_deck_spec, entry_set_entries, payload_with_names, resolved_entries,
+    resolved_entries_pinned, spec_pages_for, unit_json, unit_pages_entries, EntrySetPage,
+    UnitPagesSpec,
 };
 use crate::tr;
 
@@ -337,7 +337,21 @@ impl LocalStore {
     /// GET /v1/folders shape: bare folder records.
     pub fn list_folders(&self) -> Vec<Value> {
         let store = self.lock_timed("list_folders");
-        store.list_folders().map(values_of).unwrap_or_default()
+        store
+            .list_folders()
+            .map(|fs| {
+                fs.iter()
+                    .map(|f| {
+                        payload_with_names(
+                            &store,
+                            "folder",
+                            &f.id,
+                            serde_json::to_value(f).unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Folder sync (user ruling 2026-11-25): copy the server
@@ -360,7 +374,21 @@ impl LocalStore {
     /// GET /v1/indexes shape: bare index records.
     pub fn list_indexes(&self) -> Vec<Value> {
         let store = self.lock_timed("list_indexes");
-        store.list_indexes(None).map(values_of).unwrap_or_default()
+        store
+            .list_indexes(None)
+            .map(|xs| {
+                xs.iter()
+                    .map(|x| {
+                        payload_with_names(
+                            &store,
+                            "index",
+                            &x.id,
+                            serde_json::to_value(x).unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// GET /v1/showroom shape for THIS library's own showroom
@@ -404,6 +432,7 @@ impl LocalStore {
                     None => Vec::new(),
                 };
                 let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
+                value = payload_with_names(&store, "showroom", &item.id, value);
                 value["submitted_by_id"] = json!(item.submitted_by.clone());
                 if let Some(name) = submitter_names.get(&item.submitted_by) {
                     value["submitted_by"] = json!(name);
@@ -2021,7 +2050,12 @@ impl LocalStore {
             .and_then(|cid| store.get_commit(&cid).ok());
         let entries = head.as_ref().map(|c| resolved_entries(&store, c));
         Some(json!({
-            "index": serde_json::to_value(&index).unwrap_or(Value::Null),
+            "index": payload_with_names(
+                &store,
+                "index",
+                &index.id,
+                serde_json::to_value(&index).unwrap_or(Value::Null),
+            ),
             "branches": branches,
             "tags": serde_json::to_value(&tags).unwrap_or(Value::Null),
             "head": serde_json::to_value(&head).unwrap_or(Value::Null),

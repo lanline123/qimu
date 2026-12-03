@@ -12,6 +12,42 @@ use super::*;
 
 // ---------------- folders ----------------
 
+/// Attach the per-language name map (lang-names line B) to an
+/// object payload: when the object carries names in other
+/// languages (`Store::object_names_map` non-empty), the map
+/// rides as a `names` key inside the object's own JSON object,
+/// next to its base name. An empty map adds no key.
+pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Value) -> Value {
+    if let Ok(map) = store.object_names_map(kind, id) {
+        if !map.is_empty() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("names".to_string(), Value::Object(map));
+            }
+        }
+    }
+    v
+}
+
+/// An entry row's `unit_name` in the face's presented
+/// language (lang-names line B): the unit's name in `lang`
+/// via `Store::object_name`, falling back to the unit's base
+/// name when no name exists for that language. `lang = None`
+/// lets core fall back to the first-priority language, then
+/// the base column.
+pub(crate) fn presented_unit_name(
+    store: &Store,
+    unit: &Option<UnitRec>,
+    lang: Option<&str>,
+) -> Option<String> {
+    unit.as_ref().map(|u| {
+        store
+            .object_name("unit", &u.id, lang)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| u.name.clone())
+    })
+}
+
 pub(crate) async fn folders(
     State(st): State<St>,
     headers: HeaderMap,
@@ -25,8 +61,13 @@ pub(crate) async fn folders(
     let list = match q.get("scope") {
         Some(scope) => store.list_folders_in(scope),
         None => store.list_folders(),
-    };
-    Ok(Json(json!({ "folders": list.map_err(bad)? })))
+    }
+    .map_err(bad)?;
+    let folders: Vec<Value> = list
+        .iter()
+        .map(|f| payload_with_names(&store, "folder", &f.id, json!(f)))
+        .collect();
+    Ok(Json(json!({ "folders": folders })))
 }
 
 #[derive(Deserialize)]
@@ -48,14 +89,15 @@ pub(crate) async fn create_folder(
 ) -> Api<Value> {
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    Ok(Json(json!(store
+    let f = store
         .create_folder(
             &req.name,
             req.parent_id.as_deref(),
             req.scope.as_deref().unwrap_or("showroom"),
             req.after_id.as_deref(),
         )
-        .map_err(bad)?)))
+        .map_err(bad)?;
+    Ok(Json(payload_with_names(&store, "folder", &f.id, json!(f))))
 }
 
 #[derive(Deserialize)]
@@ -522,7 +564,11 @@ pub(crate) async fn set_folder_color(
         .map_err(bad)?
         .into_iter()
         .find(|f| f.id == id);
-    Ok(Json(json!(folder)))
+    let value = match folder {
+        Some(f) => payload_with_names(&store, "folder", &f.id, json!(f)),
+        None => Value::Null,
+    };
+    Ok(Json(value))
 }
 
 #[derive(Deserialize)]
@@ -560,7 +606,11 @@ pub(crate) async fn set_folder_main_index(
         .map_err(bad)?
         .into_iter()
         .find(|f| f.id == id);
-    Ok(Json(json!(folder)))
+    let value = match folder {
+        Some(f) => payload_with_names(&store, "folder", &f.id, json!(f)),
+        None => Value::Null,
+    };
+    Ok(Json(value))
 }
 
 // ---------------- content library ----------------
@@ -634,7 +684,7 @@ pub(crate) fn unit_json(st: &St, unit: &UnitRec, with_versions: bool) -> Value {
         })
         .collect();
     json!({
-        "unit": unit,
+        "unit": payload_with_names(&store, "unit", &unit.id, json!(unit)),
         "renditions": rends,
         "status_badges": status_badges,
         "lang_mounts": lang_mounts,
@@ -697,7 +747,7 @@ pub(crate) async fn create_unit(
             req.description.as_deref().unwrap_or(""),
         )
         .map_err(bad)?;
-    Ok(Json(json!(u)))
+    Ok(Json(payload_with_names(&store, "unit", &u.id, json!(u))))
 }
 
 #[derive(Deserialize)]
@@ -733,7 +783,7 @@ pub(crate) async fn patch_unit(
             req.lang.as_deref(),
         )
         .map_err(bad)?;
-    Ok(Json(json!(u)))
+    Ok(Json(payload_with_names(&store, "unit", &u.id, json!(u))))
 }
 
 #[derive(Deserialize)]
@@ -1953,7 +2003,12 @@ pub(crate) async fn search(
     let hits = store.search(&qp.q, visible.as_ref()).map_err(bad)?;
     let out: Vec<Value> = hits
         .iter()
-        .map(|(u, v)| json!({ "unit": u, "version": v }))
+        .map(|(u, v)| {
+            json!({
+                "unit": payload_with_names(&store, "unit", &u.id, json!(u)),
+                "version": v,
+            })
+        })
         .collect();
     Ok(Json(json!({ "hits": out })))
 }

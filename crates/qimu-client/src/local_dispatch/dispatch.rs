@@ -1,5 +1,5 @@
 use super::*;
-use super::deck::{query_param, trash_cover, trash_origin, unit_detail_extras};
+use super::deck::{payload_with_names, query_param, trash_cover, trash_origin, unit_detail_extras};
 use super::lease::{edit_lock_gate, edit_lock_row_live};
 use super::payload::{
     b64_field, bool_field, import_block_specs, index_entry_from_json, merge_queue_field,
@@ -578,7 +578,12 @@ impl LocalStore {
                         &str_field(&body, "lead_lang").unwrap_or_else(|| "zh".to_string()),
                         &str_field(&body, "description").unwrap_or_default(),
                     )?;
-                    Ok(serde_json::to_value(&u).unwrap_or(Value::Null))
+                    Ok(payload_with_names(
+                        &store,
+                        "unit",
+                        &u.id,
+                        serde_json::to_value(&u).unwrap_or(Value::Null),
+                    ))
                 }
                 ("POST", ["v1", "units", "move"]) => {
                     // Content-wall card drag-and-drop (server
@@ -639,7 +644,12 @@ impl LocalStore {
                         str_field(&body, "description").as_deref(),
                         str_field(&body, "lang").as_deref(),
                     )?;
-                    Ok(serde_json::to_value(&u).unwrap_or(Value::Null))
+                    Ok(payload_with_names(
+                        &store,
+                        "unit",
+                        &u.id,
+                        serde_json::to_value(&u).unwrap_or(Value::Null),
+                    ))
                 }
                 ("POST", ["v1", "units", id, "merge-page"]) => {
                     // Card drag onto a card (server
@@ -1837,6 +1847,17 @@ impl LocalStore {
                     }
                     .map(values_of)
                     .unwrap_or_default();
+                    let folders: Vec<Value> = folders
+                        .into_iter()
+                        .map(|v| {
+                            let id = v
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            payload_with_names(&store, "folder", &id, v)
+                        })
+                        .collect();
                     Ok(json!({ "folders": folders }))
                 }
                 ("POST", ["v1", "folders"]) => {
@@ -1847,7 +1868,12 @@ impl LocalStore {
                         opt_str_field(&body, "scope").unwrap_or("showroom"),
                         opt_str_field(&body, "after_id"),
                     )?;
-                    Ok(serde_json::to_value(&f).unwrap_or(Value::Null))
+                    Ok(payload_with_names(
+                        &store,
+                        "folder",
+                        &f.id,
+                        serde_json::to_value(&f).unwrap_or(Value::Null),
+                    ))
                 }
                 ("POST", ["v1", "folders", id, "rename"]) => {
                     let store = self.store.lock().unwrap();
@@ -1908,7 +1934,16 @@ impl LocalStore {
                         .unwrap_or_default()
                         .into_iter()
                         .find(|f| f.id == *id);
-                    Ok(serde_json::to_value(&folder).unwrap_or(Value::Null))
+                    let value = match folder {
+                        Some(f) => payload_with_names(
+                            &store,
+                            "folder",
+                            &f.id,
+                            serde_json::to_value(&f).unwrap_or(Value::Null),
+                        ),
+                        None => Value::Null,
+                    };
+                    Ok(value)
                 }
                 // ---- settings: content languages (language
                 // module D1, user ruling 2026-12-01) ----
@@ -2112,7 +2147,17 @@ impl LocalStore {
                     let hits = store.search(&query, None)?;
                     let out: Vec<Value> = hits
                         .iter()
-                        .map(|(u, v)| json!({ "unit": u, "version": v }))
+                        .map(|(u, v)| {
+                            json!({
+                                "unit": payload_with_names(
+                                    &store,
+                                    "unit",
+                                    &u.id,
+                                    json!(u),
+                                ),
+                                "version": v,
+                            })
+                        })
                         .collect();
                     Ok(json!({ "hits": out }))
                 }
@@ -2233,7 +2278,12 @@ impl LocalStore {
                         &str_field(&body, "scope").unwrap_or_else(|| "company".to_string()),
                         entries,
                     )?;
-                    Ok(serde_json::to_value(&idx).unwrap_or(Value::Null))
+                    Ok(payload_with_names(
+                        &store,
+                        "index",
+                        &idx.id,
+                        serde_json::to_value(&idx).unwrap_or(Value::Null),
+                    ))
                 }
                 ("POST", ["v1", "indexes", id, "commits"]) => {
                     let entries: Vec<qimu_core::model::IndexEntry> = serde_json::from_value(

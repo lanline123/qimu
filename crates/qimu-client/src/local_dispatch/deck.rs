@@ -521,6 +521,43 @@ pub(crate) fn build_deck_local_asof(
     Ok((deck, manifest, page_count))
 }
 
+/// Attach the per-language name map (lang-names line B) to an
+/// object payload: when the object carries names in other
+/// languages (`Store::object_names_map` non-empty), the map
+/// rides as a `names` key inside the object's own JSON object,
+/// next to its base name. An empty map adds no key. The local
+/// mirror of the server's `payload_with_names`.
+pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Value) -> Value {
+    if let Ok(map) = store.object_names_map(kind, id) {
+        if !map.is_empty() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("names".to_string(), Value::Object(map));
+            }
+        }
+    }
+    v
+}
+
+/// An entry row's `unit_name` in the face's presented
+/// language (lang-names line B): the unit's name in `lang`
+/// via `Store::object_name`, falling back to the unit's base
+/// name when no name exists for that language. `lang = None`
+/// lets core fall back to the first-priority language, then
+/// the base column.
+pub(crate) fn presented_unit_name(
+    store: &Store,
+    unit: &Option<qimu_core::store::UnitRec>,
+    lang: Option<&str>,
+) -> Option<String> {
+    unit.as_ref().map(|u| {
+        store
+            .object_name("unit", &u.id, lang)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| u.name.clone())
+    })
+}
+
 /// The `unit_json` wrapper of the server, over an already-locked
 /// store: `{unit, renditions: [{rendition, latest, versions}]}`.
 /// The REST list endpoint sends `versions: []` and only the detail
@@ -562,7 +599,12 @@ pub(crate) fn unit_json(store: &Store, unit: &qimu_core::store::UnitRec) -> Valu
     let mut obj = serde_json::Map::new();
     obj.insert(
         "unit".into(),
-        serde_json::to_value(unit).unwrap_or(Value::Null),
+        payload_with_names(
+            store,
+            "unit",
+            &unit.id,
+            serde_json::to_value(unit).unwrap_or(Value::Null),
+        ),
     );
     obj.insert("renditions".into(), Value::Array(rends));
     // Bound-language digest (user ruling 2026-12-02): the
@@ -627,9 +669,13 @@ pub(crate) fn resolved_entries(store: &Store, commit: &qimu_core::store::CommitR
                 (Some(lid), Some(v)) => &v.id != lid,
                 _ => false,
             };
+            // unit_name presentation language: the entry's
+            // rendition language (`rend.lang`).
+            let unit_name =
+                presented_unit_name(store, &unit, rend.as_ref().map(|r| r.lang.as_str()));
             json!({
                 "entry": e,
-                "unit_name": unit.map(|u| u.name),
+                "unit_name": unit_name,
                 "form": rend.as_ref().map(|r| r.form.clone()),
                 "lang": rend.as_ref().map(|r| r.lang.clone()),
                 "resolved": resolved,
@@ -740,9 +786,13 @@ fn resolved_entries_at_impl(
                     lang_presented = true;
                 }
             }
+            // unit_name presentation language: the row's own
+            // presented rendition language — the `lang` local
+            // after the snapshot language pick rewrote it.
+            let unit_name = presented_unit_name(store, &unit, lang.as_deref());
             let mut row = json!({
                 "entry": e,
-                "unit_name": unit.map(|u| u.name),
+                "unit_name": unit_name,
                 "form": form,
                 "lang": lang,
                 "resolved": resolved,
@@ -790,9 +840,15 @@ pub(crate) fn resolved_entries_pinned(
                 (Some(lid), Some(v)) => &v.id != lid,
                 _ => false,
             };
+            // unit_name presentation language: the entry's
+            // rendition language (`rend.lang`) — the publish
+            // pins change the resolved version only, never
+            // the rendition or its language line.
+            let unit_name =
+                presented_unit_name(store, &unit, rend.as_ref().map(|r| r.lang.as_str()));
             json!({
                 "entry": e,
-                "unit_name": unit.map(|u| u.name),
+                "unit_name": unit_name,
                 "form": rend.as_ref().map(|r| r.form.clone()),
                 "lang": rend.as_ref().map(|r| r.lang.clone()),
                 "resolved": resolved,

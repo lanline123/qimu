@@ -2,13 +2,52 @@ use super::*;
 
 // ---------------- indexes ----------------
 
+/// Attach the per-language name map (lang-names line B) to an
+/// object payload: when the object carries names in other
+/// languages (`Store::object_names_map` non-empty), the map
+/// rides as a `names` key inside the object's own JSON object,
+/// next to its base name. An empty map adds no key.
+pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Value) -> Value {
+    if let Ok(map) = store.object_names_map(kind, id) {
+        if !map.is_empty() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("names".to_string(), Value::Object(map));
+            }
+        }
+    }
+    v
+}
+
+/// An entry row's `unit_name` in the face's presented
+/// language (lang-names line B): the unit's name in `lang`
+/// via `Store::object_name`, falling back to the unit's base
+/// name when no name exists for that language. `lang = None`
+/// lets core fall back to the first-priority language, then
+/// the base column.
+pub(crate) fn presented_unit_name(
+    store: &Store,
+    unit: &Option<UnitRec>,
+    lang: Option<&str>,
+) -> Option<String> {
+    unit.as_ref().map(|u| {
+        store
+            .object_name("unit", &u.id, lang)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| u.name.clone())
+    })
+}
+
 pub(crate) async fn list_indexes(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let visible = visible_set(&st, &user)?;
     let store = st.store.lock().unwrap();
-    Ok(Json(json!({
-        "indexes": store.list_indexes(visible.as_ref()).map_err(bad)?
-    })))
+    let indexes = store.list_indexes(visible.as_ref()).map_err(bad)?;
+    let indexes: Vec<Value> = indexes
+        .iter()
+        .map(|x| payload_with_names(&store, "index", &x.id, json!(x)))
+        .collect();
+    Ok(Json(json!({ "indexes": indexes })))
 }
 
 #[derive(Deserialize)]
@@ -97,7 +136,12 @@ pub(crate) async fn create_index(
             entries,
         )
         .map_err(bad)?;
-    Ok(Json(json!(idx)))
+    Ok(Json(payload_with_names(
+        &store,
+        "index",
+        &idx.id,
+        json!(idx),
+    )))
 }
 
 #[derive(Deserialize)]
@@ -210,9 +254,13 @@ pub(crate) fn resolved_entries_impl_at(
                     lang_presented = true;
                 }
             }
+            // unit_name presentation language: the row's own
+            // presented rendition language — the `lang` local
+            // after the snapshot language pick rewrote it.
+            let unit_name = presented_unit_name(&store, &unit, lang.as_deref());
             let mut row = json!({
                 "entry": e,
-                "unit_name": unit.map(|u| u.name),
+                "unit_name": unit_name,
                 "form": form,
                 "lang": lang,
                 "resolved": resolved,
@@ -266,9 +314,15 @@ pub(crate) fn resolved_entries_impl(st: &St, entries: &[IndexEntry], pins: Optio
                 (Some(lid), Some(v)) => &v.id != lid,
                 _ => false,
             };
+            // unit_name presentation language: the entry's
+            // rendition language (`rend.lang`) — the showroom
+            // pins above change the resolved version only,
+            // never the rendition or its language line.
+            let unit_name =
+                presented_unit_name(&store, &unit, rend.as_ref().map(|r| r.lang.as_str()));
             json!({
                 "entry": e,
-                "unit_name": unit.map(|u| u.name),
+                "unit_name": unit_name,
                 "form": rend.as_ref().map(|r| r.form.clone()),
                 "lang": rend.as_ref().map(|r| r.lang.clone()),
                 "resolved": resolved,
@@ -358,8 +412,12 @@ pub(crate) async fn get_index(
         (Some(c), None) => Some(resolved_entries(&st, c)),
         _ => None,
     };
+    let index_value = {
+        let store = st.store.lock().unwrap();
+        payload_with_names(&store, "index", &index.id, json!(&index))
+    };
     Ok(Json(json!({
-        "index": index,
+        "index": index_value,
         "branches": branches,
         "tags": tags,
         "head": head,
@@ -1232,10 +1290,15 @@ pub(crate) fn diff_updates(st: &St, manifest: &Manifest) -> Result<Value, (Statu
             continue; // locked entries are silently skipped (§5.3)
         }
         let resolved = store.resolve_entry_version(e).map_err(bad)?;
-        let unit_name = store
-            .get_unit(&e.unit_id.0)
-            .map(|u| u.name)
-            .unwrap_or_default();
+        // unit_name presentation language: none is in hand
+        // on the update-diff face (the export manifest
+        // carries no view language), so None — core falls
+        // back to the first-priority language, then the
+        // unit's base name.
+        let unit_name = match store.get_unit(&e.unit_id.0) {
+            Ok(u) => presented_unit_name(&store, &Some(u), None).unwrap_or_default(),
+            Err(_) => String::new(),
+        };
         match binding_by_rend.get(e.rendition_id.0.as_str()) {
             None => updates.push(json!({
                 "type": "added",

@@ -1,5 +1,41 @@
 use super::*;
 
+/// Attach the per-language name map (lang-names line B) to an
+/// object payload: when the object carries names in other
+/// languages (`Store::object_names_map` non-empty), the map
+/// rides as a `names` key inside the object's own JSON object,
+/// next to its base name. An empty map adds no key.
+pub(crate) fn payload_with_names(store: &Store, kind: &str, id: &str, mut v: Value) -> Value {
+    if let Ok(map) = store.object_names_map(kind, id) {
+        if !map.is_empty() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("names".to_string(), Value::Object(map));
+            }
+        }
+    }
+    v
+}
+
+/// An entry row's `unit_name` in the face's presented
+/// language (lang-names line B): the unit's name in `lang`
+/// via `Store::object_name`, falling back to the unit's base
+/// name when no name exists for that language. `lang = None`
+/// lets core fall back to the first-priority language, then
+/// the base column.
+pub(crate) fn presented_unit_name(
+    store: &Store,
+    unit: &Option<UnitRec>,
+    lang: Option<&str>,
+) -> Option<String> {
+    unit.as_ref().map(|u| {
+        store
+            .object_name("unit", &u.id, lang)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| u.name.clone())
+    })
+}
+
 // ---------------- attachments / showroom / assemblies ----------------
 
 #[derive(Deserialize)]
@@ -294,6 +330,7 @@ pub(crate) async fn submit_showroom(
         &rec.id,
     );
     let mut value = serde_json::to_value(&rec).unwrap_or(Value::Null);
+    value = payload_with_names(&store, "showroom", &rec.id, value);
     value["submitted_by"] = json!(user.display_name);
     value["submitted_by_id"] = json!(user.id);
     Ok(Json(value))
@@ -367,6 +404,10 @@ pub(crate) async fn list_showroom(
                 .map(|commit| resolved_entries_showroom(&st, &item, &commit))
                 .unwrap_or_default();
             let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
+            {
+                let store = st.store.lock().unwrap();
+                value = payload_with_names(&store, "showroom", &item.id, value);
+            }
             value["submitted_by_id"] = json!(item.submitted_by.clone());
             if let Some(name) = submitter_names.get(&item.submitted_by) {
                 value["submitted_by"] = json!(name);
