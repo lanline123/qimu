@@ -75,10 +75,13 @@ pub(super) enum IndexDetailAction {
     /// mode: clicking the strip body pins the paste landing;
     /// the circular + remains the explicit page-library picker.
     ActivateSeam(usize),
-    /// 重选页面 (prototype #idxRePickBtn, restored as a real
-    /// feature by user ruling 2026-11-27): re-pick the pages of
-    /// the one selected entry through the insert pick channel
-    /// with replace semantics.
+    /// 重选页面 (prototype #idxRePickBtn; user ruling
+    /// 2026-12-04 02:16): the title row's button is always
+    /// live — its object is the anchored entry (the entry
+    /// the user last clicked; the first entry when nothing
+    /// was ever clicked). The dispatch seeds the insert
+    /// pick's replace mode with the entry's current take,
+    /// so its page enters the pick already active.
     RePick(usize),
     SwitchVersion(usize, String, String, bool),
     /// Open the historical snapshot wall for one commit
@@ -553,8 +556,10 @@ pub(super) struct IndexDetailState {
     /// anchor-to-target range, and a blank click clears both.
     /// The deck bar's count / delete / cut / copy act on the
     /// effective set (the multi set when non-empty, else the
-    /// anchor as a one-entry set), and 重选页面 enables on an
-    /// effective set of exactly one.
+    /// anchor as a one-entry set), and 重选页面 acts on the
+    /// anchor itself (user ruling 2026-12-04 02:16: the
+    /// button is always live; the anchored entry — the last
+    /// card clicked — is its object).
     pub(super) entry_anchor: Option<usize>,
     pub(super) entry_sel: Vec<usize>,
     /// Long-press drag state for entry reorder (client-wide
@@ -770,9 +775,15 @@ pub(super) enum PickState {
         index_name: String,
         at: usize,
         selected: Vec<InsertPick>,
-        /// 重选页面 replace mode (user ruling 2026-11-27):
-        /// Some(pos) = the confirm REPLACES the entry at pos
-        /// instead of inserting beside it; None = plain insert.
+        /// 重选页面 replace mode (user ruling 2026-11-27;
+        /// caliber completed by user ruling 2026-12-04
+        /// 02:16): Some(pos) = the confirm REPLACES the
+        /// entry at pos instead of inserting beside it;
+        /// None = plain insert. In replace mode the
+        /// dispatch seeds `selected` (and, for a locked
+        /// entry, `versions`) with the entry's current
+        /// take, so its page shows active on entry and a
+        /// click toggles it off like any other pick.
         replace: Option<usize>,
         /// Per-block version choices from the version-dive
         /// (double-click a wall card into its #31 and confirm

@@ -1077,19 +1077,38 @@ impl App {
         self.commit_entries_gated(entries, message, true);
     }
 
+    /// Re-pick commits (user ruling 2026-12-04 02:16):
+    /// the second named opening in the switched view's
+    /// read-only discipline. A re-pick rewrites the one
+    /// anchored entry's row in the same language-neutral
+    /// entry sequence, so its confirm commits while
+    /// switched; on success it owes the same switch
+    /// re-application the insert class owes (see
+    /// `lang_reapply`), so the wall stays in its language
+    /// on the new entry set.
+    pub(super) fn commit_entries_repick(
+        &mut self,
+        entries: Vec<Value>,
+        message: &str,
+    ) {
+        self.commit_entries_gated(entries, message, true);
+    }
+
     fn commit_entries_gated(
         &mut self,
         entries: Vec<Value>,
         message: &str,
-        insert_class: bool,
+        pass_switched: bool,
     ) {
         // The switched language view is read-only
         // (langswitch line B): every entry commit — from
         // whichever surface produced it — stands down
         // until the user switches back to the original.
-        // The insert class is the single ruled exception
-        // (user ruling 2026-12-04 01:43, 乙).
-        if !insert_class && self.idx_view_switched() {
+        // Two commit classes are ruled exceptions (they
+        // pass while switched): the insert class (user
+        // ruling 2026-12-04 01:43, 乙) and the re-pick
+        // (user ruling 2026-12-04 02:16).
+        if !pass_switched && self.idx_view_switched() {
             self.say("语言切换查看中：请先切回原文再修改");
             return;
         }
@@ -1120,13 +1139,15 @@ impl App {
                 if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
                     st.insert_choice = None;
                     st.pinned_seam = None;
-                    // Insert opening (user ruling
-                    // 2026-12-04 01:43, 乙): a commit that
-                    // landed while switched owes the wall a
-                    // switch re-application on the reloaded
-                    // detail (consumed at the tail of
+                    // A commit of a class ruled to pass
+                    // while switched (insert: user ruling
+                    // 2026-12-04 01:43, 乙; re-pick: user
+                    // ruling 2026-12-04 02:16) that landed
+                    // while switched owes the wall a switch
+                    // re-application on the reloaded detail
+                    // (consumed at the tail of
                     // load_index_related).
-                    if insert_class {
+                    if pass_switched {
                         if let Some(target) = st.view_lang.clone() {
                             st.lang_reapply = Some(target);
                         }
@@ -1766,11 +1787,15 @@ impl App {
         // switched view stands, the wall renders the
         // synthetic rows apply_lang_switch built — the
         // detail payload itself is never touched. Write
-        // affordances below key off `read_only`, with one
-        // ruled exception: the insert strips belong to the
-        // language-neutral entry sequence itself, so they
-        // render and work while switched (user ruling
-        // 2026-12-04 01:43, 乙); everything else in the
+        // affordances below key off `read_only`, with
+        // named exceptions: the insert strips belong to
+        // the language-neutral entry sequence itself, so
+        // they render and work while switched (user ruling
+        // 2026-12-04 01:43, 乙), and 重选页面 is excepted
+        // by name (user ruling 2026-12-04 02:16 — always
+        // live, and its commit passes while switched and
+        // re-applies the switch, see
+        // commit_entries_repick); everything else in the
         // switched view is for looking, not editing.
         let read_only = st.view_lang.is_some();
         let resolved = if read_only {
@@ -1891,20 +1916,28 @@ impl App {
                             // flex:1 — 把右边的标签推到最右
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 // 「重选页面」（原型 #idxRePickBtn，渲染于
-                                // 标签行之后 = 本簇最右）：仅在恰好选中
-                                // 一个条目时启用（原型 updateBarAvail：
-                                // idxSelEntry >= 0），点击经
-                                // PickState::Insert 的 replace 通道为该
-                                // 条目重选页面（confirm_insert_pick 替换
-                                // 语义，取消则原样不变）。禁用态保留
-                                // 按钮与名称（悬停口径由固定栏统一处理）。
-                                let repick = match st.entry_targets().as_slice() {
-                                    [pos] => Some(*pos),
-                                    _ => None,
-                                };
+                                // 标签行之后 = 本簇最右）：恒可点（用户
+                                // 2026-12-04 02:16 亲述口径——原型
+                                // updateBarAvail 的「选中一条才启用」门
+                                // 与切换态置灰一并作废）。操作对象是
+                                // 用户点选/锚定的条目（锚点即最后点过
+                                // 的卡）；从未点过任何条目时落第一条，
+                                // 空索引点击只报话不开选页。点击经
+                                // PickState::Insert 的 replace 通道为
+                                // 该条目重选页面（进入时其当前页回显
+                                // 为激活态，confirm_insert_pick 替换
+                                // 语义，取消则原样不变）；切换态同样
+                                // 放行，提交走 commit_entries_repick、
+                                // 落地后对新条目集重跑切换应用（与
+                                // 插入缝同一机制）。
+                                let entry_n = st.entry_count();
+                                let repick = st
+                                    .entry_anchor
+                                    .filter(|p| *p < entry_n)
+                                    .or_else(|| st.entry_targets().first().copied())
+                                    .or(if entry_n > 0 { Some(0) } else { None });
                                 if ui
-                                    .add_enabled(
-                                        repick.is_some() && !read_only,
+                                    .add(
                                         egui::Button::new(
                                             egui::RichText::new("重选页面").size(12.5),
                                         )
@@ -1913,9 +1946,12 @@ impl App {
                                     )
                                     .clicked()
                                 {
-                                    if let Some(pos) = repick {
-                                        *action = Some(IndexDetailAction::RePick(pos));
-                                        return;
+                                    match repick {
+                                        Some(pos) => {
+                                            *action = Some(IndexDetailAction::RePick(pos));
+                                            return;
+                                        }
+                                        None => self.say("暂无条目可重选"),
                                     }
                                 }
                                 // 5 标签切换（inline，不另起一行）

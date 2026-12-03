@@ -1069,14 +1069,18 @@ impl App {
         }
         self.pick = None;
         self.page = Page::Index;
-        // Insert opening (user ruling 2026-12-04 01:43,
-        // 乙): a fresh insertion commits through the
-        // insert-class commit, which passes while
-        // switched; a re-pick REPLACES an existing entry —
-        // a modification, which keeps standing down while
-        // switched like every other non-insert commit.
+        // Commit routing: a fresh insertion commits
+        // through the insert-class commit (insert opening,
+        // user ruling 2026-12-04 01:43, 乙); a re-pick
+        // commits through the re-pick commit (user ruling
+        // 2026-12-04 02:16 — 重选页面 is excepted from the
+        // switched view's read-only discipline by name).
+        // Both classes pass while switched and re-apply
+        // the switch on the reload their commit triggers;
+        // every other entry commit keeps standing down
+        // while switched.
         match replace {
-            Some(_) => self.commit_entries(es, message),
+            Some(_) => self.commit_entries_repick(es, message),
             None => self.commit_entries_insert(es, message),
         }
     }

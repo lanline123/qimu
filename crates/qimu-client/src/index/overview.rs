@@ -282,12 +282,90 @@ impl App {
                     }
                 }
                 Some(IndexDetailAction::RePick(pos)) => {
+                    // Seed the pick with the entry's own
+                    // current take (user ruling 2026-12-04
+                    // 02:16): the block the entry now uses
+                    // enters the pick already selected — its
+                    // wall card renders active — so a plain
+                    // click toggles it off and another block
+                    // on; a locked entry also seeds its
+                    // version choice, so an unchanged confirm
+                    // reproduces the locked row instead of
+                    // silently dropping the pin to
+                    // follow-latest. The seed reads the
+                    // detail's own (unswitched) row: the pick
+                    // writes real entries, so the home
+                    // resolution is the truth to echo, in
+                    // whichever language the wall is viewing.
+                    // An entry that resolves to nothing (its
+                    // module is gone) or carries no rendition
+                    // seeds nothing — the user picks fresh.
+                    let (seed_sel, seed_ver) = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => {
+                            let row = st
+                                .detail
+                                .get("resolved_entries")
+                                .and_then(|r| r.as_array())
+                                .and_then(|a| a.get(pos))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let entry = row.get("entry").cloned().unwrap_or(json!({}));
+                            let resolved =
+                                row.get("resolved").cloned().unwrap_or(Value::Null);
+                            let unit_id = s(&entry, "unit_id");
+                            let rendition_id = s(&entry, "rendition_id");
+                            let version_id = s(&resolved, "id");
+                            if unit_id.is_empty()
+                                || rendition_id.is_empty()
+                                || version_id.is_empty()
+                            {
+                                (Vec::new(), Vec::new())
+                            } else {
+                                let sel = vec![InsertPick {
+                                    unit_id: unit_id.clone(),
+                                    rendition_id: rendition_id.clone(),
+                                    version_id,
+                                    semver: s(&resolved, "semver"),
+                                }];
+                                let ver = match entry_policy_view(&entry, &resolved) {
+                                    EntryPolicyView::Locked { semver } => {
+                                        let locked_id = entry
+                                            .get("policy")
+                                            .and_then(|p| p.get("locked"))
+                                            .and_then(|l| l.get("version_id"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        vec![PickVersion {
+                                            unit_id,
+                                            rendition_id,
+                                            version_id: locked_id,
+                                            semver,
+                                            locked: true,
+                                        }]
+                                    }
+                                    EntryPolicyView::FollowLatest => Vec::new(),
+                                };
+                                (sel, ver)
+                            }
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    // The re-picked entry becomes the wall's
+                    // anchored one (the pick is a singular
+                    // operation; the ActivateSeam precedent
+                    // for settling selection state at a
+                    // dispatch).
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.entry_anchor = Some(pos);
+                        st.entry_sel.clear();
+                    }
                     self.pick = Some(PickState::Insert {
                         index_name: self.current_index_name(),
                         at: pos,
-                        selected: Vec::new(),
+                        selected: seed_sel,
                         replace: Some(pos),
-                        versions: Vec::new(),
+                        versions: seed_ver,
                     });
                     self.close_unit_detail();
                     self.page = Page::Content;
