@@ -327,6 +327,12 @@ pub(super) struct IndexDetailState {
     pub(super) idx_edit_focus: bool,
     /// rendition_id -> versions, semver desc（打开时预取）。
     pub(super) unit_versions: std::collections::HashMap<String, Vec<Value>>,
+    /// rendition_id -> the rendition's birth language, taken
+    /// from the same prefetch payload: the fallback the
+    /// #20.1.1 candidate narrowing (user ruling 2026-12-03)
+    /// compares by while a version's own language stamp is
+    /// empty.
+    pub(super) unit_rendition_lang: std::collections::HashMap<String, String>,
     pub(super) merge_dialog: Option<index_merge::MergeDialogState>,
     pub(super) include_notes: bool,
     /// Set by in-frame close actions; the dispatcher pops.
@@ -365,6 +371,7 @@ impl IndexDetailState {
             idx_edit: None,
             idx_edit_focus: false,
             unit_versions: Default::default(),
+            unit_rendition_lang: Default::default(),
             merge_dialog: None,
             include_notes: true,
             closed: false,
@@ -585,6 +592,61 @@ pub(super) struct PickVersion {
     pub(super) version_id: String,
     pub(super) semver: String,
     pub(super) locked: bool,
+}
+
+/// Language-code normalization for the #20.1.1 narrowing:
+/// the core `lang_code_of` table, mirrored — stored version
+/// stamps are codes, but stock rendition languages may
+/// still be display names.
+fn lang_code_client(raw: &str) -> String {
+    match raw.trim() {
+        "中文" | "简体中文" => "zh".to_string(),
+        "英语" | "英文" => "en".to_string(),
+        "日语" | "日文" => "ja".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// A version payload's effective language under the core
+/// caliber (`binding_lang_of`): its own stamp, the
+/// rendition's birth language while the stamp is empty,
+/// Chinese when nothing is set anywhere. A non-object
+/// payload (an entry that resolves to nothing) reads as
+/// the birth language itself.
+fn version_line_lang(v: &Value, rendition_birth_lang: &str) -> String {
+    let stamp = s(v, "lang");
+    let raw = if stamp.is_empty() {
+        rendition_birth_lang
+    } else {
+        &stamp
+    };
+    let code = lang_code_client(raw);
+    if code.is_empty() {
+        "zh".to_string()
+    } else {
+        code
+    }
+}
+
+/// #20.1.1 history candidates narrowed to the entry's own
+/// language line (user ruling 2026-12-03): the quick strip
+/// and the all-versions window offer only versions speaking
+/// the language of the version the entry currently resolves
+/// to; an entry that resolves to nothing falls back to its
+/// rendition's birth line — the same anchor the core
+/// follow-latest resolution narrows by, so the strip's
+/// first candidate is the version follow-latest lands on.
+pub(super) fn narrow_versions_to_line(
+    versions: &[Value],
+    resolved: &Value,
+    rendition_birth_lang: &str,
+) -> Vec<Value> {
+    let anchor = version_line_lang(resolved, rendition_birth_lang);
+    versions
+        .iter()
+        .filter(|v| version_line_lang(v, rendition_birth_lang) == anchor)
+        .cloned()
+        .collect()
 }
 
 /// The entry JSON for one picked block, written by both
@@ -827,11 +889,16 @@ impl App {
             }
         }
         let mut unit_versions: std::collections::HashMap<String, Vec<Value>> = Default::default();
+        let mut unit_rendition_lang: std::collections::HashMap<String, String> =
+            Default::default();
         for uid in seen_units {
             if let Ok(u) = self.call_work("GET", &format!("/v1/units/{uid}"), None) {
                 if let Some(rends) = u.get("renditions").and_then(|r| r.as_array()) {
                     for r in rends {
                         let rid = r.get("rendition").map(|x| s(x, "id")).unwrap_or_default();
+                        let birth_lang =
+                            r.get("rendition").map(|x| s(x, "lang")).unwrap_or_default();
+                        unit_rendition_lang.insert(rid.clone(), birth_lang);
                         let mut vs: Vec<Value> = r
                             .get("versions")
                             .and_then(|v| v.as_array())
@@ -853,6 +920,7 @@ impl App {
         }
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
             d.unit_versions = unit_versions;
+            d.unit_rendition_lang = unit_rendition_lang;
         }
         let commits = self
             .call_work(
@@ -5145,7 +5213,19 @@ impl App {
                     .unwrap_or(false);
                 let eff_pages = index_controls::entry_effective_pages(&entry, &ver);
                 let rid = s(&entry, "rendition_id");
-                let versions = st.unit_versions.get(&rid).cloned().unwrap_or_default();
+                // #20.1.1 language narrowing (user ruling
+                // 2026-12-03): the quick strip offers only
+                // the entry's own language line — the
+                // all-versions window narrows the same set
+                // the same way (main.rs all_versions_ui).
+                let versions = narrow_versions_to_line(
+                    st.unit_versions.get(&rid).map(|v| &v[..]).unwrap_or(&[]),
+                    &ver,
+                    st.unit_rendition_lang
+                        .get(&rid)
+                        .map(|x| x.as_str())
+                        .unwrap_or(""),
+                );
                 let mut blocked_rects: Vec<egui::Rect> = Vec::new();
                 let frame_resp = card_frame_square()
                     .inner_margin(egui::Margin {
@@ -5884,5 +5964,54 @@ impl App {
                 st.entry_suppress_click = false;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod line_narrow_tests {
+    use super::*;
+
+    fn versions() -> Vec<Value> {
+        vec![
+            serde_json::json!({"id": "en3", "semver": "3.0.0", "lang": "en"}),
+            serde_json::json!({"id": "zh2", "semver": "2.0.0", "lang": "zh"}),
+            serde_json::json!({"id": "bare", "semver": "1.5.0", "lang": ""}),
+            serde_json::json!({"id": "zh1", "semver": "1.0.0", "lang": "zh"}),
+        ]
+    }
+
+    fn ids(vs: &[Value]) -> Vec<String> {
+        vs.iter()
+            .map(|v| {
+                v.get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn narrows_to_the_resolved_versions_language() {
+        let resolved = serde_json::json!({"id": "zh2", "lang": "zh"});
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh");
+        // The English version is off the entry's line; the
+        // empty-stamped one counts as the birth language.
+        assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
+    }
+
+    #[test]
+    fn unresolved_entry_falls_back_to_the_birth_line() {
+        let out = narrow_versions_to_line(&versions(), &Value::Null, "zh");
+        assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
+        let out_en = narrow_versions_to_line(&versions(), &Value::Null, "en");
+        assert_eq!(ids(&out_en), vec!["en3", "bare"]);
+    }
+
+    #[test]
+    fn display_name_stamps_normalize_to_codes() {
+        let resolved = serde_json::json!({"id": "x", "lang": "中文"});
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh");
+        assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
     }
 }

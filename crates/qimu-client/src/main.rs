@@ -2790,16 +2790,35 @@ impl App {
             .map(|e| s(e, "rendition_id"))
             .unwrap_or_default();
         let (versions, cur_id) = match self.index.stack.top() {
-            IndexFrame::Detail(d) => (
-                d.unit_versions.get(&rid).cloned().unwrap_or_default(),
-                d.detail
+            IndexFrame::Detail(d) => {
+                let resolved = d
+                    .detail
                     .get("resolved_entries")
                     .and_then(|r| r.as_array())
                     .and_then(|a| a.get(entry_pos))
                     .and_then(|re| re.get("resolved"))
-                    .map(|v| s(v, "id"))
-                    .unwrap_or_default(),
-            ),
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let cur_id = if resolved.is_object() {
+                    s(&resolved, "id")
+                } else {
+                    String::new()
+                };
+                // #20.1.1 language narrowing (user ruling
+                // 2026-12-03): this window reads the same
+                // candidate set as the card quick strip and
+                // narrows it to the entry's language line
+                // the same way.
+                let versions = index::narrow_versions_to_line(
+                    d.unit_versions.get(&rid).map(|v| &v[..]).unwrap_or(&[]),
+                    &resolved,
+                    d.unit_rendition_lang
+                        .get(&rid)
+                        .map(|x| x.as_str())
+                        .unwrap_or(""),
+                );
+                (versions, cur_id)
+            }
             _ => (Vec::new(), String::new()),
         };
         let latest_id = versions.first().map(|v| s(v, "id")).unwrap_or_default();

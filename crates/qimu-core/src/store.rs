@@ -3632,8 +3632,32 @@ impl Store {
         Ok(out)
     }
 
+    /// The language line a follow-latest entry on this
+    /// rendition belongs to (user ruling 2026-12-03): the
+    /// rendition's birth language, code-normalized, Chinese
+    /// when unset. An entry stores no language of its own —
+    /// before the per-version language model the rendition
+    /// WAS the language line, and its birth language is the
+    /// line identity that model kept: the same value a
+    /// brand-new version is stamped with and the value an
+    /// empty version stamp falls back to.
+    fn entry_line_lang(&self, rendition_id: &str) -> String {
+        let code = lang_code_of(
+            &self
+                .get_rendition(rendition_id)
+                .map(|r| r.lang)
+                .unwrap_or_default(),
+        );
+        if code.is_empty() {
+            "zh".to_string()
+        } else {
+            code
+        }
+    }
+
     /// Resolve an index entry to the version it currently points at.
-    /// Follow-latest → newest PUBLISHED version; locked → the locked one,
+    /// Follow-latest → newest PUBLISHED version of the entry's
+    /// language line; locked → the locked one,
     /// with deletion substitution (nearest surviving version of the same
     /// rendition, searching upward from the locked number).
     /// Substitution candidates are formally published (normal)
@@ -3656,9 +3680,29 @@ impl Store {
             // substitution is likewise restricted to published
             // versions — see below; the direct locked hit is an
             // explicit pin and keeps resolving as pinned.)
-            crate::model::EntryPolicy::FollowLatest => Ok(surviving
-                .into_iter()
-                .find(|v| v.status == "normal")),
+            crate::model::EntryPolicy::FollowLatest => {
+                // Language narrowing (user ruling 2026-12-03,
+                // the #20.1.1 two-layer fix): follow-latest
+                // stays on the entry's own language line — the
+                // newest published version whose effective
+                // language matches the rendition's birth
+                // language (`entry_line_lang`). Candidates
+                // compare by effective language, the
+                // `binding_lang_of` caliber: the version's own
+                // stamp, the rendition's birth language while
+                // the stamp is empty, Chinese when unset — so
+                // an empty stamp on stock data never pushes a
+                // version off its own line. When no
+                // same-language published version survives, the
+                // entry resolves to nothing, exactly as a
+                // rendition with no published version at all
+                // does today — never a silent cross-language
+                // landing.
+                let anchor = self.entry_line_lang(&entry.rendition_id.0);
+                Ok(surviving.into_iter().find(|v| {
+                    v.status == "normal" && self.binding_lang_of(&v.id) == anchor
+                }))
+            }
             crate::model::EntryPolicy::Locked { version_id } => {
                 if let Some(v) = surviving.iter().find(|v| v.id == version_id.0) {
                     return Ok(Some(v.clone()));
@@ -3906,6 +3950,119 @@ mod version_management_tests {
             .reorder_versions_recorded("r1", &["a".to_string()], "tester")
             .is_err());
         assert_eq!(store.version_line_order("r1").unwrap().len(), 3);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn insert_version_lang(
+        store: &Store,
+        id: &str,
+        rendition_id: &str,
+        semver: &str,
+        status: &str,
+        lang: &str,
+    ) {
+        let parts = SemVer::parse(semver)
+            .ok()
+            .map(|parsed| {
+                (
+                    semver_part(parsed.major),
+                    semver_part(parsed.minor),
+                    semver_part(parsed.patch),
+                )
+            })
+            .unwrap_or((-1, 0, 0));
+        store
+            .conn
+            .execute(
+                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES(?1,?2,?3,?4,?5,?6,1,'tester','original',1,'',0,'[]',?7,?8)",
+                params![id, rendition_id, semver, parts.0, parts.1, parts.2, status, lang],
+            )
+            .unwrap();
+    }
+
+    fn follow_latest_entry() -> IndexEntry {
+        IndexEntry {
+            unit_id: crate::model::Id("u1".to_string()),
+            rendition_id: crate::model::Id("r1".to_string()),
+            policy: EntryPolicy::FollowLatest,
+            locked_semver: None,
+            excerpt_slots: None,
+        }
+    }
+
+    // The #20.1.1 language narrowing (user ruling 2026-12-03):
+    // the fixture rendition r1 is born Chinese, so a
+    // follow-latest entry on it follows the Chinese line even
+    // when a newer English version exists in the rendition.
+    #[test]
+    fn follow_latest_stays_on_the_renditions_language_line() {
+        let (store, root) = store();
+        insert_version_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_lang(&store, "zh2", "r1", "2.0.0", "normal", "zh");
+        insert_version_lang(&store, "en3", "r1", "3.0.0", "normal", "en");
+        let resolved = store
+            .resolve_entry_version(&follow_latest_entry())
+            .unwrap()
+            .expect("a same-language published version exists");
+        assert_eq!(resolved.id, "zh2");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // No same-language published version: the entry resolves
+    // to nothing rather than silently landing on the foreign
+    // line (the pre-fix behavior resolved en2 here).
+    #[test]
+    fn follow_latest_without_a_same_language_version_resolves_to_nothing() {
+        let (store, root) = store();
+        insert_version_lang(&store, "en1", "r1", "1.0.0", "normal", "en");
+        insert_version_lang(&store, "en2", "r1", "2.0.0", "normal", "en");
+        assert!(store
+            .resolve_entry_version(&follow_latest_entry())
+            .unwrap()
+            .is_none());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // An empty stamp on stock data counts as the rendition's
+    // birth language (the binding_lang_of fallback caliber),
+    // never as a line of its own.
+    #[test]
+    fn follow_latest_counts_an_empty_stamp_as_the_birth_language() {
+        let (store, root) = store();
+        insert_version_lang(&store, "bare", "r1", "2.0.0", "normal", "");
+        insert_version_lang(&store, "en3", "r1", "3.0.0", "normal", "en");
+        let resolved = store
+            .resolve_entry_version(&follow_latest_entry())
+            .unwrap()
+            .expect("the empty-stamped version is on the birth line");
+        assert_eq!(resolved.id, "bare");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Scope guard for the same ruling: the Locked arm is NOT
+    // narrowed — an explicit pin resolves its pinned version
+    // even across language lines.
+    #[test]
+    fn locked_entries_still_resolve_their_pinned_version_across_lines() {
+        let (store, root) = store();
+        insert_version_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_lang(&store, "en1", "r1", "2.0.0", "normal", "en");
+        let entry = IndexEntry {
+            policy: EntryPolicy::Locked {
+                version_id: crate::model::Id("en1".to_string()),
+            },
+            locked_semver: Some("2.0.0".to_string()),
+            ..follow_latest_entry()
+        };
+        let resolved = store
+            .resolve_entry_version(&entry)
+            .unwrap()
+            .expect("the pinned version survives");
+        assert_eq!(resolved.id, "en1");
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
