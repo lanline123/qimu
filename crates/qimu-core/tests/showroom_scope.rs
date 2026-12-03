@@ -188,8 +188,8 @@ fn unknown_scope_and_department_tiers_without_a_department_are_refused() {
 #[test]
 fn folders_must_come_from_the_showroom_tree() {
     let (root, o) = org("folders");
-    let showroom = o.store.create_folder("季度汇报", None, "showroom").unwrap();
-    let index_dir = o.store.create_folder("公司介绍", None, "index").unwrap();
+    let showroom = o.store.create_folder("季度汇报", None, "showroom", None).unwrap();
+    let index_dir = o.store.create_folder("公司介绍", None, "index", None).unwrap();
 
     assert!(o.store.showroom_folder_ok(&showroom.id).unwrap());
     assert!(!o.store.showroom_folder_ok(&index_dir.id).unwrap());
