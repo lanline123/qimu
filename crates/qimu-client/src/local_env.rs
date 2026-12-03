@@ -918,6 +918,56 @@ pub(super) fn save_light_rail_collapsed(collapsed: bool) {
     save_client_settings(json!({ "light_rail_collapsed": collapsed }));
 }
 
+/// The #105 light's notes-pane split (user ruling
+/// 2026-12-03): an invisible drag band in the seam
+/// between the stage and the notes box resizes the
+/// box, and dragging it shut closes the pane. The
+/// open height persists in client-settings.json under
+/// `light_note_h` as a plain number — clamped to
+/// LIGHT_NOTE_H_MIN..=LIGHT_NOTE_H_LOAD_MAX on load so
+/// a hand-edited settings file cannot strand the pane;
+/// the live drag additionally caps it at
+/// LIGHT_NOTE_H_MAX_RATIO of the stage column's
+/// height. The closed flag persists under
+/// `light_note_closed` as a plain bool; absent values
+/// mean the default height, pane open. The live values
+/// ride on App (see `light_note_h` / `light_note_closed`
+/// in main.rs).
+pub(super) const LIGHT_NOTE_H_DEFAULT: f32 = 132.0;
+pub(super) const LIGHT_NOTE_H_MIN: f32 = 60.0;
+pub(super) const LIGHT_NOTE_H_LOAD_MAX: f32 = 1200.0;
+pub(super) const LIGHT_NOTE_H_MAX_RATIO: f32 = 0.6;
+/// A drag that would take the open height below this
+/// closes the pane instead of clamping (half the
+/// minimum open height).
+pub(super) const LIGHT_NOTE_CLOSE_UNDER: f32 = 30.0;
+/// The split band's hit height while the pane is
+/// open, and the slim hit edge left in the same slot
+/// while it is closed (an upward drag there reopens).
+pub(super) const LIGHT_NOTE_SPLIT_H: f32 = 8.0;
+pub(super) const LIGHT_NOTE_EDGE_H: f32 = 10.0;
+
+pub(super) fn load_light_note_h() -> f32 {
+    match client_settings()["light_note_h"].as_f64() {
+        Some(h) => (h as f32).clamp(LIGHT_NOTE_H_MIN, LIGHT_NOTE_H_LOAD_MAX),
+        None => LIGHT_NOTE_H_DEFAULT,
+    }
+}
+
+pub(super) fn save_light_note_h(h: f32) {
+    save_client_settings(json!({ "light_note_h": h }));
+}
+
+pub(super) fn load_light_note_closed() -> bool {
+    client_settings()["light_note_closed"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+pub(super) fn save_light_note_closed(closed: bool) {
+    save_client_settings(json!({ "light_note_closed": closed }));
+}
+
 /// The materialized local copies of server decks (org-copy
 /// line, user ruling 2026-12-02), persisted in
 /// client-settings.json under `org_copies` as

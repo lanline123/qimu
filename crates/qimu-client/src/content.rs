@@ -242,30 +242,15 @@ impl FlowMetrics {
     }
 }
 
-/// The rendition row a #30 wall card displays (language
-/// priority, user ruling 2026-12-02): the highest-priority
-/// language line the block has — the global list walked in
-/// order — or the lead row when none of the block's
-/// languages is listed. Display only: the lead row keeps
-/// its other jobs (the marking target, the version the
-/// open / play actions resolve).
+/// The rendition row a #30 wall card displays: the row of
+/// the card's cover pair (see `wall_cover_row` — the walk
+/// runs on the cover versions' OWN languages, per-version
+/// model, user ruling 2026-12-03), or the lead row when no
+/// line has a cover version (a draft-only block). Display
+/// resolution only.
 pub(super) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Value]) -> Option<&'a Value> {
-    let owned: Vec<String> = rends
-        .iter()
-        .map(|r| {
-            r.get("rendition")
-                .map(|rend| s(rend, "lang"))
-                .unwrap_or_default()
-        })
-        .collect();
-    resolve_priority_lang(order_codes, &owned)
-        .and_then(|code| {
-            rends.iter().find(|r| {
-                r.get("rendition")
-                    .map(|rend| lang_code_of(&s(rend, "lang")) == code)
-                    .unwrap_or(false)
-            })
-        })
+    wall_cover_row(order_codes, rends)
+        .map(|(row, _)| row)
         .or_else(|| rends.first())
 }
 
@@ -314,48 +299,85 @@ pub(super) fn wall_cover_version(row: &Value) -> Option<Value> {
     }
 }
 
-/// Rendition rows in the wall card's cover-walk order:
-/// language priority first (the global list walked in
-/// order, the `wall_display_rendition` matching), then the
-/// remaining rows in payload order.
-fn wall_rows_by_priority<'a>(order_codes: &[String], rends: &'a [Value]) -> Vec<&'a Value> {
-    let mut ordered: Vec<&'a Value> = Vec::with_capacity(rends.len());
-    for code in order_codes {
-        for row in rends {
-            let lang = row
-                .get("rendition")
-                .map(|rend| s(rend, "lang"))
-                .unwrap_or_default();
-            if lang_code_of(&lang) == *code && !ordered.iter().any(|o| std::ptr::eq(*o, row)) {
-                ordered.push(row);
+/// Every version object one rendition row of a wall list
+/// item carries: the numbered `versions`, the `working`
+/// draft and the payload `latest`, deduped by version id —
+/// the `latest` usually repeats a numbered version on the
+/// detail-shaped payload and stands alone on the REST list
+/// (whose `versions` is empty). A version with no id cannot
+/// be deduped and always rides along.
+pub(super) fn wall_item_versions(row: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut take = |v: &Value, out: &mut Vec<Value>, seen: &mut Vec<String>| {
+        let id = s(v, "id");
+        if !id.is_empty() {
+            if seen.iter().any(|x| x == &id) {
+                return;
+            }
+            seen.push(id);
+        }
+        out.push(v.clone());
+    };
+    if let Some(versions) = row.get("versions").and_then(Value::as_array) {
+        for v in versions {
+            take(v, &mut out, &mut seen);
+        }
+    }
+    for key in ["working", "latest"] {
+        if let Some(v) = row.get(key) {
+            if v.is_object() {
+                take(v, &mut out, &mut seen);
             }
         }
     }
-    for row in rends {
-        if !ordered.iter().any(|o| std::ptr::eq(*o, row)) {
-            ordered.push(row);
-        }
+    out
+}
+
+/// The language a wall cover version wears, as a code: the
+/// version's OWN stamped language (per-version model, user
+/// ruling 2026-12-03), its row's birth language standing in
+/// while the stamp is empty.
+fn wall_cover_lang_code(row: &Value, version: &Value) -> String {
+    let own = lang_code_of(&s(version, "lang"));
+    if !own.is_empty() {
+        return own;
     }
-    ordered
+    row.get("rendition")
+        .map(|rend| lang_code_of(&s(rend, "lang")))
+        .unwrap_or_default()
 }
 
 /// The rendition row a #30 wall card takes its face from,
-/// with the version it shows: the first line down the
-/// priority walk that has an in-use formal version (user
-/// ruling 2026-12-03 — a line holding only drafts must not
-/// leave the card coverless while a lower-priority line has
-/// a formal version, and the walk must never land on a
-/// draft). Row and version ride together so the card's
-/// cover, version chip, language chip and page count stay
-/// on one line. None when no line has a formal version in
-/// use (a draft-only block: the card keeps its empty cover).
+/// with the version it shows: the (row, in-use formal
+/// version) pairs walked by the COVER VERSION's own language
+/// priority — the global list in order, unlisted languages
+/// keeping payload order at the back (the sort is stable) —
+/// and the first pair taken (user rulings 2026-12-02 and
+/// 2026-12-03: a line holding only drafts must not leave the
+/// card coverless while a lower-priority language has a
+/// formal version, and the walk must never land on a draft;
+/// the draft gate lives in `wall_cover_version`, unchanged).
+/// Row and version ride together so the card's cover,
+/// version chip and page count stay on one version. None
+/// when no line has a formal version in use (a draft-only
+/// block: the card keeps its empty cover).
 pub(super) fn wall_cover_row<'a>(
     order_codes: &[String],
     rends: &'a [Value],
 ) -> Option<(&'a Value, Value)> {
-    wall_rows_by_priority(order_codes, rends)
-        .into_iter()
-        .find_map(|row| wall_cover_version(row).map(|v| (row, v)))
+    let mut pairs: Vec<(&'a Value, Value)> = rends
+        .iter()
+        .filter_map(|row| wall_cover_version(row).map(|v| (row, v)))
+        .collect();
+    pairs.sort_by_key(|(row, version)| {
+        let code = wall_cover_lang_code(row, version);
+        order_codes
+            .iter()
+            .position(|c| *c == code)
+            .unwrap_or(usize::MAX)
+    });
+    pairs.into_iter().next()
 }
 
 /// Whether a wall item's card shows an in-use formal
@@ -367,6 +389,103 @@ pub(super) fn flow_item_has_version(item: &Value, order_codes: &[String]) -> boo
     item.get("renditions")
         .and_then(|r| r.as_array())
         .is_some_and(|a| wall_cover_row(order_codes, a).is_some())
+}
+
+/// (version id, language code) of every version a wall list
+/// item carries, across all its rendition rows: the
+/// version's own stamped language, its row's birth language
+/// standing in while the stamp is empty, an unset language
+/// read as Chinese by the standing default — the per-version
+/// read the #30 marking batch and the menu tick share.
+pub(super) fn unit_version_langs(item: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(rends) = item.get("renditions").and_then(Value::as_array) {
+        for row in rends {
+            let birth = row
+                .get("rendition")
+                .map(|r| s(r, "lang"))
+                .unwrap_or_default();
+            for v in wall_item_versions(row) {
+                let own = s(&v, "lang");
+                let raw = if own.is_empty() { &birth } else { &own };
+                let code = lang_code_of(raw);
+                out.push((
+                    s(&v, "id"),
+                    if code.is_empty() {
+                        "zh".to_string()
+                    } else {
+                        code
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The #30 single-page test (user ruling 2026-12-03,
+/// decision point 3): a block is single-page when the page
+/// ENTITIES across ALL its versions are exactly one — every
+/// version is that same page's history. `Some(true)` /
+/// `Some(false)` when the payload proves it either way;
+/// `None` when it cannot (no version objects at all, or a
+/// one-page version whose page id the payload does not
+/// carry, so identity cannot be proven) — the marking gate
+/// treats `None` as not single-page (the strict side). The
+/// REST list face (versions empty, latest filled) is judged
+/// on the versions it does carry.
+pub(super) fn unit_single_page_entity(item: &Value) -> Option<bool> {
+    let rends = item.get("renditions")?.as_array()?;
+    let mut verified: Vec<String> = Vec::new();
+    let mut unverified = 0usize;
+    let mut saw = false;
+    for row in rends {
+        for v in wall_item_versions(row) {
+            saw = true;
+            let pages = v.get("pages").and_then(Value::as_array);
+            let count = match pages {
+                Some(pages) if !pages.is_empty() => pages.len(),
+                _ => i(&v, "page_count").max(0) as usize,
+            };
+            if count != 1 {
+                return Some(false);
+            }
+            match pages.and_then(|pages| pages.first()) {
+                Some(page) => {
+                    let pid = s(page, "id");
+                    if pid.is_empty() {
+                        unverified += 1;
+                    } else if !verified.contains(&pid) {
+                        verified.push(pid);
+                    }
+                }
+                None => unverified += 1,
+            }
+        }
+    }
+    if !saw || verified.len() > 1 {
+        return if saw { Some(false) } else { None };
+    }
+    if unverified > 0 && (verified.len() + unverified) > 1 {
+        // More than one one-page version and at least one of
+        // them cannot prove it is the same page as the rest.
+        return None;
+    }
+    Some(true)
+}
+
+/// The one language every version of a block wears, when
+/// they all agree — the #30 marking menu's tick source.
+/// None when the block has no versions to read or its
+/// versions disagree.
+pub(super) fn unit_uniform_lang(item: &Value) -> Option<String> {
+    let langs = unit_version_langs(item);
+    let first = langs.first()?.1.clone();
+    if langs.iter().all(|(_, l)| *l == first) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 /// Which header meta field the inline editor is standing in
@@ -3468,10 +3587,6 @@ impl App {
         // one line. A block with no formal version anywhere
         // keeps the plain priority row and an empty cover.
         let cover_pick = wall_cover_row(&order_codes, &rends);
-        let display_row = cover_pick
-            .as_ref()
-            .map(|(row, _)| (*row).clone())
-            .or_else(|| wall_display_rendition(&order_codes, &rends).cloned());
         let cover_ver = cover_pick.map(|(_, v)| v).unwrap_or(Value::Null);
         let title = s(&unit, "name");
         let cover = s(&cover_ver, "id");
@@ -3529,53 +3644,65 @@ impl App {
                             palette_color(ACCENT_DEEP),
                             CHIP_BLUE_BG,
                         );
-                        // Language labels (user ruling
-                        // 2026-12-01, set rule 2026-12-02):
-                        // the displayed rendition's language
-                        // first — the language this card's
-                        // displayed version is in (the priority
-                        // line since 2026-12-02; the right-click
-                        // marking still rewrites the lead
-                        // rendition, its own standing target) —
-                        // then one label per language actually
-                        // BOUND to the displayed version's
-                        // pages, read from the unit payload's
-                        // bound_langs digest (the same set #31
-                        // computes from the binding rows; a
-                        // language with nothing bound in it
-                        // wears no label, and unbinding takes
-                        // the label away). Plain display chips
-                        // (chip() takes no clicks), so a marking
-                        // / binding shows on the card as soon as
-                        // the wall reloads.
-                        if let Some(disp_lang) = display_row
-                            .as_ref()
-                            .and_then(|r| r.get("rendition"))
-                            .map(|r| s(r, "lang"))
-                            .filter(|l| !l.is_empty())
+                        // Language labels (user rulings
+                        // 2026-12-01, 2026-12-02 and
+                        // 2026-12-03): the block-wide UNION —
+                        // every version card's label set in
+                        // #31 (its own language plus the
+                        // languages bound to it), unioned over
+                        // ALL the block's versions: the own
+                        // languages off the version objects
+                        // themselves, the bound languages off
+                        // the unit payload's bound_langs
+                        // digest (every version's entry, not
+                        // just the cover version's). Deduped
+                        // by code and ordered by the global
+                        // language priority list. A language
+                        // with nothing in it wears no label,
+                        // and unbinding takes the label away.
+                        // Plain display chips (chip() takes no
+                        // clicks), so a marking / binding shows
+                        // on the card as soon as the wall
+                        // reloads.
+                        let mut union: Vec<String> = Vec::new();
+                        let mut push_lang = |union: &mut Vec<String>, raw: &str| {
+                            let code = lang_code_of(raw);
+                            if !code.is_empty() && !union.contains(&code) {
+                                union.push(code);
+                            }
+                        };
+                        for row in &rends {
+                            let birth = row
+                                .get("rendition")
+                                .map(|r| s(r, "lang"))
+                                .unwrap_or_default();
+                            for v in wall_item_versions(row) {
+                                let own = s(&v, "lang");
+                                push_lang(
+                                    &mut union,
+                                    if own.is_empty() { &birth } else { &own },
+                                );
+                            }
+                        }
+                        if let Some(map) =
+                            item.get("bound_langs").and_then(Value::as_object)
                         {
-                            chip(
-                                ui,
-                                &lang_display_name(&disp_lang),
-                                palette_color(CHIP_GRAY_FG),
-                                CHIP_GRAY_BG,
-                            );
-                            if let Some(bound) = item
-                                .get("bound_langs")
-                                .and_then(|m| m.get(&s(&cover_ver, "id")))
-                                .and_then(Value::as_array)
-                            {
-                                for code in bound.iter().filter_map(Value::as_str) {
-                                    if code != disp_lang {
-                                        chip(
-                                            ui,
-                                            &lang_display_name(code),
-                                            palette_color(CHIP_GRAY_FG),
-                                            CHIP_GRAY_BG,
-                                        );
+                            for arr in map.values() {
+                                if let Some(arr) = arr.as_array() {
+                                    for code in arr.iter().filter_map(Value::as_str) {
+                                        push_lang(&mut union, code);
                                     }
                                 }
                             }
+                        }
+                        sort_langs_by_priority(&mut union, &order_codes);
+                        for code in &union {
+                            chip(
+                                ui,
+                                &lang_display_name(code),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            );
                         }
                         // Page count only on multi-page cards
                         // (user ruling 2026-12-01): a 1-page
@@ -3969,18 +4096,33 @@ impl App {
                     None
                 };
             // The marking group's current-language tick: the
-            // language every selected block's lead line wears,
-            // when they all agree; a mixed selection ticks
-            // nothing (the pick still applies to all of them).
+            // language every version of every selected block
+            // wears, when they all agree (per-version read —
+            // a block whose versions disagree ticks nothing);
+            // a mixed selection ticks nothing (the pick still
+            // applies to all of them).
             let uniform_lang: Option<String> = {
                 let mut it = effective.iter().filter_map(|id| {
-                    self.unit_lead_rendition_info(id).map(|(_, _, l)| l)
+                    self.wall_unit_item(id)
+                        .and_then(|item| unit_uniform_lang(&item))
                 });
                 match it.next() {
                     Some(first) if it.all(|l| l == first) => Some(first),
                     _ => None,
                 }
             };
+            // #30 marking gate (user ruling 2026-12-03): only
+            // single-page blocks may be marked on the wall.
+            // When nothing in the effective selection is
+            // markable, the menu group explains instead of
+            // offering languages; a mixed selection stays
+            // live and the batch reports the multi-page
+            // refusals in its toast.
+            let any_markable = effective.iter().any(|id| {
+                self.wall_unit_item(id)
+                    .map(|item| unit_single_page_entity(&item) == Some(true))
+                    .unwrap_or(false)
+            });
             let lang_options = self.mark_lang_options();
             click.context_menu(|ui| {
                 if let Some((pa, pb)) = &merge_pair {
@@ -3992,6 +4134,15 @@ impl App {
                 }
                 ui.menu_button(tr("标记语言"), |ui| {
                     ui.set_min_width(140.0);
+                    if !any_markable {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(
+                                "多页内容块请在内容块内按页 / 按卡标记",
+                            ),
+                        );
+                        return;
+                    }
                     for (code, label) in &lang_options {
                         let current = uniform_lang.as_deref() == Some(code.as_str());
                         let text = if current {
@@ -4012,117 +4163,102 @@ impl App {
         }
     }
 
-    /// One wall block's lead rendition — the rendition of the
-    /// version its wall card displays (the list row's first
-    /// rendition, the same lead `unit_lead_rendition` reads):
-    /// (rendition id, form, language).
-    pub(super) fn unit_lead_rendition_info(
-        &self,
-        uid: &str,
-    ) -> Option<(String, String, String)> {
-        for item in &self.units {
-            let Some(unit) = item.get("unit") else {
-                continue;
-            };
-            if s(unit, "id") != uid {
-                continue;
-            }
-            let rends = item.get("renditions")?.as_array()?;
-            let rend = rends.first()?.get("rendition")?;
-            let id = s(rend, "id");
-            if id.is_empty() {
-                return None;
-            }
-            return Some((id, s(rend, "form"), s(rend, "lang")));
-        }
-        None
+    /// The wall list item of one block, by unit id.
+    fn wall_unit_item(&self, uid: &str) -> Option<Value> {
+        self.units
+            .iter()
+            .find(|item| {
+                item.get("unit")
+                    .map(|u| s(u, "id") == uid)
+                    .unwrap_or(false)
+            })
+            .cloned()
     }
 
-    /// Whether the block holds a rendition of `form` in
-    /// `lang` — the marking collision test (another line of
-    /// the same form already wearing the target language).
-    pub(super) fn unit_has_rendition(&self, uid: &str, form: &str, lang: &str) -> bool {
-        for item in &self.units {
-            let Some(unit) = item.get("unit") else {
-                continue;
-            };
-            if s(unit, "id") != uid {
-                continue;
-            }
-            let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) else {
-                return false;
-            };
-            return rends.iter().any(|row| {
-                let rend = row.get("rendition").cloned().unwrap_or(Value::Null);
-                s(&rend, "form") == form && s(&rend, "lang") == lang
-            });
-        }
-        false
-    }
-
-    /// 标记语言 on the #30 wall (user ruling 2026-12-01):
-    /// relabel every named block's lead rendition to `lang`,
-    /// block by block, through the rendition-language
-    /// endpoint. A block whose lead line already wears the
-    /// language counts as already; one holding ANOTHER
-    /// rendition of the same form in the target language
-    /// refuses (the two lines would collide — core refuses
-    /// too, as the backstop); a block with no rendition to
-    /// mark counts as failed. The batch lands on the undo
-    /// stack as ONE entry (a relabel is its own inverse), and
-    /// the outcome is summarized in a single toast of counts.
+    /// 标记语言 on the #30 wall (user rulings 2026-12-01 and
+    /// 2026-12-03): only SINGLE-PAGE blocks may be marked
+    /// here — a block whose every version is the same one
+    /// page entity (see `unit_single_page_entity`); a
+    /// multi-page block refuses (its marking lives inside
+    /// #31, per page / per version card), and a block the
+    /// payload cannot prove single-page refuses with it (the
+    /// strict side). A single-page block relabels ALL its
+    /// versions together through the per-version write port
+    /// — the page's language is one fact across its history,
+    /// and the #30 card's union display would otherwise wear
+    /// two languages for one page. No collision refusal
+    /// exists anymore: same-language sibling cards coexist
+    /// under the per-version model. The batch lands on the
+    /// undo stack as ONE entry (a relabel is its own
+    /// inverse), and the outcome is summarized in a single
+    /// toast of counts.
     pub(super) fn mark_wall_units_lang(&mut self, unit_ids: &[String], lang: &str) {
         let label = lang_display_name(lang);
-        let mut changed: Vec<RendLangSnap> = Vec::new();
+        let target = lang_code_of(lang);
+        let mut snaps: Vec<VersionLangSnap> = Vec::new();
+        let mut changed_blocks = 0usize;
         let mut already = 0usize;
         let mut refused = 0usize;
         let mut failed = 0usize;
         for uid in unit_ids {
-            let Some((rendition_id, form, cur_lang)) = self.unit_lead_rendition_info(uid)
-            else {
+            let Some(item) = self.wall_unit_item(uid) else {
                 failed += 1;
                 continue;
             };
-            if cur_lang == lang {
-                already += 1;
-                continue;
-            }
-            if self.unit_has_rendition(uid, &form, lang) {
+            if unit_single_page_entity(&item) != Some(true) {
                 refused += 1;
                 continue;
             }
-            match self.call_work(
-                "POST",
-                &format!("/v1/renditions/{rendition_id}/language"),
-                Some(json!({ "lang": lang })),
-            ) {
-                Ok(_) => changed.push(RendLangSnap {
-                    unit_id: uid.clone(),
-                    rendition_id,
-                    from_lang: cur_lang,
-                    to_lang: lang.to_string(),
-                }),
-                Err(_) => failed += 1,
+            let pending: Vec<(String, String)> = unit_version_langs(&item)
+                .into_iter()
+                .filter(|(_, cur)| *cur != target)
+                .collect();
+            if pending.is_empty() {
+                already += 1;
+                continue;
+            }
+            let mut block_failed = false;
+            for (version_id, from_lang) in pending {
+                match self.call_work(
+                    "POST",
+                    &format!("/v1/versions/{version_id}/language"),
+                    Some(json!({ "lang": lang })),
+                ) {
+                    Ok(_) => snaps.push(VersionLangSnap {
+                        unit_id: uid.clone(),
+                        version_id,
+                        from_lang,
+                        to_lang: target.clone(),
+                    }),
+                    Err(_) => block_failed = true,
+                }
+            }
+            if block_failed {
+                failed += 1;
+            } else {
+                changed_blocks += 1;
             }
         }
-        if !changed.is_empty() {
+        if !snaps.is_empty() {
             self.push_undo(
                 format!("标记语言为{label}"),
-                UndoAction::RenditionLang {
-                    entries: changed.clone(),
+                UndoAction::VersionLang {
+                    entries: snaps.clone(),
                 },
             );
             self.changed(Change::Units);
         }
         let mut parts: Vec<String> = Vec::new();
-        if !changed.is_empty() {
-            parts.push(format!("已标记 {} 个为{}", changed.len(), label));
+        if changed_blocks > 0 {
+            parts.push(format!("已标记 {changed_blocks} 个为{label}"));
         }
         if already > 0 {
             parts.push(format!("{already} 个已是{label}"));
         }
         if refused > 0 {
-            parts.push(format!("{refused} 个已有{label}版本线，未改"));
+            parts.push(format!(
+                "{refused} 个不是单页内容块，未改（请在内容块内按页 / 按卡标记）"
+            ));
         }
         if failed > 0 {
             parts.push(format!("{failed} 个未成功"));

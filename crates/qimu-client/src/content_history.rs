@@ -66,15 +66,18 @@ pub(super) struct HistAddPress {
 }
 
 /// Shared context for one history line's rendering.
-/// Right-click language marking (user ruling 2026-12-01):
-/// the line a card's version belongs to, plus every line
-/// of the block for the collision pre-check. The WORKING
-/// card's strip carries one in page-selection form (its
-/// pages hold the #31 page selection — full set relabels
-/// the line, a subset migrates); numbered cards' strips
-/// and every card's background layer carry one in
-/// whole-line form (their pages are inert snapshots —
-/// the card marks its whole rendition line).
+/// Right-click language marking (user rulings 2026-12-01
+/// and 2026-12-03): the line a card's version belongs to.
+/// The WORKING card's strip carries one in page-selection
+/// form (its pages hold the #31 page selection — a subset
+/// migrates; a full set would be the draft's own relabel,
+/// which the run side refuses under decision point 4);
+/// numbered cards' strips and every card's background
+/// layer carry one in whole-version form (their pages are
+/// inert snapshots — the card marks its own version).
+/// `form` / `rows` fed the collision pre-check of the
+/// pre-per-version model; that model has no collisions,
+/// and the fields ride along until the wall's next rework.
 #[derive(Clone)]
 struct HistMarkCtx {
     rendition_id: String,
@@ -117,9 +120,22 @@ struct HistCtx {
     editing_work: Vec<String>,
 }
 
+/// A version's own language (language-per-version model,
+/// user ruling 2026-12-03): since line A the version object
+/// carries its own `lang`; an empty stamp falls back to
+/// the containing rendition row's birth language.
+fn hist_version_lang(version: &Value, row_lang: &str) -> String {
+    let own = s(version, "lang");
+    if own.is_empty() {
+        row_lang.to_string()
+    } else {
+        own
+    }
+}
+
 /// One history language's resolved state for one version:
 /// an explicit mount wins; otherwise the derivation of
-/// SPEC §10.7 (target rendition basis vs this version).
+/// SPEC §10.7 (target language basis vs this version).
 fn hist_lang_state(ctx: &HistCtx, detail: &Value, version: &Value, lang: &str) -> &'static str {
     let vid = s(version, "id");
     for m in &ctx.mounts {
@@ -131,16 +147,44 @@ fn hist_lang_state(ctx: &HistCtx, detail: &Value, version: &Value, lang: &str) -
             };
         }
     }
-    let target = detail
-        .get("renditions")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter().find(|r| {
-                s(&r["rendition"], "lang") == lang
-                    && s(&r["rendition"], "id") != ctx.row.rendition_id
-            })
-        });
-    let Some(target) = target else {
+    // Language-group target (language-per-version model):
+    // the target is no longer a rendition LINE born with
+    // the target language, but the group of versions across
+    // the whole block whose OWN lang is the target language
+    // (this version itself excluded — the group may live in
+    // this version's own rendition). The group's
+    // representative — an in-use version where one is
+    // marked, else the latest published (normal) version —
+    // is what this version's basis is compared against.
+    let target_code = lang_code_of(lang);
+    let mut representative: Option<Value> = None;
+    let mut fallback: Option<Value> = None;
+    if let Some(arr) = detail.get("renditions").and_then(Value::as_array) {
+        for row in arr {
+            let row_lang = s(&row["rendition"], "lang");
+            let Some(versions) = row.get("versions").and_then(Value::as_array) else {
+                continue;
+            };
+            let in_group = |v: &Value| {
+                s(v, "id") != vid
+                    && lang_code_of(&hist_version_lang(v, &row_lang)) == target_code
+            };
+            let use_sel = row.get("use_sel").and_then(Value::as_str).unwrap_or("");
+            if representative.is_none() && !use_sel.is_empty() {
+                representative = versions
+                    .iter()
+                    .find(|v| s(v, "id") == use_sel && in_group(v))
+                    .cloned();
+            }
+            if fallback.is_none() {
+                fallback = versions
+                    .iter()
+                    .find(|v| s(v, "status") == "normal" && in_group(v))
+                    .cloned();
+            }
+        }
+    }
+    let Some(target_latest) = representative.or(fallback) else {
         return "missing";
     };
     let is_current = ctx
@@ -150,10 +194,7 @@ fn hist_lang_state(ctx: &HistCtx, detail: &Value, version: &Value, lang: &str) -
     if !is_current {
         return "missing";
     }
-    let target_latest = target.get("latest").cloned().unwrap_or(Value::Null);
-    if target_latest.is_object()
-        && i(&target_latest, "basis_revision") >= i(version, "basis_revision")
-    {
+    if i(&target_latest, "basis_revision") >= i(version, "basis_revision") {
         "synced"
     } else {
         "stale"
@@ -234,23 +275,89 @@ impl App {
             .cloned()
             .unwrap();
         // Version-wall full display (user ruling
-        // 2026-12-03): the wall renders EVERY language line
-        // at all times, grouped by line in global language
-        // priority order — the segctl's line choice no
-        // longer gates this face (it still drives the page
-        // wall above and the line a block opens on). While
-        // the bind31 pick owns the face it keeps the old
-        // single-line form: the pick's target strip is the
-        // selected line's working card, and the other lines
-        // would only add drop targets the pick cannot use.
+        // 2026-12-03): the wall renders EVERY language
+        // group at all times, grouped by (form × version
+        // language) in global language priority order —
+        // the segctl's group choice no longer gates this
+        // face (it still drives the page wall above and
+        // the group a block opens on). While the bind31
+        // pick owns the face it keeps the old single-line
+        // form: the pick's target strip is the selected
+        // line's working card, and the other lines would
+        // only add drop targets the pick cannot use.
         let priority_order = self.lang_priority_codes();
-        let mut ordered = rows.clone();
-        ordered.sort_by_key(|r| {
+        // Language-group display (language-per-version
+        // model, design B13): each rendition row is split
+        // into per-language sub-rows — the versions (and
+        // the working draft, whose lang follows its seed
+        // version) whose OWN language is the group's — and
+        // the sub-rows of one group render under one group
+        // header. The rendition survives only as the
+        // container the cards' machinery keys on.
+        let mut groups: Vec<(String, String, Vec<RendRow>)> = Vec::new();
+        for row in &rows {
+            let mut langs: Vec<String> = Vec::new();
+            if let Some(w) = &row.working {
+                let l = hist_version_lang(w, &row.lang);
+                if !langs.iter().any(|x| lang_code_of(x) == lang_code_of(&l)) {
+                    langs.push(l);
+                }
+            }
+            for v in &row.versions {
+                let l = hist_version_lang(v, &row.lang);
+                if !langs.iter().any(|x| lang_code_of(x) == lang_code_of(&l)) {
+                    langs.push(l);
+                }
+            }
+            for lang in langs {
+                let code = lang_code_of(&lang);
+                let mut sub = row.clone();
+                sub.lang = lang.clone();
+                sub.versions.retain(|v| {
+                    lang_code_of(&hist_version_lang(v, &row.lang)) == code
+                });
+                sub.working = row.working.clone().filter(|w| {
+                    lang_code_of(&hist_version_lang(w, &row.lang)) == code
+                });
+                sub.latest = sub
+                    .versions
+                    .iter()
+                    .find(|v| s(v, "status") == "normal")
+                    .cloned()
+                    .or_else(|| {
+                        row.latest.clone().filter(|l| {
+                            sub.versions.iter().any(|v| s(v, "id") == s(l, "id"))
+                        })
+                    });
+                sub.use_sel = row
+                    .use_sel
+                    .clone()
+                    .filter(|id| sub.versions.iter().any(|v| &s(v, "id") == id));
+                sub.line_order.retain(|id| {
+                    sub.versions.iter().any(|v| &s(v, "id") == id)
+                        || sub
+                            .working
+                            .as_ref()
+                            .is_some_and(|w| &s(w, "id") == id)
+                });
+                match groups
+                    .iter_mut()
+                    .find(|(f, l, _)| f == &row.form && lang_code_of(l) == code)
+                {
+                    Some((_, _, subs)) => subs.push(sub),
+                    None => groups.push((row.form.clone(), lang, vec![sub])),
+                }
+            }
+        }
+        groups.sort_by_key(|(_, lang, _)| {
             priority_order
                 .iter()
-                .position(|c| c == &lang_code_of(&r.lang))
+                .position(|c| c == &lang_code_of(lang))
                 .unwrap_or(usize::MAX)
         });
+        let selected_lang = row_using_version(&selected)
+            .map(|v| hist_version_lang(&v, &selected.lang))
+            .unwrap_or_else(|| selected.lang.clone());
         let hidden = self.hist_collapsed_versions(st, &rows, &priority_order);
         let strip = self.bind31_strip_for(st, &rows);
         st.bind31_target_rects.clear();
@@ -260,21 +367,27 @@ impl App {
             self.unit_history_line_ui(ui, st, acts, &rows, selected, &hidden, true);
             return;
         }
-        let multi = rows.len() > 1;
-        for (n, row) in ordered.into_iter().enumerate() {
+        let multi = groups.len() > 1;
+        for (n, (_, lang, subs)) in groups.into_iter().enumerate() {
             if multi {
                 if n > 0 {
                     ui.add_space(18.0);
                 }
                 ui.label(
-                    egui::RichText::new(lang_display_name(&row.lang))
+                    egui::RichText::new(lang_display_name(&lang))
                         .size(13.0)
                         .strong(),
                 );
                 ui.add_space(6.0);
             }
-            let line_selected = row.rendition_id == selected.rendition_id;
-            self.unit_history_line_ui(ui, st, acts, &rows, row, &hidden, line_selected);
+            for (m, sub) in subs.into_iter().enumerate() {
+                if m > 0 {
+                    ui.add_space(12.0);
+                }
+                let line_selected = sub.rendition_id == selected.rendition_id
+                    && lang_code_of(&sub.lang) == lang_code_of(&selected_lang);
+                self.unit_history_line_ui(ui, st, acts, &rows, sub, &hidden, line_selected);
+            }
         }
     }
 
@@ -300,14 +413,25 @@ impl App {
         let mut lang_idx: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         for row in rows {
-            let idx = priority_order
-                .iter()
-                .position(|c| c == &lang_code_of(&row.lang))
-                .unwrap_or(usize::MAX);
+            // Collapse keys on each version's OWN language
+            // (language-per-version model): two versions of
+            // one rendition can sit in different language
+            // groups since line A, so the row's birth
+            // language no longer speaks for its versions.
+            let idx_of = |v: &Value| {
+                priority_order
+                    .iter()
+                    .position(|c| {
+                        c == &lang_code_of(&hist_version_lang(v, &row.lang))
+                    })
+                    .unwrap_or(usize::MAX)
+            };
             if let Some(w) = &row.working {
+                let idx = idx_of(w);
                 lang_idx.insert(s(w, "id"), idx);
             }
             for v in &row.versions {
+                let idx = idx_of(v);
                 lang_idx.insert(s(v, "id"), idx);
             }
         }
@@ -414,12 +538,16 @@ impl App {
         // stays retired: a language with no binding to this
         // version wears no chip on it).
         let priority_order = self.lang_priority_codes();
-        let own_code = lang_code_of(&row.lang);
         let bound_langs: Vec<(String, Vec<String>)> = row
             .versions
             .iter()
             .map(|v| {
                 let vid = s(v, "id");
+                // The card's own-language chip reads the
+                // VERSION's own language (language-per-
+                // version model), not the rendition row's
+                // birth language.
+                let own_code = lang_code_of(&hist_version_lang(v, &row.lang));
                 let mut langs =
                     bound_langs_of(&st.bindings, &st.detail, &self.units, &vid, None);
                 sort_langs_by_priority(&mut langs, &priority_order);
@@ -507,10 +635,10 @@ impl App {
         // thumbnails keep their clicks, and the layer only
         // hears the card's background — head, caption and
         // padding (the thumbnails carry the same menu in
-        // the same whole-line form, see hist_thumbs_ui).
-        // The pick is the whole line: every version of a
-        // line shares the rendition's one language, so a
-        // card marks its line — the #31 full-set relabel.
+        // the same whole-version form, see hist_thumbs_ui).
+        // The pick is the card's own version: language lives
+        // on the version, so a card marks itself — the #31
+        // full-set relabel, one version at a time.
         // The stored rects carry their rendition id, one
         // entry per line (version-wall full display), and
         // each line's render reads only its own entry.
@@ -712,22 +840,23 @@ impl App {
     }
 
     /// The menu body the version cards' right-click
-    /// surfaces share: the whole-line language marking
-    /// (user ruling 2026-12-01) — identical in form and
-    /// list to the page menus, 「标记语言」 over
-    /// mark_lang_options(), the line's current language
-    /// ticked and disabled — plus, on the card head
+    /// surfaces share: the per-version language marking
+    /// (user rulings 2026-12-01 and 2026-12-03) — identical
+    /// in form and list to the page menus, 「标记语言」 over
+    /// mark_lang_options(), the CARD VERSION's own current
+    /// language ticked and disabled — plus, on the card head
     /// 改号 button's gate, a direct 「修订版本号」 item
     /// (user ruling 2026-12-02).
     /// The pick names the card's version with its FULL
     /// page set as both the pick and the whole, so
-    /// DetailAct::MarkLangPages takes its whole-line
-    /// relabel branch (the #31 full-set form): the
-    /// rendition's language changes, every version card
-    /// of the line follows on the reload, and the relabel
-    /// lands on the undo stack like the wall's. The
-    /// collision pre-check mirrors the page menus (core
-    /// re-checks as the backstop).
+    /// DetailAct::MarkLangPages takes its full-set branch:
+    /// only THIS version's language changes (language lives
+    /// on the version; sibling cards of the same rendition
+    /// stand untouched, and no same-language sibling can
+    /// collide with the mark), and the relabel lands on the
+    /// undo stack like the wall's. The working-draft card
+    /// gets no marking group at all: its language follows
+    /// the version it was seeded from (decision point 4).
     fn hist_line_mark_menu(
         &self,
         ui: &mut egui::Ui,
@@ -763,11 +892,41 @@ impl App {
                 ui.close();
             }
         }
+        // The working-draft card wears no live marking
+        // group (decision point 4, user ruling 2026-12-03):
+        // its language follows its source version — the menu
+        // explains instead of offering languages.
+        if s(version, "status") == "working" {
+            ui.add_enabled(
+                false,
+                egui::Button::new("未定号草稿的语言跟随来源版本"),
+            );
+            return;
+        }
         let mark_options = self.mark_lang_options();
+        // The tick and the act's from-language read THIS
+        // VERSION's own language (per-version model): its
+        // stamped lang, the line's language standing in
+        // while the stamp is empty, as a code; an unset
+        // language is Chinese by the standing default.
+        let ver_code = {
+            let own = s(version, "lang");
+            let raw = if own.is_empty() {
+                mark.lang.clone()
+            } else {
+                own
+            };
+            let c = lang_code_of(&raw);
+            if c.is_empty() {
+                "zh".to_string()
+            } else {
+                c
+            }
+        };
         ui.menu_button(tr("标记语言"), |ui| {
             ui.set_min_width(140.0);
             for (code, label) in &mark_options {
-                let current = mark.lang == *code;
+                let current = ver_code == *code;
                 let text = if current {
                     format!("✓ {label}")
                 } else {
@@ -787,19 +946,13 @@ impl App {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let collides = mark.rows.iter().any(|r| {
-                        r.rendition_id != mark.rendition_id
-                            && r.form == mark.form
-                            && r.lang == *code
-                    });
                     acts.push(DetailAct::MarkLangPages {
                         version_id: version_id.to_string(),
                         rendition_id: mark.rendition_id.clone(),
                         page_ids: all_page_ids.clone(),
                         all_page_ids,
-                        cur_lang: mark.lang.clone(),
+                        cur_lang: ver_code.clone(),
                         lang: code.clone(),
-                        collides,
                     });
                     ui.close();
                 }
@@ -1390,7 +1543,7 @@ impl App {
                 });
                 // ---- thumbs ----
                 // The numbered card's strip carries the
-                // whole-line marking context (its pages are
+                // per-version marking context (its pages are
                 // inert snapshots — no page form, see
                 // hist_thumbs_ui).
                 let mark_ctx = HistMarkCtx {
@@ -1527,7 +1680,7 @@ impl App {
     /// no selection wash of its own (display decoupling,
     /// user ruling 2026-12-02); numbered cards' pages stay inert
     /// snapshots for clicks — their only gesture is the
-    /// right-click whole-line language marking menu
+    /// right-click per-version language marking menu
     /// (card_mark). No thumbnail on this face carries a
     /// drag of its own (user ruling 2026-12-02): the
     /// thumbs' rects are collected apart from the hot
@@ -1788,16 +1941,16 @@ impl App {
                     }
                     if let Some(card_mark) = card_mark.filter(|_| !b31_here) {
                         // Right-click language marking on a
-                        // NUMBERED card (user ruling
-                        // 2026-12-01): its pages are inert
-                        // snapshots — there is no page
-                        // selection to mark — so the menu
-                        // rides the thumb (the card's main
-                        // surface) in whole-line form: a
-                        // secondary click first selects the
+                        // NUMBERED card (user rulings
+                        // 2026-12-01 and 2026-12-03): its
+                        // pages are inert snapshots — there
+                        // is no page selection to mark — so
+                        // the menu rides the thumb (the card's
+                        // main surface) in whole-version form:
+                        // a secondary click first selects the
                         // card (the primary click's own
-                        // writes), and the pick relabels the
-                        // version's whole rendition line.
+                        // writes), and the pick relabels THIS
+                        // version alone.
                         if resp.secondary_clicked() {
                             st.selected_working_card = false;
                             st.selected_version = select_version_id.clone();
@@ -1836,14 +1989,17 @@ impl App {
                     }
                     if let Some(mark) = mark.filter(|_| !b31_here) {
                         // Right-click language marking (user
-                        // ruling 2026-12-01), working card
-                        // only: a secondary click on an
-                        // unselected page single-selects it
-                        // first (the click branch's selection
+                        // rulings 2026-12-01 and 2026-12-03),
+                        // working card only: a secondary click
+                        // on an unselected page single-selects
+                        // it first (the click branch's selection
                         // fields, plain form); the menu marks
                         // the working version's effective page
-                        // selection — full set relabels the
-                        // line, a subset migrates.
+                        // selection — a subset migrates; a full
+                        // set would relabel the draft itself,
+                        // which the run side refuses (the
+                        // draft's language follows its source
+                        // version, decision point 4).
                         if resp.secondary_clicked() && !unit_page_is_selected(st, p) {
                             st.selected_working_card = true;
                             st.selected_version = select_version_id.clone();
@@ -1864,11 +2020,37 @@ impl App {
                         }
                         let mark_options = self.mark_lang_options();
                         let mark_targets = unit_page_targets(st, page_count);
+                        // The tick and the act's from-language
+                        // read the WORKING VERSION's own
+                        // language (per-version model, user
+                        // ruling 2026-12-03): its stamped
+                        // lang, the line's language standing
+                        // in while the stamp is empty, as a
+                        // code; an unset language is Chinese
+                        // by the standing default. (A full-set
+                        // pick on the working version is the
+                        // draft's own relabel — the run side
+                        // refuses it under decision point 4; a
+                        // subset still migrates its pages.)
+                        let ver_code = {
+                            let own = s(version, "lang");
+                            let raw = if own.is_empty() {
+                                mark.lang.clone()
+                            } else {
+                                own
+                            };
+                            let c = lang_code_of(&raw);
+                            if c.is_empty() {
+                                "zh".to_string()
+                            } else {
+                                c
+                            }
+                        };
                         resp.context_menu(|ui| {
                             ui.menu_button(tr("标记语言"), |ui| {
                                 ui.set_min_width(140.0);
                                 for (code, label) in &mark_options {
-                                    let current = mark.lang == *code;
+                                    let current = ver_code == *code;
                                     let text = if current {
                                         format!("✓ {label}")
                                     } else {
@@ -1899,11 +2081,6 @@ impl App {
                                             })
                                             .unwrap_or_default();
                                         if !page_ids.is_empty() {
-                                            let collides = mark.rows.iter().any(|r| {
-                                                r.rendition_id != mark.rendition_id
-                                                    && r.form == mark.form
-                                                    && r.lang == *code
-                                            });
                                             acts.push(DetailAct::MarkLangPages {
                                                 version_id: thumb_version_id
                                                     .to_string(),
@@ -1912,9 +2089,8 @@ impl App {
                                                     .clone(),
                                                 page_ids,
                                                 all_page_ids,
-                                                cur_lang: mark.lang.clone(),
+                                                cur_lang: ver_code.clone(),
                                                 lang: code.clone(),
-                                                collides,
                                             });
                                         }
                                         ui.close();
@@ -1952,10 +2128,18 @@ impl App {
         if light.unit_id != st.unit_id {
             return None;
         }
-        let row = rows
-            .iter()
-            .find(|r| lang_code_of(&r.lang) == lang_code_of(lang))?;
-        let version = row.versions.iter().find(|v| s(v, "status") == "normal")?;
+        // The strip's target is the target LANGUAGE GROUP's
+        // representative (language-per-version model): the
+        // first published version whose OWN language is the
+        // pick's language, wherever it lives — a rendition
+        // born with another language can host it since
+        // line A.
+        let version = rows.iter().find_map(|r| {
+            r.versions.iter().find(|v| {
+                s(v, "status") == "normal"
+                    && lang_code_of(&hist_version_lang(v, &r.lang)) == lang_code_of(lang)
+            })
+        })?;
         let version_id = s(version, "id");
         let page_rows = version
             .get("pages")

@@ -199,39 +199,100 @@ pub(super) fn unit_versions(detail: &Value) -> Vec<UnitVersion> {
         .flat_map(|row| {
             row.versions
                 .into_iter()
-                .map(|version| UnitVersion {
-                    rendition_id: row.rendition_id.clone(),
-                    form: row.form.clone(),
-                    lang: row.lang.clone(),
-                    version,
+                .map(|version| {
+                    // The version's OWN language (per-version
+                    // model, user ruling 2026-12-03); the
+                    // row's birth language stands in while the
+                    // version's stamp is empty.
+                    let lang = version_own_lang(&version, &row.lang);
+                    UnitVersion {
+                        rendition_id: row.rendition_id.clone(),
+                        form: row.form.clone(),
+                        lang,
+                        version,
+                    }
                 })
                 .collect::<Vec<_>>()
         })
         .collect()
 }
 
-/// The rendition language (code form) of one version in a
-/// unit detail payload — the language every page of that
-/// version carries (language marking lives on the
-/// rendition). An unset rendition language is Chinese by
-/// the standing default. None when the payload does not
-/// carry the version at all: the merge-by-language split
-/// (user ruling 2026-12-02) is only ever decided on a
+/// A version's own language in raw stored form: the
+/// version's stamped `lang` (language lives on the version,
+/// user ruling 2026-12-03), the owning row's birth language
+/// standing in while the stamp is empty (the fallback chain
+/// of the per-version model). Callers that compare languages
+/// normalize with `lang_code_of`.
+fn version_own_lang(version: &Value, row_lang: &str) -> String {
+    let own = s(version, "lang");
+    if own.is_empty() {
+        row_lang.to_string()
+    } else {
+        own
+    }
+}
+
+/// The language (code form) of one version in a unit detail
+/// payload — the version's OWN language: every page of that
+/// version carries it (language marking lives on the
+/// version, user ruling 2026-12-03). An unset language is
+/// Chinese by the standing default. None when the payload
+/// does not carry the version at all: the merge-by-language
+/// split (user ruling 2026-12-02) is only ever decided on a
 /// positively-known language, so an unresolved version
 /// falls through to the standing merge path, which speaks
 /// for itself.
 pub(super) fn detail_version_lang(detail: &Value, version_id: &str) -> Option<String> {
     let rows = rendition_rows(detail);
-    let row = rows.iter().find(|r| {
-        r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
-            || r.versions.iter().any(|v| s(v, "id") == version_id)
-    })?;
-    let code = lang_code_of(&row.lang);
-    Some(if code.is_empty() {
-        "zh".to_string()
-    } else {
-        code
-    })
+    for row in &rows {
+        let hit = row
+            .working
+            .iter()
+            .chain(row.versions.iter())
+            .find(|v| s(v, "id") == version_id);
+        if let Some(version) = hit {
+            let code = lang_code_of(&version_own_lang(version, &row.lang));
+            return Some(if code.is_empty() {
+                "zh".to_string()
+            } else {
+                code
+            });
+        }
+    }
+    None
+}
+
+/// The representative version of one language group inside
+/// a row (per-version language model): the row's use-marked
+/// version when it belongs to the group, else the group's
+/// first published (normal) version in payload order. None
+/// when the row holds no version of the language.
+fn row_lang_group_rep(row: &RendRow, code: &str) -> Option<Value> {
+    let in_group = |v: &Value| {
+        lang_code_of(&version_own_lang(v, &row.lang)) == code
+    };
+    if let Some(sel) = &row.use_sel {
+        if let Some(v) = row
+            .versions
+            .iter()
+            .find(|v| s(v, "id") == *sel && in_group(v))
+        {
+            return Some(v.clone());
+        }
+    }
+    row.versions
+        .iter()
+        .find(|v| in_group(v) && s(v, "status") == "normal")
+        .cloned()
+}
+
+/// Whether a row holds any version — the working draft
+/// included — of a language (per-version language model).
+fn row_has_lang(row: &RendRow, code: &str) -> bool {
+    row.working
+        .iter()
+        .chain(row.versions.iter())
+        .any(|v| lang_code_of(&version_own_lang(v, &row.lang)) == code)
 }
 
 /// The page entity ids of one version in a unit detail
@@ -334,11 +395,15 @@ pub(super) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, b
         let differs = row.working.is_some() && s(&v, "id") != latest_id;
         (v, differs)
     };
+    // The version's OWN language (per-version model, user
+    // ruling 2026-12-03); the row's birth language stands in
+    // while the version's stamp is empty.
+    let lang = version_own_lang(&version, &row.lang);
     Some((
         UnitVersion {
             rendition_id: row.rendition_id.clone(),
             form: row.form.clone(),
-            lang: row.lang.clone(),
+            lang,
             version,
         },
         non_latest,
@@ -807,15 +872,18 @@ pub(crate) enum DetailAct {
         from: String,
         to: String,
     },
-    /// Language marking on selected pages (user ruling
-    /// 2026-12-01): `page_ids` are the picked pages of the
-    /// shown version; when they equal `all_page_ids` (the
-    /// shown version's full page set) the run relabels the
-    /// whole rendition, otherwise it migrates the subset into
-    /// the target-language line. `collides` is the menu-side
-    /// pre-check (another line of the same form already wears
-    /// `lang`) — the whole-line form refuses on it, core
-    /// re-checks as the backstop.
+    /// Language marking on selected pages (user rulings
+    /// 2026-12-01 and 2026-12-03): `page_ids` are the picked
+    /// pages of the shown version; when they equal
+    /// `all_page_ids` (the shown version's full page set) the
+    /// run relabels THAT VERSION — language lives on the
+    /// version, and no collision with a same-language sibling
+    /// card is possible — otherwise it migrates the subset
+    /// into the target language (the receiving version there
+    /// carries the language). `cur_lang` is the shown
+    /// version's own current language, code form.
+    /// `rendition_id` rides along as the version's row
+    /// context; the write itself is per-version.
     MarkLangPages {
         version_id: String,
         rendition_id: String,
@@ -823,7 +891,6 @@ pub(crate) enum DetailAct {
         all_page_ids: Vec<String>,
         cur_lang: String,
         lang: String,
-        collides: bool,
     },
     /// Page-wall context menu （剪切 / 复制 / 删除）: the
     /// bottom-bar buttons' page arms on the card menu —
@@ -1196,44 +1263,64 @@ impl App {
             }
             DetailAct::MarkLangPages {
                 version_id,
-                rendition_id,
                 page_ids,
                 all_page_ids,
                 cur_lang,
                 lang,
-                collides,
+                ..
             } => {
-                // Language marking inside #31 (user ruling
-                // 2026-12-01): the pick IS the shown line's
-                // whole page set → the whole-line relabel, the
-                // same operation the #30 wall runs; a proper
-                // subset → the pages migrate into the
-                // target-language line (core decides move vs
-                // copy by the source version's status and
-                // refuses an emptying move).
+                // Language marking inside #31 (user rulings
+                // 2026-12-01 and 2026-12-03): the pick IS the
+                // shown version's whole page set → the run
+                // relabels THAT VERSION through the
+                // per-version write port (language lives on
+                // the version; no same-language sibling card
+                // can collide with it); a proper subset → the
+                // pages migrate into the target language (core
+                // decides move vs copy by the source version's
+                // status and refuses an emptying move).
                 let label = lang_display_name(&lang);
                 let mut pick_sorted = page_ids.clone();
                 pick_sorted.sort();
                 let mut all_sorted = all_page_ids.clone();
                 all_sorted.sort();
                 if pick_sorted == all_sorted {
-                    if collides {
-                        self.msg = format!("该内容块已有{label}版本线，未改。");
+                    // The working draft wears no marking entry
+                    // of its own (decision point 4, user ruling
+                    // 2026-12-03): its language follows the
+                    // version it was seeded from — mark that
+                    // card, or publish the draft first. The
+                    // check reads the open detail; when the
+                    // version cannot be found there the write
+                    // proceeds (the menus only assemble this
+                    // act over an open detail).
+                    let is_working = self
+                        .unit_detail_snapshot(unit_id)
+                        .map(|detail| {
+                            rendition_rows(&detail).iter().any(|row| {
+                                row.working
+                                    .as_ref()
+                                    .is_some_and(|w| s(w, "id") == version_id)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if is_working {
+                        self.msg = "未定号草稿的语言跟随其来源版本，请对来源版本卡标记语言（或先发布草稿）。".into();
                     } else if cur_lang == lang {
                         self.msg = format!("所选页已是{label}。");
                     } else {
                         match self.call_work(
                             "POST",
-                            &format!("/v1/renditions/{rendition_id}/language"),
+                            &format!("/v1/versions/{version_id}/language"),
                             Some(json!({ "lang": lang })),
                         ) {
                             Ok(_) => {
                                 self.push_undo(
                                     format!("标记语言为{label}"),
-                                    UndoAction::RenditionLang {
-                                        entries: vec![RendLangSnap {
+                                    UndoAction::VersionLang {
+                                        entries: vec![VersionLangSnap {
                                             unit_id: unit_id.to_string(),
-                                            rendition_id: rendition_id.clone(),
+                                            version_id: version_id.clone(),
                                             from_lang: cur_lang.clone(),
                                             to_lang: lang.clone(),
                                         }],
@@ -3770,15 +3857,35 @@ impl App {
         {
             // Entry default (language priority, user ruling
             // 2026-12-02): land on the highest-priority
-            // language line this block has — the global list
+            // language this block has — the global list
             // walked in order — not blindly the lead row.
             // This branch only runs when no valid pick is
             // recorded, so a line the user switched to while
             // inside is never overridden; the resolution is
             // the default, the manual pick is the exception.
-            let owned: Vec<String> = rows.iter().map(|r| r.lang.clone()).collect();
+            // The owned set and the landing are read off the
+            // VERSIONS' own languages (per-version model,
+            // user ruling 2026-12-03): the hit language lands
+            // on the row holding its group representative
+            // (use-marked first, else latest published), or
+            // any row holding that language when no row has a
+            // representative for it.
+            let owned: Vec<String> = rows
+                .iter()
+                .flat_map(|r| {
+                    r.working
+                        .iter()
+                        .chain(r.versions.iter())
+                        .map(|v| version_own_lang(v, &r.lang))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             let resolved = resolve_priority_lang(&self.lang_priority_codes(), &owned)
-                .and_then(|code| rows.iter().find(|r| lang_code_of(&r.lang) == code));
+                .and_then(|code| {
+                    rows.iter()
+                        .find(|r| row_lang_group_rep(r, &code).is_some())
+                        .or_else(|| rows.iter().find(|r| row_has_lang(r, &code)))
+                });
             st.selected_rendition = Some(resolved.unwrap_or(first).rendition_id.clone());
         }
         let selected_id = st.selected_rendition.clone().unwrap_or_default();
@@ -3789,10 +3896,13 @@ impl App {
         let Some(shown_version) = shown_version else {
             return;
         };
+        // The shown version's OWN language (per-version
+        // model, user ruling 2026-12-03); the row's birth
+        // language stands in while the stamp is empty.
         let shown = UnitVersion {
             rendition_id: row.rendition_id.clone(),
             form: row.form.clone(),
-            lang: row.lang.clone(),
+            lang: version_own_lang(&shown_version, &row.lang),
             version: shown_version,
         };
         let mut acts: Vec<DetailAct> = Vec::new();
@@ -4086,24 +4196,126 @@ impl App {
                     .color(palette_color(ACCENT_DEEP)),
                 );
             }
-            // Rendition switch: the prototype's segctl form,
-            // right-aligned on the section title row. Only shown
-            // when the block actually has several renditions.
-            // During the bind pick the frame's line is pinned
-            // to the target language, so the switch stands down.
-            if rows.len() > 1 && bind31_here.is_none() {
+            // Language-group switch: the prototype's segctl
+            // form, right-aligned on the section title row.
+            // Since the language-per-version ruling
+            // (2026-12-03, design decision 2) the switch
+            // lists LANGUAGE GROUPS (form × version
+            // language), not rendition containers — a
+            // rendition can host versions of several
+            // languages now. Only shown when the block has
+            // several groups. Picking a group lands
+            // selected_rendition on the row of the group's
+            // representative version (the in-use version
+            // where one is marked, else the latest
+            // published, else the group's first version);
+            // every internal state key (selected_rendition,
+            // draft slots, use marks) is unchanged. During
+            // the bind pick the frame's group is pinned to
+            // the target language, so the switch stands
+            // down.
+            let seg_groups: Vec<(String, String, String, String)> = {
+                // (form, lang code) -> (label, rep rendition
+                // id, rep is the row's in-use version)
+                let mut acc: Vec<(String, String, String, String, bool)> = Vec::new();
+                for r in &rows {
+                    let own_of = |v: &Value| -> String {
+                        let own = s(v, "lang");
+                        if own.is_empty() {
+                            r.lang.clone()
+                        } else {
+                            own
+                        }
+                    };
+                    let mut langs: Vec<String> = Vec::new();
+                    if let Some(w) = &r.working {
+                        let l = own_of(w);
+                        if !langs.iter().any(|x| lang_code_of(x) == lang_code_of(&l)) {
+                            langs.push(l);
+                        }
+                    }
+                    for v in &r.versions {
+                        let l = own_of(v);
+                        if !langs.iter().any(|x| lang_code_of(x) == lang_code_of(&l)) {
+                            langs.push(l);
+                        }
+                    }
+                    let using = row_using_version(r);
+                    for lang in langs {
+                        let code = lang_code_of(&lang);
+                        let in_group = |v: &Value| lang_code_of(&own_of(v)) == code;
+                        let using_rep = using.as_ref().filter(|u| in_group(u));
+                        let rep = using_rep
+                            .map(|u| (true, s(u, "id")))
+                            .or_else(|| {
+                                r.versions
+                                    .iter()
+                                    .find(|v| s(v, "status") == "normal" && in_group(v))
+                                    .map(|v| (false, s(v, "id")))
+                            })
+                            .or_else(|| {
+                                r.versions
+                                    .iter()
+                                    .find(|v| in_group(v))
+                                    .map(|v| (false, s(v, "id")))
+                            })
+                            .or_else(|| {
+                                r.working
+                                    .as_ref()
+                                    .filter(|w| in_group(w))
+                                    .map(|w| (false, s(w, "id")))
+                            });
+                        let Some((is_using, _)) = rep else {
+                            continue;
+                        };
+                        match acc.iter_mut().find(|(f, c, _, _, _)| {
+                            f == &r.form && c == &code
+                        }) {
+                            Some(slot) => {
+                                if is_using && !slot.4 {
+                                    slot.2 = format!("{} · {}", r.form, lang);
+                                    slot.3 = r.rendition_id.clone();
+                                    slot.4 = true;
+                                }
+                            }
+                            None => acc.push((
+                                r.form.clone(),
+                                code,
+                                format!("{} · {}", r.form, lang),
+                                r.rendition_id.clone(),
+                                is_using,
+                            )),
+                        }
+                    }
+                }
+                acc.into_iter()
+                    .map(|(form, code, label, rid, _)| (label, rid, form, code))
+                    .collect()
+            };
+            if seg_groups.len() > 1 && bind31_here.is_none() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let labels: Vec<String> = rows
+                    let labels: Vec<String> =
+                        seg_groups.iter().map(|(l, _, _, _)| l.clone()).collect();
+                    let shown_row = rows
                         .iter()
-                        .map(|r| format!("{} · {}", r.form, r.lang))
-                        .collect();
-                    let active = rows
+                        .find(|r| r.rendition_id == shown.rendition_id);
+                    let shown_lang = {
+                        let own = s(&shown.version, "lang");
+                        if own.is_empty() {
+                            shown_row.map(|r| r.lang.clone()).unwrap_or_default()
+                        } else {
+                            own
+                        }
+                    };
+                    let shown_form = shown_row.map(|r| r.form.clone()).unwrap_or_default();
+                    let shown_code = lang_code_of(&shown_lang);
+                    let active = seg_groups
                         .iter()
-                        .position(|r| r.rendition_id == shown.rendition_id)
+                        .position(|(_, _, f, c)| f == &shown_form && c == &shown_code)
                         .unwrap_or(0);
                     let label_refs: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
                     if let Some(next) = segmented(ui, &label_refs, active, SegStyle::Soft) {
-                        st.selected_rendition = Some(rows[next].rendition_id.clone());
+                        st.selected_rendition = Some(seg_groups[next].1.clone());
                         st.selected_version = None;
                         st.selected_working_card = false;
                         st.selected_page = None;
@@ -4271,7 +4483,8 @@ impl App {
                                         self.open_light(st, &shown.version, slot);
                                     }
                                     // Right-click language marking
-                                    // (user ruling 2026-12-01): a
+                                    // (user rulings 2026-12-01 and
+                                    // 2026-12-03): a
                                     // secondary click on an
                                     // unselected tile
                                     // single-selects it first
@@ -4279,7 +4492,8 @@ impl App {
                                     // as the #30 wall); the menu
                                     // marks the whole effective
                                     // page selection — the full
-                                    // line relabels, a subset
+                                    // set relabels the shown
+                                    // VERSION, a subset
                                     // migrates (run_detail_act
                                     // decides by the pick's size).
                                     if response.secondary_clicked()
@@ -4348,7 +4562,28 @@ impl App {
                                         ui.menu_button("标记语言", |ui| {
                                             ui.set_min_width(140.0);
                                             for (code, label) in &mark_options {
-                                                let current = shown.lang == *code;
+                                                // The tick and the
+                                                // act's from-language
+                                                // read the SHOWN
+                                                // VERSION's own
+                                                // language (per-version
+                                                // model, user ruling
+                                                // 2026-12-03) — shown.lang
+                                                // already carries it,
+                                                // normalized to a code
+                                                // here; an unset
+                                                // language is Chinese
+                                                // by the standing
+                                                // default.
+                                                let shown_code = {
+                                                    let c = lang_code_of(&shown.lang);
+                                                    if c.is_empty() {
+                                                        "zh".to_string()
+                                                    } else {
+                                                        c
+                                                    }
+                                                };
+                                                let current = shown_code == *code;
                                                 let text = if current {
                                                     format!("✓ {label}")
                                                 } else {
@@ -4382,15 +4617,6 @@ impl App {
                                                             .map(|p| s(p, "id"))
                                                             .collect();
                                                     if !page_ids.is_empty() {
-                                                        let collides =
-                                                            rows.iter().any(|r| {
-                                                                r.rendition_id
-                                                                    != shown
-                                                                        .rendition_id
-                                                                    && r.form
-                                                                        == shown.form
-                                                                    && r.lang == *code
-                                                            });
                                                         acts.push(
                                                             DetailAct::MarkLangPages {
                                                                 version_id: s(
@@ -4402,11 +4628,9 @@ impl App {
                                                                     .clone(),
                                                                 page_ids,
                                                                 all_page_ids,
-                                                                cur_lang: shown
-                                                                    .lang
+                                                                cur_lang: shown_code
                                                                     .clone(),
                                                                 lang: code.clone(),
-                                                                collides,
                                                             },
                                                         );
                                                     }

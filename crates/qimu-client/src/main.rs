@@ -574,6 +574,17 @@ struct App {
     /// client-settings (see load_light_rail_collapsed);
     /// display-layer only — no binding data reads it.
     light_rail_collapsed: bool,
+    /// The #105 light's notes-pane height and closed
+    /// flag (notes split, user ruling 2026-12-03): an
+    /// invisible drag band between the stage and the
+    /// notes box resizes the box; dragging it shut
+    /// closes the pane, and the slim hit edge left in
+    /// its place reopens it with an upward drag.
+    /// Persisted in client-settings (see
+    /// load_light_note_h / load_light_note_closed);
+    /// display-layer only.
+    light_note_h: f32,
+    light_note_closed: bool,
     /// The content-wall card currently being pressed (long-press
     /// card drag gate); see CardPress.
     card_press: Option<CardPress>,
@@ -1253,6 +1264,8 @@ impl App {
             folder_collapsed: load_folder_collapsed(),
             sidebar_width: load_sidebar_width(),
             light_rail_collapsed: load_light_rail_collapsed(),
+            light_note_h: load_light_note_h(),
+            light_note_closed: load_light_note_closed(),
             card_press: None,
             bind_drawer: None,
             cross_cache: std::collections::HashMap::new(),

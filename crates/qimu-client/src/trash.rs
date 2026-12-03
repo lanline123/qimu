@@ -65,15 +65,19 @@ pub(super) struct DelTarget {
 /// redo entry, and executing a redo captures its counter-entry
 /// back — the two stacks are mirror images over the same core
 /// snapshot/restore faces.
-/// One rendition's language relabel (language marking, user
-/// ruling 2026-12-01): the line wore `from_lang` before the
-/// marking and `to_lang` after it. The relabel is its own
+/// One version's language relabel (language marking, user
+/// rulings 2026-12-01 and 2026-12-03): the version wore
+/// `from_lang` before the marking and `to_lang` after it —
+/// language lives on the version, so the snap names the
+/// version, never its rendition. The relabel is its own
 /// inverse, so undo and redo carry the same snaps and differ
-/// only in which of the two languages they write back.
+/// only in which of the two languages they write back. A
+/// batch marking (the #30 wall's whole-block relabel) is a
+/// list of these under ONE stack entry.
 #[derive(Debug, Clone)]
-pub(super) struct RendLangSnap {
+pub(super) struct VersionLangSnap {
     pub(super) unit_id: String,
-    pub(super) rendition_id: String,
+    pub(super) version_id: String,
     pub(super) from_lang: String,
     pub(super) to_lang: String,
 }
@@ -238,10 +242,11 @@ pub(super) enum UndoAction {
         unit_id: String,
         old_page_ids: Vec<String>,
     },
-    /// Language marking (whole-line form): write every
-    /// snap's `from_lang` back onto its rendition. A batch
-    /// marking is ONE entry, however many blocks it relabeled.
-    RenditionLang { entries: Vec<RendLangSnap> },
+    /// Language marking (per-version form): write every
+    /// snap's `from_lang` back onto its version. A batch
+    /// marking is ONE entry, however many versions it
+    /// relabeled.
+    VersionLang { entries: Vec<VersionLangSnap> },
     /// Page binding write (bind / move-bind / unbind from #31
     /// or #105, language module D10, user ruling 2026-12-01):
     /// restore the rows the write removed (verbatim originals,
@@ -471,9 +476,9 @@ pub(super) enum RedoAction {
         unit_id: String,
         new_page_ids: Vec<String>,
     },
-    /// Language marking (whole-line form): re-apply every
-    /// snap's `to_lang` to its rendition.
-    RenditionLang { entries: Vec<RendLangSnap> },
+    /// Language marking (per-version form): re-apply every
+    /// snap's `to_lang` to its version.
+    VersionLang { entries: Vec<VersionLangSnap> },
     /// Page binding write: re-apply it — drop the rows the
     /// undo restored (named by the ids the undo's swap minted
     /// for them) and re-create the rows the original write
@@ -486,7 +491,7 @@ pub(super) enum RedoAction {
     /// #31 page delete: re-apply it — the governed
     /// remove-pages call takes the same pages out again. The
     /// payload is the undo's own snapshot (the pair is its
-    /// own inverse, like RenditionLang): the redo runs only
+    /// own inverse, like VersionLang): the redo runs only
     /// while the version's current list is still the restored
     /// `before_ids` list, checked wherever the local library
     /// can read it.
@@ -896,16 +901,16 @@ impl App {
     /// redo). A capture that comes back empty (the state it
     /// needed is already gone) skips the redo entry rather
     /// than blocking the undo.
-    /// Write one language back onto every snap's rendition —
+    /// Write one language back onto every snap's version —
     /// the marking undo/redo body (`to` picks which of the
     /// snap's two languages is written). Every entry is
     /// attempted; the first failure is reported after the
-    /// loop, so one stale line never strands the rest of the
-    /// batch. The open unit's detail reloads when its own
+    /// loop, so one stale version never strands the rest of
+    /// the batch. The open unit's detail reloads when its own
     /// block is among the snaps.
-    fn apply_rendition_lang_snaps(
+    fn apply_version_lang_snaps(
         &mut self,
-        entries: &[RendLangSnap],
+        entries: &[VersionLangSnap],
         to: bool,
     ) -> Result<Vec<Change>, String> {
         let mut first_err: Option<String> = None;
@@ -913,7 +918,7 @@ impl App {
             let lang = if to { &e.to_lang } else { &e.from_lang };
             if let Err(err) = self.call_work(
                 "POST",
-                &format!("/v1/renditions/{}/language", e.rendition_id),
+                &format!("/v1/versions/{}/language", e.version_id),
                 Some(json!({ "lang": lang })),
             ) {
                 if first_err.is_none() {
@@ -1420,16 +1425,16 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
-            UndoAction::RenditionLang { entries } => {
+            UndoAction::VersionLang { entries } => {
                 // The relabel is its own inverse: the redo
                 // re-applies the same snaps' `to_lang`.
                 let redo = Some(RedoEntry {
                     label: label.clone(),
-                    action: RedoAction::RenditionLang {
+                    action: RedoAction::VersionLang {
                         entries: entries.clone(),
                     },
                 });
-                match self.apply_rendition_lang_snaps(&entries, false) {
+                match self.apply_version_lang_snaps(&entries, false) {
                     Ok(changes) => Ok((changes, redo)),
                     Err(e) => Err(e),
                 }
@@ -2316,11 +2321,11 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
-            RedoAction::RenditionLang { entries } => {
-                let counter = UndoAction::RenditionLang {
+            RedoAction::VersionLang { entries } => {
+                let counter = UndoAction::VersionLang {
                     entries: entries.clone(),
                 };
-                match self.apply_rendition_lang_snaps(&entries, true) {
+                match self.apply_version_lang_snaps(&entries, true) {
                     Ok(changes) => Ok((changes, Some(counter))),
                     Err(e) => Err(e),
                 }

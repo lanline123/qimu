@@ -7,10 +7,10 @@
 
 use super::*;
 
-/// 内置默认授权中心地址（契约 §4.1 + 附录存疑 1）：部署域名
-/// 未定，先留空——空 = 通道一完全静默，不发任何请求。部署
-/// 定版后只改此常量（设置里的 stats_center_url 可覆盖它）。
-pub(super) const DEFAULT_CENTER_URL: &str = "";
+/// 内置默认授权中心地址（契约 §4.1）：授权中心已上线
+/// （https://qimu-auth.recy.cc，2026-12-03）。空 = 通道一
+/// 完全静默，不发任何请求（设置里的 stats_center_url 可覆盖它）。
+pub(super) const DEFAULT_CENTER_URL: &str = "https://qimu-auth.recy.cc";
 
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;

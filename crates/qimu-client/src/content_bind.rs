@@ -46,13 +46,16 @@ pub(super) struct CrossBindingRequest {
 
 /// Which unit owns a version, per the library list the client
 /// already holds (`App::units`, unit_json rows): returns
-/// (unit id, unit name, rendition lang, the rendition row).
-/// The row rides along because cross-target resolution needs
-/// the rendition's current shown version for relocation. The
-/// search covers each rendition's versions, its working draft
-/// and its `latest` payload, so it works for both list shapes
-/// (the local face fills versions; the REST list fills only
-/// latest/working).
+/// (unit id, unit name, the version's own language, the
+/// rendition row). The language is the version's own (language
+/// lives on the version, user ruling 2026-12-03), the
+/// rendition's birth language standing in while the version's
+/// stamp is empty. The row rides along because cross-target
+/// resolution needs the rendition's current shown version for
+/// relocation. The search covers each rendition's versions,
+/// its working draft and its `latest` payload, so it works
+/// for both list shapes (the local face fills versions; the
+/// REST list fills only latest/working).
 pub(super) fn version_owner(
     units: &[Value],
     version_id: &str,
@@ -70,7 +73,7 @@ pub(super) fn version_owner(
             .cloned()
             .unwrap_or_default();
         for rrow in renditions {
-            let lang = s(&rrow["rendition"], "lang");
+            let birth_lang = s(&rrow["rendition"], "lang");
             let mut candidates: Vec<&Value> = Vec::new();
             if let Some(versions) = rrow.get("versions").and_then(Value::as_array) {
                 candidates.extend(versions.iter());
@@ -85,12 +88,35 @@ pub(super) fn version_owner(
                     candidates.push(latest);
                 }
             }
-            if candidates.iter().any(|v| s(v, "id") == version_id) {
+            if let Some(hit) = candidates.iter().find(|v| s(v, "id") == version_id) {
+                let own = s(hit, "lang");
+                let lang = if own.is_empty() { birth_lang } else { own };
                 return Some((unit_id, unit_name, lang, rrow));
             }
         }
     }
     None
+}
+
+/// A version's own language in raw stored form, read off a
+/// detail payload row: the version's stamped `lang` (language
+/// lives on the version, user ruling 2026-12-03), the row's
+/// birth language standing in while the stamp is empty (the
+/// fallback chain of the per-version model). Callers that
+/// compare languages normalize with `lang_code_of`.
+fn version_lang_raw(row: &RendRow, version: &Value) -> String {
+    let own = s(version, "lang");
+    if own.is_empty() {
+        row.lang.clone()
+    } else {
+        own
+    }
+}
+
+/// `version_lang_raw` as a language code; empty when neither
+/// the version nor its row carries a language.
+fn version_lang_code(row: &RendRow, version: &Value) -> String {
+    lang_code_of(&version_lang_raw(row, version))
 }
 
 /// Whether a binding row is a cross-unit row for the #105
@@ -142,28 +168,81 @@ pub(super) struct BindPanelState {
     pub lang: String,
 }
 
+/// The bind panel / #105 target set: ONE target per OTHER
+/// language the block holds (per-version language model, user
+/// ruling 2026-12-03) — the block's numbered versions grouped
+/// by their own language, the source version's own language
+/// group excluded, each group represented by one version: the
+/// row's use-marked version when it belongs to the group, else
+/// the group's first published (normal) version in payload
+/// order, else its first standing version (a draft — the
+/// pre-model `latest_version` fallback's spirit). The target's
+/// `lang` is the representative version's own language and its
+/// `rendition_id` the row that version sits in, so a group may
+/// span several rendition rows and one row may feed several
+/// groups. The sort keeps the standing quirk (en first, then
+/// by language string).
 pub(super) fn binding_targets(detail: &Value, from_version_id: &str) -> Vec<UnitVersion> {
-    let source_rendition = unit_versions(detail)
-        .into_iter()
-        .find(|item| s(&item.version, "id") == from_version_id)
-        .map(|item| item.rendition_id)
-        .unwrap_or_default();
-    let mut targets = detail
-        .get("renditions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|row| s(&row["rendition"], "id") != source_rendition)
-        .filter_map(|row| {
-            let rendition = row.get("rendition")?;
-            Some(UnitVersion {
-                rendition_id: s(rendition, "id"),
-                form: s(rendition, "form"),
-                lang: s(rendition, "lang"),
-                version: latest_version(row)?,
+    let rows = rendition_rows(detail);
+    let src_code = rows.iter().find_map(|row| {
+        row.working
+            .iter()
+            .chain(row.versions.iter())
+            .find(|v| s(v, "id") == from_version_id)
+            .map(|v| version_lang_code(row, v))
+    });
+    // Language groups in first-appearance order; members keep
+    // (row index, version) in payload order.
+    let mut groups: Vec<(String, Vec<(usize, Value)>)> = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        for v in &row.versions {
+            let mut code = version_lang_code(row, v);
+            if code.is_empty() {
+                // An unset language is Chinese by the standing
+                // default (detail_version_lang's rule).
+                code = "zh".to_string();
+            }
+            match groups.iter_mut().find(|(c, _)| *c == code) {
+                Some((_, members)) => members.push((ri, v.clone())),
+                None => groups.push((code, vec![(ri, v.clone())])),
+            }
+        }
+    }
+    let mut targets: Vec<UnitVersion> = Vec::new();
+    for (code, members) in &groups {
+        if src_code.as_deref() == Some(code.as_str()) {
+            continue;
+        }
+        let rep = members
+            .iter()
+            .find(|(ri, v)| {
+                rows[*ri].use_sel.as_deref() == Some(s(v, "id").as_str())
             })
-        })
-        .collect::<Vec<_>>();
+            .or_else(|| {
+                members
+                    .iter()
+                    .find(|(_, v)| s(v, "status") == "normal")
+            })
+            .or_else(|| {
+                members.iter().find(|(_, v)| {
+                    !matches!(
+                        s(v, "status").as_str(),
+                        "recalled" | "rejected" | "working"
+                    )
+                })
+            })
+            .or_else(|| members.first());
+        let Some((ri, version)) = rep else {
+            continue;
+        };
+        let row = &rows[*ri];
+        targets.push(UnitVersion {
+            rendition_id: row.rendition_id.clone(),
+            form: row.form.clone(),
+            lang: version_lang_raw(row, version),
+            version: version.clone(),
+        });
+    }
     targets.sort_by_key(|target| (target.lang != "en", target.lang.clone()));
     targets
 }
@@ -246,24 +325,27 @@ pub(super) fn page_bind_state(
     }
 }
 
-/// The language of the rendition owning a version, resolved
-/// frame-locally: the frame detail's rendition rows first
-/// (their working / latest / numbered versions — the
-/// same-unit case), then the library list the client already
-/// holds (a cross-unit binding end, via version_owner).
+/// The language of a version, resolved frame-locally: the
+/// version's own stamped language first (language lives on
+/// the version, user ruling 2026-12-03; its row's birth
+/// language stands in while the stamp is empty) in the frame
+/// detail's rendition rows (their working / latest / numbered
+/// versions — the same-unit case), then the library list the
+/// client already holds (a cross-unit binding end, via
+/// version_owner, which resolves the same way).
 fn version_lang_of(detail: &Value, units: &[Value], version_id: &str) -> Option<String> {
     for row in rendition_rows(detail) {
         let hit = row
             .working
-            .as_ref()
-            .is_some_and(|v| s(v, "id") == version_id)
-            || row
-                .latest
-                .as_ref()
-                .is_some_and(|v| s(v, "id") == version_id)
-            || row.versions.iter().any(|v| s(v, "id") == version_id);
-        if hit && !row.lang.is_empty() {
-            return Some(row.lang.clone());
+            .iter()
+            .chain(row.latest.iter())
+            .chain(row.versions.iter())
+            .find(|v| s(v, "id") == version_id);
+        if let Some(version) = hit {
+            let lang = version_lang_raw(&row, version);
+            if !lang.is_empty() {
+                return Some(lang);
+            }
         }
     }
     version_owner(units, version_id)
@@ -289,9 +371,9 @@ fn version_lang_of(detail: &Value, units: &[Value], version_id: &str) -> Option<
 /// attribution (`lang`) when set — a re-bind in #105
 /// re-files the row, and the anchor's labels follow the
 /// filing; while unset it falls back to the bound page's
-/// rendition language, the pre-attribution read. The
+/// own (version) language, the pre-attribution read. The
 /// REVERSE direction (this page is the bound-to end) keeps
-/// reading the far anchor's rendition language — the
+/// reading the far anchor's own (version) language — the
 /// attribution is the anchor side's filing, not the far
 /// page's mark. Callers re-sort the set by the global
 /// language priority list (sort_langs_by_priority); the

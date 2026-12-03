@@ -281,14 +281,25 @@ impl App {
         let version_id = s(version, "id");
         let bindings = st.bindings.clone();
         let targets = binding_targets(&st.detail, &version_id);
-        let cur_lang = rendition_rows(&st.detail)
-            .iter()
-            .find(|r| {
-                r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
-                    || r.versions.iter().any(|v| s(v, "id") == version_id)
-            })
-            .map(|r| r.lang.clone())
-            .unwrap_or_else(|| "zh".to_string());
+        // The stage version's OWN language (per-version
+        // model, user ruling 2026-12-03); its row's birth
+        // language stands in while the stamp is empty, and
+        // an unfindable version defaults to Chinese.
+        let cur_lang = {
+            let own = s(version, "lang");
+            if !own.is_empty() {
+                own
+            } else {
+                rendition_rows(&st.detail)
+                    .iter()
+                    .find(|r| {
+                        r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
+                            || r.versions.iter().any(|v| s(v, "id") == version_id)
+                    })
+                    .map(|r| r.lang.clone())
+                    .unwrap_or_else(|| "zh".to_string())
+            }
+        };
         st.selected_page = Some(slot);
         st.visual_sel = Some(UnitVisualSel::Page(slot));
         st.bind_pick = None;
@@ -372,14 +383,29 @@ impl App {
                 if st.unit_id == unit_id {
                     bindings = st.bindings.clone();
                     targets = binding_targets(&st.detail, &version_id);
-                    cur_lang = rendition_rows(&st.detail)
-                        .iter()
-                        .find(|r| {
-                            r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
-                                || r.versions.iter().any(|v| s(v, "id") == version_id)
-                        })
-                        .map(|r| r.lang.clone())
-                        .unwrap_or_else(|| "zh".to_string());
+                    // The stage version's OWN language
+                    // (per-version model, user ruling
+                    // 2026-12-03); its row's birth language
+                    // stands in while the stamp is empty.
+                    cur_lang = {
+                        let own = s(version, "lang");
+                        if !own.is_empty() {
+                            own
+                        } else {
+                            rendition_rows(&st.detail)
+                                .iter()
+                                .find(|r| {
+                                    r.working
+                                        .as_ref()
+                                        .is_some_and(|w| s(w, "id") == version_id)
+                                        || r.versions
+                                            .iter()
+                                            .any(|v| s(v, "id") == version_id)
+                                })
+                                .map(|r| r.lang.clone())
+                                .unwrap_or_else(|| "zh".to_string())
+                        }
+                    };
                     framed = true;
                     st.selected_page = Some(slot);
                     st.visual_sel = Some(UnitVisualSel::Page(slot));
@@ -467,13 +493,27 @@ impl App {
         };
         let bindings = self.fetch_page_bindings(unit_id).unwrap_or_default();
         let targets = binding_targets(&detail, version_id);
+        // The version's OWN language (per-version model,
+        // user ruling 2026-12-03), read off the version
+        // object itself; its row's birth language stands in
+        // while the stamp is empty.
         let lang = rendition_rows(&detail)
             .iter()
-            .find(|r| {
-                r.working.as_ref().is_some_and(|w| s(w, "id") == version_id)
-                    || r.versions.iter().any(|v| s(v, "id") == version_id)
+            .find_map(|r| {
+                r.working
+                    .iter()
+                    .chain(r.latest.iter())
+                    .chain(r.versions.iter())
+                    .find(|v| s(v, "id") == version_id)
+                    .map(|v| {
+                        let own = s(v, "lang");
+                        if own.is_empty() {
+                            r.lang.clone()
+                        } else {
+                            own
+                        }
+                    })
             })
-            .map(|r| r.lang.clone())
             .unwrap_or_default();
         (bindings, targets, lang)
     }
@@ -2081,9 +2121,20 @@ impl App {
                     r.working.as_ref().is_some_and(|w| s(w, "id") == ver_id)
                         || r.versions.iter().any(|v| s(v, "id") == ver_id)
                 });
-                let lang = cur_row
-                    .map(|r| r.lang.clone())
-                    .unwrap_or_else(|| "zh".to_string());
+                // The stage version's OWN language
+                // (per-version model, user ruling
+                // 2026-12-03); its row's birth language
+                // stands in while the stamp is empty.
+                let lang = {
+                    let own = s(&light.version, "lang");
+                    if !own.is_empty() {
+                        own
+                    } else {
+                        cur_row
+                            .map(|r| r.lang.clone())
+                            .unwrap_or_else(|| "zh".to_string())
+                    }
+                };
                 let semver = s(&light.version, "semver");
                 let ver_txt = if semver.is_empty() {
                     "草稿".to_string()
@@ -2096,12 +2147,29 @@ impl App {
                 };
                 let tag = format!("{ver_txt} · {policy_txt}");
                 let orig = if lang != "zh" {
-                    rows.iter()
-                        .find(|r| r.lang == "zh")
-                        .and_then(|zr| zr.working.as_ref().or(zr.latest.as_ref()))
-                        .and_then(|zv| {
-                            let zvid = s(zv, "id");
-                            let zpages = i(zv, "page_count").max(0) as usize;
+                    // The Chinese original: the first version
+                    // whose OWN language is Chinese (per-version
+                    // model), rows in payload order, a row's
+                    // working / latest / numbered versions in
+                    // that order.
+                    let zh_version = rows.iter().find_map(|zr| {
+                        zr.working
+                            .iter()
+                            .chain(zr.latest.iter())
+                            .chain(zr.versions.iter())
+                            .find(|v| {
+                                let own = lang_code_of(&s(v, "lang"));
+                                (if own.is_empty() {
+                                    lang_code_of(&zr.lang)
+                                } else {
+                                    own
+                                }) == "zh"
+                            })
+                            .cloned()
+                    });
+                    zh_version.and_then(|zv| {
+                            let zvid = s(&zv, "id");
+                            let zpages = i(&zv, "page_count").max(0) as usize;
                             if zpages == 0 {
                                 return None;
                             }
@@ -2117,16 +2185,16 @@ impl App {
                                 .map(|b| i(b, "from_slot").max(0) as usize)
                                 .unwrap_or(light.slot)
                                 .min(zpages - 1);
-                            let zsem = s(zv, "semver");
+                            let zsem = s(&zv, "semver");
                             let zlabel = if zsem.is_empty() {
                                 "草稿".to_string()
                             } else {
                                 format!("v{zsem}")
                             };
                             Some((
-                                page_title(zv, mapped_slot),
-                                page_desc(zv, mapped_slot),
-                                page_note(zv, mapped_slot),
+                                page_title(&zv, mapped_slot),
+                                page_desc(&zv, mapped_slot),
+                                page_note(&zv, mapped_slot),
                                 zlabel,
                             ))
                         })
@@ -2314,8 +2382,28 @@ impl App {
                     side_width,
                     ui.max_rect().max.y,
                 ));
+                // Notes split (user ruling 2026-12-03): the
+                // stage's height budget is whatever the
+                // notes pane leaves behind — the pane's
+                // dragged height plus the invisible split
+                // band while open, just the slim reopen
+                // edge while closed — where a fixed 140
+                // used to be reserved no matter what the
+                // notes held. Together with left_width
+                // (set by the rail above) the stage's fit
+                // frame is now driven on both axes, and
+                // the slide follows a change to either.
+                let note_h_max =
+                    (avail_h * LIGHT_NOTE_H_MAX_RATIO).max(LIGHT_NOTE_H_MIN);
+                let note_h =
+                    self.light_note_h.clamp(LIGHT_NOTE_H_MIN, note_h_max);
+                let note_reserve = if self.light_note_closed {
+                    LIGHT_NOTE_EDGE_H
+                } else {
+                    LIGHT_NOTE_SPLIT_H + note_h
+                };
                 let stage_width = left_width
-                    .min(((avail_h - 140.0).max(220.0)) * 16.0 / 9.0)
+                    .min(((avail_h - note_reserve).max(220.0)) * 16.0 / 9.0)
                     .max(260.0);
                 let stage_px = (stage_width * ui.ctx().pixels_per_point())
                     .round()
@@ -2378,7 +2466,94 @@ impl App {
                                         launch_present = true;
                                     }
                                 }
-                                ui.add_space(10.0);
+                                // Notes split band (user ruling
+                                // 2026-12-03): an invisible hit
+                                // strip in the seam between the
+                                // stage and the notes box — no
+                                // line is ever painted; hovering
+                                // it shows the vertical-resize
+                                // cursor. Dragging moves the
+                                // seam: down shrinks the notes
+                                // box and the stage grows, up
+                                // grows the box; a drag that
+                                // would take the box below
+                                // LIGHT_NOTE_CLOSE_UNDER closes
+                                // the pane instead, and while
+                                // closed this same slot is the
+                                // slim edge an upward drag
+                                // reopens from — close and open
+                                // are the one gesture, no button.
+                                // Press discipline is the
+                                // sidebar stripe's: only a press
+                                // that starts inside the strip
+                                // engages it, so stage clicks,
+                                // page flips and drag-bind
+                                // gestures never see it. While
+                                // the note editor is open the
+                                // strip is hover-only: the pane
+                                // cannot be resized or closed
+                                // mid-edit. The drag writes the
+                                // App state directly (the
+                                // sidebar stripe's pattern) and
+                                // persists on release; the
+                                // stage above re-fits next frame
+                                // from the new reserve, the box
+                                // below follows live.
+                                let band_h = if self.light_note_closed {
+                                    LIGHT_NOTE_EDGE_H
+                                } else {
+                                    LIGHT_NOTE_SPLIT_H
+                                };
+                                let (_, band_resp) = ui.allocate_exact_size(
+                                    egui::vec2(left_width, band_h),
+                                    if light.note_edit.is_some() {
+                                        egui::Sense::hover()
+                                    } else {
+                                        egui::Sense::click_and_drag()
+                                    },
+                                );
+                                if band_resp.dragged() {
+                                    let dy = band_resp.drag_delta().y;
+                                    if self.light_note_closed {
+                                        if dy < 0.0 {
+                                            self.light_note_closed = false;
+                                            self.light_note_h = LIGHT_NOTE_H_MIN;
+                                        }
+                                    } else {
+                                        let h = self.light_note_h - dy;
+                                        if h < LIGHT_NOTE_CLOSE_UNDER {
+                                            self.light_note_closed = true;
+                                        } else {
+                                            self.light_note_h = h
+                                                .clamp(LIGHT_NOTE_H_MIN, note_h_max);
+                                        }
+                                    }
+                                }
+                                if band_resp.drag_stopped() {
+                                    save_light_note_h(self.light_note_h);
+                                    save_light_note_closed(self.light_note_closed);
+                                }
+                                if band_resp.hovered() || band_resp.dragged() {
+                                    ui.ctx().set_cursor_icon(
+                                        egui::CursorIcon::ResizeVertical,
+                                    );
+                                }
+                                let _ = band_resp.on_hover_text(tr(
+                                    if self.light_note_closed {
+                                        "向上拖动打开备注栏"
+                                    } else {
+                                        "拖动调整备注栏高度，拖到底关闭"
+                                    },
+                                ));
+                                // The notes box itself (rendered
+                                // live from the App state the
+                                // band may have just moved): a
+                                // closed pane skips the whole
+                                // block below — data loads, the
+                                // frame, its hit layer and the
+                                // commit all resume untouched on
+                                // reopen.
+                                if !self.light_note_closed {
                                 // #406 dual-track notes (org mode,
                                 // user ruling 2026-11-30): with an
                                 // organization session attached, a
@@ -2399,6 +2574,21 @@ impl App {
                                 // changes, and an existing one
                                 // makes its track the default.
                                 let org_on = self.org_attached();
+                                // Notes split sizing (user ruling
+                                // 2026-12-03): the box's height is
+                                // the App's dragged height, read
+                                // live so a band drag lands the
+                                // same frame. The read-only text
+                                // gets whatever the frame margins
+                                // and (in org mode) the track
+                                // toggle leave of it.
+                                let note_box_h = self
+                                    .light_note_h
+                                    .clamp(LIGHT_NOTE_H_MIN, note_h_max);
+                                let note_text_cap = (note_box_h
+                                    - 24.0
+                                    - if org_on { 30.0 } else { 0.0 })
+                                .max(24.0);
                                 let note_vid = s(&light.version, "id");
                                 if light.my_note_key.as_ref()
                                     != Some(&(note_vid.clone(), light.slot))
@@ -2573,20 +2763,50 @@ impl App {
                                                     commit_note = true;
                                                 }
                                             } else {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(if shown.is_empty() {
-                                                            "这一页暂无备注。"
-                                                        } else {
-                                                            &shown
-                                                        })
-                                                        .size(13.5)
-                                                        .color(palette_color(TEXT_WEAK)),
-                                                    )
-                                                    .wrap(),
-                                                );
+                                                // The read-only text
+                                                // rides in a capped
+                                                // scroll area so the
+                                                // box keeps the
+                                                // dragged height
+                                                // however long the
+                                                // note runs (notes
+                                                // split, user ruling
+                                                // 2026-12-03); the
+                                                // mine-track hint
+                                                // travels with it.
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("light_note_text")
+                                                    .max_height(note_text_cap)
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(if shown.is_empty() {
+                                                                    "这一页暂无备注。"
+                                                                } else {
+                                                                    &shown
+                                                                })
+                                                                .size(13.5)
+                                                                .color(palette_color(TEXT_WEAK)),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        if mine_track && light.my_note.is_none() {
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    "尚无我的备注：当前显示官方备注，双击备注框即可在此基础上新建（只存本机）。",
+                                                                )
+                                                                .size(11.5)
+                                                                .color(palette_color(TEXT_FAINT)),
+                                                            );
+                                                        }
+                                                    });
                                             }
-                                            if mine_track && light.my_note.is_none() {
+                                            if light.note_edit.is_some()
+                                                && mine_track
+                                                && light.my_note.is_none()
+                                            {
                                                 ui.add_space(4.0);
                                                 ui.label(
                                                     egui::RichText::new(
@@ -2596,6 +2816,15 @@ impl App {
                                                     .color(palette_color(TEXT_FAINT)),
                                                 );
                                             }
+                                            // Hold the box at the
+                                            // dragged height when its
+                                            // content runs shorter
+                                            // (the frame's vertical
+                                            // margins ride on top of
+                                            // this floor).
+                                            ui.set_min_height(
+                                                (note_box_h - 24.0).max(0.0),
+                                            );
                                         });
                                     });
                                 // Whole-box hit layer for the note
@@ -2696,6 +2925,7 @@ impl App {
                                         self.save_light_note(&mut light);
                                     }
                                 }
+                                } // notes split: end of the open-pane block (see the band above)
                                 if let Some((zt, zd, zn, zver)) = &zh_orig {
                                     ui.add_space(10.0);
                                     egui::Frame::NONE
