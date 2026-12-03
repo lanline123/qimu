@@ -52,6 +52,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # DeckCraft-free until P1. P1 will promote render/engine/ui-egui
 # path deps into qimu-client (reserved block there).
 [dev-dependencies]
+# The merge rollback tests inject faults through a second
+# connection to the same database file (schema triggers).
+rusqlite = { version = "0.32", features = ["bundled"] }
 deckcraft-model = { path = "../../vendor/deckcraft/crates/model" }
 deckcraft-pptx = { path = "../../vendor/deckcraft/crates/pptx" }
 # Tests only since Phase 3: the section probe reads parts with it, and

@@ -1204,6 +1204,27 @@ impl Store {
         }
         let frag = crate::assemble::assemble(&pkgs)?;
         let frag_bytes = frag.to_bytes()?;
+        // The mutation segment runs under one transaction
+        // guard (the `split_out_language_line` pattern): a
+        // failure — or a crash — anywhere below rolls the
+        // whole merge back, so a refused merge is a merge
+        // that never happened: no seeded draft left behind,
+        // no references re-anchored onto a surviving source,
+        // and no undo record owed (the caller assembles one
+        // only from a successful return, so failure keeps
+        // the success path's bookkeeping by writing
+        // nothing). The realistic trigger is not disk
+        // failure but a second instance holding the write
+        // lock past the busy timeout mid-segment. File
+        // writes inside the segment (`file_put`) cannot
+        // roll back; their residue is content-addressed
+        // orphan files, which are harmless.
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = (|| -> SResult<(VersionRec, MergeRebinds)> {
         // --- land it in the draft layer: an in-place append to
         // the resolved draft row — the working draft, the
         // numbered draft head, or the working draft seeded from
@@ -1255,6 +1276,15 @@ impl Store {
         // --- dissolve the source (its page entity stays) ---
         self.delete_unit_permanent(source_id)?;
         Ok((draft, rebinds))
+        })();
+        match (outcome, tx) {
+            (Ok(v), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                Ok(v)
+            }
+            (Ok(v), None) => Ok(v),
+            (Err(e), _) => Err(e),
+        }
     }
 
     /// Merge a whole unit into NEW drafts of another unit
@@ -1431,6 +1461,19 @@ impl Store {
         let tgt_unit = self.get_unit(target_id)?;
         let tgt_rends = self.list_renditions(&tgt_unit.id)?;
         let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
+        // The mutation segment runs under one transaction
+        // guard (the `split_out_language_line` pattern), for
+        // the same reason as in `merge_unit_page_into`: every
+        // birth, the re-anchor and the dissolve commit or roll
+        // back together, so the caller — which assembles the
+        // undo record only from a successful return — never
+        // owes one for a merge that did not happen.
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = (|| -> SResult<(Vec<VersionRec>, MergeRebinds)> {
         // --- birth one unnumbered draft per source line.
         // Drafts carry no number (user ruling 2026-12-03):
         // nothing is reserved at birth, so the drafts land
@@ -1499,6 +1542,15 @@ impl Store {
         // --- dissolve the source (its page entities stay) ---
         self.delete_unit_permanent(source_id)?;
         Ok((created, rebinds))
+        })();
+        match (outcome, tx) {
+            (Ok(v), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                Ok(v)
+            }
+            (Ok(v), None) => Ok(v),
+            (Err(e), _) => Err(e),
+        }
     }
 
     /// Merge a whole unit into another unit by the
@@ -1771,6 +1823,19 @@ impl Store {
         // The renditions the target already owns: the
         // absorb route reports only the ones IT creates.
         let mut known_rends: HashSet<String> = tgt_rends.iter().map(|r| r.id.clone()).collect();
+        // The mutation segment runs under one transaction
+        // guard (the `split_out_language_line` pattern), for
+        // the same reason as in `merge_unit_page_into`: both
+        // routes' births, both reference migrations and the
+        // dissolve commit or roll back as one, so a failure
+        // mid-gesture leaves neither route half-landed and
+        // owes no undo record.
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = (|| -> SResult<(Vec<VersionRec>, Vec<RenditionRec>, MergeRebinds)> {
         // --- births, in source-line order, the routes
         // side by side inside the one gesture.
         let draft_note = format!("由《{}》拖入新建的草稿", src_unit.name);
@@ -1974,6 +2039,15 @@ impl Store {
         // --- dissolve the source (its page entities stay) ---
         self.delete_unit_permanent(source_id)?;
         Ok((created, created_rends, rebinds))
+        })();
+        match (outcome, tx) {
+            (Ok(v), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                Ok(v)
+            }
+            (Ok(v), None) => Ok(v),
+            (Err(e), _) => Err(e),
+        }
     }
 
     /// The absorb route's reference migration: re-point

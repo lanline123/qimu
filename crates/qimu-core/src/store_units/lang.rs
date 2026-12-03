@@ -267,8 +267,10 @@ impl Store {
     /// Everything byte-facing is built BEFORE any row is
     /// touched (the draft-edit discipline): both the moved and
     /// the surviving fragments are reassembled up front, and a
-    /// failure after the source removal re-inserts the pages
-    /// into the source before the error surfaces.
+    /// failure after the source removal rolls the removal back
+    /// with it (the manual re-insert compensation remains as
+    /// the second line of defence for a caller-held
+    /// transaction).
     pub fn move_pages_to_language(
         &self,
         unit_id: &str,
@@ -426,14 +428,27 @@ impl Store {
         // Mutations, in an order whose every step was
         // pre-validated above: a move takes the pages out of
         // the source first (the remove path re-checks the same
-        // invariants), then lands them in the target; if the
-        // landing fails, the pages go back into the source
-        // before the error surfaces, so a refused move never
-        // strands pages between lines.
-        if moving {
-            self.remove_draft_pages(&src.id, &moved_ids)?;
-        }
-        let landed = match (&existing, &existing_surface) {
+        // invariants), then lands them in the target. The whole
+        // segment runs under one transaction guard (the
+        // store-wide pattern), so a failure — or a crash —
+        // after the removal rolls the removal back with it:
+        // pages can no longer be stranded between lines. The
+        // manual re-insert compensation below remains as the
+        // second line of defence for the joined case (a caller
+        // already holds the transaction, so there is no
+        // transaction of our own to roll back).
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let mut removed = false;
+        let landed = (|| -> SResult<(String, VersionRec)> {
+            if moving {
+                self.remove_draft_pages(&src.id, &moved_ids)?;
+                removed = true;
+            }
+            match (&existing, &existing_surface) {
             (Some(r), Some(w)) if conflict_birth.is_none() => self
                 .insert_draft_pages(&w.id, w.pages.len(), &frag_bytes)
                 .map(|v| (r.id.clone(), v)),
@@ -501,16 +516,29 @@ impl Store {
                     .map_err(db_err)?;
                 self.get_version(&id).map(|v| (r.id.clone(), v))
             }
-        };
+            }
+        })();
         match landed {
-            Ok((rendition_id, v)) => Ok(LangMoveOutcome {
-                rendition_id,
-                version_id: v.id.clone(),
-                copied: !moving,
-                moved: moved_pages.len(),
-            }),
+            Ok((rendition_id, v)) => {
+                if let Some(tx) = tx {
+                    tx.commit().map_err(db_err)?;
+                }
+                Ok(LangMoveOutcome {
+                    rendition_id,
+                    version_id: v.id.clone(),
+                    copied: !moving,
+                    moved: moved_pages.len(),
+                })
+            }
             Err(e) => {
-                if moving {
+                // With our own transaction the rollback has
+                // already restored the pages — compensating
+                // would insert them a second time. Compensate
+                // only in the joined case, and only when the
+                // removal actually happened (a failed removal
+                // never reaches the landing, exactly as
+                // before).
+                if tx.is_none() && removed {
                     let _ = self.insert_draft_pages(
                         &src.id,
                         picked[0],
