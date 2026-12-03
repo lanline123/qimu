@@ -1554,6 +1554,34 @@ impl App {
                                     palette_color(ACCENT_DEEP),
                                     CHIP_BLUE_BG,
                                 );
+                                // Missing-translation marks ride
+                                // directly behind the page number
+                                // (user ruling 2026-12-03): a row
+                                // that stayed untranslated after a
+                                // language switch must catch the
+                                // eye at a glance — solid bright
+                                // red, white text — instead of
+                                // blending into the status row
+                                // below. Only the 缺译 family
+                                // moves up here; scattered
+                                // counterparts （对偶散居） keep
+                                // their chip in the row below,
+                                // exactly as before.
+                                match switch_mark {
+                                    Some(LangSwitchMark::Missing {
+                                        scattered: false,
+                                        marked: true,
+                                    }) => {
+                                        chip(ui, tr("已标缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                                    }
+                                    Some(LangSwitchMark::Missing {
+                                        scattered: false,
+                                        marked: false,
+                                    }) => {
+                                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                                    }
+                                    _ => {}
+                                }
                                 let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
                                 // 标题显式左对齐（用户裁定 2026-12-01）：
                                 // 不随外层布局的对齐口径漂移。容器不能用
@@ -1734,12 +1762,10 @@ impl App {
                                 // Language-switch marks
                                 // (langswitch line B): an
                                 // unswitched row says why it
-                                // stayed — never bound (gray
-                                // 缺译）, explicitly marked
-                                // missing (orange 已标缺译）,
-                                // or counterparts scattered
-                                // across versions; a switched
-                                // row whose counterpart was
+                                // stayed — counterparts
+                                // scattered across versions
+                                // （对偶散居）; a switched row
+                                // whose counterpart was
                                 // borrowed from an earlier
                                 // bound state says so (旧版
                                 // 对偶）, so an older
@@ -1751,19 +1777,19 @@ impl App {
                                 // 「不在本地库」): no counterpart
                                 // was ever looked for, so it
                                 // must not pass for a kept
-                                // row either.
+                                // row either. The 缺译 family
+                                // itself （缺译 / 已标缺译）
+                                // no longer renders here: it
+                                // rides behind the page number
+                                // in solid bright red (user
+                                // ruling 2026-12-03, see the
+                                // title row above).
                                 match switch_mark {
                                     Some(LangSwitchMark::Missing {
                                         scattered: true,
                                         ..
                                     }) => {
                                         chip(ui, tr("对偶散居"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-                                    }
-                                    Some(LangSwitchMark::Missing { marked: true, .. }) => {
-                                        chip(ui, tr("已标缺译"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
-                                    }
-                                    Some(LangSwitchMark::Missing { .. }) => {
-                                        chip(ui, tr("缺译"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
                                     }
                                     Some(LangSwitchMark::Bound { backtracked: true }) => {
                                         chip(ui, tr("旧版对偶"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
@@ -1950,8 +1976,7 @@ impl App {
                 }
                 // Missing-counterpart rows in the switched
                 // view (user ruling 2026-12-03): orange
-                // frame in the same orange as the 已标缺译
-                // chip (CHIP_ORANGE_FG), 1.5px, color only —
+                // frame (CHIP_ORANGE_FG), 1.5px, color only —
                 // no outer ring, no geometry change (border
                 // ruling 2026-11-27). The predicate is the
                 // chip row's own classification

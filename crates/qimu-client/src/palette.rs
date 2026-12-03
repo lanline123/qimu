@@ -128,6 +128,13 @@ pub const CHIP_BLUE_BG: egui::Color32 =
     egui::Color32::from_rgba_unmultiplied_const(0x5B, 0x8C, 0xFF, 41);
 pub const CHIP_GRAY_FG: egui::Color32 = TEXT_WEAK;
 pub const CHIP_GRAY_BG: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1D, 0x23);
+/// Missing-translation chip fill (user ruling 2026-12-03): a
+/// solid bright red, deliberately outside the soft-tint chip
+/// family — the 缺译 family on #20.1.1 entry cards must catch
+/// the eye at a glance, paired with white text. Not routed
+/// through palette_color's light-theme table (no arm matches
+/// this value): the same red serves both themes.
+pub const CHIP_RED_BG: egui::Color32 = egui::Color32::from_rgb(0xDC, 0x26, 0x26);
 /// Danger pair — the prototype's --rose / --rose-soft.
 pub const ROSE: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x72, 0x76);
 pub const ROSE_SOFT_BG: egui::Color32 =
