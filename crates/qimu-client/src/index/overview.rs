@@ -1,0 +1,1584 @@
+//! 索引总览墙：帧主体、卡片渲染、文件夹筛选分区与拖拽排序（自 index.rs 纯搬移）。
+
+use super::*;
+
+impl App {
+    /// 新建索引 (the index page's pill button, also its toolbar
+    /// slot): jump to the content wall and pick the blocks
+    /// there (user ruling 2026-12-02 — the #20.2 create page
+    /// is abolished; the pick confirms into the one-step name
+    /// dialog and creates the index directly).
+    pub(super) fn act_new_index(&mut self) {
+        if !self.need_identity_local("新建索引") {
+            return;
+        }
+        // Capture the sidebar folder BEFORE leaving #20: the
+        // folder the user was standing in becomes the new
+        // index's home (a create started from inside a folder
+        // keeps that folder — user ruling 2026-11-24); 全部 /
+        // 未分类 (None / Some("")) fall through to None — the
+        // default home, 未分类. There is no folder field any
+        // more: the entry context IS the choice.
+        let entry_folder = self.index.overview_folder.clone();
+        if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
+            return;
+        }
+        let folder = entry_folder.filter(|f| !f.is_empty());
+        self.pick = Some(PickState::CreateIndex {
+            folder,
+            anchor: None,
+            selected: Vec::new(),
+            versions: Vec::new(),
+        });
+        // The pick face is the wall: any unit detail left open
+        // on the content stack folds back to it (the Insert
+        // pick's entry discipline), and the navigation lands
+        // the wall on its 全部 folder selection so every block
+        // is in reach.
+        self.close_unit_detail();
+        self.navigate_to(Page::Content);
+    }
+
+    /// Index content for the overview, detail, or create frame.
+    pub(super) fn ix_main_body(&mut self, ui: &mut egui::Ui) {
+        // Frame-state take-out, same pattern as the content page:
+        // a placeholder overview frame sits in the taken frame's
+        // place meanwhile and is never rendered.
+        let mut frame = self
+            .index
+            .stack
+            .replace_top(IndexFrame::Overview(OverviewState::default()));
+        // #406 above the index detail (user ruling 2026-11-30):
+        // a Light pushed by an entry card's thumbnail
+        // double-click renders INSTEAD of the detail body —
+        // the exact pattern ct_main_body uses above the unit
+        // frame. The detail frame goes back on the stack
+        // while light_ui runs; the overlay hands itself back
+        // when it stays open.
+        if matches!(frame, IndexFrame::Detail(_)) {
+            if let Some(light_pos) = self
+                .overlays
+                .iter()
+                .rposition(|o| matches!(o, Overlay::Light(_)))
+            {
+                let modal_above = light_pos + 1 < self.overlays.len();
+                self.index.stack.replace_top(frame);
+                if let Overlay::Light(light) = self.overlays.remove(light_pos) {
+                    let next = ui
+                        .add_enabled_ui(!modal_above, |ui| self.light_ui(ui, light))
+                        .inner;
+                    if let Some(back) = next {
+                        let at = light_pos.min(self.overlays.len());
+                        self.overlays.insert(at, back);
+                    }
+                }
+                return;
+            }
+        }
+        let mut outcome: Option<Option<String>> = None;
+        let mut action = None;
+        // Both faces narrow the shared frame's right margin
+        // to 12 — the content wall's mount form (user ruling
+        // 2026-11-30), extended to the overview on the user's
+        // 2026-12-02 ruling that the scroll bar ride the
+        // content box's right edge, and to the detail face
+        // later the same day: the other 10 of the page's
+        // 22px right line is each scroll area's right reserve
+        // (see their content_margin), which parks the
+        // floating scroll bar in the gap at the box's right
+        // instead of over the last column. Non-scroll detail
+        // content that rides the right line hands the reserve
+        // back (the backbar's compensation frame in
+        // index_detail, the snapshot faces' header frames),
+        // so every painted right edge stays on the 22px line.
+        body_frame()
+            .inner_margin(egui::Margin {
+                left: PAGE_PAD_L as i8,
+                right: 12,
+                top: 12,
+                bottom: 0,
+            })
+            .show(ui, |ui| match &mut frame {
+                IndexFrame::Detail(st) => {
+                    // No in-body crumb row on this page (audit
+                    // 2026-11-27 against the rendered prototype:
+                    // its #7 editor body starts at the backbar;
+                    // the only crumb-like text is the shell
+                    // chrome's static path label). Return runs
+                    // through the deck bar's back button.
+                    if !st.closed {
+                        self.index_detail(ui, st, &mut action);
+                        self.index_more_dialog(ui.ctx(), st, &mut action);
+                        self.index_merge_dialog(ui.ctx(), st, &mut action);
+                    }
+                    if st.closed {
+                        outcome = Some(None);
+                    }
+                }
+                IndexFrame::Overview(ov) => {
+                    if let Some(id) = self.index_overview(ui, ov, &mut action) {
+                        outcome = Some(Some(id));
+                    }
+                }
+            });
+
+        // Put the frame back before dispatching actions that read or reload it.
+        self.index.stack.replace_top(frame);
+        match outcome {
+            Some(open_after) => {
+                self.index.stack.pop();
+                if let Some(id) = open_after {
+                    self.open_index_detail_as(&id, "main".into());
+                }
+            }
+            None => match action {
+                Some(IndexDetailAction::Reload) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.snapshot = None;
+                        st.compare = None;
+                        st.compare_pick = None;
+                    }
+                    self.load_index_detail();
+                }
+                Some(IndexDetailAction::ChangeBranch(branch)) => self.change_index_branch(branch),
+                Some(IndexDetailAction::FocusCommit { branch, id }) => {
+                    let branch_changed = matches!(
+                        self.index.stack.top(),
+                        IndexFrame::Detail(st) if st.branch != branch
+                    );
+                    if branch_changed {
+                        self.change_index_branch(branch.clone());
+                    }
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        if st.branch == branch {
+                            st.view = IndexDetailView::Commits;
+                            st.selected_commit = Some(id);
+                        }
+                    }
+                }
+                Some(IndexDetailAction::OpenGraphTarget {
+                    index,
+                    branch,
+                    commit,
+                }) => {
+                    self.open_index_detail_as(&index, branch.clone());
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        if st.index_id == index && st.branch == branch {
+                            st.view = if commit.is_some() {
+                                IndexDetailView::Commits
+                            } else {
+                                IndexDetailView::Lineage
+                            };
+                            st.selected_commit = commit;
+                        }
+                    }
+                }
+                Some(IndexDetailAction::OpenUnit(unit_id, entry_pos)) => {
+                    let (ret, _unit_name, policy) = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => {
+                            let re = st
+                                .detail
+                                .get("resolved_entries")
+                                .and_then(|rows| rows.as_array())
+                                .and_then(|rows| rows.get(entry_pos));
+                            (
+                                Some(IndexMaintenanceReturn {
+                                    index_id: st.index_id.clone(),
+                                    branch: st.branch.clone(),
+                                    entry_pos,
+                                }),
+                                re.and_then(|re| re.get("unit_name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                re.map(|re| {
+                                    entry_policy_view(&re["entry"], &re["resolved"])
+                                }),
+                            )
+                        }
+                        _ => (None, String::new(), None),
+                    };
+                    self.close_unit_detail();
+                    self.index_maintenance_return = ret;
+                    self.open_unit_detail(&unit_id);
+                    let opened = matches!(
+                        self.content.stack.top(),
+                        ContentFrame::Unit(st) if st.unit_id == unit_id
+                    );
+                    if opened {
+                        if let (Some(policy), ContentFrame::Unit(st)) =
+                            (policy, self.content.stack.top_mut())
+                        {
+                            st.entry_policy = Some(policy);
+                        }
+                        self.page = Page::Content;
+                    } else {
+                        self.index_maintenance_return = None;
+                    }
+                }
+                Some(IndexDetailAction::Export(kind)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top() {
+                        let index = st.detail.get("index").cloned().unwrap_or_default();
+                        self.export_index_file(&index, kind);
+                    }
+                }
+                Some(IndexDetailAction::Commit(entries, message)) => {
+                    self.commit_entries(entries, message);
+                }
+                Some(IndexDetailAction::Insert(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                        st.pinned_seam = Some(at);
+                    }
+                    self.pick = Some(PickState::Insert {
+                        index_name: self.current_index_name(),
+                        at,
+                        selected: Vec::new(),
+                        replace: None,
+                        versions: Vec::new(),
+                    });
+                    self.close_unit_detail();
+                    self.page = Page::Content;
+                }
+                Some(IndexDetailAction::PasteAt(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                        st.pinned_seam = Some(at);
+                    }
+                    self.clip_paste_into_index_at(at, true);
+                }
+                Some(IndexDetailAction::InsertPptxAt(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                        st.pinned_seam = Some(at);
+                    }
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PowerPoint", &["pptx"])
+                        .pick_file()
+                    {
+                        self.clip_insert_pptx_files_into_index(vec![path]);
+                    }
+                }
+                Some(IndexDetailAction::ArmInsertChoice(choice)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = choice;
+                        // Arming the strip's choice pins its
+                        // seam (B line): the strip the user
+                        // clicked is the insertion line until
+                        // it is spent or retired. Cancelling
+                        // the choice leaves the pin standing —
+                        // Esc retires it.
+                        if let Some(at) = choice {
+                            st.pinned_seam = Some(at);
+                        }
+                    }
+                }
+                Some(IndexDetailAction::ActivateSeam(at)) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.insert_choice = None;
+                        st.pinned_seam = Some(at);
+                        st.entry_anchor = None;
+                        st.entry_sel.clear();
+                    }
+                }
+                Some(IndexDetailAction::RePick(pos)) => {
+                    self.pick = Some(PickState::Insert {
+                        index_name: self.current_index_name(),
+                        at: pos,
+                        selected: Vec::new(),
+                        replace: Some(pos),
+                        versions: Vec::new(),
+                    });
+                    self.close_unit_detail();
+                    self.page = Page::Content;
+                }
+                Some(IndexDetailAction::SwitchVersion(pos, id, semver, is_latest)) => {
+                    self.switch_entry_version(pos, &id, &semver, is_latest);
+                }
+                Some(IndexDetailAction::OpenSnapshot { commit_id, label }) => {
+                    let (id, cached) = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => (
+                            st.index_id.clone(),
+                            st.tag_snapshots.get(&commit_id).cloned(),
+                        ),
+                        _ => (String::new(), None),
+                    };
+                    if !id.is_empty() {
+                        let data = match cached {
+                            Some(Ok(v)) => Ok(v),
+                            _ => self.fetch_snapshot(&id, &commit_id),
+                        };
+                        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                            if st.index_id == id {
+                                st.tag_snapshots.insert(commit_id.clone(), data.clone());
+                                st.snapshot = Some(SnapshotView {
+                                    commit_id,
+                                    label,
+                                    data,
+                                });
+                                st.compare = None;
+                            }
+                        }
+                    }
+                }
+                Some(IndexDetailAction::CloseSnapshot) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.snapshot = None;
+                    }
+                }
+                Some(IndexDetailAction::ExportSnapshot) => {
+                    self.export_snapshot_file();
+                }
+                Some(IndexDetailAction::ExportCommitSnapshot { commit_id, label }) => {
+                    self.export_commit_snapshot_file(&commit_id, &label);
+                }
+                Some(IndexDetailAction::OpenCompare { a, b }) => {
+                    let id = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => st.index_id.clone(),
+                        _ => String::new(),
+                    };
+                    if !id.is_empty() {
+                        let a_data = self.fetch_snapshot(&id, &a);
+                        let b_data = self.fetch_snapshot(&id, &b);
+                        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                            if st.index_id == id {
+                                st.compare = Some(CompareView {
+                                    a,
+                                    b,
+                                    a_data,
+                                    b_data,
+                                });
+                                st.compare_pick = None;
+                            }
+                        }
+                    }
+                }
+                Some(IndexDetailAction::CloseCompare) => {
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.compare = None;
+                    }
+                }
+                None => {}
+            },
+        }
+    }
+
+    /// Render a single index overview card and handle selection / double-click open.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_index_overview_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ov: &mut OverviewState,
+        x: &Value,
+        card_w: f32,
+        card_h: f32,
+        order: &[String],
+        my_name: &str,
+        main_pairs: &std::collections::HashSet<(String, String)>,
+    ) -> Option<String> {
+        let mut open = None;
+        let xid = s(x, "id");
+        let selected = if ov.multi.is_empty() {
+            ov.selected.as_deref() == Some(xid.as_str())
+        } else {
+            ov.multi.contains(&xid)
+        };
+        let scope = IndexScope::of(x);
+        let title = s(x, "name");
+        let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
+        let is_history = s(x, "lifecycle") == "history";
+        let resp = self.std_card(
+            ui,
+            StdCard {
+                width: card_w,
+                min_height: card_h,
+                title: &title,
+                cover: &cover,
+                cover_page: 0,
+                selected,
+                // No scope tint on the frame (user ruling
+                // 2026-12-01, superseding the C05 scope-frame
+                // design on this wall): an unselected card
+                // wears the same neutral CARD_BORDER as every
+                // other wall; the scope reads in the tag-row
+                // text and the overview filter dots only.
+                scope: None,
+                variant: if !my_name.is_empty() && s(x, "maintainer") == my_name {
+                    CardVariant::Mine
+                } else {
+                    CardVariant::Normal
+                },
+            },
+            |app, ui| {
+                card_tag_row(ui, None, |ui| {
+                    if let Some(tag) = app.index_tags.get(&xid) {
+                        chip(
+                            ui,
+                            &format!("V{tag}"),
+                            palette_color(ACCENT_DEEP),
+                            CHIP_BLUE_BG,
+                        );
+                    }
+                    // The main-index test reads the
+                    // partition's prebuilt pair set (the
+                    // per-card folders rescan was O(F) with
+                    // two String allocations per folder, per
+                    // card, per frame).
+                    let home = s(x, "folder_id");
+                    let is_main = !home.is_empty()
+                        && main_pairs.contains(&(home, xid.clone()));
+                    if is_main {
+                        chip(
+                            ui,
+                            tr("主索引"),
+                            palette_color(ACCENT_DEEP),
+                            CHIP_BLUE_BG,
+                        );
+                    }
+                    match s(x, "lifecycle").as_str() {
+                        "history" => chip(
+                            ui,
+                            tr("历史"),
+                            palette_color(TEXT_WEAK),
+                            palette_color(CHIP_GRAY_BG),
+                        ),
+                        "void" => chip(
+                            ui,
+                            tr("已作废"),
+                            palette_color(ROSE),
+                            ROSE_SOFT_BG,
+                        ),
+                        _ => {}
+                    }
+                    let meta = format!(
+                        "{} · {}",
+                        scope.label(),
+                        s(x, "maintainer")
+                    );
+                    ui.label(
+                        egui::RichText::new(meta)
+                            .size(10.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                });
+            },
+        );
+        let rect = resp.response.rect;
+        ov.card_rects.push(rect);
+        // The drag machine's geometry: the card's id and its
+        // home folder group (the partition's own grouping —
+        // folder_id verbatim, empty for the root group). The
+        // overview's ONE press is built after the render from
+        // this geometry (see index_overview's tail): it
+        // serves both drags the wall owns — the in-wall
+        // reseat and the move-to-folder filing the sidebar
+        // consumes (user ruling 2026-12-02: one press, drop
+        // resolved by target).
+        ov.drag_rects.push((
+            xid.clone(),
+            {
+                let f = s(x, "folder_id");
+                if f.is_empty() { None } else { Some(f) }
+            },
+            rect,
+        ));
+        if is_history {
+            ui.painter().rect_filled(
+                rect,
+                6.0,
+                palette_color(PANEL_BG).gamma_multiply(0.35),
+            );
+        }
+        // While an overview drag is armed, the cards it
+        // carries wear the content wall's armed wash.
+        let drag_armed = matches!(&ov.press, Some(p) if p.gate.armed);
+        if drag_armed
+            && ov
+                .press
+                .as_ref()
+                .is_some_and(|p| p.ids.iter().any(|id| id == &xid))
+        {
+            ui.painter().rect_filled(
+                rect,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
+            );
+        }
+        let click = ui.interact(
+            rect,
+            ui.scope_id().with(("idx_card", &xid)),
+            egui::Sense::click(),
+        );
+        // The hover text formats lazily — only a card the
+        // pointer actually rests on pays the three-parameter
+        // format and the time format; every other card used
+        // to pay it on every frame for a tooltip that never
+        // shows.
+        let click = if click.hovered() {
+            click.on_hover_text(craft_i18n::fmt(
+                tr("双击打开编辑 · {maintainer} · {scope} · {time}"),
+                &[
+                    ("maintainer", s(x, "maintainer").as_str()),
+                    ("scope", scope.label()),
+                    ("time", fmt_time(i(x, "created_ms")).as_str()),
+                ],
+            ))
+        } else {
+            click
+        };
+        let stroke = if !selected && (click.hovered() || click.has_focus()) {
+            Some(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+        } else {
+            None
+        };
+        if let Some(stroke) = stroke {
+            ui.painter().rect_stroke(
+                rect,
+                6.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        // An armed drag owns this gesture: no select, no
+        // open — the drop resolves by target after the
+        // render (the reseat) or in the sidebar (the
+        // filing). Read off the press, or off a live
+        // payload: on the release frame the sidebar may
+        // already have retired the press, and the payload
+        // (read as this pass's snapshot) is what keeps the
+        // gesture's last frame from also landing as a click
+        // (the showroom card's discipline).
+        let idx_armed = drag_armed
+            || egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx())
+                .is_some_and(|p| p.ids.iter().any(|t| t == &xid));
+        if idx_armed {
+        } else if click.double_clicked() {
+            open = Some(xid);
+        } else if click.clicked() {
+            // The shared selection model (the content
+            // wall's semantics): plain = fresh single,
+            // Ctrl/⌘ toggles, Shift ranges over the grid's
+            // display order.
+            let mods = ui.input(|i| i.modifiers);
+            ov.select_click(order, &xid, mods);
+        }
+        open
+    }
+
+    /// The folder set the #20 sidebar selection displays
+    /// (user ruling 2026-12-02): selecting a folder shows
+    /// its whole subtree — the folder itself plus every
+    /// descendant folder of the index scope — with each
+    /// folder still sectioned separately downstream (the
+    /// partition buckets by folder_id as before, and the
+    /// batch38 section order keeps the subtree's relative
+    /// DFS order). None (the tree's 全部 row) yields None
+    /// here and passes every index; the Some("") 未分类
+    /// sentinel yields just the empty id, so folder-less
+    /// indexes alone pass, exactly as the strict equality
+    /// test read before this ruling. The set is a pure
+    /// function of the selection and the folder table, so
+    /// the partition cache's key (the selection plus
+    /// folders_gen) already covers its invalidation — no
+    /// key change. A selection whose folder has left the
+    /// table degrades to the singleton set: the strict
+    /// behavior for that folder alone.
+    fn index_selection_folder_set(
+        &self,
+        filter: &Option<String>,
+    ) -> Option<std::collections::HashSet<String>> {
+        let root = filter.as_ref()?;
+        let mut set = std::collections::HashSet::new();
+        set.insert(root.clone());
+        if root.is_empty() {
+            // 未分类: the sentinel names the folder-less
+            // bucket only — top-level folders carry
+            // parent_id "" too and are NOT its children.
+            return Some(set);
+        }
+        let mut frontier = vec![root.clone()];
+        while let Some(parent) = frontier.pop() {
+            for f in self
+                .folders
+                .iter()
+                .filter(|f| s(f, "scope") == "index" && s(f, "parent_id") == parent)
+            {
+                let id = s(f, "id");
+                if set.insert(id.clone()) {
+                    frontier.push(id);
+                }
+            }
+        }
+        Some(set)
+    }
+
+    /// Membership test against index_selection_folder_set
+    /// (None = the 全部 selection, everything passes).
+    fn index_selection_folder_ok(
+        set: &Option<std::collections::HashSet<String>>,
+        folder_id: &str,
+    ) -> bool {
+        match set {
+            None => true,
+            Some(set) => set.contains(folder_id),
+        }
+    }
+
+    /// The overview partition's input key over the current
+    /// tables and view state (see OverviewPartitionKey).
+    fn overview_partition_key(
+        &self,
+        hist_open: &std::collections::HashSet<String>,
+        filter: &Option<String>,
+        my_name: &str,
+    ) -> OverviewPartitionKey {
+        OverviewPartitionKey {
+            indexes_gen: self.indexes_gen,
+            folders_gen: self.folders_gen,
+            controls: self.index.overview_controls.clone(),
+            hist_open: hist_open.clone(),
+            filter: filter.clone(),
+            my_name: my_name.to_string(),
+        }
+    }
+
+    /// (Re)build the overview state's partition cache when
+    /// its key has moved; a key hit leaves the cached
+    /// partition untouched, so an unchanged frame — every
+    /// frame of a drag in progress — pays no clone, no
+    /// partition and no sort for the display order.
+    fn fill_overview_partition(
+        &self,
+        ov: &mut OverviewState,
+        filter: &Option<String>,
+        my_name: &str,
+    ) {
+        let key = self.overview_partition_key(&ov.hist_open, filter, my_name);
+        if ov
+            .partition_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let folder_set = self.index_selection_folder_set(filter);
+        let scoped_items: Vec<Value> = self
+            .indexes
+            .iter()
+            .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
+            .filter(|x| self.index.overview_controls.matches_scope(x))
+            .cloned()
+            .collect();
+        let (sections, unpub) = index_controls::partition_overview_indexes(
+            &scoped_items,
+            &self.folders,
+            &self.index.overview_controls,
+            &ov.hist_open,
+            my_name,
+        );
+        let order: Vec<String> = sections
+            .iter()
+            .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
+            .chain(unpub.iter().map(|x| s(x, "id")))
+            .collect();
+        let main_pairs = index_controls::main_index_pairs(&self.folders);
+        ov.partition_cache = Some(OverviewPartitionCache {
+            key,
+            sections,
+            unpub,
+            order,
+            main_pairs,
+        });
+    }
+
+    /// The #20 overview grid's display order (index ids):
+    /// the same list index_overview builds for its
+    /// Shift+click ranges — the folder sections' cards in
+    /// render order, then the unpublished sink's; in the
+    /// relationships face (#21) the filtered items in list
+    /// order. The deck bar's wall export reads it to run a
+    /// multi-selection in the order the user sees (user
+    /// ruling 2026-12-02).
+    pub(super) fn index_overview_display_order(&self) -> Vec<String> {
+        let filter = self.index.overview_folder.clone();
+        // One selection semantics for both faces of the
+        // index pages (subtree, see
+        // index_selection_folder_set): the relationships
+        // list below and the overview partition further
+        // down read the same sidebar selection, so they
+        // must not disagree about what it covers.
+        let folder_set = self.index_selection_folder_set(&filter);
+        if self.index.overview_controls.relationships {
+            return self
+                .indexes
+                .iter()
+                .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
+                .filter(|x| self.index.overview_controls.matches(x))
+                .map(|x| s(x, "id"))
+                .collect();
+        }
+        let hist_open = match self.index.stack.top() {
+            IndexFrame::Overview(ov) => &ov.hist_open,
+            _ => return Vec::new(),
+        };
+        // The overview's partition cache is this order's
+        // single source when its key still holds (the fill
+        // in index_overview is the only writer; a stale key
+        // falls through to the direct computation below,
+        // which is also the cold path before the overview's
+        // first frame).
+        if let IndexFrame::Overview(ov) = self.index.stack.top() {
+            let my_name = self
+                .user
+                .as_ref()
+                .map(|u| s(u, "display_name"))
+                .unwrap_or_default();
+            let key = self.overview_partition_key(hist_open, &filter, &my_name);
+            if let Some(cache) = &ov.partition_cache {
+                if cache.key == key {
+                    return cache.order.clone();
+                }
+            }
+        }
+        let scoped_items: Vec<Value> = self
+            .indexes
+            .iter()
+            .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
+            .filter(|x| self.index.overview_controls.matches_scope(x))
+            .cloned()
+            .collect();
+        let my_name = self
+            .user
+            .as_ref()
+            .map(|u| s(u, "display_name"))
+            .unwrap_or_default();
+        let (sections, unpub) = index_controls::partition_overview_indexes(
+            &scoped_items,
+            &self.folders,
+            &self.index.overview_controls,
+            hist_open,
+            &my_name,
+        );
+        sections
+            .iter()
+            .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
+            .chain(unpub.iter().map(|x| s(x, "id")))
+            .collect()
+    }
+
+    /// Landing of an overview index drag on a folder row
+    /// (move-to-folder, user ruling 2026-12-02), consumed by
+    /// the index scope's folder tree: file every dragged
+    /// index into the target folder through the existing
+    /// move_index_to_folder route — the very call #20.1's
+    /// move dialog applies, one POST per index in drag
+    /// order. The filing is a move: each index leaves its
+    /// previous folder for the target. Indexes already
+    /// filed there stay silent partners; when nothing
+    /// actually moves the drop says nothing, exactly like a
+    /// same-folder deck drop. A target that is no longer a
+    /// folder of the index scope fails honestly and files
+    /// nothing; a backend failure mid-batch stops the batch
+    /// and reports its error after refreshing, so the wall
+    /// shows the true post-state of the indexes that did
+    /// move. A fully landed drop registers ONE batch undo
+    /// entry (IndexFolderFiled: every moved index's previous
+    /// folder), so Ctrl+Z files the whole batch back — the
+    /// #20.1 move dialog registers the same way (user ruling
+    /// 2026-12-02: index filing lines up with the deck /
+    /// inbox / unit filings, which all register).
+    pub(super) fn index_folder_drop(&mut self, ids: Vec<String>, folder_id: String) {
+        let Some(folder) = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == folder_id && s(f, "scope") == "index")
+            .cloned()
+        else {
+            self.msg = tr("移动失败：目标文件夹不存在").into();
+            return;
+        };
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for id in &ids {
+            let cur = self.index_folder_of(id);
+            if cur != folder_id {
+                entries.push((id.clone(), cur));
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let mut moved = 0usize;
+        for (id, _) in &entries {
+            match self.call_work(
+                "POST",
+                &format!("/v1/indexes/{id}/folder"),
+                Some(json!({ "folder_id": folder_id.clone() })),
+            ) {
+                Ok(_) => moved += 1,
+                Err(e) => {
+                    // The landed subset really moved: it
+                    // registers for undo before the failure is
+                    // reported, so Ctrl+Z can file back what
+                    // the batch managed to land (merge-time
+                    // fold-in: the filing lines up with the
+                    // other surfaces even on a partial drop).
+                    if moved > 0 {
+                        let landed: Vec<(String, String)> =
+                            entries[..moved].to_vec();
+                        self.push_undo(
+                            if moved == 1 {
+                                tr("把索引移入文件夹").to_string()
+                            } else {
+                                craft_i18n::fmt(
+                                    tr("把 {n} 份索引移入文件夹"),
+                                    &[("n", &moved.to_string())],
+                                )
+                            },
+                            UndoAction::IndexFolderFiled {
+                                entries: landed,
+                            },
+                        );
+                    }
+                    self.refresh_all();
+                    self.msg =
+                        craft_i18n::fmt(tr("移动失败：{e}"), &[("e", &e)]);
+                    return;
+                }
+            }
+        }
+        self.push_undo(
+            if moved == 1 {
+                tr("把索引移入文件夹").to_string()
+            } else {
+                craft_i18n::fmt(
+                    tr("把 {n} 份索引移入文件夹"),
+                    &[("n", &moved.to_string())],
+                )
+            },
+            UndoAction::IndexFolderFiled { entries },
+        );
+        self.refresh_all();
+        let name = s(&folder, "name");
+        self.msg = if moved == 1 {
+            craft_i18n::fmt(
+                tr("已把索引移入文件夹「{folder}」"),
+                &[("folder", &name)],
+            )
+        } else {
+            craft_i18n::fmt(
+                tr("已把 {n} 份索引移入文件夹「{folder}」"),
+                &[("n", &moved.to_string()), ("folder", &name)],
+            )
+        };
+    }
+
+    /// Index overview: folder-grouped standard cards + inline per-folder
+    /// history toggle + separated bottom `我的未公开` sink (spec §§5.5-5.6).
+    /// No title bar tops this page (user ruling 2026-11-30:
+    /// the page_title_bar that carried the overview title,
+    /// folder scope and in-scope count was removed; the
+    /// standard part itself stays for #7c's backbar).
+    pub(super) fn index_overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        ov: &mut OverviewState,
+        action: &mut Option<IndexDetailAction>,
+    ) -> Option<String> {
+        // Card drag housekeeping (the content wall's shape,
+        // on the shared LongPressGate): the overview's ONE
+        // press serves both drags this wall owns — the
+        // in-wall reseat and the move-to-folder filing (user
+        // ruling 2026-12-02: one press, the drop resolved by
+        // target). The gate runs here; once armed it sets /
+        // keeps warm the ONE payload, IndexFolderDrag: the
+        // sidebar's index tree consumes it for the filing,
+        // and the wall's own machinery reads it for the
+        // abort discipline (Escape clears the payload at
+        // pass start) and the cards' click suppression — the
+        // reseat resolve itself works off the press state,
+        // never the payload, so a second payload type for
+        // the wall's internal reads was pure duplication
+        // (it was set twice per frame and read back by the
+        // same wall that set it). The press itself is
+        // created after the scroll render, when this frame's
+        // card rects exist; each consumer retires the press
+        // it consumes (the folder tree during its render,
+        // the resolve after the wall's), and the post-render
+        // watch retires whatever is left when the gesture
+        // ends, so a release nobody consumed is a cancel.
+        enum IndexPressStep {
+            Keep,
+            Cancel,
+            Arm,
+        }
+        let step = match &mut ov.press {
+            None => IndexPressStep::Keep,
+            Some(press) => match press.gate.update(ui.ctx()) {
+                LongPressStep::Keep => IndexPressStep::Keep,
+                LongPressStep::Cancel => IndexPressStep::Cancel,
+                LongPressStep::Arm => IndexPressStep::Arm,
+            },
+        };
+        match step {
+            IndexPressStep::Cancel => ov.press = None,
+            IndexPressStep::Arm => {
+                if let Some(press) = &ov.press {
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        IndexFolderDrag {
+                            ids: press.ids.clone(),
+                        },
+                    );
+                }
+            }
+            IndexPressStep::Keep => {}
+        }
+        if let Some(press) = &ov.press {
+            if press.gate.armed {
+                // Keep the payload warm every frame, the
+                // way dnd_drag_source does for its own drags.
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    IndexFolderDrag {
+                        ids: press.ids.clone(),
+                    },
+                );
+                // No ghost here: the wall resolve paints the
+                // drag ghost after the render, over the cards
+                // (same grip, same inks, clamped to the wall);
+                // a second painting from the housekeeping was
+                // covered by the cards or clipped everywhere
+                // else — pure duplication.
+            }
+        }
+        // Escape aborts a drag at the plugin level (the
+        // payload is cleared at pass start): mirror that
+        // in the press state so the ghost disappears too.
+        if matches!(&ov.press, Some(p) if p.gate.armed)
+            && egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            ov.press = None;
+        }
+        // Per-frame content rects for the blank-click hit
+        // test: the card renderer and the section headers
+        // push theirs below.
+        ov.card_rects.clear();
+        ov.drag_rects.clear();
+        ov.block_rects.clear();
+        let filter = self.index.overview_folder.clone();
+        let folder_set = self.index_selection_folder_set(&filter);
+        // No leading spacers (top-height unification, user
+        // ruling 2026-11-28): the overview's first section head
+        // follows the frame top directly — the two add_spaces
+        // that stood here ate the ix frame's tightened 12pt
+        // top and then some.
+        if self.deep_source == Some(Page::Home) {
+            ui.horizontal(|ui| {
+                if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
+                    self.deep_source = None;
+                    self.page = Page::Home;
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if self.index.overview_controls.relationships {
+            let items: Vec<Value> = self
+                .indexes
+                .iter()
+                .filter(|x| Self::index_selection_folder_ok(&folder_set, &s(x, "folder_id")))
+                .filter(|x| self.index.overview_controls.matches(x))
+                .cloned()
+                .collect();
+            if items.is_empty() {
+                ov.selected = None;
+                ov.multi.clear();
+                ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
+                return None;
+            }
+            self.index_overview_relationships(ui, ov, &items, action);
+            return None;
+        }
+        let my_name = self
+            .user
+            .as_ref()
+            .map(|u| s(u, "display_name"))
+            .unwrap_or_default();
+        // The display partition comes from the overview's
+        // cache (see OverviewPartitionCache): while its key
+        // holds, this frame reuses the partition verbatim —
+        // no clone of the index table, no repartition, no
+        // sort. The cache is taken out for the render (the
+        // render borrows the state mutably throughout) and
+        // restored at the end; a history toggle flipped
+        // mid-render changes the key, so the restored entry
+        // simply misses on the next frame, exactly when the
+        // pre-cache code would have recomputed too.
+        self.fill_overview_partition(ov, &filter, &my_name);
+        let cache = ov
+            .partition_cache
+            .take()
+            .expect("partition cache filled above");
+        if cache.sections.is_empty() && cache.unpub.is_empty() {
+            ov.partition_cache = Some(cache);
+            ov.selected = None;
+            ov.multi.clear();
+            ui.label(egui::RichText::new(tr("当前筛选下没有索引")).color(palette_color(TEXT_WEAK)));
+            return None;
+        }
+        let active_only = self.index.overview_controls.is_active_only();
+        // Display order for Shift+click ranges: the
+        // sections' cards in render order, then the
+        // unpublished sink's — the partition's own order.
+        let order: &[String] = &cache.order;
+        let sections = &cache.sections;
+        let unpub = &cache.unpub;
+        let main_pairs = &cache.main_pairs;
+        // Row virtualization (the content wall's FLOW
+        // discipline, on this wall's constant row height):
+        // at FLOW_VIRTUALIZE_MIN cards or more, a card row
+        // whose rect misses the visible band — the scroll
+        // viewport widened by one screenful above and below
+        // — is one equal-height spacer instead of built
+        // cards. A spacer row registers no card geometry:
+        // its cards cannot be pressed and no seam target
+        // reads them, exactly as on the content wall.
+        // Anything not yet measured builds for real, so the
+        // first frames render exactly like the plain wall;
+        // below the threshold the wall takes the plain path.
+        let total_cards: usize = sections
+            .iter()
+            .map(|sec| sec.cards.len())
+            .sum::<usize>()
+            + unpub.len();
+        let virt = total_cards >= FLOW_VIRTUALIZE_MIN;
+        let mut open = None;
+        egui::ScrollArea::vertical()
+            // Right reserve (the content wall's form, user
+            // ruling 2026-11-30, extended to this wall
+            // 2026-12-02): the floating scroll bar allocates
+            // no layout width and paints over the content's
+            // right edge, so this 10pt right content margin
+            // parks the bar in the gap the overview mount's
+            // narrowed frame margin leaves (12 + 10 = the
+            // page's 22px right line). The grid's right edge
+            // stays on that line, bar or no bar, and the
+            // content width — hence the card math and the
+            // virtualization calibration — is exactly what
+            // it was at the full 22 margin.
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+            let avail = ui.available_width();
+            // The wall's horizontal extent, for the folder
+            // sections' block regions (the drag machine's
+            // block fallback spans the wall, as the content
+            // wall's folder blocks span its flow).
+            let wall_clip = ui.clip_rect();
+            // The virtualization band: the visible band of
+            // the scroll viewport, widened by one screenful
+            // above and below (the content wall's band).
+            let band = egui::Rect::from_min_max(
+                egui::pos2(wall_clip.min.x, wall_clip.min.y - wall_clip.height()),
+                egui::pos2(wall_clip.max.x, wall_clip.max.y + wall_clip.height()),
+            );
+            if (ov.row_h_ppp - ui.ctx().pixels_per_point()).abs() > 0.001 {
+                ov.row_h_cal.clear();
+                ov.row_h_ppp = ui.ctx().pixels_per_point();
+            }
+            // The vertical layout's trailing spacing after
+            // each row widget: a built row's cursor advance
+            // is its height plus this, which is how the row
+            // height is measured for the spacers.
+            let row_gap = ui.spacing().item_spacing.y;
+            // Column count follows the #211 standard (user
+            // ruling 2026-11-30: the #6 and #7 card widths take
+            // #211 as the standard): the divisor is
+            // showroom_columns' 280 minimum plus the 12 gap, so
+            // the count is the #211 count, and with the ring
+            // back-out below the PAINTED minimum is 280 -- the
+            // width a #211 tile allocates outright.
+            let per_row = ((avail + 12.0) / 292.0).floor().max(1.0);
+            let per_row_n = (per_row as usize).max(1);
+            // A painted wall card is its content width plus
+            // the flush frame's 2×1.5 stroke ring (egui
+            // Frame::widget_rect), so the content width backs
+            // the ring out in full: per_row painted cards plus
+            // the 12px gaps between them then total avail, and
+            // the grid's right edge lands on the content
+            // box's right edge (user ruling 2026-11-30).
+            let card_w = ((avail + 12.0) / per_row - 15.0).floor().max(3.0);
+            let cover_h = card_w * 9.0 / 16.0;
+            let card_h = cover_h + CARD_BODY_H;
+            for (idx_sec, sec) in sections.iter().enumerate() {
+                if idx_sec > 0 {
+                    ui.add_space(6.0);
+                }
+                let sec_hdr = ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&sec.label)
+                            .strong()
+                            .size(13.5)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("· {} 份", sec.active_count))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    if active_only && sec.history_count > 0 {
+                        let expanded = ov.hist_open.contains(&sec.key);
+                        let label = if expanded {
+                            format!("历史（{}）· 收起", sec.history_count)
+                        } else {
+                            format!("历史（{}）", sec.history_count)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(11.5)
+                                        .color(palette_color(if expanded {
+                                            ACCENT_DEEP
+                                        } else {
+                                            TEXT_WEAK
+                                        })),
+                                )
+                                .fill(if expanded {
+                                    CHIP_BLUE_BG
+                                } else {
+                                    palette_color(CHIP_GRAY_BG)
+                                })
+                                .corner_radius(4),
+                            )
+                            .clicked()
+                        {
+                            if expanded {
+                                ov.hist_open.remove(&sec.key);
+                            } else {
+                                ov.hist_open.insert(sec.key.clone());
+                            }
+                        }
+                    }
+                });
+                ov.card_rects.push(sec_hdr.response.rect);
+                let drag_mark = ov.drag_rects.len();
+                // The section's grid bottom over built AND
+                // spacer rows alike (a spacer row's bottom is
+                // its top plus the calibrated height), so the
+                // block region below spans the whole grid
+                // even where virtualization skipped the cards.
+                let mut grid_bottom = sec_hdr.response.rect.bottom();
+                for row in sec.cards.chunks(per_row_n) {
+                    let top = ui.cursor().min.y;
+                    let known_h = ov.row_h_cal.get(&card_h.to_bits()).copied();
+                    let spacer = virt && known_h.is_some_and(|h| {
+                        !band.intersects(egui::Rect::from_min_size(
+                            egui::pos2(band.min.x, top),
+                            egui::vec2(band.width(), h),
+                        ))
+                    });
+                    if spacer {
+                        let h = known_h.expect("spacer implies a measured height");
+                        ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), h),
+                            egui::Sense::hover(),
+                        );
+                        grid_bottom = grid_bottom.max(top + h);
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            for x in row {
+                                if let Some(hit) = self.render_index_overview_card(
+                                    ui,
+                                    ov,
+                                    x,
+                                    card_w,
+                                    card_h,
+                                    order,
+                                    &my_name,
+                                    main_pairs,
+                                ) {
+                                    open = Some(hit);
+                                }
+                            }
+                        });
+                        // Calibrate this card height from the
+                        // built row's advance (its height plus
+                        // the layout's trailing spacing).
+                        let measured = ui.cursor().min.y - top - row_gap;
+                        if measured > 0.0 {
+                            ov.row_h_cal.insert(card_h.to_bits(), measured);
+                            grid_bottom = grid_bottom.max(top + measured);
+                        }
+                    }
+                }
+                // The section's block region for the drag
+                // machine: from the header's top to the
+                // section's last card bottom (the header's
+                // own bottom when the section shows no
+                // cards), spanning the wall.
+                let sec_folder: Option<String> = if sec.key == "__root__" {
+                    None
+                } else {
+                    Some(sec.key.clone())
+                };
+                let mut block_bottom = grid_bottom;
+                for (_, _, r) in &ov.drag_rects[drag_mark..] {
+                    block_bottom = block_bottom.max(r.bottom());
+                }
+                ov.block_rects.push((
+                    sec_folder,
+                    egui::Rect::from_min_max(
+                        egui::pos2(wall_clip.left(), sec_hdr.response.rect.top()),
+                        egui::pos2(wall_clip.right(), block_bottom),
+                    ),
+                ));
+                ui.add_space(4.0);
+            }
+            if !unpub.is_empty() {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(palette_color(CHIP_GRAY_BG))
+                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        let unpub_hdr = ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr("我的未公开"))
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.label(
+                                egui::RichText::new(craft_i18n::fmt(
+                                    tr("· {n} 份（仅自己可见）"),
+                                    &[("n", unpub.len().to_string().as_str())],
+                                ))
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        });
+                        ov.card_rects.push(unpub_hdr.response.rect);
+                        ui.add_space(6.0);
+                        // This frame's content width is narrower
+                        // than the scroll area's by the frame's
+                        // own footprint (12+12 margins + 2×1.0
+                        // stroke ring — ui.available_width()
+                        // here already reflects it): size its
+                        // grid from THIS width, with the same
+                        // ring back-out as the outer grid, so the
+                        // frame's painted right edge lands on
+                        // the title bar's line too.
+                        let inner_avail = ui.available_width();
+                        let inner_card_w =
+                            ((inner_avail + 12.0) / per_row - 15.0)
+                                .floor()
+                                .max(3.0);
+                        let inner_card_h = inner_card_w * 9.0 / 16.0 + CARD_BODY_H;
+                        for row in unpub.chunks(per_row_n) {
+                            // The sink's rows virtualize on
+                            // the same band and discipline as
+                            // the sections', calibrated on the
+                            // sink's own card height.
+                            let top = ui.cursor().min.y;
+                            let known_h =
+                                ov.row_h_cal.get(&inner_card_h.to_bits()).copied();
+                            let spacer = virt && known_h.is_some_and(|h| {
+                                !band.intersects(egui::Rect::from_min_size(
+                                    egui::pos2(band.min.x, top),
+                                    egui::vec2(band.width(), h),
+                                ))
+                            });
+                            if spacer {
+                                let h = known_h
+                                    .expect("spacer implies a measured height");
+                                ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), h),
+                                    egui::Sense::hover(),
+                                );
+                            } else {
+                                ui.horizontal_top(|ui| {
+                                    for x in row {
+                                        if let Some(hit) = self.render_index_overview_card(
+                                            ui,
+                                            ov,
+                                            x,
+                                            inner_card_w,
+                                            inner_card_h,
+                                            order,
+                                            &my_name,
+                                            main_pairs,
+                                        ) {
+                                            open = Some(hit);
+                                        }
+                                    }
+                                });
+                                let measured =
+                                    ui.cursor().min.y - top - row_gap;
+                                if measured > 0.0 {
+                                    ov.row_h_cal
+                                        .insert(inner_card_h.to_bits(), measured);
+                                }
+                            }
+                        }
+                    });
+            }
+            // Blank click clears the selection (the
+            // shared wall model).
+            if blank_click_clear(ui, &ov.card_rects) {
+                ov.selected = None;
+                ov.multi.clear();
+            }
+        });
+        // A fresh primary press on a card starts the
+        // overview drag's long-press watch (the gate
+        // housekeeping at this function's top arms it).
+        // Created here, after the render, because this wall
+        // collects its card geometry centrally into
+        // drag_rects — the press must name a real-built card,
+        // the same reason the content wall creates its press
+        // against real-built cards only. A press while
+        // another is live, or while a pick is running, never
+        // starts.
+        if ov.press.is_none()
+            && self.pick.is_none()
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            let pos = ui.input(|i| i.pointer.interact_pos());
+            if let Some(pos) = pos {
+                if let Some((pid, pfolder, prect)) = ov
+                    .drag_rects
+                    .iter()
+                    .find(|(_, _, r)| r.contains(pos))
+                    .map(|(id, f, r)| (id.clone(), f.clone(), *r))
+                {
+                    // The dragged set: the wall's effective
+                    // selection when the pressed card belongs
+                    // to it, else the pressed card alone — in
+                    // display order, and restricted to the
+                    // pressed card's home folder group: seats
+                    // exist only inside a folder partition, so
+                    // members homed elsewhere do not travel
+                    // (their move is a rehome, another
+                    // gesture's business).
+                    let targets = ov.targets();
+                    let ids: Vec<String> = if targets.iter().any(|t| t == &pid) {
+                        order
+                            .iter()
+                            .filter(|id| {
+                                targets.contains(id)
+                                    && self.index_home_folder(id) == pfolder
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        vec![pid.clone()]
+                    };
+                    if !ids.is_empty() {
+                        let title = self
+                            .indexes
+                            .iter()
+                            .find(|x| s(x, "id") == pid)
+                            .map(|x| s(x, "name"))
+                            .unwrap_or_default();
+                        let now = ui.input(|i| i.time);
+                        ov.press = Some(IndexPress {
+                            ids,
+                            title,
+                            folder: pfolder,
+                            gate: LongPressGate::start(now, pos),
+                            grab: pos - prect.min,
+                            size: prect.size(),
+                        });
+                    }
+                }
+            }
+        }
+        self.index_overview_drag_resolve(ui, ov, order);
+        // The press watch ends with the gesture.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            ov.press = None;
+        }
+        // The partition cache goes back for the next frame
+        // (and for the deck bar's display-order read below
+        // this render in the same frame).
+        ov.partition_cache = Some(cache);
+        open
+    }
+
+    /// An index's home folder group for the overview drag:
+    /// its folder_id verbatim — None for the folder-less root
+    /// group (the partition's own grouping: a dangling
+    /// folder_id is its own group there, and it is here too).
+    pub(super) fn index_home_folder(&self, id: &str) -> Option<String> {
+        let f = self
+            .indexes
+            .iter()
+            .find(|x| s(x, "id") == id)
+            .map(|x| s(x, "folder_id"))
+            .unwrap_or_default();
+        if f.is_empty() {
+            None
+        } else {
+            Some(f)
+        }
+    }
+
+    /// The overview drag's drop resolution, run after the
+    /// overview render with this frame's card geometry — the
+    /// content wall's card_drag_resolve shape, on the shared
+    /// drag machine: the seam target and its painting are
+    /// drag::drag_seam_target / drag::paint_drag_seam (the
+    /// very functions #30's resolve calls), the ghost is
+    /// drag::paint_drag_ghost over drag::drag_ghost_rect.
+    /// The one local difference is the landing: the seat is
+    /// restricted to the pressed card's home folder group (a
+    /// reseat never rehomes — cross-folder travel is the
+    /// folder tree's drag), and the drop calls the indexes'
+    /// reseat route instead of the units' move.
+    pub(super) fn index_overview_drag_resolve(
+        &mut self,
+        ui: &mut egui::Ui,
+        ov: &mut OverviewState,
+        order: &[String],
+    ) {
+        let Some(press) = ov.press.clone() else {
+            return;
+        };
+        if !press.gate.armed {
+            return;
+        }
+        let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+        let Some(pos) = pos else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        let target = drag_seam_target(
+            &ov.drag_rects,
+            &ov.block_rects,
+            pos,
+            Some(&press.folder),
+        );
+        // Seam feedback, in the folder drag's language: a
+        // 2pt accent line in the gap at the seat.
+        if let Some((folder, before)) = &target {
+            paint_drag_seam(ui.painter(), &ov.drag_rects, &[], clip, folder, before);
+        }
+        // The ghost, painted last so it floats over the
+        // wall — a multi-card drag says how many cards are
+        // travelling.
+        let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
+        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+        // Perform the drop on release.
+        if ui.input(|i| i.pointer.any_released()) {
+            if let Some((_, before)) = target {
+                self.index_drag_reorder(press.ids.clone(), press.folder.clone(), before, order);
+            }
+        }
+    }
+
+    /// Perform an overview drag's reseat: the batch seats in
+    /// front of `before` inside its home folder group (None
+    /// appends to the group) — card_drag_move's shape, on the
+    /// indexes' reseat route. The undo snapshot discipline is
+    /// MoveUnits': the reseat renumbers the whole group's
+    /// seats, so the pre-image is every index's seat, taken
+    /// before the call, with the post-image as the undo's
+    /// guard.
+    pub(super) fn index_drag_reorder(
+        &mut self,
+        ids: Vec<String>,
+        folder: Option<String>,
+        before: Option<String>,
+        order: &[String],
+    ) {
+        if let Some(b) = &before {
+            if ids.contains(b) {
+                return;
+            }
+        }
+        // Already exactly there? Simulate the drop on the
+        // group's display order and compare (card_drag_move's
+        // no-op gate: a drop that changes nothing makes no
+        // call and leaves no undo entry).
+        {
+            let group: Vec<String> = order
+                .iter()
+                .filter(|id| self.index_home_folder(id) == folder)
+                .cloned()
+                .collect();
+            let mut next: Vec<String> =
+                group.iter().filter(|id| !ids.contains(id)).cloned().collect();
+            let at = match &before {
+                Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
+                None => next.len(),
+            };
+            for (k, id) in ids.iter().enumerate() {
+                next.insert(at + k, id.clone());
+            }
+            if next == group {
+                return;
+            }
+        }
+        if !self.need_identity_local("重排索引") {
+            return;
+        }
+        // Undo snapshot (Ctrl+Z): the reseat renumbers the
+        // whole group's seats, so the pre-image is every
+        // index's seat, taken before the call.
+        let undo_positions = self
+            .local
+            .as_ref()
+            .map(|l| l.undo_snapshot_index_positions());
+        let moved = ids.len();
+        match self.call_work(
+            "POST",
+            "/v1/indexes/reorder",
+            Some(json!({
+                "ids": ids,
+                "before_id": before,
+            })),
+        ) {
+            Ok(_) => {
+                let n = moved.to_string();
+                self.msg = if moved == 1 {
+                    tr("已重排索引").to_string()
+                } else {
+                    craft_i18n::fmt(tr("已重排 {n} 个索引"), &[("n", n.as_str())])
+                };
+                if let Some(positions) = undo_positions {
+                    // Post-image (multi-open §4.5): every
+                    // index's seat with the reseat in effect —
+                    // the undo entry's guard image, so the
+                    // restore can refuse when another window
+                    // reseats in between.
+                    let post = self
+                        .local
+                        .as_ref()
+                        .map(|l| l.undo_snapshot_index_positions())
+                        .unwrap_or_default();
+                    let label = if moved == 1 {
+                        tr("重排索引").to_string()
+                    } else {
+                        craft_i18n::fmt(tr("重排 {n} 个索引"), &[("n", n.as_str())])
+                    };
+                    self.push_undo(label, UndoAction::MoveIndexes { positions, post });
+                }
+                self.changed(Change::Indexes);
+            }
+            Err(e) => {
+                self.msg = craft_i18n::fmt(tr("重排失败：{e}"), &[("e", e.as_str())]);
+            }
+        }
+    }
+
+}

@@ -1,0 +1,608 @@
+//! 内容语言、语言优先级与 AI 翻译分区。
+
+use crate::*;
+use super::*;
+
+pub(crate) fn parse_languages_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x: &String| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.is_empty() {
+        out.push("中文".into());
+    }
+    out
+}
+
+impl App {
+    /// The language manager's read (language priority, user
+    /// ruling 2026-12-02): the organization server's list
+    /// while a session is attached, the local library's own
+    /// list otherwise — the one-list-per-store channel rule
+    /// #105's add-language already follows. Refreshes the
+    /// manager's working copy, the in-use code set and the
+    /// shared loaded options in one pass.
+    fn lang_mgmt_reload(&mut self) {
+        let v = if self.token.is_some() {
+            self.call("GET", "/v1/settings/languages", None)
+        } else {
+            self.call_work("GET", "/v1/settings/languages", None)
+        };
+        if let Ok(v) = v {
+            self.apply_languages_payload(&v);
+            if let Some(arr) = v.get("languages").and_then(|x| x.as_array()) {
+                self.settings.lang_mgmt = Some(
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect(),
+                );
+            }
+            self.settings.lang_mgmt_used = v
+                .get("used_codes")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+    }
+
+    /// Write the manager's list back through the same
+    /// channel, then re-read what actually stands (a write
+    /// can be refused — a removal by a non-super server
+    /// role — and the card must show the truth, not the
+    /// intent).
+    fn lang_mgmt_save(&mut self, names: Vec<String>) {
+        let put = if self.token.is_some() {
+            self.call(
+                "PUT",
+                "/v1/settings/languages",
+                Some(json!({ "languages": names })),
+            )
+        } else {
+            self.call_work(
+                "PUT",
+                "/v1/settings/languages",
+                Some(json!({ "languages": names })),
+            )
+        };
+        match put {
+            Ok(_) => self.lang_mgmt_reload(),
+            Err(e) => {
+                self.msg = e;
+                self.lang_mgmt_reload();
+            }
+        }
+    }
+
+    /// 设置 → 外观与语言 → 内容语言管理 (language priority,
+    /// user ruling 2026-12-02): the global content-language
+    /// list managed as an ORDER — position 1 is the primary
+    /// language (badged as such; there is no separate
+    /// switch), and #30 / #31 / #105 choose what they
+    /// display by walking this order. Additions append at
+    /// the end; rows drag to reorder; a language with
+    /// content (pages marked with it, renditions in it,
+    /// #105 bindings into it) cannot be deleted, an unused
+    /// one can. #105's 新增语言 is the same list's other
+    /// door.
+    pub(crate) fn settings_lang_priority(&mut self, ui: &mut egui::Ui) {
+        if self.settings.lang_mgmt.is_none() {
+            self.lang_mgmt_reload();
+        }
+        let mut names = self.settings.lang_mgmt.clone().unwrap_or_default();
+        let used = self.settings.lang_mgmt_used.clone();
+        let mut drag = self.settings.lang_mgmt_drag;
+        let mut add_name: Option<String> = None;
+        let mut remove_idx: Option<usize> = None;
+        let mut refuse_idx: Option<usize> = None;
+        let mut main_idx: Option<usize> = None;
+        let mut drag_swap: Option<(usize, usize)> = None;
+        let mut drag_ended = false;
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "内容语言管理",
+                "清单顺序即显示优先级：第 1 位是主要语言，#30、#31、#105 按顺序取内容块拥有的第一种语言显示。拖动排序，有内容的语言不能删除。",
+            );
+            let mut row_rects: Vec<egui::Rect> = Vec::new();
+            for (idx, name) in names.iter().enumerate() {
+                let in_use = used.contains(&lang_code_of(name));
+                let frame = egui::Frame::NONE
+                    .fill(palette_color(HOVER_BG))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let handle = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("≡")
+                                        .size(13.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                )
+                                .sense(egui::Sense::drag()),
+                            );
+                            if handle.drag_started() {
+                                drag = Some(idx);
+                            }
+                            ui.label(
+                                egui::RichText::new(name)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            if idx == 0 {
+                                badge(ui, tr("主要语言"), BadgeTone::Ok);
+                            }
+                            if in_use {
+                                badge(ui, tr("已有内容"), BadgeTone::Info);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button(tr("删除")).clicked() {
+                                        if in_use {
+                                            refuse_idx = Some(idx);
+                                        } else {
+                                            remove_idx = Some(idx);
+                                        }
+                                    }
+                                    if idx > 0 && ui.button(tr("设为主要")).clicked() {
+                                        main_idx = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                row_rects.push(frame.response.rect);
+                ui.add_space(4.0);
+            }
+            // Drag reorder: while a row is held, crossing
+            // another row's band moves the held entry there;
+            // the write lands when the drag ends.
+            if let Some(d) = drag {
+                if ui.input(|i| i.pointer.primary_down()) {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        for (j, r) in row_rects.iter().enumerate() {
+                            if j != d && pos.y >= r.min.y && pos.y <= r.max.y {
+                                drag_swap = Some((d, j));
+                            }
+                        }
+                    }
+                } else {
+                    drag_ended = true;
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [220.0, 28.0],
+                    egui::TextEdit::singleline(&mut self.settings.lang_mgmt_input)
+                        .hint_text(tr("输入语言名称，如：越南语")),
+                );
+                if ui.button(tr("添加到清单")).clicked() {
+                    add_name = Some(self.settings.lang_mgmt_input.trim().to_string());
+                }
+            });
+        });
+        self.settings.lang_mgmt_drag = drag;
+        if let Some((from, to)) = drag_swap {
+            if from < names.len() && to < names.len() {
+                let n = names.remove(from);
+                names.insert(to, n);
+                self.settings.lang_mgmt = Some(names.clone());
+                self.settings.lang_mgmt_drag = Some(to);
+                self.settings.lang_mgmt_dirty = true;
+            }
+        }
+        if drag_ended {
+            self.settings.lang_mgmt_drag = None;
+            if self.settings.lang_mgmt_dirty {
+                self.settings.lang_mgmt_dirty = false;
+                self.lang_mgmt_save(names.clone());
+            }
+        }
+        if let Some(idx) = refuse_idx {
+            self.say(craft_i18n::fmt(
+                tr("「{name}」已有内容，不能删除"),
+                &[("name", &names.get(idx).cloned().unwrap_or_default())],
+            ));
+        }
+        if let Some(idx) = remove_idx {
+            if idx < names.len() {
+                let removed = names.remove(idx);
+                self.lang_mgmt_save(names.clone());
+                self.say(craft_i18n::fmt(tr("已从清单移除「{name}」"), &[("name", &removed)]));
+            }
+        }
+        if let Some(idx) = main_idx {
+            if idx > 0 && idx < names.len() {
+                let n = names.remove(idx);
+                names.insert(0, n);
+                self.lang_mgmt_save(names.clone());
+                self.say(tr("已设为主要语言"));
+            }
+        }
+        if let Some(nm) = add_name {
+            if nm.is_empty() {
+                self.say(tr("先输入要添加的语言名称"));
+            } else if names
+                .iter()
+                .any(|x| x == &nm || lang_code_of(x) == lang_code_of(&nm))
+            {
+                self.say(craft_i18n::fmt(tr("「{name}」已在清单中"), &[("name", &nm)]));
+            } else {
+                names.push(nm.clone());
+                self.settings.lang_mgmt_input.clear();
+                self.lang_mgmt_save(names);
+                self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &nm)]));
+            }
+        }
+    }
+
+    pub(crate) fn settings_languages(&mut self, ui: &mut egui::Ui) {
+        let is_super = self.role() == "super";
+        let mut langs = parse_languages_list(&self.settings.languages_text);
+        let mut save_langs = false;
+
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "内容语言清单",
+                "内容块逐页绑定与整页语言切换的可选目标语言均取自这里；移除语言的既有绑定记录保留，恢复后重新可见。",
+            );
+            if !is_super {
+                readonly_admin_notice(ui);
+            }
+            let mut remove_idx: Option<usize> = None;
+            for (idx, lang) in langs.iter().enumerate() {
+                let is_zh = matches!(lang.as_str(), "中文" | "简体中文" | "zh");
+                egui::Frame::NONE
+                    .fill(palette_color(HOVER_BG))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(lang)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(palette_color(TEXT_MAIN)),
+                            );
+                            ui.label(
+                                egui::RichText::new(if is_zh {
+                                    "原文语言 · 逐页绑定的出发点"
+                                } else {
+                                    "已启用 · 块内绑定与整页切换可选"
+                                })
+                                .size(11.5)
+                                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if is_zh {
+                                        badge(ui, "原文", BadgeTone::Ok);
+                                    } else {
+                                        if is_super && ui.button("移除").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                        badge(ui, "已启用", BadgeTone::Info);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+            if let Some(idx) = remove_idx {
+                let removed = langs.remove(idx);
+                self.settings.languages_text = langs.join(", ");
+                save_langs = true;
+                self.say(craft_i18n::fmt(tr("已从清单移除「{name}」"), &[("name", &removed)]));
+            }
+
+            if is_super {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [220.0, 28.0],
+                        egui::TextEdit::singleline(&mut self.settings.lang_input)
+                            .hint_text(tr("输入语言名称，如：越南语")),
+                    );
+                    if btn_primary(ui, tr("添加到清单")).clicked() {
+                        let nm = self.settings.lang_input.trim().to_string();
+                        if nm.is_empty() {
+                            self.say(tr("先输入要添加的语言名称"));
+                        } else if langs.iter().any(|x| x == &nm) {
+                            self.say(craft_i18n::fmt(tr("「{name}」已在清单中"), &[("name", &nm)]));
+                        } else {
+                            langs.push(nm.clone());
+                            self.settings.languages_text = langs.join(", ");
+                            self.settings.lang_input.clear();
+                            save_langs = true;
+                            self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &nm)]));
+                        }
+                    }
+                });
+                let presets: Vec<&str> = ["英语", "日语", "法语", "德语", "韩语", "西班牙语", "葡萄牙语", "俄语", "阿拉伯语"]
+                    .into_iter()
+                    .filter(|p| !langs.iter().any(|x| x == p))
+                    .collect();
+                if !presets.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for p in presets {
+                            if ui.button(format!("＋ {p}")).clicked() {
+                                langs.push(p.to_string());
+                                self.settings.languages_text = langs.join(", ");
+                                save_langs = true;
+                                self.say(craft_i18n::fmt(tr("已加入「{name}」"), &[("name", &p.to_string())]));
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        if save_langs && self.require_org_online("保存内容语言") {
+            match self.call(
+                "PUT",
+                "/v1/settings/languages",
+                Some(json!({ "languages": langs })),
+            ) {
+                Ok(_) => self.refresh_all(),
+                Err(e) => self.msg = e,
+            }
+        }
+    }
+
+    pub(crate) fn settings_ai(&mut self, ui: &mut egui::Ui) {
+        let is_super = self.role() == "super";
+        if !self.settings.ai_loaded {
+            self.settings.ai_loaded = true;
+            if is_super {
+                if let Ok(v) = self.call("GET", "/v1/settings/ai", None) {
+                    self.settings.ai_provider = s(&v, "provider");
+                    self.settings.ai_endpoint = s(&v, "endpoint");
+                    self.settings.ai_model = s(&v, "model");
+                    self.settings.ai_has_key =
+                        v.get("has_key").and_then(|x| x.as_bool()).unwrap_or(false);
+                }
+            }
+            if let Ok(v) = self.call("GET", "/v1/settings/glossary", None) {
+                if let Some(pairs) = v.get("pairs").and_then(|x| x.as_array()) {
+                    self.settings.glossary_text = pairs
+                        .iter()
+                        .map(|pr| format!("{}={}", s(pr, "src"), s(pr, "dst")))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+            }
+        }
+
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "AI 翻译服务",
+                "译文一律先生成草稿待人工校对，不会自动发布或覆盖现有绑定。",
+            );
+            if !is_super {
+                readonly_admin_notice(ui);
+            }
+            if let Some(st) = &self.ai_status {
+                let prov = s(st, "provider");
+                let configured = st.get("configured").and_then(|v| v.as_bool()) == Some(true);
+                let model = s(st, "model");
+                ui.horizontal(|ui| {
+                    badge(
+                        ui,
+                        if configured {
+                            "服务已配置就绪"
+                        } else {
+                            "当前使用本地占位 (stub)"
+                        },
+                        if configured {
+                            BadgeTone::Ok
+                        } else {
+                            BadgeTone::Warn
+                        },
+                    );
+                    ui.label(
+                        egui::RichText::new(if model.is_empty() {
+                            format!("提供方：{prov}")
+                        } else {
+                            format!("提供方：{prov} · 模型：{model}")
+                        })
+                        .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                    if ui.button(tr("刷新状态")).clicked() {
+                        if let Ok(v) = self.call("GET", "/v1/ai/status", None) {
+                            self.ai_status = Some(v);
+                            self.say("AI 服务状态已刷新");
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+
+            if is_super {
+                egui::Grid::new("ai_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("提供方");
+                        egui::ComboBox::from_id_salt("ai_provider")
+                            .selected_text(self.settings.ai_provider.clone())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.settings.ai_provider,
+                                    "stub".into(),
+                                    "stub（本地占位）",
+                                );
+                                ui.selectable_value(
+                                    &mut self.settings.ai_provider,
+                                    "openai-compat".into(),
+                                    "OpenAI 兼容接口",
+                                );
+                            });
+                        ui.end_row();
+                        ui.label("接口地址");
+                        ui.add_sized(
+                            [340.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
+                                .hint_text("https://api.openai.com"),
+                        );
+                        ui.end_row();
+                        ui.label("模型");
+                        ui.add_sized(
+                            [340.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.settings.ai_model)
+                                .hint_text("例如：gpt-4o-mini"),
+                        );
+                        ui.end_row();
+                        ui.label("API 密钥");
+                        ui.add_sized(
+                            [340.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.settings.ai_key).password(true),
+                        );
+                        ui.end_row();
+                    });
+                ui.label(
+                    egui::RichText::new(if self.settings.ai_has_key {
+                        "密钥：已设置（留空保存则不更换）"
+                    } else {
+                        "密钥：未设置"
+                    })
+                    .small()
+                    .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(8.0);
+                if btn_primary(ui, tr("保存 AI 设置")).clicked()
+                    && self.require_org_online("保存 AI 设置")
+                {
+                    let mut body = json!({
+                        "provider": self.settings.ai_provider,
+                        "endpoint": self.settings.ai_endpoint,
+                        "model": self.settings.ai_model,
+                    });
+                    if !self.settings.ai_key.is_empty() {
+                        body["api_key"] = json!(self.settings.ai_key);
+                    }
+                    match self.call("PUT", "/v1/settings/ai", Some(body)) {
+                        Ok(_) => {
+                            if !self.settings.ai_key.is_empty() {
+                                self.settings.ai_has_key = true;
+                                self.settings.ai_key.clear();
+                            }
+                            if let Ok(st) = self.call("GET", "/v1/ai/status", None) {
+                                self.ai_status = Some(st);
+                            }
+                            self.say("AI 设置已保存");
+                        }
+                        Err(e) => self.msg = e,
+                    }
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
+            let pair_count = self
+                .settings
+                .glossary_text
+                .lines()
+                .filter(|l| l.contains('='))
+                .count();
+            section_title(
+                ui,
+                &format!("公司术语库（共 {pair_count} 条）"),
+                "每行一条：源词=译词；若希望专有名词不译，可写成「源词=源词」。翻译时强制校验参照。",
+            );
+            if is_super {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [150.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.settings.glossary_src)
+                            .hint_text("源词（如：启幕）"),
+                    );
+                    ui.label("=");
+                    ui.add_sized(
+                        [150.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.settings.glossary_dst)
+                            .hint_text("译词（如：Qimu）"),
+                    );
+                    if btn_default_enabled(
+                        ui,
+                        !self.settings.glossary_src.trim().is_empty()
+                            && !self.settings.glossary_dst.trim().is_empty(),
+                        tr("＋ 加入术语表"),
+                    )
+                    .clicked()
+                    {
+                        let line = format!(
+                            "{}={}",
+                            self.settings.glossary_src.trim(),
+                            self.settings.glossary_dst.trim()
+                        );
+                        if !self.settings.glossary_text.is_empty()
+                            && !self.settings.glossary_text.ends_with('\n')
+                        {
+                            self.settings.glossary_text.push('\n');
+                        }
+                        self.settings.glossary_text.push_str(&line);
+                        self.settings.glossary_src.clear();
+                        self.settings.glossary_dst.clear();
+                    }
+                });
+                ui.add_space(8.0);
+                ui.add_sized(
+                    [480.0, 140.0],
+                    egui::TextEdit::multiline(&mut self.settings.glossary_text),
+                );
+                ui.add_space(8.0);
+                if btn_primary(ui, tr("保存术语表")).clicked()
+                    && self.require_org_online("保存术语表")
+                {
+                    let pairs: Vec<Value> = self
+                        .settings
+                        .glossary_text
+                        .lines()
+                        .filter_map(|l| {
+                            let (a, b) = l.split_once('=')?;
+                            let a = a.trim();
+                            let b = b.trim();
+                            if a.is_empty() || b.is_empty() {
+                                return None;
+                            }
+                            Some(json!({ "src": a, "dst": b }))
+                        })
+                        .collect();
+                    match self.call(
+                        "PUT",
+                        "/v1/settings/glossary",
+                        Some(json!({ "pairs": pairs })),
+                    ) {
+                        Ok(_) => self.say("术语表已保存"),
+                        Err(e) => self.msg = e,
+                    }
+                }
+            } else {
+                ui.add_enabled(
+                    false,
+                    egui::TextEdit::multiline(&mut self.settings.glossary_text)
+                        .desired_width(480.0)
+                        .desired_rows(6),
+                );
+            }
+        });
+    }
+}

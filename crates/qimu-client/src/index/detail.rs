@@ -1,0 +1,1438 @@
+//! 索引详情：打开/加载、条目提交、版本切换与导出、详情主体（自 index.rs 纯搬移）。
+
+use super::*;
+
+impl App {
+    pub(super) fn open_index_detail(&mut self, index_id: &str) {
+        // The branch carries over from the previously open index,
+        // as it did when branch was a page-level field.
+        let branch = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.branch.clone(),
+            _ => String::new(),
+        };
+        self.open_index_detail_as(index_id, branch);
+    }
+
+    /// Open from the overview wall goes through here with branch
+    /// "main": the old overview double-click reset the branch
+    /// selector before opening.
+    pub(super) fn open_index_detail_as(&mut self, index_id: &str, branch: String) {
+        // Load first; only drill in on success (the old behavior on
+        // a failed load was to stay on the overview).
+        let mut st = IndexDetailState::new(index_id, branch);
+        let b = if st.branch.is_empty() {
+            "main".to_string()
+        } else {
+            st.branch.clone()
+        };
+        match self.call_work(
+            "GET",
+            &format!("/v1/indexes/{index_id}?branch={}", query_component(&b)),
+            None,
+        ) {
+            Ok(v) => st.detail = v,
+            Err(e) => {
+                self.msg = format!("打开索引失败：{e}");
+                return;
+            }
+        }
+        let idx = st.detail.get("index").cloned().unwrap_or(json!({}));
+        self.remember_index_tags(index_id, &st.detail);
+        self.index.stack.pop_to(0);
+        self.index.stack.push(IndexFrame::Detail(st));
+        self.load_index_related(index_id);
+        self.note_recent("index", index_id, &s(&idx, "name"), "");
+    }
+
+    pub(super) fn remember_index_tags(&mut self, id: &str, detail: &Value) {
+        let tags = detail["tags"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        self.index_search_tags
+            .insert(id.into(), tags.iter().map(|tag| s(tag, "name")).collect());
+        let latest = tags
+            .iter()
+            .filter(|tag| tag["branch"] == "main")
+            .filter_map(|tag| tag["name"].as_str())
+            .max_by_key(|name| semver_key(name));
+        if let Some(name) = latest {
+            self.index_tags.insert(id.into(), name.into());
+        } else {
+            self.index_tags.remove(id);
+        }
+    }
+
+    pub(super) fn load_index_detail(&mut self) {
+        let (id, branch) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (
+                d.index_id.clone(),
+                if d.branch.is_empty() {
+                    "main".to_string()
+                } else {
+                    d.branch.clone()
+                },
+            ),
+            _ => return,
+        };
+        match self.call_work(
+            "GET",
+            &format!("/v1/indexes/{id}?branch={}", query_component(&branch)),
+            None,
+        ) {
+            Ok(v) => {
+                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
+                    overview.graphs = None;
+                }
+                self.remember_index_tags(&id, &v);
+                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+                    d.detail = v;
+                }
+            }
+            Err(e) => self.msg = format!("打开索引失败：{e}"),
+        }
+        self.load_index_related(&id);
+    }
+
+    pub(super) fn change_index_branch(&mut self, branch: String) {
+        let IndexFrame::Detail(st) = self.index.stack.top() else {
+            return;
+        };
+        let id = st.index_id.clone();
+        match self.call_work(
+            "GET",
+            &format!("/v1/indexes/{id}?branch={}", query_component(&branch)),
+            None,
+        ) {
+            Ok(detail) => {
+                if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                    st.branch = branch;
+                    st.detail = detail;
+                    st.selected_commit = None;
+                    st.selected_tag = None;
+                    st.tag_snapshots.clear();
+                    st.snapshot = None;
+                    st.compare = None;
+                    st.compare_pick = None;
+                    st.merge_dialog = None;
+                }
+                self.load_index_related(&id);
+            }
+            Err(e) => self.msg = format!("切换分支失败：{e}"),
+        }
+    }
+
+    /// Attachments, per-rendition version prefetch, commits and
+    /// exports for the open index (split out of load_index_detail
+    /// so open_index_detail can load the detail before drilling in).
+    pub(super) fn load_index_related(&mut self, id: &str) {
+        let branch = match self.index.stack.top() {
+            IndexFrame::Detail(d) if d.branch.is_empty() => "main".to_string(),
+            IndexFrame::Detail(d) => d.branch.clone(),
+            _ => "main".to_string(),
+        };
+        self.load_attachments(id);
+        // prefetch version history per rendition for the quick-switch strips
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.detail.clone(),
+            _ => Value::Null,
+        };
+        let mut seen_units: Vec<String> = Vec::new();
+        if let Some(arr) = detail.get("resolved_entries").and_then(|r| r.as_array()) {
+            for re in arr {
+                if let Some(e) = re.get("entry") {
+                    let uid = s(e, "unit_id");
+                    if !uid.is_empty() && !seen_units.contains(&uid) {
+                        seen_units.push(uid);
+                    }
+                }
+            }
+        }
+        let mut unit_versions: std::collections::HashMap<String, Vec<Value>> = Default::default();
+        let mut unit_rendition_lang: std::collections::HashMap<String, String> =
+            Default::default();
+        for uid in seen_units {
+            if let Ok(u) = self.call_work("GET", &format!("/v1/units/{uid}"), None) {
+                if let Some(rends) = u.get("renditions").and_then(|r| r.as_array()) {
+                    for r in rends {
+                        let rid = r.get("rendition").map(|x| s(x, "id")).unwrap_or_default();
+                        let birth_lang =
+                            r.get("rendition").map(|x| s(x, "lang")).unwrap_or_default();
+                        unit_rendition_lang.insert(rid.clone(), birth_lang);
+                        let mut vs: Vec<Value> = r
+                            .get("versions")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|v| {
+                                let st = s(v, "status");
+                                st.is_empty() || st == "normal"
+                            })
+                            .collect();
+                        vs.sort_by(|a, b| {
+                            semver_key(&s(b, "semver")).cmp(&semver_key(&s(a, "semver")))
+                        });
+                        unit_versions.insert(rid, vs);
+                    }
+                }
+            }
+        }
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.unit_versions = unit_versions;
+            d.unit_rendition_lang = unit_rendition_lang;
+        }
+        let commits = self
+            .call_work(
+                "GET",
+                &format!(
+                    "/v1/indexes/{id}/commits?branch={}",
+                    query_component(&branch)
+                ),
+                None,
+            )
+            .ok();
+        let exports = self
+            .call_work("GET", &format!("/v1/exports?index_id={id}"), None)
+            .ok();
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            d.commits = commits;
+            d.exports = exports;
+            d.lineage = None;
+            d.lineage_all = None;
+            d.commit_graph = None;
+            d.tag_snapshots.clear();
+        }
+    }
+
+    pub(super) fn commit_entries(&mut self, entries: Vec<Value>, message: &str) {
+        let (id, branch) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (
+                d.index_id.clone(),
+                if d.branch.is_empty() {
+                    "main".to_string()
+                } else {
+                    d.branch.clone()
+                },
+            ),
+            _ => return,
+        };
+        let r = self.call_work(
+            "POST",
+            &format!("/v1/indexes/{id}/commits"),
+            Some(json!({ "branch": branch, "message": message, "entries": entries })),
+        );
+        match r {
+            Ok(_) => {
+                self.msg = "已提交".into();
+                // An armed insert-strip choice refers to
+                // pre-commit positions; any entry commit
+                // retires it (paste plan §2.3). The pinned
+                // seam is a pre-commit position in the same
+                // way; the same commit retires it (B line).
+                if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                    st.insert_choice = None;
+                    st.pinned_seam = None;
+                }
+                self.load_index_detail();
+            }
+            Err(e) => self.msg = format!("提交失败：{e}"),
+        }
+    }
+
+    pub(super) fn current_entries(&self) -> Vec<Value> {
+        let detail = match self.index.stack.top() {
+            IndexFrame::Detail(d) => &d.detail,
+            _ => return Vec::new(),
+        };
+        detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|re| re.get("entry").cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn current_index_name(&self) -> String {
+        let id = match self.index.stack.top() {
+            IndexFrame::Detail(d) => d.index_id.clone(),
+            _ => String::new(),
+        };
+        self.indexes
+            .iter()
+            .find(|x| s(x, "id") == id)
+            .map(|x| s(x, "name"))
+            .unwrap_or_default()
+    }
+
+    /// Switch one index entry to a specific version: picking the latest
+    /// restores follow-latest; a historical pick locks the entry.
+    pub(super) fn switch_entry_version(
+        &mut self,
+        pos: usize,
+        version_id: &str,
+        semver: &str,
+        is_latest: bool,
+    ) {
+        let mut es = self.current_entries();
+        if pos >= es.len() {
+            return;
+        }
+        if is_latest {
+            es[pos]["policy"] = json!("follow_latest");
+            es[pos]["locked_semver"] = Value::Null;
+        } else {
+            es[pos]["policy"] = json!({ "locked": { "version_id": version_id } });
+            es[pos]["locked_semver"] = json!(semver);
+        }
+        self.commit_entries(es, "切换版本");
+    }
+
+    /// Export the open index to a user-chosen file. kind: personal|company
+    /// (§3.14 — the server resolves or blocks on personal placeholders).
+    pub(super) fn export_index_file(&mut self, index: &Value, kind: &str) {
+        let (id, branch, include_notes) = match self.index.stack.top() {
+            IndexFrame::Detail(d) => (d.index_id.clone(), d.branch.clone(), d.include_notes),
+            _ => return,
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.pptx", s(index, "name")))
+            .save_file()
+        else {
+            return;
+        };
+        let r = self.call_work(
+            "POST",
+            &format!("/v1/indexes/{id}/export"),
+            Some(json!({
+                "branch": branch,
+                "kind": kind,
+                "include_notes": include_notes,
+            })),
+        );
+        match r {
+            Ok(v) => {
+                if let Some(data) = v.get("data_base64").and_then(|x| x.as_str()) {
+                    if let Ok(bytes) = b64d(data) {
+                        // Audit2 E-M10: the write result decides the message — a failed write no longer reports success.
+                        self.msg = match std::fs::write(&path, bytes) {
+                            Ok(()) => format!(
+                                "已导出 {} 页（{}）",
+                                v.get("page_count").and_then(|x| x.as_i64()).unwrap_or(0),
+                                if kind == "company" {
+                                    "公用版"
+                                } else {
+                                    "个人版"
+                                }
+                            ),
+                            Err(e) => format!("导出失败：{e}"),
+                        };
+                        self.load_index_detail();
+                    }
+                }
+            }
+            Err(e) => self.msg = format!("导出失败：{e}"),
+        }
+    }
+
+    pub(super) fn index_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut IndexDetailState,
+        action: &mut Option<IndexDetailAction>,
+    ) {
+        let detail = st.detail.clone();
+        let index = detail.get("index").cloned().unwrap_or(json!({}));
+        let resolved = detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // (The folder-coordinate / scope / branch-fork precompute
+        // that used to sit here served only the coordbar and
+        // lineagebar below; both bars were removed in the
+        // 2026-11-27 prototype-render audit — their prototype
+        // renderers are dead code that never paints.)
+
+        // ── 1. idx-backbar：索引名称 | flex:1 | 5标签切换 ──────────
+        // 对应原型 HTML line 1729–1733，backbar 里不放分支/发布控件，这些在全局工具栏
+        let mut edit_commit = false;
+        let mut edit_cancel = false;
+        // The backbar rides the page's right line (its tab
+        // cluster and the repick button are laid out
+        // right-to-left against the full width): hand the
+        // detail mount's 10pt scroll reserve back — the
+        // content wall pick bar's compensation form (user
+        // ruling 2026-11-30) — so the bar's right edge stays
+        // on the 22px line under the narrowed mount.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                page_title_bar(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // 索引名称（双击就地编辑，用户口径
+                            // 2026-11-27，与页面文件夹流的 flow_edit 同
+                            // 一套：双击进入、Enter/失焦提交、Esc 取消、
+                            // 文字垂直居中）。标题栏不再带备注（用户
+                            // 2026-12-01 裁定：备注从标题栏删掉——只动
+                            // 本栏呈现，备注数据与端点一概不动）。
+                            if matches!(st.idx_edit, Some((IdxEditKind::Name, _))) {
+                                let (c, x) = self.idx_edit_field(ui, st);
+                                edit_commit = c;
+                                edit_cancel = x;
+                            } else {
+                                // Hand-painted name: the galley is
+                                // laid out through the Label's own job
+                                // path — the strong face survives
+                                // verbatim — allocated the full 28px row
+                                // height, and painted at the slot's
+                                // exact vertical centre (chip()'s
+                                // construction; user ruling 2026-12-01:
+                                // the title sits vertically centred in
+                                // the bar at the area's standard title
+                                // size 13.5 — the 2026-11-30
+                                // TITLE_NAME_INK_DY eyeball shift, an
+                                // estimate made at 17px for the old
+                                // 14.5 face, is dropped).
+                                // Declared difference from the Label: the
+                                // text no longer wraps (chip()'s
+                                // no-wrap measure); an over-long name
+                                // overflows instead of growing the bar.
+                                let name = s(&index, "name");
+                                let mut job = std::sync::Arc::unwrap_or_clone(
+                                    egui::WidgetText::from(
+                                        egui::RichText::new(&name)
+                                            .strong()
+                                            .size(13.5)
+                                            .color(palette_color(TEXT_MAIN)),
+                                    )
+                                    .into_layout_job(
+                                        ui.style(),
+                                        egui::FontSelection::Default,
+                                        ui.text_valign(),
+                                    ),
+                                );
+                                job.wrap.max_width = f32::INFINITY;
+                                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(galley.size().x, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        rect.min.x,
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    palette_color(TEXT_MAIN),
+                                );
+                                if resp.double_clicked() {
+                                    st.idx_edit = Some((IdxEditKind::Name, name));
+                                    st.idx_edit_focus = true;
+                                }
+                            }
+                            ui.add_space(8.0);
+                            // flex:1 — 把右边的标签推到最右
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // 「重选页面」（原型 #idxRePickBtn，渲染于
+                                // 标签行之后 = 本簇最右）：仅在恰好选中
+                                // 一个条目时启用（原型 updateBarAvail：
+                                // idxSelEntry >= 0），点击经
+                                // PickState::Insert 的 replace 通道为该
+                                // 条目重选页面（confirm_insert_pick 替换
+                                // 语义，取消则原样不变）。禁用态保留
+                                // 按钮与名称（悬停口径由固定栏统一处理）。
+                                let repick = match st.entry_targets().as_slice() {
+                                    [pos] => Some(*pos),
+                                    _ => None,
+                                };
+                                if ui
+                                    .add_enabled(
+                                        repick.is_some(),
+                                        egui::Button::new(
+                                            egui::RichText::new("重选页面").size(12.5),
+                                        )
+                                        .corner_radius(5)
+                                        .min_size(egui::vec2(0.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(pos) = repick {
+                                        *action = Some(IndexDetailAction::RePick(pos));
+                                        return;
+                                    }
+                                }
+                                // 5 标签切换（inline，不另起一行）
+                                // 注意：这里只渲染标签按钮行，不调用 index_detail_tabs
+                                // 以便与 backbar 在同一行内水平排列
+                                let tabs = [
+                                    (IndexDetailView::Wall,     "条目图墙"),
+                                    (IndexDetailView::Commits,  "提交图"),
+                                    (IndexDetailView::Versions, "历史版本"),
+                                    (IndexDetailView::Exports,  "导出记录"),
+                                    (IndexDetailView::Lineage,  "派生关系"),
+                                ];
+                                // 右→左渲染，所以逆序
+                                for (view, label) in tabs.iter().rev() {
+                                    let active = st.view == *view;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(*label)
+                                            .size(12.5)
+                                            .color(if active {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                palette_color(TEXT_WEAK)
+                                            }),
+                                    )
+                                    .fill(if active { ACCENT } else { egui::Color32::TRANSPARENT })
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(0.0, 26.0));
+                                    if ui.add(btn).clicked() {
+                                        st.view = *view;
+                                    }
+                                }
+                            });
+                        });
+                    });
+            });
+        if edit_cancel {
+            st.idx_edit = None;
+        }
+        if edit_commit && self.idx_edit_commit(st) {
+            *action = Some(IndexDetailAction::Reload);
+        }
+        // Snapshot / compare faces (snapshot design §2):
+        // while either is open it replaces the tabbed faces
+        // below wholesale — the prototype's showOldPage hides
+        // every other section. The backbar above stays; the
+        // face's own 返回当前版 is the way back.
+        if st.snapshot.is_some() || st.compare.is_some() {
+            ui.add_space(10.0);
+            self.index_snapshot_ui(ui, st, action);
+            return;
+        }
+        // (The backbar's trailing spacers are merged into the
+        // single add_space(10) below — top-height unification,
+        // user ruling 2026-11-28.)
+
+        // (Removed 2026-11-27, prototype-render audit: the
+        // coordbar, the lineagebar and the secondary action bar
+        // that used to sit between the backbar and the wall have
+        // no counterpart in the rendered prototype — the
+        // prototype's renderIdxCoord / renderIdxLineage are dead
+        // code whose target elements are never created, and its
+        // editor body carries no export / branch row. Exports
+        // live in the deck bar and the exports tab; branch
+        // creation lives in the commit detail. st.include_notes
+        // stays — the export path still consumes it.)
+
+        // ── 5. 标签页内容区（标签按钮已内联在 backbar 中，这里只渲染内容）───────────────
+        ui.add_space(10.0);
+        if st.view != IndexDetailView::Wall {
+            self.index_history_view(ui, st, action);
+            return;
+        }
+        // entry tile wall: horizontal cards, one per row
+        let entries: Vec<Value> = resolved
+            .iter()
+            .filter_map(|row| row.get("entry").cloned())
+            .collect();
+        if let Some(p) = st.confirm_remove_entry {
+            if p >= entries.len() {
+                st.confirm_remove_entry = None;
+            }
+        }
+        // Insert strip: the circular + is the page-library
+        // picker; the surrounding strip is a paste landing
+        // activation only. Keeping the hit targets separate is
+        // important: clicking a seam must never accidentally
+        // launch page selection (or vice versa).
+        // Pinned seam (B line, user ruling 2026-12-02): the
+        // strip stays lit and position-less paste lands here
+        // until a commit or explicit retirement.
+        let insert_bar = |ui: &mut egui::Ui,
+                          at: usize,
+                          action: &mut Option<IndexDetailAction>,
+                          choice: Option<usize>,
+                          pinned: bool|
+         -> egui::Rect {
+            let width = ui.available_width();
+            if choice == Some(at) {
+                let (rect, _) = ui
+                    .allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(rect),
+                    |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label("插入条目：");
+                            if ui.button("从页面库选").clicked() {
+                                *action =
+                                    Some(IndexDetailAction::Insert(at));
+                            }
+                            if ui.button("粘贴剪贴板页到此位").clicked() {
+                                *action =
+                                    Some(IndexDetailAction::PasteAt(at));
+                            }
+                            if ui.button(tr("插入 PPT 文件…")).clicked() {
+                                *action =
+                                    Some(IndexDetailAction::InsertPptxAt(at));
+                            }
+                            if ui.button("取消").clicked() {
+                                *action = Some(
+                                    IndexDetailAction::ArmInsertChoice(None),
+                                );
+                            }
+                        });
+                    },
+                );
+                return rect;
+            }
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+            paint_insert_affordance(ui, rect, resp.hovered() || pinned);
+            // The circular + is a distinct hit target. It alone
+            // enters #30 page-pick mode; the surrounding strip
+            // only activates this seam for paste / other landing
+            // operations (user's #20.1.1 interaction ruling).
+            let plus_center = egui::pos2(rect.center().x, rect.center().y);
+            let plus_rect = egui::Rect::from_center_size(
+                plus_center,
+                egui::vec2(24.0, 24.0),
+            );
+            let plus = ui.interact(
+                plus_rect,
+                ui.id().with(("index-insert-plus", at)),
+                egui::Sense::click(),
+            );
+            if plus.clicked() {
+                *action = Some(IndexDetailAction::Insert(at));
+            } else if resp.clicked() {
+                *action = Some(IndexDetailAction::ActivateSeam(at));
+            }
+            plus.on_hover_text("从页面库选择并插入");
+            resp.on_hover_text("激活插入位置；可粘贴到此处");
+            rect
+        };
+        // Card rects of this frame (display order) and every
+        // content rect (cards + insert bars): the drag and
+        // blank-click resolution after the loop reads them, the
+        // way the content wall reads its card rects.
+        let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut insert_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut content_rects: Vec<egui::Rect> = Vec::new();
+        // The entry cards' right edge rides on the same line
+        // as the title bar's (user ruling 2026-11-30): the bar
+        // is laid out against THIS ui's width, so the card
+        // width derives from that same width — not from the
+        // scroll area's interior — and the formula subtracts
+        // the card frame's whole horizontal footprint (24 of
+        // inner margins + the 2×1.5 stroke ring egui's Frame
+        // paints around the content rect), so the PAINTED
+        // card, not just its content, lands exactly on the
+        // content box's right edge.
+        // body_w is read against the reserve-compensated
+        // width: the mount hands 10 of the right line to the
+        // scroll area's reserve below and the backbar's
+        // compensation frame hands it back, so the width the
+        // title bar and these cards are laid out against is
+        // the available width minus the reserve — every card
+        // number below is unchanged, and the painted card
+        // still lands exactly on the content box's right
+        // edge (now the interior edge, 12 mount + 10
+        // reserve in from the column's right).
+        let body_w = ui.available_width() - 10.0;
+        egui::ScrollArea::vertical()
+            .id_salt(&st.index_id)
+            // Right reserve (the content wall's form, user
+            // ruling 2026-11-30, extended to this wall
+            // 2026-12-02 with the detail face): parks the
+            // floating scroll bar in the gap the detail
+            // mount's narrowed frame margin leaves (12 + 10
+            // = the page's 22px right line).
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+            let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
+            let column_gap = 16.0;
+            let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);
+            // 用户 2026-11-30 真机反馈：卡内内容改占满内宽（原先钉死在
+            // columns_width 并居中，宽屏时左右各空出上百 px），故不再
+            // 计算 columns_width，set_min_width/set_width 直接用
+            // card_inner_width。
+            let thumb_gap = ui.spacing().item_spacing.x;
+            let first_insert =
+                insert_bar(ui, 0, action, st.insert_choice, st.pinned_seam == Some(0));
+            insert_rects.push((0, first_insert));
+            content_rects.push(first_insert);
+            for (pos, re) in resolved.iter().enumerate() {
+                let entry = re.get("entry").cloned().unwrap_or(json!({}));
+                let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
+                let locked = entry
+                    .get("policy")
+                    .map(|p| p.get("locked").is_some())
+                    .unwrap_or(false);
+                let eff_pages = index_controls::entry_effective_pages(&entry, &ver);
+                let rid = s(&entry, "rendition_id");
+                // #20.1.1 language narrowing (user ruling
+                // 2026-12-03): the quick strip offers only
+                // the entry's own language line — the
+                // all-versions window narrows the same set
+                // the same way (main.rs all_versions_ui).
+                let versions = narrow_versions_to_line(
+                    st.unit_versions.get(&rid).map(|v| &v[..]).unwrap_or(&[]),
+                    &ver,
+                    st.unit_rendition_lang
+                        .get(&rid)
+                        .map(|x| x.as_str())
+                        .unwrap_or(""),
+                    &s(&entry, "lang"),
+                );
+                let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+                let frame_resp = card_frame_square()
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 9,
+                        bottom: 9,
+                    })
+                    .show(ui, |ui| {
+                    // 用户 2026-11-30：内容占满卡内宽，左缩略图贴左内缘。
+                    ui.set_min_width(card_inner_width);
+                    ui.set_min_height(220.0);
+                    // 用户裁定 2026-12-01：条目标题改左对齐。
+                    // vertical_centered 的横轴是 Center，会把卡身
+                    // 横轴往中间带；换成普通 vertical（横轴 Min =
+                    // 左），纵轴 main_align 两者同为 Center，卡内
+                    // 竖向居中不变，封面列排版不受影响。
+                    ui.vertical(|ui| {
+                    ui.set_width(card_inner_width);
+                    ui.horizontal(|ui| {
+                        // LEFT — the current version's page
+                        // tiles wrap inside the cover column, as in
+                        // the prototype, instead of being squeezed
+                        // into one unreadable row.
+                        ui.vertical(|ui| {
+                            ui.set_width(cover_width);
+                            if ver.is_object() {
+                                let vid = s(&ver, "id");
+                                let total = i(&ver, "page_count").max(0) as usize;
+                                let n = total.clamp(1, 8);
+                                let columns = if n == 1 {
+                                    1
+                                } else {
+                                    ((cover_width + thumb_gap) / 190.0)
+                                        .floor()
+                                        .max(1.0) as usize
+                                };
+                                let tile_w = if columns == 1 {
+                                    cover_width
+                                } else {
+                                    (cover_width - thumb_gap * (columns - 1) as f32)
+                                        / columns as f32
+                                };
+                                for row in (0..n).step_by(columns) {
+                                    if row > 0 {
+                                        ui.add_space(thumb_gap);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        for page in row..(row + columns).min(n) {
+                                            // User ruling 2026-11-30: a
+                                            // left tile double-click opens
+                                            // #406 at that page of the
+                                            // resolved version. The tile
+                                            // rect joins blocked_rects so
+                                            // the card-level click does
+                                            // not also fire; a single
+                                            // click gains no behavior.
+                                            let tile_resp = self.thumb_response(
+                                                ui, &vid, page, tile_w, false,
+                                            );
+                                            blocked_rects.push(tile_resp.rect);
+                                            if tile_resp.double_clicked() {
+                                                // Bind data rides along
+                                                // (language module phase 1,
+                                                // PLAN §2.6): read directly
+                                                // for the entry's unit.
+                                                let (bindings, targets, cur_lang) = self
+                                                    .light_bind_data(
+                                                        &s(&entry, "unit_id"),
+                                                        &s(&ver, "id"),
+                                                    );
+                                                self.overlays.retain(|o| {
+                                                    !matches!(o, Overlay::Light(_))
+                                                });
+                                                self.overlays.push(Overlay::Light(
+                                                    LightState {
+                                                        unit_id: s(&entry, "unit_id"),
+                                                        version: ver.clone(),
+                                                        slot: page,
+                                                        pages: light_pages_of(&ver),
+                                                        index: page,
+                                                        ctx: LightCtx::Plain,
+                                                        bindings,
+                                                        targets,
+                                                        target_index: 0,
+                                                        note_edit: None,
+                                                        note_edit_focus: false,
+                                                        note_mine: false,
+                                                        my_note: None,
+                                                        my_note_key: None,
+                                                        variants: None,
+                                                        variants_for: None,
+                                                        cur_lang,
+                                                        main_lang: None,
+                                                        rail_press: None,
+                                                        module_sel: None,
+                                                        plus_pending: None,
+                                                        bind_cut: None,
+                                                        lang_menu_open: false,
+                                                        lang_input: String::new(),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }
+                            } else {
+                                ui.label("无版本");
+                            }
+                        });
+                        ui.add_space(column_gap);
+                        ui.vertical(|ui| {
+                            // 用户 2026-11-30：右列吃满剩余宽度，右缘贴卡
+                            // 右内缘，与左侧同为 12px，左右对称。
+                            ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
+                            // 用户裁定 2026-11-30：保持最新按钮只写
+                            // 「保持最新」四字，不再拼接最新版本号
+                            // （版本号只出现在左侧版本锁定标签上）。
+                            let follow_label = "保持最新".to_string();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                chip(
+                                    ui,
+                                    &format!("{}", pos + 1),
+                                    palette_color(ACCENT_DEEP),
+                                    CHIP_BLUE_BG,
+                                );
+                                let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                                // 标题显式左对齐（用户裁定 2026-12-01）：
+                                // 不随外层布局的对齐口径漂移。容器不能用
+                                // add_sized：它内部写死 centered_and_justified
+                                // 布局，文字比盒窄时被整体居中，Label 的 halign
+                                // 管不到这一层（bf2b7108 的外层 vertical 与
+                                // halign 两处旧改因此全部落空）；这里用左对齐
+                                // 布局的定宽容器承 Label，盒宽预算不变。
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(
+                                                    re.get("unit_name")
+                                                        .and_then(|x| x.as_str())
+                                                        .unwrap_or(""),
+                                                )
+                                                .strong()
+                                                .size(13.5)
+                                                .color(palette_color(TEXT_MAIN)),
+                                            )
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                        );
+                                    },
+                                );
+                                if locked {
+                                    // 用户裁定 2026-11-30：版本锁定标签
+                                    // 带上锁定的版本号。版本号口径同
+                                    // entry_policy_view：条目存的
+                                    // locked_semver 优先，解析到的版本
+                                    // （锁定条目即锁定版）兜底；两者皆空
+                                    // 时只写「版本锁定」，不留空尾巴。
+                                    let lock_semver = entry
+                                        .get("locked_semver")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|v| !v.is_empty())
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| s(&ver, "semver"));
+                                    let lock_label = if lock_semver.is_empty() {
+                                        "版本锁定".to_string()
+                                    } else {
+                                        format!("版本锁定 v{lock_semver}")
+                                    };
+                                    chip(
+                                        ui,
+                                        &lock_label,
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                } else {
+                                    chip(
+                                        ui,
+                                        "跟随最新",
+                                        palette_color(CHIP_GREEN_FG),
+                                        CHIP_GREEN_BG,
+                                    );
+                                }
+                                if eff_pages > 0 {
+                                    chip(
+                                        ui,
+                                        &format!("{eff_pages} 页"),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let delete_resp = ui
+                                            .button(
+                                                egui::RichText::new("删除")
+                                                    .size(11.5)
+                                                    .color(palette_color(ROSE)),
+                                            )
+                                            .on_hover_text("从这个索引移除这个条目（内容块保留）");
+                                        blocked_rects.push(delete_resp.rect);
+                                        if delete_resp.clicked() {
+                                            st.confirm_remove_entry = Some(pos);
+                                        }
+                                        let uid = s(&entry, "unit_id");
+                                        let maint_resp = ui
+                                            .add_enabled(
+                                                !uid.is_empty(),
+                                                egui::Button::new(
+                                                    egui::RichText::new("页面维护").size(11.5),
+                                                ),
+                                            )
+                                            .on_hover_text("跳到内容页编辑这个内容块");
+                                        blocked_rects.push(maint_resp.rect);
+                                        if maint_resp.clicked() {
+                                            *action = Some(IndexDetailAction::OpenUnit(uid, pos));
+                                            return;
+                                        }
+                                        if locked {
+                                            let follow_resp = ui.button(
+                                                egui::RichText::new(&follow_label).size(11.5),
+                                            );
+                                            blocked_rects.push(follow_resp.rect);
+                                            if follow_resp.clicked() {
+                                                let mut es = entries.clone();
+                                                es[pos]["policy"] = json!("follow_latest");
+                                                es[pos]["locked_semver"] = Value::Null;
+                                                *action =
+                                                    Some(IndexDetailAction::Commit(es, "保持最新"));
+                                                return;
+                                            }
+                                        } else {
+                                            let follow_resp = ui.add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(&follow_label)
+                                                        .size(11.5)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(ACCENT)
+                                                .corner_radius(5),
+                                            );
+                                            blocked_rects.push(follow_resp.rect);
+                                        }
+                                        let version_resp = ui
+                                            .button(
+                                                egui::RichText::new(tr("更换版本"))
+                                                    .size(11.5)
+                                                    .color(palette_color(ACCENT_DEEP)),
+                                            )
+                                            .on_hover_text(tr("打开版本管理，切换这个条目引用的版本"));
+                                        blocked_rects.push(version_resp.rect);
+                                        if version_resp.clicked() {
+                                            self.overlays.push(Overlay::AllVersions {
+                                                entry_pos: pos,
+                                                index_id: st.index_id.clone(),
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                // 用户裁定 2026-12-01：「摘录 N 页」标签
+                                // 完全移除，不再渲染。excerpt_slots 数据
+                                // 照常写入、照常决定条目播放哪些页，
+                                // 只是界面上不再打这个标签。
+                                if re.get("substituted").and_then(|x| x.as_bool()) == Some(true) {
+                                    chip(ui, tr("原版已删 · 已替代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                }
+                            });
+                            if st.confirm_remove_entry == Some(pos) {
+                                ui.add_space(4.0);
+                                let entry_name = re
+                                    .get("unit_name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("");
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "删除条目「{entry_name}」？"
+                                    ))
+                                    .strong()
+                                    .size(12.5),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "只从这个索引里移除这一个条目，内容库里的内容块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。",
+                                    )
+                                    .size(12.0)
+                                    .color(palette_color(TEXT_WEAK)),
+                                );
+                                ui.horizontal(|ui| {
+                                    let cancel_resp = btn_weak(ui, "取消");
+                                    blocked_rects.push(cancel_resp.rect);
+                                    if cancel_resp.clicked() {
+                                        st.confirm_remove_entry = None;
+                                    }
+                                    let confirm_resp = btn_danger(ui, "确认删除");
+                                    blocked_rects.push(confirm_resp.rect);
+                                    if confirm_resp.clicked() {
+                                        let mut es = entries.clone();
+                                        es.remove(pos);
+                                        *action = Some(IndexDetailAction::Commit(
+                                            es,
+                                            "删除条目",
+                                        ));
+                                        st.confirm_remove_entry = None;
+                                        return;
+                                    }
+                                });
+                            }
+                            // Version quick strip (prototype
+                            // .entry-quick): one small card per
+                            // version of the entry's line, new
+                            // to old — thumbnail + version
+                            // number; the current one carries
+                            // the accent frame; overflow goes
+                            // to the 更多 version manager.
+                            if !versions.is_empty() {
+                                let cur_id = if ver.is_object() {
+                                    s(&ver, "id")
+                                } else {
+                                    String::new()
+                                };
+                                let latest_id = s(&versions[0], "id");
+                                // 用户 2026-11-30：速览缩略图再放大到
+                                // 160（此前 118），每格占位 168（160+8 间距）。
+                                let max_quick = ((ui.available_width() + 8.0) / 168.0)
+                                    .floor()
+                                    .clamp(1.0, 6.0) as usize;
+                                let shown = max_quick.min(versions.len());
+                                ui.horizontal_wrapped(|ui| {
+                                    for v in versions.iter().take(shown) {
+                                        let vid = s(v, "id");
+                                        let is_cur = vid == cur_id;
+                                        ui.vertical(|ui| {
+                                            let thumb_resp =
+                                                // 用户 2026-11-30：速览缩略图 118 -> 160。
+                                                self.thumb_response(ui, &vid, 0, 160.0, is_cur);
+                                            blocked_rects.push(thumb_resp.rect);
+                                            // User ruling 2026-11-30: a
+                                            // double-click previews this
+                                            // version in #406 and does NOT
+                                            // switch (egui reports
+                                            // double_clicked and clicked in
+                                            // the same frame — the branch
+                                            // order is the arbitration); a
+                                            // single click keeps switching.
+                                            if thumb_resp.double_clicked() {
+                                                // Bind data rides along
+                                                // (language module phase 1,
+                                                // PLAN §2.6): read directly
+                                                // for the entry's unit.
+                                                let (bindings, targets, cur_lang) = self
+                                                    .light_bind_data(
+                                                        &s(&entry, "unit_id"),
+                                                        &s(v, "id"),
+                                                    );
+                                                self.overlays.retain(|o| {
+                                                    !matches!(o, Overlay::Light(_))
+                                                });
+                                                self.overlays.push(Overlay::Light(
+                                                    LightState {
+                                                        unit_id: s(&entry, "unit_id"),
+                                                        version: v.clone(),
+                                                        slot: 0,
+                                                        pages: light_pages_of(&v),
+                                                        index: 0,
+                                                        ctx: LightCtx::Plain,
+                                                        bindings,
+                                                        targets,
+                                                        target_index: 0,
+                                                        note_edit: None,
+                                                        note_edit_focus: false,
+                                                        note_mine: false,
+                                                        my_note: None,
+                                                        my_note_key: None,
+                                                        variants: None,
+                                                        variants_for: None,
+                                                        cur_lang,
+                                                        main_lang: None,
+                                                        rail_press: None,
+                                                        module_sel: None,
+                                                        plus_pending: None,
+                                                        bind_cut: None,
+                                                        lang_menu_open: false,
+                                                        lang_input: String::new(),
+                                                    },
+                                                ));
+                                            } else if thumb_resp.clicked() {
+                                                let is_latest = vid == latest_id;
+                                                *action = Some(IndexDetailAction::SwitchVersion(
+                                                    pos, vid, s(v, "semver"), is_latest,
+                                                ));
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "v{}",
+                                                    s(v, "semver")
+                                                ))
+                                                .size(10.5)
+                                                .color(palette_color(if is_cur {
+                                                    ACCENT_DEEP
+                                                } else {
+                                                    TEXT_WEAK
+                                                })),
+                                            );
+                                        });
+                                    }
+                                    if shown < versions.len() {
+                                        let more_resp = ui.button(craft_i18n::fmt(
+                                            tr("更多 · +{n}"),
+                                            &[(
+                                                "n",
+                                                (versions.len() - shown).to_string().as_str(),
+                                            )],
+                                        ));
+                                        blocked_rects.push(more_resp.rect);
+                                        if more_resp.clicked() {
+                                            self.overlays.push(Overlay::AllVersions {
+                                                entry_pos: pos,
+                                                index_id: st.index_id.clone(),
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    });
+                });
+                let card_rect = frame_resp.response.rect;
+                card_rects.push((pos, card_rect));
+                content_rects.push(card_rect);
+                if st
+                    .entry_drag
+                    .as_ref()
+                    .is_some_and(|moving| moving.contains(&pos))
+                {
+                    ui.painter().rect_filled(
+                        card_rect,
+                        6.0,
+                        palette_color(APP_BG).gamma_multiply(0.55),
+                    );
+                }
+                // Selected state: accent frame, 1.5px, color
+                // only — no outer ring, no geometry change
+                // (border ruling 2026-11-27).
+                if st.entry_is_selected(pos) {
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        6.0,
+                        egui::Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                // Click selection — the content wall's exact
+                // semantics (2026-11-26 ruling): plain click =
+                // fresh single selection (multi cleared, anchor
+                // moves), Ctrl/⌘ toggles in the multi set,
+                // Shift selects the anchor-to-target range
+                // (Ctrl+Shift appends it), anchor stays on
+                // Shift. A release that ends an armed drag is
+                // suppressed — the drag already spoke for it.
+                let interact_pos = ui.input(|i| i.pointer.interact_pos());
+                let over_child = interact_pos
+                    .is_some_and(|p| blocked_rects.iter().any(|rect| rect.contains(p)));
+                if !over_child {
+                    let resp = ui.interact(
+                        card_rect,
+                        ui.scope_id().with(("idx_entry", pos)),
+                        egui::Sense::click(),
+                    );
+                    if resp.clicked() && !st.entry_suppress_click {
+                        let mods = ui.input(|i| i.modifiers);
+                        let multi_key = mods.command || mods.ctrl;
+                        if mods.shift {
+                            match st.entry_anchor.filter(|a| *a < entries.len()) {
+                                Some(anchor) => {
+                                    let (lo, hi) = if anchor <= pos {
+                                        (anchor, pos)
+                                    } else {
+                                        (pos, anchor)
+                                    };
+                                    if multi_key {
+                                        for p in lo..=hi {
+                                            if !st.entry_sel.contains(&p) {
+                                                st.entry_sel.push(p);
+                                            }
+                                        }
+                                    } else {
+                                        st.entry_sel = (lo..=hi).collect();
+                                    }
+                                }
+                                None => {
+                                    st.entry_sel.clear();
+                                    st.entry_anchor = Some(pos);
+                                }
+                            }
+                        } else if multi_key {
+                            // Seed the set with the anchor's
+                            // implicit membership before
+                            // toggling: a plain click leaves
+                            // the selection in the anchor alone
+                            // (set empty), and toggling against
+                            // the bare set dropped that entry
+                            // from the effective selection —
+                            // a Ctrl+click read as a plain
+                            // click (user report 2026-12-01;
+                            // same fix as select.rs).
+                            if st.entry_sel.is_empty() {
+                                if let Some(a) =
+                                    st.entry_anchor.filter(|a| *a < entries.len())
+                                {
+                                    st.entry_sel.push(a);
+                                }
+                            }
+                            if let Some(ix) = st.entry_sel.iter().position(|p| *p == pos) {
+                                st.entry_sel.remove(ix);
+                            } else {
+                                st.entry_sel.push(pos);
+                            }
+                            // Toggling the last selected entry
+                            // off empties the selection — the
+                            // anchor goes too, or the
+                            // entry_targets fallback would
+                            // resurrect it.
+                            st.entry_anchor = if st.entry_sel.is_empty() {
+                                None
+                            } else {
+                                Some(pos)
+                            };
+                        } else {
+                            st.entry_sel.clear();
+                            st.entry_anchor = Some(pos);
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                let next_insert = insert_bar(
+                    ui,
+                    pos + 1,
+                    action,
+                    st.insert_choice,
+                    st.pinned_seam == Some(pos + 1),
+                );
+                insert_rects.push((pos + 1, next_insert));
+                content_rects.push(next_insert);
+                ui.add_space(4.0);
+            }
+            // ── Drag (long-press) + blank-click resolution ──
+            // Same gate numbers as the card drag on the content
+            // wall: a press arms after 400 ms held within a
+            // 10 pt tolerance; earlier movement past the
+            // tolerance reads as a scroll and drops the
+            // candidate. Esc cancels an armed drag.
+            let now = ui.input(|i| i.time);
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                st.entry_drag = None;
+                st.entry_press = None;
+                // The pinned seam retires with the same press
+                // (B line — the #30 wall's rule for its pin);
+                // the app-level back key stands down while a
+                // pin stands (esc_interaction_active). A
+                // focused field keeps its Esc, as there.
+                if ui.ctx().memory(|m| m.focused().is_none()) {
+                    st.pinned_seam = None;
+                }
+            }
+            // Blank click (press + release inside the viewport,
+            // neither on any card or insert bar, ≤ 6 pt of
+            // travel, no drag armed): clear anchor + multi
+            // together (2026-11-26 ruling).
+            if ui.input(|i| i.pointer.primary_released())
+                && st.entry_drag.is_none()
+                && !st.entry_suppress_click
+            {
+                let origin = ui.input(|i| i.pointer.press_origin());
+                let release = ui.input(|i| i.pointer.interact_pos());
+                if let (Some(o), Some(r)) = (origin, release) {
+                    let viewport = ui.clip_rect();
+                    let on_content = content_rects.iter().any(|rect| rect.contains(o))
+                        || content_rects.iter().any(|rect| rect.contains(r));
+                    if viewport.contains(o)
+                        && viewport.contains(r)
+                        && !on_content
+                        && o.distance(r) <= 6.0
+                    {
+                        st.entry_anchor = None;
+                        st.entry_sel.clear();
+                        // The pin retires with the selection
+                        // (B line — the #30 wall's blank-click
+                        // rule for its pinned seam).
+                        st.pinned_seam = None;
+                    }
+                }
+            }
+            if let Some(moving) = st.entry_drag.clone() {
+                if primary_down {
+                    if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                        let mut target = entries.len();
+                        for (cp, rect) in &card_rects {
+                            if p.y < rect.center().y {
+                                target = *cp;
+                                break;
+                            }
+                        }
+                        st.entry_drop = target;
+                    }
+                    // The active seam is the insert affordance
+                    // itself, so dragging and clicking share one
+                    // exact insertion line.
+                    if let Some((_, rect)) = insert_rects
+                        .iter()
+                        .find(|(at, _)| *at == st.entry_drop)
+                    {
+                        paint_insert_affordance(ui, *rect, true);
+                    }
+                    if let Some(press) = &st.entry_press {
+                        if press.gate.armed {
+                            if let Some(pos) = ui.input(|i| {
+                                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                            }) {
+                                let clip = ui.clip_rect();
+                                let mut top_left = pos - press.grab;
+                                top_left.x = top_left.x.clamp(
+                                    clip.left(),
+                                    (clip.right() - press.size.x).max(clip.left()),
+                                );
+                                top_left.y = top_left.y.clamp(
+                                    clip.top(),
+                                    (clip.bottom() - press.size.y).max(clip.top()),
+                                );
+                                let ghost =
+                                    egui::Rect::from_min_size(top_left, press.size);
+                                paint_drag_ghost(ui, ghost, &press.title, moving.len());
+                            }
+                        }
+                    }
+                } else {
+                    // Release: commit the reorder (prototype
+                    // drop semantics: the moving block lands at
+                    // the seam; a commit records it).
+                    st.entry_drag = None;
+                    st.entry_press = None;
+                    let target = st.entry_drop.min(entries.len());
+                    let removed: Vec<Value> = moving
+                        .iter()
+                        .filter_map(|p| entries.get(*p).cloned())
+                        .collect();
+                    if !removed.is_empty() {
+                        let rest: Vec<Value> = entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(ix, _)| !moving.contains(ix))
+                            .map(|(_, e)| e.clone())
+                            .collect();
+                        let below = moving.iter().filter(|p| **p < target).count();
+                        let insert_at = target.saturating_sub(below).min(rest.len());
+                        let mut es = rest;
+                        for (off, e) in removed.iter().enumerate() {
+                            es.insert(insert_at + off, e.clone());
+                        }
+                        if es != entries {
+                            if removed.len() == 1 {
+                                st.entry_anchor = Some(insert_at);
+                                st.entry_sel.clear();
+                            } else {
+                                st.entry_sel =
+                                    (insert_at..insert_at + removed.len()).collect();
+                                st.entry_anchor = Some(insert_at);
+                            }
+                            *action =
+                                Some(IndexDetailAction::Commit(es, "排序变更"));
+                        }
+                    }
+                }
+            } else {
+                let mut cancel = false;
+                let mut arm = None;
+                if let Some(press) = &mut st.entry_press {
+                    match press.gate.update(ui.ctx()) {
+                        LongPressStep::Keep => {}
+                        LongPressStep::Cancel => cancel = true,
+                        LongPressStep::Arm => arm = Some(press.pos),
+                    }
+                }
+                if cancel {
+                    st.entry_press = None;
+                }
+                if let Some(press_pos) = arm {
+                    let targets = st.entry_targets();
+                    let moving = if targets.len() > 1 && targets.contains(&press_pos) {
+                        targets
+                    } else {
+                        vec![press_pos]
+                    };
+                    st.entry_drop = press_pos;
+                    // The drag's own seam takes over the
+                    // gesture: the pin stands down (B line —
+                    // the #30 wall's rule).
+                    st.pinned_seam = None;
+                    st.entry_drag = Some(moving);
+                    st.entry_suppress_click = true;
+                }
+                if st.entry_press.is_none() && ui.input(|i| i.pointer.primary_pressed()) {
+                    if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                        if let Some((cp, rect)) = card_rects
+                            .iter()
+                            .find(|(_, r)| r.contains(origin))
+                            .copied()
+                        {
+                            let title = resolved
+                                .get(cp)
+                                .and_then(|r| r.get("unit_name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            st.entry_press = Some(EntryPress {
+                                pos: cp,
+                                title,
+                                gate: LongPressGate::start(now, origin),
+                                grab: origin - rect.min,
+                                size: rect.size(),
+                            });
+                        }
+                    }
+                }
+            }
+            if !primary_down && st.entry_drag.is_none() {
+                st.entry_suppress_click = false;
+            }
+        });
+    }
+}

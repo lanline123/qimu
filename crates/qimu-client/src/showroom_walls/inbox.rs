@@ -1,0 +1,283 @@
+//! 收件墙：收件视图与分享卡片。
+
+use crate::*;
+use super::*;
+
+impl App {
+    pub(crate) fn inbox_view(&mut self, ui: &mut egui::Ui) {
+        let items = self.inbox_wall_items();
+        egui::ScrollArea::vertical()
+            .id_salt("showroom-inbox")
+            .show(ui, |ui| {
+                // Pending LAN shares （待保存） sit above the
+                // server-share wall (lan_share.rs).
+                self.lan_pending_section(ui);
+                self.showroom_cards(
+                    ui,
+                    &items,
+                    Self::showroom_shared_card,
+                );
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
+            });
+    }
+
+    pub(crate) fn showroom_shared_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
+        let title = s(item, "title");
+        let id = s(item, "item_id");
+        let cover = self.showroom_cover(&id);
+        let saved = self.share_in_library(item);
+        let cover_response = self.showroom_card(
+            ui,
+            width,
+            &title,
+            &cover,
+            if self.showroom.multi.is_empty() {
+                self.showroom.selected_card.as_deref() == Some(id.as_str())
+            } else {
+                self.showroom.multi.contains(&id)
+            },
+            CardVariant::Normal,
+            |app, ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {}",
+                        s(item, "from_name"),
+                        fmt_time(i(item, "created_ms"))
+                    ))
+                    .small()
+                    .weak(),
+                );
+                let note = s(item, "note");
+                if !note.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{}：{note}", tr("分享说明")))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                let offline = item["item_kind"] == "showroom"
+                    && !app.org_online()
+                    && !app.sr_bundle_cached(&id);
+                let pages = showroom_pages(item).len() as i64;
+                card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
+                    src_zone_chip(ui, item);
+                    if offline {
+                        // Offline with no complete local bundle
+                        // (T3 ruling): a status chip instead of
+                        // the action row. Non-showroom shares
+                        // keep their save action — the bundle
+                        // test only speaks for showroom decks.
+                        chip(
+                            ui,
+                            tr("离线不可用"),
+                            palette_color(CHIP_ORANGE_FG),
+                            CHIP_ORANGE_BG,
+                        );
+                    } else if saved {
+                        chip(
+                            ui,
+                            tr("已在我的库"),
+                            palette_color(CHIP_GRAY_FG),
+                            CHIP_GRAY_BG,
+                        );
+                    }
+                });
+                if !offline {
+                    ui.horizontal_wrapped(|ui| {
+                        let kind = s(item, "item_kind");
+                        if (kind == "showroom"
+                            || ((kind == "unit" || kind == "index") && app.org_online()))
+                            && ui.small_button(tr("打开详情")).clicked()
+                        {
+                            app.open_shared_ref(&kind, &id, &title);
+                        }
+                        if item["item_kind"] == "product"
+                            && app.org_online()
+                            && ui.small_button(tr("打开详情")).clicked()
+                        {
+                            app.open_shared_product(&id);
+                        }
+                        if !saved
+                            && app.org_online()
+                            && ui.small_button(tr("保存到我的库")).clicked()
+                        {
+                            let sid = s(item, "id");
+                            app.open_pull_dialog(item, Some(sid));
+                        }
+                    });
+                }
+            },
+        );
+        // While this card belongs to an armed inbox drag it
+        // wears the content wall's wash: the gesture is a
+        // move now, not a click (move-to-folder, user ruling
+        // 2026-12-02).
+        if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || (self.showroom.zone == "all"
+                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
+        {
+            ui.painter().rect_filled(
+                cover_response,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
+            );
+        }
+        // Move-to-folder drag: a fresh primary press on the
+        // cover starts the shared long-press watch;
+        // showroom_wall's housekeeping arms it and the
+        // sidebar's inbox tree consumes the drop into the
+        // inbox assignment map. Only the inbox zone arms one
+        // — the groups wall and the 全部 wall render this
+        // same card with no inbox folder tree beside them.
+        // The dragged set is the wall's effective selection
+        // when this card belongs to it, this card alone
+        // otherwise (the content wall's CardDrag rule).
+        if self.showroom.zone == "inbox"
+            && self.showroom.inbox_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_response.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_response.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.inbox_press = Some(InboxPress {
+                    ids,
+                    title: title.clone(),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_response.min,
+                    size: cover_response.size(),
+                });
+            }
+        }
+        // Armed for this card — read off the press, or off
+        // the live payload: on the release frame the
+        // housekeeping has already retired the press, and the
+        // payload (read as this pass's snapshot) is what keeps
+        // the gesture's last frame from also landing as a
+        // click (content_wall's discipline).
+        // The #10 order drag (user ruling 2026-12-02): on
+        // the merged wall the same long-press watch starts
+        // an order press instead — the folder tree the home
+        // zone's press feeds does not stand beside this
+        // wall. The dragged set is the wall's effective
+        // selection when this card belongs to it, this card
+        // alone otherwise (the content wall's CardDrag rule,
+        // read in the merged wall's selection space).
+        if self.showroom.zone == "all"
+            && self.showroom.order_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_response.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_response.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.order_press = Some(DeckOrderPress {
+                    ids,
+                    title: title.clone(),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_response.min,
+                    size: cover_response.size(),
+                });
+            }
+        }
+        // An armed order drag owns this card's gesture the
+        // same way the home zone's drag does: no open, no
+        // select — all_wall's resolve performs the drop.
+        let order_armed = self.showroom.zone == "all"
+            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
+        let inbox_armed = matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx())
+                .is_some_and(|p| p.ids.iter().any(|t| t == &id))
+            || order_armed;
+        let response = ui.interact(
+            cover_response,
+            ui.scope_id().with(("share", s(item, "id"))),
+            egui::Sense::click(),
+        );
+        if inbox_armed {
+            // An armed drag owns this gesture: no open, no
+            // select (the folder tree or the housekeeping
+            // resolves the release).
+        } else if response.double_clicked() && self.share_ref_openable(item, &id) {
+            let kind = s(item, "item_kind");
+            self.open_shared_ref(&kind, &id, &title);
+        } else if response.double_clicked()
+            && item["item_kind"] == "product"
+            && self.org_online()
+        {
+            self.open_shared_product(&id);
+        } else if response.clicked() {
+            // The shared selection model: this card had no
+            // click selection at all — a plain click now
+            // selects like every other wall (the deck bar's
+            // count and views read the same fields).
+            let mods = ui.input(|i| i.modifiers);
+            let order = self.sr_wall_order();
+            self.showroom.select_click(&order, &id, mods);
+        }
+    }
+
+    /// Inbox shares not yet saved into my library — the
+    /// prototype's unsavedInbox count behind 待保存 · N.
+    pub(crate) fn inbox_unsaved_count(&self) -> usize {
+        self.inbox
+            .iter()
+            .filter(|item| !self.share_in_library(item))
+            .count()
+    }
+
+    /// The inbox wall's items (inbox_view's own source
+    /// filter, plus the 待保存 unsaved-only filter when the
+    /// sidebar toggle is on, plus the inbox folder filter:
+    /// with an inbox folder selected, only the shares filed
+    /// into it show — the client-side inbox assignment map,
+    /// honored exactly as the plaza wall honors its own
+    /// (move-to-folder, user ruling 2026-12-02); no selection
+    /// passes everything, exactly as before), shared by the
+    /// wall render and the selection display order.
+    pub(crate) fn inbox_wall_items(&self) -> Vec<Value> {
+        self.inbox
+            .iter()
+            .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
+            .filter(|item| !self.showroom.inbox_unsaved_only || !self.share_in_library(item))
+            .filter(|item| {
+                self.folder_filter_ok(
+                    &self.showroom.inbox_folder,
+                    &self.inbox_folder_of(&s(item, "item_id")),
+                )
+            })
+            .cloned()
+            .collect()
+    }
+}

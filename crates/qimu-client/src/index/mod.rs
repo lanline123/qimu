@@ -1,0 +1,863 @@
+//! 索引域（#7/#7c）：索引状态、总览/详情、条目编排、选页与插入排序。
+//!
+//! 子模块分工（2026-12-03 长文件拆分，纯搬移自原 index.rs）：
+//! - `overview`：总览墙——帧主体、卡片渲染、文件夹筛选分区与拖拽排序；
+//! - `detail`：详情——打开/加载/条目提交、版本切换与导出、详情主体；
+//! - `pick`：选页流——选页条、版本选页、新建索引选页与插入序入口；
+//! - `paste`：条目剪贴板——条目复制/剪切、粘贴落点与 PPT 插入；
+//! - `insert_order`：插入排序——条目插入序的确认面；
+//! 本文件只留共享状态类型、语言线 helpers 与页面导航壳（ix_nav_body）。
+//! 新功能落点规矩：新职责域开新的子文件，不往 mod.rs 与既有子文件里堆；
+//! 只有跨域共用的状态类型与 helpers 才进 mod.rs。
+
+use super::*;
+
+mod detail;
+mod insert_order;
+mod overview;
+mod paste;
+mod pick;
+
+
+pub(super) struct IndexState {
+    /// 概览按文件夹筛选（页级：概览帧与导航树共用）。
+    pub(super) overview_folder: Option<String>,
+    pub(super) overview_controls: IndexOverviewControls,
+    pub(super) stack: NavStack<IndexFrame>,
+}
+
+impl Default for IndexState {
+    fn default() -> Self {
+        Self {
+            overview_folder: None,
+            overview_controls: IndexOverviewControls::default(),
+            stack: NavStack::new(IndexFrame::Overview(OverviewState::default())),
+        }
+    }
+}
+
+/// One frame of the index page's drill stack (design §3).
+pub(super) enum IndexFrame {
+    Overview(OverviewState),
+    Detail(IndexDetailState),
+}
+
+pub(super) enum IndexDetailAction {
+    Reload,
+    ChangeBranch(String),
+    FocusCommit {
+        branch: String,
+        id: String,
+    },
+    OpenGraphTarget {
+        index: String,
+        branch: String,
+        commit: Option<String>,
+    },
+    OpenUnit(String, usize),
+    Export(&'static str),
+    Commit(Vec<Value>, &'static str),
+    Insert(usize),
+    /// 粘贴到此位 (paste plan §2.3): the insert strip's
+    /// two-way choice resolved to the clipboard — paste the
+    /// clipboard's pages as entries at this position.
+    PasteAt(usize),
+    /// 插入 PPT 文件到此位 (B line, user ruling 2026-12-02):
+    /// the insert strip's choice resolved to a whole .pptx
+    /// file — pick one and insert its pages as entries at
+    /// this position, through the whole-PPT insertion the
+    /// CF_HDROP paste route also lands through.
+    InsertPptxAt(usize),
+    /// Arm (Some) or cancel (None) the insert strip's two-way
+    /// choice at a position (paste plan §2.3).
+    ArmInsertChoice(Option<usize>),
+    /// Activate an insertion seam without entering page-pick
+    /// mode: clicking the strip body pins the paste landing;
+    /// the circular + remains the explicit page-library picker.
+    ActivateSeam(usize),
+    /// 重选页面 (prototype #idxRePickBtn, restored as a real
+    /// feature by user ruling 2026-11-27): re-pick the pages of
+    /// the one selected entry through the insert pick channel
+    /// with replace semantics.
+    RePick(usize),
+    SwitchVersion(usize, String, String, bool),
+    /// Open the historical snapshot wall for one commit
+    /// (snapshot design §2.1): the payload is fetched when
+    /// the action dispatches.
+    OpenSnapshot {
+        commit_id: String,
+        label: String,
+    },
+    CloseSnapshot,
+    /// Export the open snapshot's deck as of its commit.
+    ExportSnapshot,
+    /// Export a specific commit snapshot (from #20.1.3 version cards).
+    ExportCommitSnapshot {
+        commit_id: String,
+        label: String,
+    },
+    /// Open the two-commit compare face (snapshot design
+    /// §2.2); both payloads are fetched at dispatch.
+    OpenCompare {
+        a: String,
+        b: String,
+    },
+    CloseCompare,
+}
+
+/// The input key of the overview partition cache: the two
+/// table generations (every landing that replaces the
+/// folders / indexes tables bumps its generation — see
+/// App::folders_gen), the overview controls, the history
+/// toggles, the sidebar folder filter and the reader's own
+/// name (the private sink is maintainer-shaped). While a
+/// cached partition's key equals the freshly built one, the
+/// partition is reused verbatim: the display order's inputs
+/// are exactly these, so a key hit is a proof nothing the
+/// partition reads has moved.
+#[derive(Clone, PartialEq)]
+pub(super) struct OverviewPartitionKey {
+    indexes_gen: u64,
+    folders_gen: u64,
+    controls: IndexOverviewControls,
+    hist_open: std::collections::HashSet<String>,
+    filter: Option<String>,
+    my_name: String,
+}
+
+/// The overview's display partition, computed once per key:
+/// the folder sections and the unpublished sink (the
+/// partition's own output), the display order the Shift
+/// ranges and the deck bar read, and the folders table's
+/// main-index pairs for the card tag row. Before this cache
+/// existed, index_overview recomputed all of it on every
+/// frame — a full clone of the index table, a repartition,
+/// a per-item folder-path resolution and a per-group sort —
+/// and a drag in progress paid that on every dragged frame
+/// even though its inputs cannot change mid-gesture.
+pub(super) struct OverviewPartitionCache {
+    key: OverviewPartitionKey,
+    sections: Vec<index_controls::IndexFolderSection>,
+    unpub: Vec<Value>,
+    order: Vec<String>,
+    main_pairs: std::collections::HashSet<(String, String)>,
+}
+
+/// 概览帧状态：卡片墙的选择（与页面墙同一套共用选择模型，
+/// 用户 2026-11-30 裁定全站卡片墙统一）与每组展开的历史开关。
+#[derive(Default)]
+pub(super) struct OverviewState {
+    /// The range anchor / single selection, as before.
+    pub(super) selected: Option<String>,
+    /// Ctrl/⌘-click multi-selection, in click order. The
+    /// effective set is `multi` when non-empty, else the
+    /// anchor as a one-index set (see `targets`).
+    pub(super) multi: Vec<String>,
+    /// Full card rects and section header rows of the
+    /// current frame's grid render, rebuilt by every
+    /// index_overview render: the blank-click hit test
+    /// reads them — a press on any of these is content,
+    /// never background (the content wall's wall_blank_hit
+    /// shape).
+    pub(super) card_rects: Vec<egui::Rect>,
+    /// Card geometry for the drag machine, in display order:
+    /// (index id, home folder — None for the folder-less
+    /// root group, rect). Rebuilt alongside card_rects by
+    /// every index_overview render; the overview drag's seam
+    /// resolution reads it after the scroll area, the content
+    /// wall's shape. card_rects itself keeps its blank-click
+    /// role — it also holds section header rows, which are
+    /// content for the hit test but are not cards and must
+    /// never enter the seam geometry.
+    pub(super) drag_rects: Vec<(String, Option<String>, egui::Rect)>,
+    /// Folder-section regions of the current frame: (home
+    /// folder, region from the section header's top to its
+    /// grid's end) — the shared seam target's block fallback
+    /// reads them, as on the content wall. The unpublished
+    /// sink contributes no block: it is not a folder group.
+    pub(super) block_rects: Vec<(Option<String>, egui::Rect)>,
+    /// The overview card drag's in-progress long press (the
+    /// content wall's CardPress pattern, on the shared
+    /// LongPressGate) — ONE press for both drags this wall
+    /// owns (user ruling 2026-12-02): created after the
+    /// render from the frame's drag_rects, armed by the gate
+    /// housekeeping at index_overview's top, and resolved by
+    /// target — the wall's own reseat resolve after the
+    /// render, or the sidebar's index tree for the
+    /// move-to-folder filing.
+    pub(super) press: Option<IndexPress>,
+    pub(super) graphs: Option<Result<IndexGraphs, String>>,
+    pub(super) hist_open: std::collections::HashSet<String>,
+    /// The display partition under its input key (see
+    /// OverviewPartitionCache): filled by index_overview,
+    /// read opportunistically by index_overview_display_order
+    /// (the overview's fill is the single writer).
+    pub(super) partition_cache: Option<OverviewPartitionCache>,
+    /// Measured card-row heights for the overview's row
+    /// virtualization, keyed by the card height's bit
+    /// pattern (the outer and the sink grids calibrate
+    /// separately through their own heights): a row of
+    /// unmeasured height builds for real — the content
+    /// wall's measured-first discipline — and a measured
+    /// row outside the visible band is replaced by an
+    /// equal-height spacer, so positions, the total height
+    /// and the scrollbar are unchanged.
+    pub(super) row_h_cal: std::collections::HashMap<u32, f32>,
+    /// The pixels-per-point `row_h_cal` was measured at; a
+    /// zoom change rescales every font metric and invalidates
+    /// the measurements (the content wall's flow_metrics_ppp
+    /// discipline, verbatim).
+    pub(super) row_h_ppp: f32,
+}
+
+impl OverviewState {
+    /// The effective selection the deck bar acts on: the
+    /// multi set when non-empty, else the anchor as a
+    /// one-element set.
+    pub(super) fn targets(&self) -> Vec<String> {
+        if !self.multi.is_empty() {
+            self.multi.clone()
+        } else if let Some(id) = &self.selected {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// One card click under the shared selection model.
+    pub(super) fn select_click(&mut self, order: &[String], id: &str, mods: egui::Modifiers) {
+        apply_wall_select(&mut self.selected, &mut self.multi, order, id, mods);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexDetailView {
+    Wall,
+    Commits,
+    Versions,
+    Exports,
+    Lineage,
+}
+
+/// Which backbar field the in-place editor is open on
+/// (name / note double-click editing, user ruling
+/// 2026-11-27 — the folder flow's treatment, applied to the
+/// index header).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdxEditKind {
+    Name,
+    Note,
+}
+
+/// 索引详情帧状态：一个打开的索引的全部工作状态，随帧销毁。
+pub(super) struct IndexDetailState {
+    pub(super) index_id: String,
+    pub(super) detail: Value,
+    pub(super) branch: String,
+    pub(super) commits: Option<Value>,
+    pub(super) exports: Option<Value>,
+    pub(super) lineage: Option<Result<IndexGraph, String>>,
+    /// Every index's graph, loaded lazily by the lineage
+    /// face (20.1.5) for its ancestor chain and its
+    /// derived-index （派生出） section; the face's own
+    /// graph stays in `lineage` above.
+    pub(super) lineage_all: Option<Result<IndexGraphs, String>>,
+    /// The historical snapshot face (snapshot design §2.1):
+    /// while open it replaces the tabbed faces wholesale.
+    pub(super) snapshot: Option<SnapshotView>,
+    /// The two-commit compare face (snapshot design §2.2);
+    /// takes precedence over the snapshot face while open.
+    pub(super) compare: Option<CompareView>,
+    /// The commit armed as the compare start in the commit
+    /// graph / lineage faces; a compare pick on a different
+    /// commit opens the compare face with the pair.
+    pub(super) compare_pick: Option<String>,
+    pub(super) more_action: Option<IndexMoreAction>,
+    pub(super) view: IndexDetailView,
+    pub(super) selected_commit: Option<String>,
+    /// Selected tag card in #20.1.3 历史版本 (keyed by tag id or commit:name).
+    pub(super) selected_tag: Option<String>,
+    /// When true and multiple branches carry tags, #20.1.3 filters to `branch`.
+    pub(super) versions_branch_only: bool,
+    /// Lazily fetched snapshot payloads per `commit_id` for #20.1.3 cards & reuse.
+    pub(super) tag_snapshots: std::collections::HashMap<String, Result<Value, String>>,
+    /// Commit-graph face (#20.1.2): the all-branch merged
+    /// commit list, lazily loaded by the face itself as
+    /// `{ "commits": [...], "heads": { branch: commit_id } }`
+    /// (the per-branch `commits` field above stays the
+    /// current branch's own walk). None until the face first
+    /// renders; reset with the other related loads.
+    pub(super) commit_graph: Option<Result<Value, String>>,
+    /// Entry-wall remove confirmation (prototype .del-pop
+    /// inrow, drill re-audit N2): the entry position whose
+    /// inline 删除 confirmation is armed. The card's × only
+    /// arms it; the removal commits from the pop's 确认删除.
+    pub(super) confirm_remove_entry: Option<usize>,
+    /// Insert-strip choice (paste plan §2.3): the strip
+    /// position whose click found in-app clipboard pages
+    /// waiting — the strip renders its two-way choice
+    /// （从页面库选 / 粘贴剪贴板页到此位） in place until the
+    /// user picks one or cancels. Any entry commit clears it
+    /// (positions may have shifted under it).
+    pub(super) insert_choice: Option<usize>,
+    /// Pinned insertion seam (B line, user ruling 2026-12-02 —
+    /// the #30 wall's pinned seam carried to the entry wall):
+    /// an entry position (0..=entry_count) whose insert strip
+    /// stays lit and which position-less insertions (paste,
+    /// whole-PPT file insertion) land at. A strip click pins
+    /// its own position as it arms/opens (the dispatch arms
+    /// set it); Esc retires it (the app-level back key stands
+    /// down for it — esc_interaction_active), a blank click
+    /// retires it with the selection, an arming entry drag
+    /// stands it down, and any entry commit retires it
+    /// (positions may have shifted under it — the
+    /// insert_choice rule, same place).
+    pub(super) pinned_seam: Option<usize>,
+    /// Entry-wall selection (user ruling 2026-11-27): the SAME
+    /// model as the content wall — `entry_anchor` is the range
+    /// anchor every plain/Ctrl click moves, `entry_sel` is the
+    /// Ctrl-click multi set in click order, a plain click
+    /// clears the set, a Shift+click replaces it with the
+    /// anchor-to-target range, and a blank click clears both.
+    /// The deck bar's count / delete / cut / copy act on the
+    /// effective set (the multi set when non-empty, else the
+    /// anchor as a one-entry set), and 重选页面 enables on an
+    /// effective set of exactly one.
+    pub(super) entry_anchor: Option<usize>,
+    pub(super) entry_sel: Vec<usize>,
+    /// Long-press drag state for entry reorder (client-wide
+    /// card drag convention: 400 ms hold arms, insertion seam,
+    /// Esc cancels). `entry_press` is the un-armed candidate;
+    /// `entry_drag` the armed moving set (sorted positions);
+    /// `entry_drop` the insertion index in original indexing;
+    /// `entry_suppress_click` keeps the release that ends a
+    /// drag from also landing as a click selection.
+    pub(super) entry_press: Option<EntryPress>,
+    pub(super) entry_drag: Option<Vec<usize>>,
+    pub(super) entry_drop: usize,
+    pub(super) entry_suppress_click: bool,
+    /// Backbar in-place edit (name / note), mirroring the
+    /// folder flow's flow_edit: double-click opens, Enter /
+    /// focus loss commits, Esc cancels.
+    pub(super) idx_edit: Option<(IdxEditKind, String)>,
+    pub(super) idx_edit_focus: bool,
+    /// rendition_id -> versions, semver desc（打开时预取）。
+    pub(super) unit_versions: std::collections::HashMap<String, Vec<Value>>,
+    /// rendition_id -> the rendition's birth language, taken
+    /// from the same prefetch payload: the fallback the
+    /// #20.1.1 candidate narrowing (user ruling 2026-12-03)
+    /// compares by while a version's own language stamp is
+    /// empty.
+    pub(super) unit_rendition_lang: std::collections::HashMap<String, String>,
+    pub(super) merge_dialog: Option<index_merge::MergeDialogState>,
+    pub(super) include_notes: bool,
+    /// Set by in-frame close actions; the dispatcher pops.
+    pub(super) closed: bool,
+}
+
+impl IndexDetailState {
+    pub(super) fn new(index_id: &str, branch: String) -> Self {
+        Self {
+            index_id: index_id.to_string(),
+            detail: json!({}),
+            branch,
+            commits: None,
+            exports: None,
+            lineage: None,
+            lineage_all: None,
+            snapshot: None,
+            compare: None,
+            compare_pick: None,
+            more_action: None,
+            view: IndexDetailView::Wall,
+            selected_commit: None,
+            selected_tag: None,
+            versions_branch_only: false,
+            tag_snapshots: Default::default(),
+            commit_graph: None,
+            confirm_remove_entry: None,
+            insert_choice: None,
+            pinned_seam: None,
+            entry_anchor: None,
+            entry_sel: Vec::new(),
+            entry_press: None,
+            entry_drag: None,
+            entry_drop: 0,
+            entry_suppress_click: false,
+            idx_edit: None,
+            idx_edit_focus: false,
+            unit_versions: Default::default(),
+            unit_rendition_lang: Default::default(),
+            merge_dialog: None,
+            include_notes: true,
+            closed: false,
+        }
+    }
+
+    /// Number of entries the loaded detail currently resolves.
+    pub(super) fn entry_count(&self) -> usize {
+        self.detail
+            .get("resolved_entries")
+            .and_then(|r| r.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0)
+    }
+
+    /// The effective entry selection the deck bar acts on, in
+    /// wall (ascending) order: the Ctrl-click multi set when
+    /// non-empty, else the anchor as a one-entry set — the
+    /// content wall's exact target rule. Stale positions (past
+    /// a reload that shrank the wall) are dropped.
+    pub(super) fn entry_targets(&self) -> Vec<usize> {
+        let n = self.entry_count();
+        let mut out: Vec<usize> = if !self.entry_sel.is_empty() {
+            self.entry_sel.clone()
+        } else if let Some(a) = self.entry_anchor {
+            vec![a]
+        } else {
+            Vec::new()
+        };
+        out.retain(|p| *p < n);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether the card at `pos` renders in the selected state:
+    /// the effective-set rule — the multi set decides when it
+    /// holds anything, else the anchor alone (a Ctrl-toggled-off
+    /// anchor must not keep its ring while out of the set).
+    pub(super) fn entry_is_selected(&self, pos: usize) -> bool {
+        if self.entry_sel.is_empty() {
+            self.entry_anchor == Some(pos)
+        } else {
+            self.entry_sel.contains(&pos)
+        }
+    }
+}
+
+/// Temporary index-initiated modes hosted on the content page (§3.10):
+/// picking an entry's pages, or inserting a new entry, both start from
+/// the index detail and return there — confirm writes one index commit,
+/// cancel writes nothing. The Bind variant is the #105-initiated
+/// sibling (user口径 2026-12-01 19:06): a language module's 绑定
+/// button jumps here to pick the counterpart pages on the page wall;
+/// confirm binds them and returns to the stashed light, cancel
+/// returns without binding. The CreateIndex variant is the
+/// #20-initiated sibling (user ruling 2026-12-02): the 新建索引
+/// button jumps here to pick whole blocks on the page wall; confirm
+/// opens the one-step name dialog and creates the index directly —
+/// the #20.2 create page is abolished, there is no form page.
+#[derive(Clone)]
+pub(super) enum PickState {
+    Pages {
+        index_name: String,
+        entry_pos: usize,
+        unit_id: String,
+        unit_name: String,
+        version_id: String,
+        sel: Vec<bool>,
+    },
+    Insert {
+        index_name: String,
+        at: usize,
+        selected: Vec<InsertPick>,
+        /// 重选页面 replace mode (user ruling 2026-11-27):
+        /// Some(pos) = the confirm REPLACES the entry at pos
+        /// instead of inserting beside it; None = plain insert.
+        replace: Option<usize>,
+        /// Per-block version choices from the version-dive
+        /// (double-click a wall card into its #31 and confirm
+        /// a version there — user ruling 2026-12-02), shared
+        /// with the CreateIndex variant: a choice overrides
+        /// the block's default latest resolution when the
+        /// entries are written, and lives and dies with the
+        /// block's selection (the feeds prune it).
+        versions: Vec<PickVersion>,
+    },
+    Bind {
+        /// The #105 light the button was clicked in, stashed
+        /// whole: settle restores it verbatim (bindings
+        /// refreshed), so the return lands on the same page of
+        /// the same light whatever host rendered it.
+        light: LightState,
+        /// The page the light was opened over — the return
+        /// address (the pick itself lives on Page::Content).
+        home_page: Page,
+        /// The clicked module's language: code + display name.
+        /// Entry context only (the #31 entry lands the frame
+        /// on this language's line): the unified session
+        /// (user ruling 2026-12-03) selects pages of EVERY
+        /// language and routes each at confirm — same
+        /// language as the anchor page groups with it,
+        /// a different language binds into its own module.
+        lang: String,
+        lang_name: String,
+        /// The shared wall selection model (select.rs), keyed
+        /// by page entity id — the drawer's keying, reused.
+        /// Feeds the #31 thumbnails face's page picks.
+        anchor: Option<String>,
+        selected: Vec<String>,
+        /// Whole blocks taken on the #30 wall (user ruling
+        /// 2026-12-03: the wall pick is block-grained — a
+        /// single-version block's card click takes the whole
+        /// block; its pages expand and route per language at
+        /// confirm). Unit ids, click order.
+        blocks: Vec<String>,
+        /// The subject unit's binding rows at pick start: the
+        /// 已绑 / 已被其他页占用 tests read them.
+        bindings: Vec<Value>,
+        /// Page stock of every block whose detail the session
+        /// has opened (the anchor block at the #31 entry,
+        /// each block dived into from the wall): the confirm
+        /// resolves the page picks against it, and the
+        /// thumbnails face reads its states from it.
+        stock: Vec<DrawerPageRef>,
+        /// Settle bookkeeping (user ruling 2026-12-03): the
+        /// content stack is truncated back to this many
+        /// frames when the session settles — the frames the
+        /// session pushed (its #31 entry frame, wall dives)
+        /// go away, the frames it found stand.
+        restore_len: usize,
+        /// Whether the #31 entry pushed its own detail frame
+        /// (false when it reused the frame the light was
+        /// floating over, and for the wall entry, which owns
+        /// no frame): a detail-frame Esc cancels the session
+        /// on the entry frame and steps back one level on a
+        /// frame dived deeper — the threshold is restore_len
+        /// plus this frame when it stands.
+        entry_pushed: bool,
+        /// A host unit frame the wall entry popped to reach
+        /// the wall (the light was floating over that
+        /// block's #31): settle reopens it (through the
+        /// content state's deferred restore) so the restored
+        /// light has its unit host again. Only set when the
+        /// light's home is the content page itself.
+        restore_unit: Option<String>,
+    },
+    CreateIndex {
+        /// Home folder captured when 新建索引 was clicked on
+        /// #20: Some(id) when a real folder was selected in
+        /// the index sidebar (the context the user was
+        /// standing in — it IS the choice, there is no folder
+        /// field any more); None = the default home, 未分类
+        /// (the create call sends folder_id None and the
+        /// index lands folder-less).
+        folder: Option<String>,
+        /// The shared wall selection model (select.rs), keyed
+        /// by unit id — the Bind variant's keying, reused.
+        anchor: Option<String>,
+        selected: Vec<String>,
+        /// Per-block version choices from the version-dive
+        /// (double-click a wall card into its #31 and confirm
+        /// a version there — user ruling 2026-12-02), shared
+        /// with the Insert variant: a choice overrides the
+        /// block's default latest resolution when the entries
+        /// are written, and lives and dies with the block's
+        /// selection (the feeds prune it).
+        versions: Vec<PickVersion>,
+    },
+}
+
+/// The create flow's confirm-step dialog state (user ruling
+/// 2026-12-02): by the time it opens, the picks are resolved
+/// (unit + rendition, the Insert pick's resolution) and the
+/// folder is fixed by the #20 entry context — the dialog
+/// collects only what a form must still ask: the name, plus
+/// the group and scope the abolished #20.2 form carried
+/// (same defaults: first group, `company`).
+#[derive(Clone)]
+pub(super) struct CreateIndexDialog {
+    pub(super) name: String,
+    pub(super) group: String,
+    /// Index visibility scope API value (`company` | `parent_org` |
+    /// `dept_sub` | `dept` | `private`), aligned with prototype/spec §5.6.
+    pub(super) scope: String,
+    pub(super) folder: Option<String>,
+    pub(super) picks: Vec<InsertPick>,
+    /// The picked blocks' version choices (the dive's
+    /// records, filtered to the picks): the submit writes
+    /// their entries locked / on their line.
+    pub(super) versions: Vec<PickVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InsertPick {
+    pub(super) unit_id: String,
+    pub(super) rendition_id: String,
+    pub(super) version_id: String,
+    /// The resolved version's semver (the rendition's
+    /// latest at derivation time) — the `locked_semver`
+    /// a pinned entry built from this pick carries.
+    pub(super) semver: String,
+}
+
+/// One block's version choice from the version-dive shared
+/// by the Insert and CreateIndex picks (user ruling
+/// 2026-12-02): the rendition line and the version the user
+/// confirmed in the block's #31. `locked` mirrors
+/// switch_entry_version's entry semantics — a historical
+/// version locks the entry to it; the line's latest keeps
+/// the entry on follow-latest for that line (the line
+/// itself is still the choice: it replaces the default
+/// resolution's line).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PickVersion {
+    pub(super) unit_id: String,
+    pub(super) rendition_id: String,
+    pub(super) version_id: String,
+    pub(super) semver: String,
+    pub(super) locked: bool,
+}
+
+/// Language-code normalization for the #20.1.1 narrowing:
+/// the core `lang_code_of` table, mirrored — stored version
+/// stamps are codes, but stock rendition languages may
+/// still be display names.
+fn lang_code_client(raw: &str) -> String {
+    match raw.trim() {
+        "中文" | "简体中文" => "zh".to_string(),
+        "英语" | "英文" => "en".to_string(),
+        "日语" | "日文" => "ja".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// A version payload's effective language under the core
+/// caliber (`binding_lang_of`): its own stamp, the
+/// rendition's birth language while the stamp is empty,
+/// Chinese when nothing is set anywhere. A non-object
+/// payload (an entry that resolves to nothing) reads as
+/// the birth language itself.
+fn version_line_lang(v: &Value, rendition_birth_lang: &str) -> String {
+    let stamp = s(v, "lang");
+    let raw = if stamp.is_empty() {
+        rendition_birth_lang
+    } else {
+        &stamp
+    };
+    let code = lang_code_client(raw);
+    if code.is_empty() {
+        "zh".to_string()
+    } else {
+        code
+    }
+}
+
+/// #20.1.1 history candidates narrowed to the entry's own
+/// language line (user ruling 2026-12-03): the quick strip
+/// and the all-versions window offer only versions speaking
+/// the entry's line language. The anchor is the entry's own
+/// language stamp when it carries one (entries are stamped
+/// at creation with the language of the version they were
+/// created against); an unstamped entry — everything
+/// written before the stamp existed — anchors on the
+/// language of the version it currently resolves to, and
+/// an entry that resolves to nothing falls back to its
+/// rendition's birth line. This is the core follow-latest
+/// resolution's anchor caliber, so the strip's first
+/// candidate is the version follow-latest lands on.
+pub(super) fn narrow_versions_to_line(
+    versions: &[Value],
+    resolved: &Value,
+    rendition_birth_lang: &str,
+    entry_lang: &str,
+) -> Vec<Value> {
+    let stamped = lang_code_client(entry_lang);
+    let anchor = if stamped.is_empty() {
+        version_line_lang(resolved, rendition_birth_lang)
+    } else {
+        stamped
+    };
+    versions
+        .iter()
+        .filter(|v| version_line_lang(v, rendition_birth_lang) == anchor)
+        .cloned()
+        .collect()
+}
+
+/// The entry JSON for one picked block, written by both
+/// confirms (create-index submit, insert confirm): the
+/// block's version choice when one exists — its rendition
+/// line, locked to the version when historical, on
+/// follow-latest for that line when the choice is the
+/// line's latest — else the plain default resolution. The
+/// shapes are switch_entry_version's, verbatim.
+pub(super) fn pick_entry_json(pick: &InsertPick, ver: Option<&PickVersion>) -> Value {
+    match ver {
+        Some(v) if v.locked => json!({
+            "unit_id": pick.unit_id,
+            "rendition_id": v.rendition_id,
+            "policy": { "locked": { "version_id": v.version_id } },
+            "locked_semver": v.semver,
+            "excerpt_slots": Value::Null,
+        }),
+        Some(v) => json!({
+            "unit_id": pick.unit_id,
+            "rendition_id": v.rendition_id,
+            "policy": "follow_latest",
+            "locked_semver": Value::Null,
+            "excerpt_slots": Value::Null,
+        }),
+        None => json!({
+            "unit_id": pick.unit_id,
+            "rendition_id": pick.rendition_id,
+            "policy": "follow_latest",
+            "locked_semver": Value::Null,
+            "excerpt_slots": Value::Null,
+        }),
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct InsertOrderCard {
+    pub(super) id: u64,
+    pub(super) pick: InsertPick,
+}
+
+#[derive(Clone)]
+pub(super) struct InsertOrderPress {
+    pub(super) id: u64,
+    pub(super) pos: usize,
+    pub(super) title: String,
+    pub(super) gate: LongPressGate,
+    pub(super) grab: egui::Vec2,
+    pub(super) size: egui::Vec2,
+}
+
+#[derive(Clone)]
+pub(super) struct InsertOrderState {
+    pub(super) cards: Vec<InsertOrderCard>,
+    pub(super) press: Option<InsertOrderPress>,
+    pub(super) drag: Option<u64>,
+    pub(super) drop: usize,
+}
+
+impl InsertOrderState {
+    pub(super) fn new(picks: Vec<InsertPick>) -> Self {
+        let cards: Vec<InsertOrderCard> = picks
+            .into_iter()
+            .enumerate()
+            .map(|(id, pick)| InsertOrderCard {
+                id: id as u64,
+                pick,
+            })
+            .collect();
+        Self {
+            cards,
+            press: None,
+            drag: None,
+            drop: 0,
+        }
+    }
+
+    pub(super) fn move_card(&mut self, dragged: u64, before: usize) {
+        let Some(from) = self.cards.iter().position(|card| card.id == dragged) else {
+            return;
+        };
+        let card = self.cards.remove(from);
+        let to = if from < before { before - 1 } else { before };
+        self.cards.insert(to.min(self.cards.len()), card);
+    }
+
+    pub(super) fn picks(&self) -> Vec<InsertPick> {
+        self.cards.iter().map(|card| card.pick.clone()).collect()
+    }
+}
+
+pub(super) fn toggle_insert_pick(selected: &mut Vec<InsertPick>, pick: InsertPick) {
+    if selected.iter().any(|item| item.unit_id == pick.unit_id) {
+        selected.retain(|item| item.unit_id != pick.unit_id);
+    } else {
+        selected.push(pick);
+    }
+}
+
+impl App {
+    pub(super) fn ix_nav_body(&mut self, ui: &mut egui::Ui) {
+        // 目录 header row, same pattern as the other folder-tree
+        // sidebars (user ruling 2026-11-24).
+        self.sr_folder_header(ui, "index");
+        let (in_detail, mut selected) = match self.index.stack.top() {
+            IndexFrame::Detail(detail) => {
+                let folder = self.index_folder_of(&detail.index_id);
+                // A folder-less index's home is 未分类: keep the
+                // Some("") sentinel so the tree highlights the
+                // 未分类 node rather than 全部.
+                (true, Some(folder))
+            }
+            _ => (false, self.index.overview_folder.clone()),
+        };
+        let previous = selected.clone();
+        self.folder_tree(ui, &mut selected, true, "index");
+        if in_detail && selected != previous {
+            self.index.stack.pop_to(0);
+        }
+        if !in_detail || selected != previous {
+            self.index.overview_folder = selected;
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod line_narrow_tests {
+    use super::*;
+
+    fn versions() -> Vec<Value> {
+        vec![
+            serde_json::json!({"id": "en3", "semver": "3.0.0", "lang": "en"}),
+            serde_json::json!({"id": "zh2", "semver": "2.0.0", "lang": "zh"}),
+            serde_json::json!({"id": "bare", "semver": "1.5.0", "lang": ""}),
+            serde_json::json!({"id": "zh1", "semver": "1.0.0", "lang": "zh"}),
+        ]
+    }
+
+    fn ids(vs: &[Value]) -> Vec<String> {
+        vs.iter()
+            .map(|v| {
+                v.get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn narrows_to_the_resolved_versions_language() {
+        let resolved = serde_json::json!({"id": "zh2", "lang": "zh"});
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh", "");
+        // The English version is off the entry's line; the
+        // empty-stamped one counts as the birth language.
+        assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
+    }
+
+    #[test]
+    fn unresolved_entry_falls_back_to_the_birth_line() {
+        let out = narrow_versions_to_line(&versions(), &Value::Null, "zh", "");
+        assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
+        let out_en = narrow_versions_to_line(&versions(), &Value::Null, "en", "");
+        assert_eq!(ids(&out_en), vec!["en3", "bare"]);
+    }
+
+    #[test]
+    fn display_name_stamps_normalize_to_codes() {
+        let resolved = serde_json::json!({"id": "x", "lang": "中文"});
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh", "");
+        assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
+    }
+
+    #[test]
+    fn entry_stamp_anchors_over_the_resolved_version() {
+        // The entry was stamped English at creation; even
+        // though the version it currently resolves to speaks
+        // Chinese, its line is the English one — the core
+        // follow-latest anchor caliber. (The empty-stamped
+        // candidate still counts as the birth language, so
+        // it stays off the English line here.)
+        let resolved = serde_json::json!({"id": "zh2", "lang": "zh"});
+        let out = narrow_versions_to_line(&versions(), &resolved, "zh", "en");
+        assert_eq!(ids(&out), vec!["en3"]);
+    }
+}

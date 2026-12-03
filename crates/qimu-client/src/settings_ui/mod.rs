@@ -1,0 +1,676 @@
+//! `92` 设置（Page::Settings）视图实现：按角色分区的本机偏好、个人资料、
+//! 组织与授权、公司全局配置、内容语言、AI 翻译与术语库、缓存策略及备份。
+//!
+//! 子模块划分（2026-12-03 拆分，纯搬移、零行为改动）：
+//! - `personal` — 个人偏好、演示偏好与个人资料三个分区的页面方法。
+//! - `storage` — 离线缓存与数据目录、缓存策略、高级功能与备份分区。
+//! - `org` — 组织管理、授权管理与服务器分区。
+//! - `company` — 公司公共资料分区与公司资料编解码。
+//! - `enterprise` — 企业订阅、产品分发管理与本地迁移分区。
+//! - `lang` — 内容语言、语言优先级与 AI 翻译分区。
+//! 新功能落点规矩：新分区页面方法按其分区归入对应子模块；跨分区共用的小件（卡片 / 标题 / 分区注册表 / `SettingsState`）留在 mod.rs，不新开文件。
+
+use super::*;
+
+mod personal;
+mod storage;
+mod org;
+mod company;
+mod enterprise;
+mod lang;
+pub(crate) use personal::*;
+pub(crate) use storage::*;
+pub(crate) use org::*;
+pub(crate) use company::*;
+pub(crate) use enterprise::*;
+pub(crate) use lang::*;
+
+fn role_label(role: &str) -> &'static str {
+    match role {
+        "super" => "超级管理员",
+        "dept_admin" => "部门管理员",
+        _ => "普通成员",
+    }
+}
+
+fn cap_label(cap: &str) -> &'static str {
+    match cap {
+        "view" => "查看",
+        "use" => "使用",
+        "publish" => "发布",
+        "manage" => "管理",
+        other => {
+            let _ = other;
+            "查看"
+        }
+    }
+}
+
+fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(palette_color(CARD_BG))
+        .stroke(egui::Stroke::new(1.0, palette_color(CARD_BORDER)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            // Fill the content area edge to edge (user ruling
+            // 2026-11-30): st_main_body's frame already holds
+            // the 22px side margins, so the card takes the full
+            // available width — no capped, left-hanging column.
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+/// 设置页小字行距倍数（用户口径 2026-11-30：设置内的小字
+/// 提示/说明文字行距统一为 1.5 倍）。经分叉版 epaint 的
+/// TextFormat::line_height 落地：行高 = 字号 × 本倍数，文字
+/// 在行高内垂直居中（CSS 式）。本文件既有的弱色小字（11.5 /
+/// 12.0 两档）已逐处挂上；新写的小字一律走 note_rt，不要再
+/// 手写无行距的弱色小字。
+pub(super) const SETTINGS_NOTE_LINE_HEIGHT: f32 = 1.5;
+
+/// 设置页共用小字提示样式：弱色（TEXT_WEAK）小字 + 1.5 倍
+/// 行距（见 SETTINGS_NOTE_LINE_HEIGHT）。字号由调用方给
+/// （现行小字为 11.5 / 12.0 两档）。
+pub(super) fn note_rt(text: impl Into<String>, size: f32) -> egui::RichText {
+    egui::RichText::new(text)
+        .size(size)
+        .color(palette_color(TEXT_WEAK))
+        .line_height(Some(size * SETTINGS_NOTE_LINE_HEIGHT))
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(
+        egui::RichText::new(tr(title))
+            .strong()
+            .size(15.5)
+            .color(palette_color(TEXT_MAIN)),
+    );
+    if !subtitle.is_empty() {
+        ui.add_space(3.0);
+        ui.label(
+            egui::RichText::new(tr(subtitle))
+                .size(12.0)
+                .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                .color(palette_color(TEXT_WEAK)),
+        );
+    }
+    ui.add_space(10.0);
+}
+
+fn readonly_admin_notice(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        badge(ui, tr("由超级管理员维护"), BadgeTone::Warn);
+        ui.label(
+            egui::RichText::new(tr("部门管理员当前只读查看，无权修改公司级全局配置。"))
+                .size(12.0)
+                .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                .color(palette_color(TEXT_WEAK)),
+        );
+    });
+    ui.add_space(8.0);
+}
+
+pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static str> {
+    if !signed_in {
+        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移"];
+    }
+    let mut sections: Vec<&'static str> = vec![
+        "个人偏好",
+        "演示偏好",
+        "离线缓存",
+        "服务器",
+        "个人资料",
+        "我的提交",
+        "本地迁移",
+    ];
+    if role != "member" {
+        sections.push("组织管理");
+        sections.push("内容组与授权");
+        sections.push("审批队列");
+    }
+    if role == "super" {
+        sections.push("高级功能与备份");
+        sections.push("企业订阅");
+    }
+    if role != "member" {
+        sections.extend(["公司公共资料", "内容语言", "AI 翻译", "离线缓存策略"]);
+    }
+    sections
+}
+
+/// The full canonical settings-section list: the union of
+/// every context list `sections_for_context` can return, in
+/// its own build order (the super role sees exactly this
+/// order). Settings sub-numbers are assigned by
+/// `settings_section_no` in sidebar navigation order
+/// (92.1–92.16, renumber 2026-12-01) — NOT down this
+/// list. The number follows the section's identity, never
+/// its position in a context-visible list: a section a
+/// context hides keeps its number, and the sections
+/// after it never shift up.
+pub(super) const SETTINGS_SECTIONS_ALL: &[&str] = &[
+    "个人偏好",
+    "演示偏好",
+    "离线缓存",
+    "服务器",
+    "个人资料",
+    "我的提交",
+    "本地迁移",
+    "组织管理",
+    "内容组与授权",
+    "审批队列",
+    "高级功能与备份",
+    "企业订阅",
+    "公司公共资料",
+    "内容语言",
+    "AI 翻译",
+    "离线缓存策略",
+];
+
+/// A settings section's page sub-number, "92.1"–"92.16"
+/// by the section's place in the sidebar's navigation
+/// order (the `st_nav_body` groups: 本机与偏好 / 账号与
+/// 提交 / 组织与审批 / 公司全局设置 / 企业功能 — renumber
+/// 2026-12-01, which numbers peer sections in navigation
+/// order). The mapping is by identity: a section a
+/// context hides keeps its number, and no visible list
+/// position ever renumbers a section. None for a name
+/// the table does not hold.
+pub(super) fn settings_section_no(name: &str) -> Option<String> {
+    let no = match name {
+        "个人偏好" => "92.1",
+        "演示偏好" => "92.2",
+        "离线缓存" => "92.3",
+        "服务器" => "92.4",
+        "个人资料" => "92.5",
+        "我的提交" => "92.6",
+        "组织管理" => "92.7",
+        "内容组与授权" => "92.8",
+        "审批队列" => "92.9",
+        "高级功能与备份" => "92.10",
+        "公司公共资料" => "92.11",
+        "内容语言" => "92.12",
+        "AI 翻译" => "92.13",
+        "离线缓存策略" => "92.14",
+        "企业订阅" => "92.15",
+        "本地迁移" => "92.16",
+        _ => return None,
+    };
+    Some(no.to_string())
+}
+
+impl App {
+    /// 按登录身份与权限裁剪的 `92` 设置分区列表（§2.6）。
+    pub(super) fn settings_sections(&self) -> Vec<&'static str> {
+        sections_for_context(self.user.is_some(), &self.role())
+    }
+
+    fn select_settings_section(&mut self, name: &str) {
+        let sections = self.settings_sections();
+        if let Some(pos) = sections.iter().position(|x| *x == name) {
+            self.settings.section = pos;
+        }
+    }
+
+    pub(super) fn st_nav_body(&mut self, ui: &mut egui::Ui) {
+        let sections = self.settings_sections();
+        if self.settings.section >= sections.len() {
+            self.settings.section = 0;
+        }
+        let current = sections[self.settings.section];
+        ui.label(
+            egui::RichText::new(tr("设置分区"))
+                .size(13.0)
+                .strong()
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(4.0);
+        let groups: &[(&str, &[(&str, ChromeIcon)])] = &[
+            (
+                "本机与偏好",
+                &[
+                    ("个人偏好", ChromeIcon::Theme),
+                    ("演示偏好", ChromeIcon::Presenter),
+                    ("离线缓存", ChromeIcon::Download),
+                ],
+            ),
+            (
+                "账号与提交",
+                &[
+                    ("服务器", ChromeIcon::Globe),
+                    ("个人资料", ChromeIcon::Clipboard),
+                    ("我的提交", ChromeIcon::Clipboard),
+                ],
+            ),
+            (
+                "组织与审批",
+                &[
+                    ("组织管理", ChromeIcon::Lineage),
+                    ("内容组与授权", ChromeIcon::Directory),
+                    ("审批队列", ChromeIcon::Active),
+                ],
+            ),
+            (
+                "公司全局设置",
+                &[
+                    ("高级功能与备份", ChromeIcon::Clipboard),
+                    ("公司公共资料", ChromeIcon::Home),
+                    ("内容语言", ChromeIcon::All),
+                    ("AI 翻译", ChromeIcon::Split),
+                    ("离线缓存策略", ChromeIcon::Download),
+                ],
+            ),
+            (
+                "企业功能",
+                &[
+                    ("企业订阅", ChromeIcon::Settings),
+                    ("本地迁移", ChromeIcon::Export),
+                ],
+            ),
+        ];
+        for (caption, items) in groups {
+            let visible: Vec<(&str, ChromeIcon)> = items
+                .iter()
+                .copied()
+                .filter(|(name, _)| sections.iter().any(|x| *x == *name))
+                .collect();
+            if visible.is_empty() {
+                continue;
+            }
+            if !caption.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(tr(caption))
+                        .size(12.0)
+                        .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            }
+            for (name, icon) in visible {
+                let resp = tree_row(ui, current == name, 0.0, Some(icon), tr(name), 12.5);
+                if name == "审批队列" {
+                    let pending = self.showroom_pending.len() + self.submissions_pending.len();
+                    let warn = pending > 0;
+                    let fg = if warn {
+                        palette_color(CHIP_ORANGE_FG)
+                    } else {
+                        palette_color(TEXT_WEAK)
+                    };
+                    let font = egui::FontId::new(10.5, egui::FontFamily::Proportional);
+                    let galley = ui.painter().layout_no_wrap(pending.to_string(), font, fg);
+                    let w = galley.size().x + 10.0;
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(resp.rect.max.x - w - 8.0, resp.rect.center().y - 8.0),
+                        egui::vec2(w, 16.0),
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            rect.center().x - galley.size().x / 2.0,
+                            rect.center().y - galley.size().y / 2.0,
+                        ),
+                        galley,
+                        fg,
+                    );
+                }
+                if resp.clicked() {
+                    if let Some(pos) = sections.iter().position(|x| *x == name) {
+                        self.settings.section = pos;
+                    }
+                }
+            }
+        }
+        if sections.iter().any(|x| *x == "组织管理") {
+            let depts = self
+                .org
+                .get("departments")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let user_count = self
+                .org
+                .get("users")
+                .and_then(|u| u.as_array())
+                .map_or(0, |a| a.len());
+            let mut jump_org: Option<Option<String>> = None;
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(
+                egui::RichText::new(format!("{} · {} 人", tr("公司组织架构"), user_count))
+                    .size(12.5),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                if depts.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("暂无部门"))
+                            .size(12.0)
+                            .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                for d in &depts {
+                    let did = s(d, "id");
+                    if tree_row(
+                        ui,
+                        self.settings.org_sel_dept.as_deref() == Some(did.as_str()),
+                        0.0,
+                        Some(ChromeIcon::Directory),
+                        &s(d, "name"),
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        jump_org = Some(Some(did));
+                    }
+                }
+                ui.add_space(4.0);
+                let add_sub = egui::Button::new(
+                    egui::RichText::new(tr("＋ 在所选部门下新建子部门"))
+                        .size(12.5)
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(ACCENT)
+                .corner_radius(6);
+                if ui
+                    .add_sized([ui.available_width(), 30.0], add_sub)
+                    .clicked()
+                {
+                    jump_org = Some(self.settings.org_sel_dept.clone());
+                }
+                if self.role() == "super" {
+                    let add_root = egui::Button::new(
+                        egui::RichText::new(tr("＋ 新建一级部门"))
+                            .size(12.5)
+                            .color(palette_color(TEXT_MAIN)),
+                    )
+                    .fill(palette_color(HOVER_BG))
+                    .corner_radius(6);
+                    if ui
+                        .add_sized([ui.available_width(), 30.0], add_root)
+                        .clicked()
+                    {
+                        jump_org = Some(None);
+                    }
+                }
+            });
+            if let Some(dept_sel) = jump_org {
+                self.settings.org_sel_dept = dept_sel;
+                self.select_settings_section("组织管理");
+            }
+        }
+    }
+
+    pub(super) fn st_main_body(&mut self, ui: &mut egui::Ui) {
+        let sections = self.settings_sections();
+        if self.settings.section >= sections.len() {
+            self.settings.section = 0;
+        }
+        let current = sections[self.settings.section];
+        egui::Frame::NONE
+            .fill(palette_color(APP_BG))
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 22,
+                top: 20,
+                bottom: 16,
+            })
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading(tr(current));
+                    ui.add_space(14.0);
+                    match current {
+                        "个人偏好" => self.settings_personal_prefs(ui),
+                        "演示偏好" => self.settings_present_prefs(ui),
+                        "离线缓存" => self.settings_offline_cache(ui),
+                        "服务器" => self.settings_servers(ui),
+                        "个人资料" => self.settings_profile(ui),
+                        "我的提交" => self.my_submissions_body(ui),
+                        "组织管理" => self.settings_org(ui),
+                        "内容组与授权" => self.settings_grants(ui),
+                        "审批队列" => self.review_queue_body(ui),
+                        "高级功能与备份" => self.settings_advanced_and_backup(ui),
+                        "公司公共资料" => self.settings_company_profile(ui),
+                        "内容语言" => self.settings_languages(ui),
+                        "AI 翻译" => self.settings_ai(ui),
+                        "离线缓存策略" => self.settings_cache_policy(ui),
+                        "企业订阅" => self.settings_enterprise(ui),
+                        "本地迁移" => self.settings_local_migration(ui),
+                        _ => {}
+                    }
+                });
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_policy_mode_handles_legacy_and_explicit_modes() {
+        assert_eq!(
+            cache_policy_mode(&json!({ "allowed": true, "max_mb": 500 })),
+            "allow"
+        );
+        assert_eq!(
+            cache_policy_mode(&json!({ "allowed": false, "max_mb": 500 })),
+            "forbid"
+        );
+        assert_eq!(
+            cache_policy_mode(&json!({ "allowed": true, "mode": "manual", "max_mb": 500 })),
+            "manual"
+        );
+        assert!(!can_enable_auto_cache(&json!({ "allowed": false })));
+        assert!(can_enable_auto_cache(&json!({
+            "allowed": true,
+            "mode": "manual"
+        })));
+    }
+
+    #[test]
+    fn parse_languages_list_dedupes_and_defaults() {
+        assert_eq!(
+            parse_languages_list("中文, 英语, 中文, 法语"),
+            vec!["中文", "英语", "法语"]
+        );
+        assert_eq!(parse_languages_list("  "), vec!["中文"]);
+    }
+
+    #[test]
+    fn sections_for_context_respects_role_boundaries() {
+        let anon = sections_for_context(false, "member");
+        assert_eq!(
+            anon,
+            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移"]
+        );
+
+        let member = sections_for_context(true, "member");
+        assert!(member.contains(&"个人资料"));
+        assert!(member.contains(&"个人偏好"));
+        assert!(!member.contains(&"组织管理"));
+        assert!(!member.contains(&"公司公共资料"));
+        assert!(member.contains(&"本地迁移"));
+        assert!(!member.contains(&"企业订阅"));
+
+        let dept = sections_for_context(true, "dept_admin");
+        assert!(dept.contains(&"组织管理"));
+        assert!(dept.contains(&"公司公共资料"));
+        assert!(!dept.contains(&"高级功能与备份"));
+
+        let sup = sections_for_context(true, "super");
+        assert!(sup.contains(&"高级功能与备份"));
+        assert!(sup.contains(&"企业订阅"));
+        assert!(sup.contains(&"本地迁移"));
+        assert!(sup.contains(&"离线缓存策略"));
+        assert!(sup.contains(&"AI 翻译"));
+    }
+
+    #[test]
+    fn settings_section_numbers_follow_identity_not_position() {
+        // The super role sees the canonical list itself, in
+        // canonical order — the 92.1..92.16 sub-numbers run
+        // in sidebar navigation order instead (see
+        // settings_section_no), by identity either way.
+        assert_eq!(
+            sections_for_context(true, "super"),
+            SETTINGS_SECTIONS_ALL.to_vec()
+        );
+        // Every other context's list is a subsequence of the
+        // canonical list: sections a context hides keep their
+        // numbers, and the visible ones never renumber.
+        for (signed_in, role) in [(false, "member"), (true, "member"), (true, "dept_admin")] {
+            let positions: Vec<usize> = sections_for_context(signed_in, role)
+                .iter()
+                .map(|name| {
+                    SETTINGS_SECTIONS_ALL
+                        .iter()
+                        .position(|x| x == name)
+                        .expect("every section is in the canonical list")
+                })
+                .collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]));
+        }
+        assert_eq!(settings_section_no("个人偏好"), Some("92.1".to_string()));
+        assert_eq!(settings_section_no("审批队列"), Some("92.9".to_string()));
+        assert_eq!(
+            settings_section_no("离线缓存策略"),
+            Some("92.14".to_string())
+        );
+        assert_eq!(settings_section_no("企业订阅"), Some("92.15".to_string()));
+        assert_eq!(settings_section_no("本地迁移"), Some("92.16".to_string()));
+        assert_eq!(settings_section_no("不存在的分区"), None);
+    }
+
+    #[test]
+    fn enterprise_status_helpers_fail_closed_on_missing_keys() {
+        let on = json!({ "subscribed": true, "features": { "migration": true } });
+        assert!(enterprise_subscribed(&on));
+        assert!(enterprise_feature_on(&on, "migration"));
+        assert!(!enterprise_feature_on(&on, "unknown"));
+
+        let empty = json!({});
+        assert!(!enterprise_subscribed(&empty));
+        assert!(!enterprise_feature_on(&empty, "migration"));
+
+        let partial = json!({ "subscribed": false, "features": {} });
+        assert!(!enterprise_subscribed(&partial));
+        assert!(!enterprise_feature_on(&partial, "migration"));
+    }
+
+    #[test]
+    fn encode_and_parse_company_materials_roundtrips() {
+        let orig = vec![
+            ("品牌手册".to_string(), "v2.pdf".to_string()),
+            ("资质认证".to_string(), "2026".to_string()),
+        ];
+        let json_str = encode_company_materials(&orig);
+        assert_eq!(parse_company_materials(&json_str), orig);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SettingsState {
+    pub(super) section: usize,
+    pub(super) ai_provider: String,
+    pub(super) ai_endpoint: String,
+    pub(super) ai_model: String,
+    pub(super) ai_key: String,
+    pub(super) ai_has_key: bool,
+    pub(super) ai_loaded: bool,
+    /// Pending-submission retention days & global self-maintenance policy
+    /// (server setting, super-only section 「高级功能与备份」); loaded on first open.
+    pub(super) sub_ttl_days: i64,
+    pub(super) sub_ttl_loaded: bool,
+    pub(super) pub_self_maint: bool,
+    pub(super) pub_default_mode: String,
+    pub(super) pub_minor_mode: String,
+    // 企业订阅设置页草稿与本地迁移面板状态（企业一期）。
+    pub(super) ent_loaded: bool,
+    pub(super) ent_subscribed: bool,
+    pub(super) ent_features: BTreeMap<String, bool>,
+    pub(super) ent_expires_ms: i64,
+    // 产品下发管理（二期）：企业订阅页内维护服务器下发目录。
+    pub(super) pd_admin_loaded: bool,
+    pub(super) pd_admin_note: String,
+    pub(super) pd_admin_items: Vec<Value>,
+    pub(super) pd_admin_folders: Vec<Value>,
+    pub(super) pd_admin_new_name: String,
+    pub(super) pd_admin_new_intro: String,
+    pub(super) pd_admin_new_folder: String,
+    pub(super) pd_admin_folder_name: String,
+    pub(super) pd_admin_edit_id: String,
+    pub(super) pd_admin_edit_name: String,
+    pub(super) pd_admin_edit_intro: String,
+    pub(super) pd_admin_edit_folder: String,
+    pub(super) pd_admin_mat_for: String,
+    pub(super) pd_admin_mat_kind: String,
+    pub(super) pd_admin_mat_ref_kind: String,
+    pub(super) pd_admin_mat_title: String,
+    pub(super) pd_admin_mat_ref: String,
+    pub(super) pd_admin_confirm: String,
+    pub(super) mig_status_loaded: bool,
+    // 本地迁移面板运行态（二期）：链接输入/输出、阶段与进度、
+    // 待确认的接收清单、终局说明。worker 在 main.rs 的 mig_* 方法。
+    pub(super) mig_link_in: String,
+    pub(super) mig_link_out: String,
+    pub(super) mig_link_expires_ms: i64,
+    pub(super) mig_running: bool,
+    pub(super) mig_is_source: bool,
+    pub(super) mig_phase: String,
+    pub(super) mig_progress: Option<(u64, u64)>,
+    pub(super) mig_offer: Option<Value>,
+    pub(super) mig_offer_local: Option<(usize, usize, usize)>,
+    pub(super) mig_note: String,
+    pub(super) mig_backup_path: String,
+    pub(super) glossary_text: String,
+    pub(super) glossary_src: String,
+    pub(super) glossary_dst: String,
+    pub(super) profile: BTreeMap<String, String>,
+    pub(super) company: BTreeMap<String, String>,
+    pub(super) company_mat_name: String,
+    pub(super) company_mat_note: String,
+    pub(super) languages_text: String,
+    pub(super) lang_input: String,
+    // 内容语言管理（语言优先级，用户 2026-12-02 裁定）：
+    // 外观与语言里的有序清单编辑面——工作副本、已有内容
+    // 的语言代码集、新增输入与拖动排序的进行态。
+    pub(super) lang_mgmt: Option<Vec<String>>,
+    pub(super) lang_mgmt_used: Vec<String>,
+    pub(super) lang_mgmt_input: String,
+    pub(super) lang_mgmt_drag: Option<usize>,
+    pub(super) lang_mgmt_dirty: bool,
+    pub(super) dept_name: String,
+    pub(super) dept_rename: String,
+    pub(super) org_sel_dept: Option<String>,
+    pub(super) user_name: String,
+    pub(super) user_display: String,
+    pub(super) user_password: String,
+    pub(super) user_dept_pick: String,
+    pub(super) user_role_pick: String,
+    pub(super) edit_user_id: String,
+    pub(super) edit_user_dept: String,
+    pub(super) edit_user_role: String,
+    pub(super) group_name: String,
+    pub(super) grants_loaded: bool,
+    pub(super) grant_group: String,
+    pub(super) grant_subject_type: String,
+    pub(super) grant_subject_id: String,
+    pub(super) grant_capability: String,
+    pub(super) pw_old: String,
+    pub(super) pw_new: String,
+    pub(super) pw_new2: String,
+    pub(super) pw_status: String,
+    pub(super) contact_input: String,
+    /// Settings 「安装统计」 card: the staged license-center
+    /// URL text (stats line C); saving writes the
+    /// stats_center_url client-settings key.
+    pub(super) stats_center_input: String,
+    pub(super) contact_picker_open: bool,
+    pub(super) org_contacts: Vec<Value>,
+    pub(super) org_contacts_loaded: bool,
+    pub(super) local_backup_note: String,
+    pub(super) server_backup_info: Option<Value>,
+    pub(super) server_backup_loaded: bool,
+}

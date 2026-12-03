@@ -1,0 +1,398 @@
+//! 公共墙（广场）：墙面与广场卡片。
+
+use crate::*;
+use super::*;
+
+impl App {
+    /// The plaza wall's items (showroom_wall's own folder
+    /// filter), shared by the wall render and the
+    /// selection display order.
+    pub(crate) fn plaza_wall_items(&self) -> Vec<Value> {
+        self.showroom_live
+            .iter()
+            .filter(|item| {
+                self.folder_filter_ok(
+                    &self.showroom.folder,
+                    &self.plaza_folder_of(&s(item, "id")),
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn showroom_wall(&mut self, ui: &mut egui::Ui) {
+        self.deck_drag_housekeep(ui);
+        // Per-frame content rects for the blank-click hit
+        // test: showroom_card pushes every card it builds.
+        self.showroom.frame_rects.clear();
+        self.showroom.order_rects.clear();
+        self.inbox_drag_housekeep(ui);
+        self.all_order_housekeep(ui);
+        // No zone-name heading here: content areas never display
+        // board/zone names (user ruling 2026-11-24); the sidebar
+        // segmented control already says which zone this is.
+        if self.deep_source == Some(Page::Home) {
+            ui.horizontal(|ui| {
+                if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
+                    self.deep_source = None;
+                    self.page = Page::Home;
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if self.anon_active() && self.showroom.zone == "plaza" {
+            ui.label(
+                egui::RichText::new(tr("匿名连接：仅显示公开内容，发布与审批需实名登录"))
+                    .size(12.0)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+            ui.add_space(4.0);
+        }
+        if self.showroom.zone == "all" {
+            self.all_wall(ui);
+            return;
+        }
+        if self.showroom.zone == "library" {
+            self.library_view(ui);
+            return;
+        }
+        if self.showroom.zone == "inbox" {
+            self.inbox_view(ui);
+            return;
+        }
+        if self.showroom.zone == "groups" {
+            self.groups_view(ui);
+            return;
+        }
+        // Plaza folder filtering is by the item's OWN folder
+        // assignment (option (a), 2026-11-25): the sidebar's
+        // "showroom"-scope folders are the plaza's own tree, so
+        // filtering by the source index's folder — a disjoint
+        // id space since sidebar isolation — could only ever
+        // empty the wall. 全部 (None) passes everything;
+        // unassigned items pass only there.
+        let items = self.plaza_wall_items();
+        // Under 全部 the wall groups by folder with a counted heading, the
+        // way the index overview does — otherwise a folder is only ever
+        // visible by clicking it in the sidebar, and 「全部」 reads as an
+        // undifferentiated pile. Picking a folder in the sidebar keeps the
+        // flat wall (the heading would just repeat the selection).
+        let group_under_all = self.showroom.folder.is_none();
+        egui::ScrollArea::vertical()
+            .id_salt("showroom-plaza")
+            .show(ui, |ui| {
+                if group_under_all {
+                    let groups = self.plaza_folder_groups(&items);
+                    // Nothing is filed yet: one 「未分类」 heading over the
+                    // whole wall is pure noise, so keep the old flat wall.
+                    let all_unfiled = groups.len() <= 1
+                        && groups
+                            .first()
+                            .map(|(id, _, _)| id.is_empty())
+                            .unwrap_or(true);
+                    if all_unfiled {
+                        self.showroom_cards(ui, &items, Self::showroom_plaza_card);
+                    } else {
+                        for (gi, (_fid, label, list)) in groups.iter().enumerate() {
+                            if gi > 0 {
+                                ui.add_space(16.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .strong()
+                                        .size(13.5)
+                                        .color(palette_color(TEXT_MAIN)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("· {} 份", list.len()))
+                                        .size(12.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            self.showroom_cards(ui, list, Self::showroom_plaza_card);
+                        }
+                    }
+                } else {
+                    self.showroom_cards(ui, &items, Self::showroom_plaza_card);
+                }
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
+            });
+    }
+
+    pub(crate) fn showroom_plaza_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
+        let id = s(item, "id");
+        let title = s(item, "title");
+        let cover = self.showroom_cover(&id);
+        let selected = if self.showroom.multi.is_empty() {
+            self.showroom.selected_card.as_deref() == Some(id.as_str())
+        } else {
+            self.showroom.multi.contains(&id)
+        };
+        let cover_rect = self.showroom_card(
+            ui,
+            width,
+            &title,
+            &cover,
+            selected,
+            self.card_mine(&s(item, "submitted_by")),
+            |app, ui| {
+                let intro = s(item, "intro");
+                if !intro.is_empty() {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(intro).small().weak()).truncate(),
+                    );
+                }
+                let pages = showroom_pages(item).len() as i64;
+                if !app.org_online() && !app.sr_bundle_cached(&id) {
+                    // Offline with no complete local bundle (T3
+                    // ruling): the tag row carries the status
+                    // instead of the action row — every action
+                    // here would land on an empty deck or a
+                    // failed request. The cover and title stay
+                    // as they are.
+                    card_tag_row(ui, Some(pages), |ui| {
+                        src_zone_chip(ui, item);
+                        chip(
+                            ui,
+                            tr("离线不可用"),
+                            palette_color(CHIP_ORANGE_FG),
+                            CHIP_ORANGE_BG,
+                        );
+                    });
+                    return;
+                }
+                card_tag_row(ui, Some(pages), |ui| {
+                    src_zone_chip(ui, item);
+                });
+                ui.horizontal_wrapped(|ui| {
+                if ui.small_button(tr("打开详情")).clicked() {
+                    app.open_showroom_deck(item);
+                }
+                if ui.small_button(tr("开始演示")).clicked() {
+                    // The deck frame stays as the return context;
+                    // presenting tries the hosted show, then
+                    // DeckCraft, and the built-in presenter is the
+                    // fallback when neither engine could start it.
+                    app.open_showroom_deck(item);
+                    if !app.present_via_deckcraft(&id, &title, DcMode::Play, 0) {
+                        app.start_present_from_deck(ui);
+                    }
+                }
+                if app.org_online()
+                    && !app
+                        .library_refs
+                        .iter()
+                        .any(|entry| entry["item_id"] == item["id"])
+                    && ui.small_button(tr("保存到我的库")).clicked()
+                {
+                    app.open_pull_dialog(item, None);
+                }
+                if app.org_online() && !s(item, "source_index_id").is_empty() {
+                    let key = format!("sr_{id}");
+                    let cached = app.cache_entries.iter().any(|entry| entry["key"] == key);
+                    let label = if cached {
+                        tr("已缓存（点击更新缓存）")
+                    } else {
+                        tr("缓存到本地")
+                    };
+                    if app.tool_slot(ui, true, cached, label, ChromeIcon::Download) {
+                        app.cache_showroom_deck(item);
+                    }
+                }
+                if app.org_online()
+                    && (app.role() == "super"
+                        || app
+                            .user
+                            .as_ref()
+                            .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id")))
+                {
+                    if text_action(ui, tr("删除"), palette_color(BADGE_BAD_FG), 12.0) {
+                        app.trash_add("showroom", &id);
+                    }
+                }
+            });
+        });
+        // While this card belongs to an armed deck drag it
+        // wears the content wall's wash: the gesture is a
+        // move now, not a click (move-to-folder, user ruling
+        // 2026-12-02).
+        if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || (self.showroom.zone == "all"
+                && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
+        {
+            ui.painter().rect_filled(
+                cover_rect,
+                6.0,
+                palette_color(APP_BG).gamma_multiply(0.55),
+            );
+        }
+        let response = ui
+            .interact(
+                cover_rect,
+                ui.scope_id().with(("plaza", &id)),
+                egui::Sense::click(),
+            )
+            .on_hover_text(format!(
+                "{} · {}",
+                s(item, "submitted_by"),
+                fmt_time(i(item, "created_ms"))
+            ));
+        // Move-to-folder (option (a) intake): a right-click menu
+        // on the cover — the same response that takes the card's
+        // click/double-click, and the same context-menu form the
+        // sidebar folder rows use. The assignment is local state,
+        // so the menu is offered offline and on cache-backfilled
+        // cards too. The pick is captured and applied after the
+        // menu closes (the folder_tree discipline).
+        let mut move_pick: Option<String> = None;
+        response.context_menu(|ui| {
+            ui.menu_button("移动到文件夹", |ui| {
+                let cur = self.plaza_folder_of(&id);
+                let mut pick = |ui: &mut egui::Ui, target: &str, label: String| {
+                    let text = if cur == target {
+                        format!("✓ {label}")
+                    } else {
+                        label
+                    };
+                    if ui.button(text).clicked() {
+                        move_pick = Some(target.to_string());
+                        ui.close();
+                    }
+                };
+                pick(ui, "", "无文件夹（仅在「全部」显示）".to_string());
+                let options = self.plaza_folder_options();
+                if !options.is_empty() {
+                    ui.separator();
+                    for (fid, name, depth) in options {
+                        pick(
+                            ui,
+                            &fid,
+                            format!("{}{name}", "　".repeat(depth)),
+                        );
+                    }
+                }
+            });
+        });
+        if let Some(target) = move_pick {
+            self.set_plaza_item_folder(&id, &target);
+        }
+        // Move-to-folder drag (user ruling 2026-12-02): a
+        // fresh primary press on the cover starts the shared
+        // long-press watch; showroom_wall's housekeeping arms
+        // it and the sidebar's showroom tree consumes the
+        // drop — the same plaza assignment the menu above
+        // applies, so drag and menu can never disagree. Only
+        // the plaza zone arms one: the 全部 wall renders this
+        // same card with no folder tree beside it. The
+        // dragged set is the wall's effective selection when
+        // this card belongs to it, this card alone otherwise
+        // (the content wall's CardDrag rule).
+        if self.showroom.zone == "plaza"
+            && self.showroom.deck_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_rect.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.deck_press = Some(DeckPress {
+                    ids,
+                    title: title.clone(),
+                    library: false,
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_rect.min,
+                    size: cover_rect.size(),
+                });
+            }
+        }
+        // Armed for this card — read off the press, or off
+        // the live payload: on the release frame the
+        // housekeeping has already retired the press, and the
+        // payload (read as this pass's snapshot) is what keeps
+        // the gesture's last frame from also landing as a
+        // click (content_wall's discipline).
+        // The #10 order drag (user ruling 2026-12-02): on
+        // the merged wall the same long-press watch starts
+        // an order press instead — the folder tree the home
+        // zone's press feeds does not stand beside this
+        // wall. The dragged set is the wall's effective
+        // selection when this card belongs to it, this card
+        // alone otherwise (the content wall's CardDrag rule,
+        // read in the merged wall's selection space).
+        if self.showroom.zone == "all"
+            && self.showroom.order_press.is_none()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| cover_rect.contains(p))
+            })
+        {
+            let origin = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(cover_rect.center());
+            let effective = self.showroom.targets();
+            let ids: Vec<String> = if effective.iter().any(|t| t == &id) {
+                self.sr_wall_order()
+                    .into_iter()
+                    .filter(|t| effective.contains(t))
+                    .collect()
+            } else {
+                vec![id.clone()]
+            };
+            if !ids.is_empty() {
+                let now = ui.input(|i| i.time);
+                self.showroom.order_press = Some(DeckOrderPress {
+                    ids,
+                    title: title.clone(),
+                    gate: LongPressGate::start(now, origin),
+                    grab: origin - cover_rect.min,
+                    size: cover_rect.size(),
+                });
+            }
+        }
+        // An armed order drag owns this card's gesture the
+        // same way the home zone's drag does: no open, no
+        // select — all_wall's resolve performs the drop.
+        let order_armed = self.showroom.zone == "all"
+            && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
+        let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
+            || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
+                .is_some_and(|p| !p.library && p.ids.iter().any(|t| t == &id))
+            || order_armed;
+        if deck_armed {
+            // An armed drag owns this gesture: no open, no
+            // select (the folder tree or the housekeeping
+            // resolves the release).
+        } else if response.double_clicked()
+            && (self.org_online() || self.sr_bundle_cached(&id))
+        {
+            self.open_showroom_deck(item);
+        } else if response.clicked() {
+            // The shared selection model (the content
+            // wall's semantics): plain = fresh single,
+            // Ctrl/⌘ toggles, Shift ranges.
+            let mods = ui.input(|i| i.modifiers);
+            let order = self.sr_wall_order();
+            self.showroom.select_click(&order, &id, mods);
+        }
+    }
+}
