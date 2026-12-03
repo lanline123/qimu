@@ -2255,6 +2255,22 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // #106 font probe (markers only): bracket the part of the
+        // frame that runs BEFORE the editor overlay draws.
+        // `editor.probe ui begin` here vs `editor.probe
+        // pre-overlay` at the overlay loop separates the three
+        // stretches a frame-2 death could hide in: begin_pass
+        // (neither marker), the host's own main-UI drawing under
+        // the guest's font definitions (ui begin only — the
+        // stretch the per-face install markers stream through),
+        // and the editor draw itself (both markers).
+        if perf_enabled() {
+            if let Some(Overlay::PageEdit(pe)) = self.overlays.last() {
+                if pe.bb_frames < 3 {
+                    perf_log("editor.probe ui begin");
+                }
+            }
+        }
         // M5 frame timer (design §4.1): logs frames over 50ms,
         // tagged with the foreground surface (P4 attribution).
         let (pv, pz) = if perf_enabled() {
@@ -2988,6 +3004,16 @@ impl App {
                     self.overlays.pop();
                 }
                 None => {}
+            }
+        }
+        // #106 font probe (markers only): the host's main-UI
+        // drawing for this frame is done; whatever the editor
+        // overlay still owes this frame happens after this line.
+        if perf_enabled() {
+            if let Some(Overlay::PageEdit(pe)) = self.overlays.last() {
+                if pe.bb_frames < 3 {
+                    perf_log("editor.probe pre-overlay");
+                }
             }
         }
         // Render bottom-to-top. Each surface takes ownership of its

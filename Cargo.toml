@@ -61,16 +61,16 @@ vello_cpu = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25
 # vendored copy via git. Without this line the unified graph
 # resolves krilla v0.8.2 from crates.io and craft-pdf fails.
 krilla = { path = "vendor/craft-libs/vendor/krilla" }
-ecolor = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-emath = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-epaint = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-epaint_default_fonts = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-egui = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-egui-winit = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-egui-wgpu = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-egui_glow = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-egui_extras = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
-eframe = { git = "https://github.com/lanline123/egui.git", rev = "ef47478fd436ac23b25e2edb3e1668846a551423" }
+ecolor = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+emath = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+epaint = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+epaint_default_fonts = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+egui = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+egui-winit = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+egui-wgpu = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+egui_glow = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+egui_extras = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
+eframe = { git = "https://github.com/lanline123/egui.git", rev = "a9c97d8b31edc38519a220b65b595cab28255c00" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
 # ---------------------------------------------------------------------------

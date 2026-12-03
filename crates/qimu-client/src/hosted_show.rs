@@ -891,7 +891,9 @@ impl EmbeddedFullEditor {
 // #106 black box gate (markers only).
 //
 // The deckcraft fork reports editor stage markers through a
-// host-installed trace hook (`deckcraft_ui_egui::set_trace_hook`).
+// host-installed trace hook (`deckcraft_ui_egui::set_trace_hook`),
+// and the egui fork's epaint reports its per-face font installs
+// through the same gate (`egui::epaint::set_trace_hook`).
 // The hook must stay silent except while the editor's first frames
 // are being traced: the same guest code also draws the hosted show
 // and other views, and the perf log is not a firehose. `App::logic`
@@ -915,4 +917,10 @@ fn bb_trace(msg: &str) {
 /// the perf log is enabled.
 pub(crate) fn install_bb_trace() {
     deckcraft_ui_egui::set_trace_hook(bb_trace);
+    // The same gate also feeds epaint's per-face install markers
+    // (`Family::new`): the first layout under the guest's font
+    // definitions happens on this UI thread, inside the same
+    // gate window the stage markers use, and its per-face stream
+    // is what names a pathological system face.
+    egui::epaint::set_trace_hook(bb_trace);
 }
