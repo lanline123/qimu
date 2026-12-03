@@ -262,6 +262,12 @@ impl App {
         let on_index = self.page == Page::Index;
         let editor = on_index && matches!(self.index.stack.top(), IndexFrame::Detail(_));
         let overview = on_index && matches!(self.index.stack.top(), IndexFrame::Overview(_));
+        // A deck detail carries its own Swap seat in its
+        // detail toolbar; while one stands, the toolbar's
+        // seat below stands down entirely so the page keeps
+        // exactly one language seat.
+        let deck_open = self.page == Page::Showroom
+            && matches!(self.showroom.stack.top(), SrFrame::Deck(_));
         let (merge_ready, merge_reason) = if on_index {
             match self.index.stack.top() {
                 IndexFrame::Detail(d) => {
@@ -522,60 +528,143 @@ impl App {
             // a switched view stands this button stays
             // live (active face): it is the way back, and
             // the write buttons above all grey out.
+            //
+            // Preference line (user ruling 2026-12-04: one
+            // pick, two effects): this seat is the Swap
+            // button on EVERY page. With an index detail
+            // open it is the detail's own switch (temporary,
+            // view-level, read-only — unchanged), and the
+            // pick ALSO promotes the picked language to the
+            // global content-language preference. With a
+            // deck detail open the seat stands down (the
+            // deck's own Swap slot is that page's seat, with
+            // the same dual effect). Everywhere else the
+            // seat is the preference's own entry: the menu
+            // lists the content-language list in priority
+            // order with the check on the standing
+            // preference, and a pick only promotes — plus,
+            // when a module detail stands open underneath,
+            // re-lands it by the new preference.
             let mut lang_pick: Option<Option<String>> = None;
-            let swap = if let Some(tip) = switch_tip {
-                icons.tool_with_tip(
-                    ui,
-                    ChromeIcon::Swap,
-                    "切换语言",
-                    tip,
-                    false,
-                    switch_switched,
-                    true,
-                )
-            } else {
-                icons.tool(
-                    ui,
-                    ChromeIcon::Swap,
-                    "切换语言",
-                    editor,
-                    switch_switched,
-                    true,
-                )
-            };
-            if editor && switch_tip.is_none() {
-                egui::Popup::menu(&swap).show(|ui| {
-                    ui.set_min_width(156.0);
-                    for (code, counts) in &switch_langs {
-                        let name = self.lang_list_name(code);
-                        let label = if *code == switch_current {
-                            format!("✓ {name}")
-                        } else {
-                            name.clone()
-                        };
-                        let resp = ui.button(label);
-                        let resp = match counts {
-                            Some(c) => resp
-                                .on_hover_text(lang_switch_hover(switch_total, &name, c)),
-                            None => resp,
-                        };
-                        if resp.clicked() {
-                            if *code != switch_current {
-                                lang_pick = Some(if *code == switch_origin {
-                                    None
-                                } else {
-                                    Some(code.clone())
-                                });
+            let mut pref_pick: Option<String> = None;
+            let mut global_pick: Option<String> = None;
+            if deck_open {
+                // No seat here: the deck detail's own Swap
+                // slot is this page's language seat.
+            } else if editor {
+                let swap = if let Some(tip) = switch_tip {
+                    icons.tool_with_tip(
+                        ui,
+                        ChromeIcon::Swap,
+                        "切换语言",
+                        tip,
+                        false,
+                        switch_switched,
+                        true,
+                    )
+                } else {
+                    icons.tool(
+                        ui,
+                        ChromeIcon::Swap,
+                        "切换语言",
+                        editor,
+                        switch_switched,
+                        true,
+                    )
+                };
+                if switch_tip.is_none() {
+                    egui::Popup::menu(&swap).show(|ui| {
+                        ui.set_min_width(156.0);
+                        for (code, counts) in &switch_langs {
+                            let name = self.lang_list_name(code);
+                            let label = if *code == switch_current {
+                                format!("✓ {name}")
+                            } else {
+                                name.clone()
+                            };
+                            let resp = ui.button(label);
+                            let resp = match counts {
+                                Some(c) => resp.on_hover_text(lang_switch_hover(
+                                    switch_total,
+                                    &name,
+                                    c,
+                                )),
+                                None => resp,
+                            };
+                            if resp.clicked() {
+                                // Every row's click is a
+                                // preference pick too,
+                                // including the standing
+                                // language's own row.
+                                pref_pick = Some(code.clone());
+                                if *code != switch_current {
+                                    lang_pick = Some(if *code == switch_origin {
+                                        None
+                                    } else {
+                                        Some(code.clone())
+                                    });
+                                }
+                                ui.close();
                             }
-                            ui.close();
                         }
-                    }
-                });
+                    });
+                }
+            } else {
+                let pairs = self.content_language_pairs();
+                if pairs.len() < 2 {
+                    icons.tool_with_tip(
+                        ui,
+                        ChromeIcon::Swap,
+                        "切换语言",
+                        "内容语言清单中暂无其他语言",
+                        false,
+                        false,
+                        true,
+                    );
+                } else {
+                    let swap = icons.tool(
+                        ui,
+                        ChromeIcon::Swap,
+                        "切换语言",
+                        true,
+                        false,
+                        true,
+                    );
+                    egui::Popup::menu(&swap).show(|ui| {
+                        ui.set_min_width(156.0);
+                        for (i, (code, name)) in pairs.iter().enumerate() {
+                            let label = if i == 0 {
+                                format!("✓ {name}")
+                            } else {
+                                name.clone()
+                            };
+                            if ui.button(label).clicked() {
+                                global_pick = Some(code.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                }
             }
             if let Some(pick) = lang_pick {
                 match pick {
                     Some(code) => self.apply_lang_switch(&code),
                     None => self.clear_lang_switch(),
+                }
+            }
+            if let Some(code) = pref_pick {
+                self.promote_content_language(&code);
+            }
+            if let Some(code) = global_pick {
+                self.promote_content_language(&code);
+                // A module detail standing open re-lands
+                // by the new preference: clearing the
+                // frame's language landing keys returns its
+                // shown-version derivation to the priority
+                // walk (the #31 entry-default seat).
+                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                    st.selected_rendition = None;
+                    st.wall_lang_pin = None;
                 }
             }
             tool_vsep(ui);

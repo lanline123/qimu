@@ -255,6 +255,7 @@ impl App {
             d.view_lang = None;
             d.switched_rows = None;
             d.switch_marks = Vec::new();
+            d.lang_auto_pref = false;
             d.switch_probe = None;
         }
         let items = self.lang_switch_items();
@@ -391,11 +392,49 @@ impl App {
                 slot.1 = Some(counts);
             }
         }
+        // Preference-driven first presentation (user ruling
+        // 2026-12-04): a freshly probed load whose standing
+        // language is not the global preference presents IN
+        // the preference language when at least one entry
+        // can stand in it (bound or kept in the probe's
+        // counts for it) — the same application a manual
+        // Swap pick submits, fired once per load: the flag
+        // rides the frame and refresh_lang_switch resets it
+        // with the rest of the switch state. A load where
+        // nothing can stand in the preference stays on the
+        // original presentation (every row would only carry
+        // a missing mark); the manual menu still offers the
+        // language. A manual switch back to the origin
+        // promotes the origin in the same pick, so the next
+        // load's preference IS the origin and this never
+        // fights the user.
+        let pref = self.lang_priority_codes().into_iter().next();
+        let origin = self.idx_origin_lang();
+        let mut auto_pick: Option<String> = None;
+        if failure.is_none() {
+            if let Some(p) = &pref {
+                if *p != origin {
+                    if let Some((_, Some(c))) =
+                        langs.iter().find(|(code, _)| code == p)
+                    {
+                        if c.bound + c.kept > 0 {
+                            auto_pick = Some(p.clone());
+                        }
+                    }
+                }
+            }
+        }
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            if auto_pick.is_some() {
+                d.lang_auto_pref = true;
+            }
             d.switch_probe = Some(match failure {
                 Some(e) => Err(e),
                 None => Ok(langs),
             });
+        }
+        if let Some(p) = auto_pick {
+            self.apply_lang_switch(&p);
         }
     }
 

@@ -755,4 +755,95 @@ impl App {
             }
         }
     }
+
+    /// Promote one language of the global content-language
+    /// list to its head (toolbar Swap preference, user
+    /// ruling 2026-12-04: one pick, two effects). The list's
+    /// first entry IS the global content-language
+    /// preference — the settings language manager's
+    /// 主要语言 — so this write is what a Swap menu pick
+    /// performs alongside the pick's own temporary view
+    /// switch: the pick switches what the user is looking
+    /// at now, the promotion sets what every page presents
+    /// by default from now on. The write travels the same
+    /// channel and read-modify-write shape as
+    /// add_content_language above (the organization
+    /// server's list while a session is attached, the local
+    /// library's own list otherwise — one list per store),
+    /// so the Swap menus, the settings manager and #105 all
+    /// edit the one list, and the settings page's next read
+    /// shows the new head. The stored names are matched by
+    /// derived code, the list's own key (the same caliber
+    /// as the append collision rule): the first name
+    /// claiming the code moves to the head. A code the list
+    /// does not carry (a bound language never added to the
+    /// list) promotes nothing and reports false; a code
+    /// already standing first is a no-op success. Nothing
+    /// but the list order is written — no content, binding
+    /// or version data moves.
+    // P4 sync-registered: read-modify-write of the
+    // language list, the same seat as add_content_language
+    // — the PUT body is computed from the GET verdict, so
+    // the chain cannot ride a plain TM chain;
+    // user-initiated and rare, and the GET legs ride the
+    // backoff gate.
+    pub(crate) fn promote_content_language(&mut self, code: &str) -> bool {
+        let server = self.token.is_some();
+        let cur = if server {
+            self.call("GET", "/v1/settings/languages", None)
+        } else {
+            self.call_work("GET", "/v1/settings/languages", None)
+        };
+        let Ok(v) = cur else {
+            self.msg = "读取语言清单失败".into();
+            return false;
+        };
+        let mut names: Vec<String> = v
+            .get("languages")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(pos) = names.iter().position(|n| lang_code_of(n) == code) else {
+            return false;
+        };
+        if pos == 0 {
+            return true;
+        }
+        let name = names.remove(pos);
+        names.insert(0, name);
+        let put = if server {
+            self.call(
+                "PUT",
+                "/v1/settings/languages",
+                Some(json!({ "languages": names })),
+            )
+        } else {
+            self.call_work(
+                "PUT",
+                "/v1/settings/languages",
+                Some(json!({ "languages": names })),
+            )
+        };
+        match put {
+            Ok(_) => {
+                let back = if server {
+                    self.call("GET", "/v1/settings/languages", None)
+                } else {
+                    self.call_work("GET", "/v1/settings/languages", None)
+                };
+                if let Ok(v) = back {
+                    self.apply_languages_payload(&v);
+                }
+                true
+            }
+            Err(e) => {
+                self.msg = e;
+                false
+            }
+        }
+    }
 }

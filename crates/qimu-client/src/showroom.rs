@@ -396,6 +396,14 @@ pub(super) struct DeckState {
     /// unanswered (the deck's pages are not in this library —
     /// an organization deck): the Swap slot renders disabled.
     pub(super) lang_avail: Option<Vec<String>>,
+    /// Preference auto-presentation (user ruling
+    /// 2026-12-04): the open-time default has fired for
+    /// this deck frame — the probe landing applies the
+    /// global preference language at most once per open.
+    /// A manual switch back promotes the deck's own
+    /// language in the same pick, so it never re-fires
+    /// against the user.
+    pub(super) lang_auto_pref: bool,
     /// Async P1-B: the source-index GET backing this deck's
     /// pages is still in flight (the item payload carried no
     /// pages); the fill-in settles the pages (server payload,
@@ -1015,6 +1023,7 @@ impl App {
                 lang_src: None,
                 lang_spans: Vec::new(),
                 lang_avail: None,
+                lang_auto_pref: false,
                 pages_pending: false,
                 lang_probe_stash: None,
                 lang_apply_flight: None,
@@ -1084,6 +1093,7 @@ impl App {
             lang_src: None,
             lang_spans: Vec::new(),
             lang_avail: None,
+            lang_auto_pref: false,
             pages_pending: false,
             lang_probe_stash: None,
             lang_apply_flight: None,
@@ -1225,6 +1235,34 @@ impl App {
                         d.lang_spans = spans;
                         d.lang_avail = avail;
                     }
+                }
+                // Preference-driven first presentation
+                // (user ruling 2026-12-04): a freshly
+                // opened deck whose own language is not the
+                // global preference opens IN the preference
+                // language when the probe found it among
+                // the deck's available languages — the same
+                // application a manual Swap pick submits,
+                // fired once per open (the flag rides the
+                // frame; the probe lands once per open).
+                let pref = self.lang_priority_codes().into_iter().next();
+                let own = match self.showroom.stack.top() {
+                    SrFrame::Deck(d) => deck_own_lang(&d.item),
+                    _ => String::new(),
+                };
+                let mut pref_pick: Option<String> = None;
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    if s(&d.item, "id") == item_id && !d.lang_auto_pref {
+                        d.lang_auto_pref = true;
+                        if let (Some(p), Some(avail)) = (&pref, &d.lang_avail) {
+                            if *p != own && avail.iter().any(|c| c == p) {
+                                pref_pick = Some(p.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = pref_pick {
+                    self.deck_lang_switch(Some(p));
                 }
             }
             _ => {}
@@ -2568,6 +2606,7 @@ impl App {
                 (true, "切换语言")
             };
             let mut lang_pick: Option<Option<String>> = None;
+            let mut pref_pick: Option<String> = None;
             if swap_enabled {
                 let resp = self.tool_slot_sized(
                     ui,
@@ -2589,6 +2628,11 @@ impl App {
                             name
                         };
                         if ui.add(egui::Button::new(label)).clicked() {
+                            // One pick, two effects (user
+                            // ruling 2026-12-04): the switch
+                            // below, and the pick's promotion
+                            // to the global preference.
+                            pref_pick = Some(code.clone());
                             lang_pick = Some(if *code == own_lang {
                                 None
                             } else {
@@ -2605,6 +2649,9 @@ impl App {
                 if pick != view_lang {
                     self.deck_lang_switch(pick);
                 }
+            }
+            if let Some(code) = pref_pick {
+                self.promote_content_language(&code);
             }
         }
         if self.tool_slot(

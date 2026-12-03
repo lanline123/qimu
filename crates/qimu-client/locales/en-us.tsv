@@ -835,6 +835,7 @@
 	先输入要添加的语言名称	Enter a language name to add first
 	「{name}」已在清单中	“{name}” is already in the list
 	已加入「{name}」	Added “{name}”
+	内容语言清单中暂无其他语言	No other languages in the content language list yet
 	粘贴到此组	Paste into this group
 	回原位	Return to its group
 	取消剪切	Cancel cut

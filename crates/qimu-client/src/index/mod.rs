@@ -499,6 +499,14 @@ pub(super) struct IndexDetailState {
     /// row's switch mark. Both clear with view_lang.
     pub(super) switched_rows: Option<Vec<Value>>,
     pub(super) switch_marks: Vec<LangSwitchMark>,
+    /// Preference auto-presentation (user ruling
+    /// 2026-12-04): the open-time default has been
+    /// considered for the current load — the probe
+    /// assembly applies the global preference language at
+    /// most once per load; refresh_lang_switch resets it
+    /// with the rest of the switch state, so every fresh
+    /// load presents by the standing preference again.
+    pub(super) lang_auto_pref: bool,
     /// Set by in-frame close actions; the dispatcher pops.
     pub(super) closed: bool,
 }
@@ -548,6 +556,7 @@ impl IndexDetailState {
             switch_probe: None,
             switched_rows: None,
             switch_marks: Vec::new(),
+            lang_auto_pref: false,
             closed: false,
         }
     }
